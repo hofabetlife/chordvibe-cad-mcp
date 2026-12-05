@@ -347,9 +347,23 @@ pub fn evaluate_element_damage(
 
             // Physical guard: moderate plastic yielding strictly below ultimate tensile strength
             // (σ_y < σ_vM < σ_u) AND below reference onset strain must produce pure plastic
-            // deformation without damage. Also suppress void growth under compression (η <= -1/3).
-            if dep > 0.0 && eta > params.compression_triaxiality_cutoff + 1e-9 {
-                let f_rt = rice_tracey_ductility_factor(eta, params.triaxiality_exponent);
+            // deformation without damage. Also suppress void growth under pure hydrostatic/uniaxial
+            // compression (η <= -1/3 with σ_1 <= 0), while allowing Bao–Wierzbicki shear-compression
+            // fracture when a positive principal tensile/shear component σ_1 > 0 is present
+            // (e.g. helical spring wire under combined torsion and coil-to-coil compressive bearing).
+            let has_shear_tension_component = sigma_1 > 0.05 * params.yield_strength_pa;
+            if dep > 0.0
+                && (eta > params.compression_triaxiality_cutoff + 1e-9
+                    || (has_shear_tension_component && eta > -0.75))
+            {
+                let f_rt = if eta >= 0.0 {
+                    rice_tracey_ductility_factor(eta, params.triaxiality_exponent)
+                } else {
+                    // Bao–Wierzbicki shear-compression cusp: shear localization at η ∈ (-0.75, 0]
+                    // has lower ductility than pure hydrostatic compression.
+                    let f_shear = rice_tracey_ductility_factor(0.0, params.triaxiality_exponent);
+                    (f_shear * (0.78 + 0.22 * (1.0 + eta / 0.75).clamp(0.0, 1.0))).clamp(0.35, 2.0)
+                };
                 let eps_onset_eta = (params.damage_onset_strain * f_rt).max(1e-6);
 
                 let prev_omega = prev.initiation_indicator;

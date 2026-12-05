@@ -17,24 +17,39 @@ import {
   sweepJoint,
 } from './kinematics';
 import {
+  applySculptStrokeToMesh,
   applyTransformToMesh,
   createBoxMesh,
   evaluateFeatureTree,
   exportMeshToStlBinary,
+  subdivideMeshWatertight,
   validatePartMesh,
 } from './primitives';
+import {
+  DEFAULT_SCULPT_BRUSH_CONFIG,
+  SculptBrushConfig,
+  SculptBrushType,
+  SculptFalloffType,
+  SculptStrokePoint,
+} from './sculpt_engine';
 import {
   csgDifferenceMesh,
   csgIntersectionMesh,
   csgUnionMesh,
 } from './csg_bsp';
 import { optimizeCadFeatureTree } from './query_optimizer';
+import { cloneDagNodeParams } from './dag_inspector';
 import {
   assertValidMaterialSpec,
   getMaterialById,
   normalizeMaterialSpec,
   resolveMaterialAlias,
 } from './materials';
+import {
+  ReferenceViewsState,
+  resolveRequestedViewSlot,
+  selectReferenceForCapture,
+} from './reference_views';
 
 export interface McpToolDefinition {
   name: string;
@@ -248,6 +263,40 @@ export const MCP_TOOLS_CATALOG: McpToolDefinition[] = [
       apply_best_plan: true,
     },
   },
+  {
+    name: 'sculpt_stroke',
+    category: 'Geometry & Mesh',
+    description:
+      'ZBrush-style digital sculpting brush stroke along 3D surface points (standard, clay_buildup, inflate, smooth, flatten, crease, move, snake_hook) with mirror/radial symmetry while preserving watertight topology',
+    defaultParams: {
+      part_id: 'active',
+      brush: 'clay_buildup',
+      radius_mm: 12,
+      strength: 0.55,
+      invert: false,
+      falloff: 'smooth',
+      symmetry_x: true,
+      symmetry_y: false,
+      symmetry_z: false,
+      radial_count: 1,
+      auto_subdivide: true,
+      points: [
+        { position: [0.015, 0.025, 0.02], normal: [0.4, 0.7, 0.58] },
+        { position: [0.018, 0.022, 0.022], normal: [0.45, 0.65, 0.61] },
+      ],
+    },
+  },
+  {
+    name: 'subdivide_mesh',
+    category: 'Geometry & Mesh',
+    description:
+      'ZBrush DynaMesh / Subdivide ×4: watertight 1-to-4 midpoint triangle subdivision with optional Taubin volume-preserving smoothing',
+    defaultParams: {
+      part_id: 'active',
+      iterations: 1,
+      smooth_factor: 0.15,
+    },
+  },
 
   // 18-20: Physics & Kinematics
   {
@@ -347,12 +396,11 @@ export const MCP_TOOLS_CATALOG: McpToolDefinition[] = [
     name: 'capture_viewport',
     category: 'Viewport & IO',
     description:
-      'Render offscreen WGPU/WebGL viewport snapshot to Base64 PNG for AI visual inspection',
+      'Render offscreen WGPU/WebGL viewport snapshot to Base64 PNG (automatically stitches matching user reference view on the left if available)',
     defaultParams: {
       width: 1280,
       height: 720,
-      camera_azimuth_deg: 45,
-      camera_elevation_deg: 30,
+      camera_preset: 'right',
       debug_mode: 'shaded',
     },
   },
@@ -404,6 +452,43 @@ export interface EngineStateSnapshot {
   physicsFrames: PhysicsTrajectoryFrame[];
   quality: QualityPreset;
   renderMode: RenderMode;
+  referenceViews?: ReferenceViewsState;
+}
+
+function hasValidMeshGeometry(mesh: unknown): mesh is MeshGeometryData {
+  if (!mesh || typeof mesh !== 'object') return false;
+  const verts = (mesh as { vertices?: unknown }).vertices;
+  return (
+    (ArrayBuffer.isView(verts) || Array.isArray(verts)) &&
+    (verts as ArrayLike<number>).length > 0
+  );
+}
+
+/**
+ * If a part's DAG currently has a single active `stl_import` node without an embedded
+ * base `params.mesh` (e.g. Live Sync or legacy state), backfill `params.mesh` with the
+ * current un-mutated `part.mesh` before appending a transform/cut node so later DAG
+ * re-evaluations never double-apply transforms or lose the base STL geometry (P5-T53).
+ */
+function backfillRootStlBaseMesh(
+  dag: CadPart['dag'],
+  currentMesh: MeshGeometryData
+): CadPart['dag'] {
+  if (!hasValidMeshGeometry(currentMesh)) return dag;
+  const enabledNodes = dag.filter((n) => n.enabled);
+  if (
+    enabledNodes.length === 1 &&
+    enabledNodes[0].type === 'stl_import' &&
+    !hasValidMeshGeometry(enabledNodes[0].params?.mesh)
+  ) {
+    const targetNode = enabledNodes[0];
+    return dag.map((n) =>
+      n === targetNode
+        ? { ...n, params: { ...(n.params || {}), mesh: currentMesh } }
+        : n
+    );
+  }
+  return dag;
 }
 
 function cloneEngineState(state: EngineStateSnapshot): EngineStateSnapshot {
@@ -412,7 +497,7 @@ function cloneEngineState(state: EngineStateSnapshot): EngineStateSnapshot {
       ...p,
       dag: p.dag.map((n) => ({
         ...n,
-        params: JSON.parse(JSON.stringify(n.params)),
+        params: cloneDagNodeParams(n.params),
       })),
       position: [...p.position] as [number, number, number],
       rotation: [...p.rotation] as [number, number, number],
@@ -422,13 +507,21 @@ function cloneEngineState(state: EngineStateSnapshot): EngineStateSnapshot {
     joints: (state.joints || []).map((j) => ({
       ...j,
       anchor: [...j.anchor] as [number, number, number],
+      anchorB: j.anchorB
+        ? ([...j.anchorB] as [number, number, number])
+        : undefined,
       axis: [...j.axis] as [number, number, number],
+      axisB: j.axisB
+        ? ([...j.axisB] as [number, number, number])
+        : undefined,
+      limits: j.limits ? ([...j.limits] as [number, number]) : undefined,
     })),
     materials: (state.materials || []).map((m) => ({ ...m })),
     feaResult: state.feaResult ? { ...state.feaResult } : null,
     physicsFrames: state.physicsFrames ? [...state.physicsFrames] : [],
     quality: state.quality,
     renderMode: state.renderMode,
+    referenceViews: state.referenceViews,
   };
 }
 
@@ -445,15 +538,83 @@ function resolveTargetPart(
   return found;
 }
 
+const RESERVED_PART_IDS = new Set(['ground', 'world']);
+
+function parseExplicitNonEmptyStringArg(
+  raw: unknown,
+  fieldName: string
+): string {
+  if (typeof raw !== 'string') {
+    throw new Error(
+      `INVALID_ARGUMENT: Argument '${fieldName}' must be a non-empty string`
+    );
+  }
+  const trimmed = raw.trim();
+  if (trimmed.length === 0) {
+    throw new Error(
+      `INVALID_ARGUMENT: Argument '${fieldName}' cannot be empty`
+    );
+  }
+  return trimmed;
+}
+
+function assertNotReservedPartId(partId: string): void {
+  if (RESERVED_PART_IDS.has(partId.toLowerCase())) {
+    throw new Error(
+      `INVALID_ARGUMENT: Part id '${partId}' is reserved ('ground' and 'world' are reserved static physics anchors)`
+    );
+  }
+}
+
+function resolveOptionalPartIdArg(
+  params: Record<string, any>,
+  defaultId: string
+): string {
+  const explicitPartId =
+    params.part_id !== undefined
+      ? parseExplicitNonEmptyStringArg(params.part_id, 'part_id')
+      : undefined;
+  if (explicitPartId !== undefined) {
+    assertNotReservedPartId(explicitPartId);
+  }
+  const explicitId =
+    params.id !== undefined
+      ? parseExplicitNonEmptyStringArg(params.id, 'id')
+      : undefined;
+  if (explicitId !== undefined) {
+    assertNotReservedPartId(explicitId);
+  }
+  const resolvedId = explicitPartId ?? explicitId ?? defaultId;
+  assertNotReservedPartId(resolvedId);
+  return resolvedId;
+}
+
+function resolveOptionalPartNameArg(
+  params: Record<string, any>,
+  defaultName: string
+): string {
+  if (params.name !== undefined) {
+    return parseExplicitNonEmptyStringArg(params.name, 'name');
+  }
+  return defaultName;
+}
+
 /**
  * Pure, transactional MCP tool executor that operates on EngineStateSnapshot.
  * Matches all 27 tools in crates/mcp-cad-server with atomic rollback on error (BUG-008, BUG-009, BUG-010).
  */
+export interface DispatcherCaptureOptions {
+  cameraPreset?: string | null;
+  view?: string | null;
+  cameraAzimuthDeg?: number | null;
+  cameraElevationDeg?: number | null;
+}
+
 export function executeMcpToolOnEngineState(
   initialState: EngineStateSnapshot,
   toolName: string,
   params: Record<string, any>,
-  captureCanvasDataUrl?: () => string | null
+  captureCanvasDataUrl?: (options?: DispatcherCaptureOptions) => string | null
 ): {
   nextState: EngineStateSnapshot;
   response: Record<string, any>;
@@ -536,10 +697,8 @@ export function executeMcpToolOnEngineState(
     }
 
     case 'create_part': {
-      const newId = String(params.part_id || `part_${Date.now()}`);
-      if (!newId.trim()) {
-        throw new Error('part_id must not be empty');
-      }
+      const newId = resolveOptionalPartIdArg(params, `part_${Date.now()}`);
+      const partName = resolveOptionalPartNameArg(params, newId);
       const matId = String(params.material || 'steel_1045');
       const density = getDensity(matId);
       const dag = [
@@ -553,7 +712,7 @@ export function executeMcpToolOnEngineState(
       ];
       const newPart: CadPart = {
         id: newId,
-        name: String(params.name || newId),
+        name: partName,
         materialId: matId,
         dag,
         mesh: evaluateFeatureTree(dag, state.quality, density),
@@ -696,11 +855,13 @@ export function executeMcpToolOnEngineState(
         },
         enabled: true,
       };
-      const nextDag = [...part.dag, holeNode];
+      const baseDag = backfillRootStlBaseMesh(part.dag, part.mesh);
+      const nextDag = [...baseDag, holeNode];
       const nextMesh = evaluateFeatureTree(
         nextDag,
         state.quality,
-        getDensity(part.materialId)
+        getDensity(part.materialId),
+        part.mesh
       );
       part.dag = nextDag;
       part.mesh = nextMesh;
@@ -760,11 +921,13 @@ export function executeMcpToolOnEngineState(
         },
         enabled: true,
       };
-      const nextDag = [...part.dag, grooveNode];
+      const baseDag = backfillRootStlBaseMesh(part.dag, part.mesh);
+      const nextDag = [...baseDag, grooveNode];
       const nextMesh = evaluateFeatureTree(
         nextDag,
         state.quality,
-        getDensity(part.materialId)
+        getDensity(part.materialId),
+        part.mesh
       );
       part.dag = nextDag;
       part.mesh = nextMesh;
@@ -802,7 +965,8 @@ export function executeMcpToolOnEngineState(
       const nextMesh = evaluateFeatureTree(
         nextDag,
         state.quality,
-        getDensity(part.materialId)
+        getDensity(part.materialId),
+        part.mesh
       );
       part.dag = nextDag;
       part.mesh = nextMesh;
@@ -944,8 +1108,9 @@ export function executeMcpToolOnEngineState(
       }
 
       const featureId = `csg_${partA.dag.length + 1}`;
+      const baseDag = backfillRootStlBaseMesh(partA.dag, partA.mesh);
       const nextDag = [
-        ...partA.dag,
+        ...baseDag,
         {
           id: featureId,
           name: `CSG ${opType.replace('boolean_', '').toUpperCase()} (${partBId})`,
@@ -1074,6 +1239,8 @@ export function executeMcpToolOnEngineState(
             enabled: true,
           },
         ];
+      } else {
+        part.dag = backfillRootStlBaseMesh(part.dag, part.mesh);
       }
 
       part.mesh = applyTransformToMesh(
@@ -1298,7 +1465,26 @@ export function executeMcpToolOnEngineState(
     }
 
     case 'define_material': {
-      const matId = String(params.material_id || params.id || `mat_${Date.now()}`);
+      const parseExplicitMaterialId = (
+        raw: unknown,
+        fieldName: 'material_id' | 'id'
+      ): string => {
+        if (typeof raw !== 'string' || raw.trim().length === 0) {
+          throw new Error(
+            `INVALID_ARGUMENT: Material '${fieldName}' cannot be empty`
+          );
+        }
+        return raw.trim();
+      };
+      const explicitMaterialId =
+        params.material_id !== undefined
+          ? parseExplicitMaterialId(params.material_id, 'material_id')
+          : undefined;
+      const explicitId =
+        params.id !== undefined
+          ? parseExplicitMaterialId(params.id, 'id')
+          : undefined;
+      const matId = explicitMaterialId ?? explicitId ?? `mat_${Date.now()}`;
       const density = Number(params.density_kg_m3 ?? params.density ?? 7850);
       const E_gpa = Number(params.youngs_modulus_gpa ?? params.young_modulus_gpa ?? 205);
       const E_pa =
@@ -1366,7 +1552,9 @@ export function executeMcpToolOnEngineState(
         youngs_modulus_gpa: E_pa / 1e9,
         yield_strength_mpa: yieldPa / 1e6,
         ultimate_strength_pa: newMat.ultimateStrengthPa,
+        ultimate_strength_mpa: newMat.ultimateStrengthPa / 1e6,
         hardening_modulus_pa: newMat.hardeningModulusPa,
+        hardening_modulus_gpa: newMat.hardeningModulusPa / 1e9,
         fracture_strain: newMat.fractureStrain,
         fracture_energy_j_m2: newMat.fractureEnergyJM2,
         friction_coeff: newMat.frictionCoeff,
@@ -1414,28 +1602,97 @@ export function executeMcpToolOnEngineState(
     }
 
     case 'create_joint': {
-      const rawJointId = params.joint_id ?? params.id;
+      const SUPPORTED_JOINT_TYPES: ReadonlySet<KinematicJoint['type']> = new Set([
+        'revolute',
+        'prismatic',
+        'spherical',
+        'fixed',
+        'gear',
+      ]);
+
+      if (params.joint_type === undefined || params.joint_type === null) {
+        throw new Error("Missing required argument 'joint_type'");
+      }
+      if (typeof params.joint_type !== 'string') {
+        throw new Error(
+          "Argument 'joint_type' must be a string (supported: revolute, prismatic, spherical, fixed, gear)"
+        );
+      }
+      const normalizedJointType = params.joint_type.toLowerCase();
+      if (!SUPPORTED_JOINT_TYPES.has(normalizedJointType as KinematicJoint['type'])) {
+        throw new Error(
+          `Unknown joint_type '${normalizedJointType}'. Supported: revolute, prismatic, spherical, fixed, gear`
+        );
+      }
+      const jointType = normalizedJointType as KinematicJoint['type'];
+
+      if (params.part_a === undefined || params.part_a === null) {
+        throw new Error("Missing required argument 'part_a'");
+      }
+      if (typeof params.part_a !== 'string' || !params.part_a.trim()) {
+        throw new Error("Argument 'part_a' must be a non-empty string");
+      }
+      if (params.part_b === undefined || params.part_b === null) {
+        throw new Error("Missing required argument 'part_b'");
+      }
+      if (typeof params.part_b !== 'string' || !params.part_b.trim()) {
+        throw new Error("Argument 'part_b' must be a non-empty string");
+      }
+
+      const rawPartA = params.part_a;
+      const rawPartB =
+        params.part_b === 'active' ? state.selectedPartId : params.part_b;
+      if (!rawPartB) {
+        throw new Error("create_joint part_b 'active' has no selected part");
+      }
+
+      const isWorldOrGround = (id: string): boolean => {
+        const lower = id.toLowerCase();
+        return lower === 'ground' || lower === 'world';
+      };
+      const normalizeGroundPartId = (id: string): string =>
+        isWorldOrGround(id) ? 'world' : id;
+
+      const partA = normalizeGroundPartId(rawPartA);
+      const partB = normalizeGroundPartId(rawPartB);
+
+      if (
+        partA.toLowerCase() === partB.toLowerCase() ||
+        (isWorldOrGround(partA) && isWorldOrGround(partB))
+      ) {
+        throw new Error(
+          'Cannot create a joint connecting a part or ground to itself'
+        );
+      }
+
+      if (!isWorldOrGround(partA) && !state.parts.some((p) => p.id === partA)) {
+        throw new Error(`create_joint part_a '${rawPartA}' does not exist`);
+      }
+      if (!isWorldOrGround(partB) && !state.parts.some((p) => p.id === partB)) {
+        throw new Error(`create_joint part_b '${rawPartB}' does not exist`);
+      }
+
+      const rawJointId =
+        params.joint_id !== undefined ? params.joint_id : params.id;
       if (rawJointId !== undefined && rawJointId !== null) {
         if (typeof rawJointId !== 'string' || !rawJointId.trim()) {
           throw new Error("Argument 'joint_id' must be a non-empty string");
         }
       }
-      const jointId = rawJointId
-        ? String(rawJointId).trim()
-        : `joint_${state.joints.length + 1}`;
-      const jointType = String(params.joint_type || 'revolute') as KinematicJoint['type'];
-      const rawPartA = String(params.part_a || 'world');
-      const partA = rawPartA === 'ground' ? 'world' : rawPartA;
-      const partB =
-        params.part_b === 'active' || !params.part_b
-          ? state.selectedPartId
-          : String(params.part_b);
-
-      if (partA !== 'world' && !state.parts.some((p) => p.id === partA)) {
-        throw new Error(`create_joint part_a '${partA}' does not exist`);
-      }
-      if (!state.parts.some((p) => p.id === partB)) {
-        throw new Error(`create_joint part_b '${partB}' does not exist`);
+      let jointId: string;
+      if (rawJointId !== undefined && rawJointId !== null) {
+        jointId = rawJointId.trim();
+        if (state.joints.some((j) => j.id === jointId)) {
+          throw new Error(
+            `JOINT_ALREADY_EXISTS: Joint '${jointId}' already exists`
+          );
+        }
+      } else {
+        let nextIdx = state.joints.length + 1;
+        while (state.joints.some((j) => j.id === `joint_${nextIdx}`)) {
+          nextIdx += 1;
+        }
+        jointId = `joint_${nextIdx}`;
       }
 
       const rawUnit = String(params.length_unit ?? 'mm').toLowerCase();
@@ -1443,6 +1700,22 @@ export function executeMcpToolOnEngineState(
         throw new Error(`Unsupported length_unit '${rawUnit}'. Supported: mm, m`);
       }
       const kToM = rawUnit === 'm' ? 1.0 : 0.001;
+
+      let limitsUnit: 'deg' | 'rad' = 'deg';
+      if (params.limits_unit !== undefined && params.limits_unit !== null) {
+        if (typeof params.limits_unit !== 'string') {
+          throw new Error(
+            `create_joint 'limits_unit' must be 'deg' or 'rad', got ${typeof params.limits_unit}`
+          );
+        }
+        const normalizedLimitsUnit = params.limits_unit.toLowerCase();
+        if (normalizedLimitsUnit !== 'deg' && normalizedLimitsUnit !== 'rad') {
+          throw new Error(
+            `Unsupported create_joint 'limits_unit' '${params.limits_unit}'. Supported: 'deg', 'rad'`
+          );
+        }
+        limitsUnit = normalizedLimitsUnit;
+      }
 
       let parsedLimits: [number, number] | undefined;
       if (params.limits !== undefined && params.limits !== null) {
@@ -1455,9 +1728,8 @@ export function executeMcpToolOnEngineState(
           throw new Error(`create_joint 'limits' [min, max] invalid: [${l0}, ${l1}]`);
         }
         if (jointType === 'revolute') {
-          const limUnit = String(params.limits_unit ?? 'deg').toLowerCase();
           parsedLimits =
-            limUnit === 'rad'
+            limitsUnit === 'rad'
               ? [l0, l1]
               : [(l0 * Math.PI) / 180, (l1 * Math.PI) / 180];
         } else if (jointType === 'prismatic') {
@@ -1465,46 +1737,148 @@ export function executeMcpToolOnEngineState(
         }
       }
 
-      const rawAnchor = params.anchor ?? params.anchor_a ?? params.anchor_b;
+      const parseOptVec3 = (
+        key: string,
+        val: unknown,
+        defaultVal: [number, number, number]
+      ): [number, number, number] => {
+        if (val === undefined || val === null) {
+          return [...defaultVal] as [number, number, number];
+        }
+        if (!Array.isArray(val)) {
+          throw new Error(`create_joint '${key}' must be an array [x, y, z]`);
+        }
+        if (val.length !== 3) {
+          throw new Error(`create_joint '${key}' must contain 3 elements`);
+        }
+        const x = val[0];
+        const y = val[1];
+        const z = val[2];
+        if (typeof x !== 'number' || !Number.isFinite(x)) {
+          throw new Error(`create_joint '${key}[0]' must be a finite number`);
+        }
+        if (typeof y !== 'number' || !Number.isFinite(y)) {
+          throw new Error(`create_joint '${key}[1]' must be a finite number`);
+        }
+        if (typeof z !== 'number' || !Number.isFinite(z)) {
+          throw new Error(`create_joint '${key}[2]' must be a finite number`);
+        }
+        return [x, y, z];
+      };
+      const scaleAnchor = (
+        v: [number, number, number]
+      ): [number, number, number] => [v[0] * kToM, v[1] * kToM, v[2] * kToM];
+
+      const hasAnchorA =
+        params.anchor_a !== undefined && params.anchor_a !== null;
+      const hasLegacyAnchor =
+        params.anchor !== undefined && params.anchor !== null;
+      const hasAnchorB =
+        params.anchor_b !== undefined && params.anchor_b !== null;
+
+      const parsedAnchorA = scaleAnchor(
+        hasAnchorA
+          ? parseOptVec3('anchor_a', params.anchor_a, [0, 0, 0])
+          : hasLegacyAnchor
+            ? parseOptVec3('anchor', params.anchor, [0, 0, 0])
+            : [0, 0, 0]
+      );
+      const parsedAnchorB: [number, number, number] | undefined =
+        jointType === 'gear' && !hasAnchorB
+          ? undefined
+          : scaleAnchor(
+              hasAnchorB
+                ? parseOptVec3('anchor_b', params.anchor_b, [0, 0, 0])
+                : [0, 0, 0]
+            );
+
+      const defaultAxisVec: [number, number, number] =
+        jointType === 'prismatic' ? [1, 0, 0] : [0, 0, 1];
+      const baseAxis = parseOptVec3('axis', params.axis, defaultAxisVec);
+
+      let jointAxis: [number, number, number] = baseAxis;
+      let jointAxisB: [number, number, number] | undefined;
+      let parsedGearRatio: number | undefined;
+
+      if (jointType === 'gear') {
+        const hasRatio = params.ratio !== undefined && params.ratio !== null;
+        const hasGearRatio =
+          params.gear_ratio !== undefined && params.gear_ratio !== null;
+        const hasTeethA =
+          params.teeth_a !== undefined && params.teeth_a !== null;
+        const hasTeethB =
+          params.teeth_b !== undefined && params.teeth_b !== null;
+
+        if (hasRatio || hasGearRatio) {
+          const rawRatio = hasRatio ? params.ratio : params.gear_ratio;
+          const ratioKey = hasRatio ? 'ratio' : 'gear_ratio';
+          if (typeof rawRatio !== 'number' || !Number.isFinite(rawRatio)) {
+            throw new Error(`create_joint '${ratioKey}' must be a finite number`);
+          }
+          if (Math.abs(rawRatio) < 1e-9) {
+            throw new Error(
+              `create_joint gear '${ratioKey}' must be a non-zero finite number`
+            );
+          }
+          parsedGearRatio = rawRatio;
+        } else if (hasTeethA || hasTeethB) {
+          const ta = params.teeth_a;
+          if (typeof ta !== 'number' || !Number.isFinite(ta) || ta <= 0) {
+            throw new Error(
+              "create_joint 'teeth_a' must be a positive finite number (> 0)"
+            );
+          }
+          const tb = params.teeth_b;
+          if (typeof tb !== 'number' || !Number.isFinite(tb) || tb <= 0) {
+            throw new Error(
+              "create_joint 'teeth_b' must be a positive finite number (> 0)"
+            );
+          }
+          const r = ta / tb;
+          if (!Number.isFinite(r) || Math.abs(r) < 1e-9) {
+            throw new Error(
+              'create_joint calculated gear ratio (teeth_a / teeth_b) must be a non-zero finite number'
+            );
+          }
+          parsedGearRatio = r;
+        } else {
+          parsedGearRatio = 1.0;
+        }
+
+        const axisA = parseOptVec3('axis_a', params.axis_a, baseAxis);
+        const axisB = parseOptVec3('axis_b', params.axis_b, baseAxis);
+        const normA = Math.hypot(axisA[0], axisA[1], axisA[2]);
+        if (!Number.isFinite(normA) || normA < 1e-7) {
+          throw new Error("create_joint gear 'axis_a' cannot be a zero vector");
+        }
+        const normB = Math.hypot(axisB[0], axisB[1], axisB[2]);
+        if (!Number.isFinite(normB) || normB < 1e-7) {
+          throw new Error("create_joint gear 'axis_b' cannot be a zero vector");
+        }
+        jointAxis = axisA;
+        jointAxisB = axisB;
+      }
+
+      const displayPartId = partB === 'world' ? partA : partB;
       const newJoint: KinematicJoint = {
         id: jointId,
-        name: String(params.name || `${jointType.toUpperCase()} (${partB})`),
+        name: String(params.name || `${jointType.toUpperCase()} (${displayPartId})`),
         type: jointType,
         partA,
         partB,
-        anchor: Array.isArray(rawAnchor)
-          ? [
-              Number(rawAnchor[0]),
-              Number(rawAnchor[1]),
-              Number(rawAnchor[2]),
-            ]
-          : [0, 0, 0],
-        axis: Array.isArray(params.axis)
-          ? [
-              Number(params.axis[0]),
-              Number(params.axis[1]),
-              Number(params.axis[2]),
-            ]
-          : jointType === 'prismatic'
-            ? [1, 0, 0]
-            : [0, 0, 1],
+        anchor: parsedAnchorA,
+        anchorB: parsedAnchorB,
+        axis: jointAxis,
+        axisB: jointAxisB,
         limits: parsedLimits,
         motorSpeedRpm: Number(params.motor_speed_rpm ?? 0),
         motorTorqueNm: Number(params.motor_torque_nm ?? 25),
         motorEnabled: Boolean(params.motor_enabled ?? false),
         currentAngleRad: 0,
-        gearRatio:
-          params.gear_ratio !== undefined
-            ? Number(params.gear_ratio)
-            : params.ratio !== undefined
-              ? Number(params.ratio)
-              : undefined,
+        gearRatio: parsedGearRatio,
       };
 
-      state.joints = [
-        ...state.joints.filter((j) => j.id !== jointId),
-        newJoint,
-      ];
+      state.joints = [...state.joints, newJoint];
       response = {
         status: 'created',
         joint_id: jointId,
@@ -1912,8 +2286,15 @@ export function executeMcpToolOnEngineState(
       const part = resolveTargetPart(state, params.part_id);
       const width = Number(params.width ?? 1280);
       const height = Number(params.height ?? 720);
-      if (width <= 0 || height <= 0) {
-        throw new Error('Image width and height must be > 0');
+      if (
+        !Number.isFinite(width) ||
+        !Number.isFinite(height) ||
+        width <= 0 ||
+        height <= 0 ||
+        width > 4096 ||
+        height > 4096
+      ) {
+        throw new Error('Image width and height must be between 1 and 4096 pixels');
       }
       if (!part.mesh.feaStressMPa) {
         const mat = getMaterialById(part.materialId, state.materials);
@@ -1950,8 +2331,15 @@ export function executeMcpToolOnEngineState(
     case 'capture_viewport': {
       const width = Number(params.width ?? 1280);
       const height = Number(params.height ?? 720);
-      if (width <= 0 || height <= 0) {
-        throw new Error('Viewport capture width and height must be > 0');
+      if (
+        !Number.isFinite(width) ||
+        !Number.isFinite(height) ||
+        width <= 0 ||
+        height <= 0 ||
+        width > 4096 ||
+        height > 4096
+      ) {
+        throw new Error('Viewport capture width and height must be between 1 and 4096 pixels');
       }
       if (params.part_id && params.part_id !== 'active') {
         resolveTargetPart(state, params.part_id);
@@ -1970,11 +2358,38 @@ export function executeMcpToolOnEngineState(
         const mapped = modeMap[String(params.debug_mode).toLowerCase()];
         if (mapped) state.renderMode = mapped;
       }
-      const dataUrl = captureCanvasDataUrl?.() || 'data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==';
+      const captureOpts: DispatcherCaptureOptions = {
+        cameraPreset:
+          typeof params.camera_preset === 'string' ? params.camera_preset : null,
+        view: typeof params.view === 'string' ? params.view : null,
+        cameraAzimuthDeg:
+          params.camera_azimuth_deg !== undefined &&
+          Number.isFinite(Number(params.camera_azimuth_deg))
+            ? Number(params.camera_azimuth_deg)
+            : null,
+        cameraElevationDeg:
+          params.camera_elevation_deg !== undefined &&
+          Number.isFinite(Number(params.camera_elevation_deg))
+            ? Number(params.camera_elevation_deg)
+            : null,
+      };
+      const requestedView = resolveRequestedViewSlot(captureOpts);
+      const matchedReference = selectReferenceForCapture(
+        state.referenceViews,
+        captureOpts
+      );
+      const dataUrl =
+        captureCanvasDataUrl?.(captureOpts) ||
+        'data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==';
       response = {
         status: 'captured',
         width,
         height,
+        requested_view: requestedView,
+        reference_attached: Boolean(matchedReference),
+        reference_view: matchedReference?.matchedSlot ?? null,
+        reference_name: matchedReference?.entry.name ?? null,
+        reference_placement: matchedReference ? 'left' : null,
         debug_mode: state.renderMode,
         format: 'png',
         image_base64: dataUrl.replace(/^data:image\/png;base64,/, ''),
@@ -2001,14 +2416,15 @@ export function executeMcpToolOnEngineState(
       if (!filePath.toLowerCase().endsWith('.stl')) {
         throw new Error('import_stl requires a valid .stl file_path');
       }
-      const partId = String(params.part_id || 'imported_stl_part');
+      const partId = resolveOptionalPartIdArg(params, 'imported_stl_part');
+      const partName = resolveOptionalPartNameArg(params, partId);
       const isFixed = Boolean(params.is_fixed);
       const matId = String(params.material || 'steel_1045');
       const density = getDensity(matId);
       const mesh = createBoxMesh(0.05, 0.05, 0.05, density);
       const importedPart: CadPart = {
         id: partId,
-        name: String(params.name || partId),
+        name: partName,
         materialId: matId,
         isFixed,
         dag: [
@@ -2296,6 +2712,176 @@ export function executeMcpToolOnEngineState(
         logical_plan: logicalPlan,
         physical_plan: physicalPlan,
         candidate_plans: candidatePlans,
+      };
+      break;
+    }
+
+    case 'sculpt_stroke': {
+      const part = resolveTargetPart(state, params.part_id);
+      const density = getDensity(part.materialId);
+      const brush = (String(params.brush ?? 'standard') as SculptBrushType) || 'standard';
+      const radiusMm = Number(params.radius_mm ?? params.radiusMm ?? 10);
+      const strength = Number(params.strength ?? 0.5);
+      const invert = Boolean(params.invert ?? false);
+      const falloff = (String(params.falloff ?? 'smooth') as SculptFalloffType) || 'smooth';
+      const symmetryX = Boolean(params.symmetry_x ?? params.symmetry?.x ?? false);
+      const symmetryY = Boolean(params.symmetry_y ?? params.symmetry?.y ?? false);
+      const symmetryZ = Boolean(params.symmetry_z ?? params.symmetry?.z ?? false);
+      const radialCount = Math.max(1, Number(params.radial_count ?? params.symmetry?.radialCount ?? 1));
+      const autoSubdivide = Boolean(params.auto_subdivide ?? params.autoSubdivide ?? true);
+      const dyntopoEnabled = Boolean(params.dyntopo_enabled ?? params.dyntopo?.enabled ?? true);
+      const dyntopoMode = (String(params.dyntopo_mode ?? params.dyntopo?.mode ?? 'relative') === 'constant'
+        ? 'constant'
+        : 'relative') as 'relative' | 'constant';
+      const dyntopoDetailRatio = Number(params.dyntopo_detail_ratio ?? params.dyntopo?.detailRatio ?? 0.22);
+      const dyntopoConstantMm = Number(params.dyntopo_constant_mm ?? params.dyntopo?.constantDetailMm ?? 1.8);
+
+      const rawPoints = Array.isArray(params.points) ? params.points : [];
+      const strokePoints: SculptStrokePoint[] = rawPoints
+        .filter((pt: any) => pt && Array.isArray(pt.position) && pt.position.length >= 3)
+        .map((pt: any) => ({
+          position: [
+            Number(pt.position[0]),
+            Number(pt.position[1]),
+            Number(pt.position[2]),
+          ] as [number, number, number],
+          normal:
+            Array.isArray(pt.normal) && pt.normal.length >= 3
+              ? ([Number(pt.normal[0]), Number(pt.normal[1]), Number(pt.normal[2])] as [
+                  number,
+                  number,
+                  number,
+                ])
+              : ([0, 1, 0] as [number, number, number]),
+          delta:
+            Array.isArray(pt.delta) && pt.delta.length >= 3
+              ? ([Number(pt.delta[0]), Number(pt.delta[1]), Number(pt.delta[2])] as [
+                  number,
+                  number,
+                  number,
+                ])
+              : undefined,
+        }));
+
+      if (strokePoints.length === 0) {
+        // Fallback single stamp at top of bounding box if caller omitted points
+        const max = part.mesh.boundingBox.max;
+        const min = part.mesh.boundingBox.min;
+        strokePoints.push({
+          position: [(min[0] + max[0]) * 0.5, max[1], (min[2] + max[2]) * 0.5],
+          normal: [0, 1, 0],
+        });
+      }
+
+      const brushConfig: SculptBrushConfig = {
+        ...DEFAULT_SCULPT_BRUSH_CONFIG,
+        brush,
+        radiusMm,
+        strength,
+        invert,
+        falloff,
+        symmetry: {
+          x: symmetryX,
+          y: symmetryY,
+          z: symmetryZ,
+          radialCount,
+        },
+        autoSubdivide,
+        dyntopo: {
+          enabled: dyntopoEnabled,
+          mode: dyntopoMode,
+          detailRatio: dyntopoDetailRatio,
+          constantDetailMm: dyntopoConstantMm,
+          splitFactor: Number(params.dyntopo_split_factor ?? params.dyntopo?.splitFactor ?? 1.48),
+          collapseFactor: Number(params.dyntopo_collapse_factor ?? params.dyntopo?.collapseFactor ?? 0.48),
+        },
+      };
+
+      const nextMesh = applySculptStrokeToMesh(part.mesh, strokePoints, brushConfig, density);
+      const featureId = `sculpt_${part.dag.length + 1}`;
+      part.mesh = nextMesh;
+      part.dag = [
+        ...part.dag,
+        {
+          id: featureId,
+          name: `Z-Sculpt: ${brush} (${invert ? 'ZSub' : 'ZAdd'}, R=${radiusMm}mm)`,
+          type: 'sculpt_stroke',
+          params: {
+            brush,
+            radius_mm: radiusMm,
+            strength,
+            invert,
+            falloff,
+            symmetry_x: symmetryX,
+            symmetry_y: symmetryY,
+            symmetry_z: symmetryZ,
+            radial_count: radialCount,
+            auto_subdivide: autoSubdivide,
+            dyntopo_enabled: dyntopoEnabled,
+            dyntopo_mode: dyntopoMode,
+            dyntopo_detail_ratio: dyntopoDetailRatio,
+            dyntopo_constant_mm: dyntopoConstantMm,
+            points: strokePoints,
+          },
+          enabled: true,
+        },
+      ];
+
+      response = {
+        status: 'sculpted',
+        part_id: part.id,
+        feature_id: featureId,
+        brush,
+        radius_mm: radiusMm,
+        strength,
+        invert,
+        stroke_points_count: strokePoints.length,
+        triangles_count: nextMesh.triangleCount,
+        welded_vertices_count: nextMesh.weldedVertexCount,
+        volume_m3: Number(nextMesh.volume.toFixed(9)),
+        is_watertight: nextMesh.isWatertight,
+        is_manifold: nextMesh.isManifold,
+        boundary_edges_count: nextMesh.boundaryEdgesCount,
+      };
+      break;
+    }
+
+    case 'subdivide_mesh': {
+      const part = resolveTargetPart(state, params.part_id);
+      const density = getDensity(part.materialId);
+      const iterations = Math.max(1, Math.min(3, Number(params.iterations ?? 1)));
+      const smoothFactor = Math.max(0, Math.min(1, Number(params.smooth_factor ?? params.smoothFactor ?? 0.0)));
+      const prevTris = part.mesh.triangleCount;
+      const nextMesh = subdivideMeshWatertight(part.mesh, iterations, smoothFactor, density);
+      const featureId = `subdiv_${part.dag.length + 1}`;
+      part.mesh = nextMesh;
+      part.dag = [
+        ...part.dag,
+        {
+          id: featureId,
+          name: `DynaMesh Уплотнение ×${Math.pow(4, iterations)}`,
+          type: 'subdivide_mesh',
+          params: {
+            iterations,
+            smooth_factor: smoothFactor,
+          },
+          enabled: true,
+        },
+      ];
+
+      response = {
+        status: 'subdivided',
+        part_id: part.id,
+        feature_id: featureId,
+        iterations,
+        smooth_factor: smoothFactor,
+        triangles_before: prevTris,
+        triangles_after: nextMesh.triangleCount,
+        welded_vertices_count: nextMesh.weldedVertexCount,
+        volume_m3: Number(nextMesh.volume.toFixed(9)),
+        is_watertight: nextMesh.isWatertight,
+        is_manifold: nextMesh.isManifold,
+        boundary_edges_count: nextMesh.boundaryEdgesCount,
       };
       break;
     }

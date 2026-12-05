@@ -201,6 +201,101 @@ function isNonUnitScale(s: readonly [number, number, number], eps = 1e-6): boole
   );
 }
 
+function cleanZero(v: number): number {
+  return v === 0 ? 0 : v;
+}
+
+function isFiniteVec3(v: unknown): v is [number, number, number] {
+  return (
+    Array.isArray(v) &&
+    v.length === 3 &&
+    typeof v[0] === 'number' &&
+    typeof v[1] === 'number' &&
+    typeof v[2] === 'number' &&
+    Number.isFinite(v[0]) &&
+    Number.isFinite(v[1]) &&
+    Number.isFinite(v[2])
+  );
+}
+
+function isGroundToken(pid: string | undefined | null): boolean {
+  const lower = (pid || '').trim().toLowerCase();
+  return !lower || lower === 'ground' || lower === 'world';
+}
+
+function rotateVec3RpyRad(
+  v: readonly [number, number, number],
+  rot: readonly [number, number, number]
+): [number, number, number] {
+  if (!isNonZeroVec3(rot)) {
+    return [cleanZero(v[0]), cleanZero(v[1]), cleanZero(v[2])];
+  }
+  const [rx, ry, rz] = rot;
+  const cx = Math.cos(rx);
+  const sx = Math.sin(rx);
+  const cy = Math.cos(ry);
+  const sy = Math.sin(ry);
+  const cz = Math.cos(rz);
+  const sz = Math.sin(rz);
+  // R = Rz(rz) * Ry(ry) * Rx(rx), matching Rust nalgebra::Rotation3::from_euler_angles(rx, ry, rz)
+  // and src/cad/kinematics.ts eulerToMat3.
+  const x =
+    cz * cy * v[0] +
+    (cz * sy * sx - sz * cx) * v[1] +
+    (cz * sy * cx + sz * sx) * v[2];
+  const y =
+    sz * cy * v[0] +
+    (sz * sy * sx + cz * cx) * v[1] +
+    (sz * sy * cx - cz * sx) * v[2];
+  const z = -sy * v[0] + cy * sx * v[1] + cy * cx * v[2];
+  return [cleanZero(x), cleanZero(y), cleanZero(z)];
+}
+
+/**
+ * Transforms a point in a part's local coordinates into Rust's baked world coordinates
+ * matching `FeatureOp::Transform` order (`scale -> rotate_rpy_deg -> translate`).
+ */
+function transformPartLocalPointToWorld(
+  part: CadPart,
+  syncedPos: readonly [number, number, number],
+  localPoint: readonly [number, number, number]
+): [number, number, number] {
+  const scaled: [number, number, number] = [
+    localPoint[0] * part.scale[0],
+    localPoint[1] * part.scale[1],
+    localPoint[2] * part.scale[2],
+  ];
+  const rotated = rotateVec3RpyRad(scaled, part.rotation);
+  return [
+    cleanZero(syncedPos[0] + rotated[0]),
+    cleanZero(syncedPos[1] + rotated[1]),
+    cleanZero(syncedPos[2] + rotated[2]),
+  ];
+}
+
+/**
+ * Shifts a world-space ground anchor by any air-gap translation delta (`syncedPartPos - origPartPos`)
+ * applied to the attached active part while avoiding floating-point ULP drift when unchanged or centered.
+ */
+function shiftWorldAnchorWithPart(
+  worldAnchor: readonly [number, number, number],
+  origPartPos: readonly [number, number, number],
+  syncedPartPos: readonly [number, number, number]
+): [number, number, number] {
+  const out: [number, number, number] = [0, 0, 0];
+  for (let i = 0; i < 3; i++) {
+    const shift = syncedPartPos[i] - origPartPos[i];
+    if (Math.abs(shift) <= 1e-15) {
+      out[i] = cleanZero(worldAnchor[i]);
+    } else if (Math.abs(worldAnchor[i] - origPartPos[i]) <= 1e-12) {
+      out[i] = cleanZero(syncedPartPos[i]);
+    } else {
+      out[i] = cleanZero(worldAnchor[i] + shift);
+    }
+  }
+  return out;
+}
+
 /**
  * Extracts spur gear pitch/outer radii (in meters) from a part's active `spur_gear` DAG node, if any.
  */
@@ -469,7 +564,73 @@ export function mapDagNodeToRustOperation(
       return null;
     }
 
+    case 'sculpt_clay_sphere':
+      return {
+        tool: 'add_feature_primitive',
+        args: {
+          part_id: partId,
+          primitive_type: 'sculpt_clay_sphere',
+          params: {
+            radius: Number(p.radius ?? 0.036),
+            subdivisions: Number(p.subdivisions ?? 4),
+          },
+          length_unit: 'm',
+        },
+      };
+
+    case 'sculpt_bust_blank':
+      return {
+        tool: 'add_feature_primitive',
+        args: {
+          part_id: partId,
+          primitive_type: 'sculpt_bust_blank',
+          params: {
+            scale: Number(p.scale ?? 0.036),
+            subdivisions: Number(p.subdivisions ?? 4),
+          },
+          length_unit: 'm',
+        },
+      };
+
+    case 'subdivide_mesh':
+      return {
+        tool: 'subdivide_mesh',
+        args: {
+          part_id: partId,
+          iterations: Number(p.iterations ?? 1),
+          smooth_factor: Number(p.smooth_factor ?? 0.12),
+          length_unit: 'm',
+        },
+      };
+
+    case 'sculpt_stroke':
+      return {
+        tool: 'sculpt_stroke',
+        args: {
+          part_id: partId,
+          brush: String(p.brush ?? 'standard'),
+          radius_mm: Number(p.radius_mm ?? 12),
+          strength: Number(p.strength ?? 0.55),
+          invert: Boolean(p.invert ?? false),
+          falloff: String(p.falloff ?? 'smooth'),
+          symmetry_x: Boolean(p.symmetry_x ?? false),
+          symmetry_y: Boolean(p.symmetry_y ?? false),
+          symmetry_z: Boolean(p.symmetry_z ?? false),
+          radial_count: Number(p.radial_count ?? 1),
+          auto_subdivide: Boolean(p.auto_subdivide ?? true),
+          dyntopo_enabled: Boolean(p.dyntopo_enabled ?? true),
+          dyntopo_mode: String(p.dyntopo_mode ?? 'relative'),
+          dyntopo_detail_ratio: Number(p.dyntopo_detail_ratio ?? 0.22),
+          dyntopo_constant_mm: Number(p.dyntopo_constant_mm ?? 1.8),
+          dyntopo_split_factor: Number(p.dyntopo_split_factor ?? 1.48),
+          dyntopo_collapse_factor: Number(p.dyntopo_collapse_factor ?? 0.48),
+          points: Array.isArray(p.points) ? p.points : [],
+          length_unit: 'm',
+        },
+      };
+
     case 'stl_import':
+    default:
       return null;
   }
 }
@@ -631,8 +792,17 @@ export function buildRustSceneSyncPlan(
   }
 
   // 3. Sync kinematic joints and motors (mapping static bench references to "ground")
+  const visiblePartById = new Map<string, CadPart>();
+  for (const p of visibleParts) {
+    visiblePartById.set(p.id, p);
+  }
+  const activePartById = new Map<string, CadPart>();
+  for (const p of activeParts) {
+    activePartById.set(p.id, p);
+  }
+
   const resolveJointPart = (pid: string): string => {
-    if (!pid || pid === 'ground' || pid === 'world') return 'ground';
+    if (isGroundToken(pid)) return 'ground';
     if (activePartIdSet.has(pid)) return pid;
     return 'ground';
   };
@@ -648,22 +818,91 @@ export function buildRustSceneSyncPlan(
 
     const jointId = joint.id || `joint_sync_${++syncedJointCounter}`;
     const targetPartId = partB !== 'ground' ? partB : partA;
-    const targetPos = syncedPositions.get(targetPartId) ?? joint.anchor;
 
-    const isGrounded = partA === 'ground' || partB === 'ground';
-    const anchorWorld = isGrounded ? targetPos : joint.anchor;
+    const partAObj = partA !== 'ground' ? activePartById.get(partA) : undefined;
+    const partBObj = partB !== 'ground' ? activePartById.get(partB) : undefined;
+    const rawPartAObj = !isGroundToken(joint.partA)
+      ? visiblePartById.get(joint.partA)
+      : undefined;
+    const rawPartBObj = !isGroundToken(joint.partB)
+      ? visiblePartById.get(joint.partB)
+      : undefined;
 
-    // In Rust mcp-cad-server, transform_part bakes translation directly into part.mesh.vertices
-    // while RigidBody::from_part keeps rb.position = [0,0,0]. Therefore BOTH anchor_a and anchor_b
-    // must specify the world shaft pivot coordinates (matching gear_kinematic_test.rs).
+    const explicitAnchorB = isFiniteVec3(joint.anchorB) ? joint.anchorB : undefined;
+    const hasExplicitAnchorB = explicitAnchorB !== undefined;
+    const localAnchorA: [number, number, number] = isFiniteVec3(joint.anchor)
+      ? [cleanZero(joint.anchor[0]), cleanZero(joint.anchor[1]), cleanZero(joint.anchor[2])]
+      : [0, 0, 0];
+    const localAnchorB: [number, number, number] = explicitAnchorB
+      ? [cleanZero(explicitAnchorB[0]), cleanZero(explicitAnchorB[1]), cleanZero(explicitAnchorB[2])]
+      : [0, 0, 0];
+
+    // In Rust mcp-cad-server, transform_part bakes scale/rotation/translation directly into
+    // part.mesh.vertices while RigidBody::from_part keeps rb.position = [0,0,0] and identity
+    // orientation. Therefore anchor_a and anchor_b must be computed in baked world coordinates
+    // from each part's local anchor (joint.anchor / joint.anchorB) and syncedPositions.
+    let anchorAWorld: [number, number, number];
+    let anchorBWorld: [number, number, number];
+
+    if (partAObj && partBObj) {
+      const posA = syncedPositions.get(partA) ?? partAObj.position;
+      const posB = syncedPositions.get(partB) ?? partBObj.position;
+      anchorAWorld = transformPartLocalPointToWorld(partAObj, posA, localAnchorA);
+      anchorBWorld = transformPartLocalPointToWorld(partBObj, posB, localAnchorB);
+    } else if (partBObj) {
+      const posB = syncedPositions.get(partB) ?? partBObj.position;
+      if (!isNonZeroVec3(localAnchorA) && !isNonZeroVec3(localAnchorB)) {
+        // Preserve centered shaft behavior (e.g. gears/turntables with anchor == [0,0,0]).
+        anchorAWorld = [cleanZero(posB[0]), cleanZero(posB[1]), cleanZero(posB[2])];
+        anchorBWorld = [cleanZero(posB[0]), cleanZero(posB[1]), cleanZero(posB[2])];
+      } else if (hasExplicitAnchorB) {
+        anchorBWorld = transformPartLocalPointToWorld(partBObj, posB, localAnchorB);
+        const baseAnchorAWorld = rawPartAObj
+          ? transformPartLocalPointToWorld(
+              rawPartAObj,
+              syncedPositions.get(rawPartAObj.id) ?? rawPartAObj.position,
+              localAnchorA
+            )
+          : localAnchorA;
+        anchorAWorld = shiftWorldAnchorWithPart(baseAnchorAWorld, partBObj.position, posB);
+      } else {
+        const worldPivot = shiftWorldAnchorWithPart(localAnchorA, partBObj.position, posB);
+        anchorAWorld = worldPivot;
+        anchorBWorld = [...worldPivot];
+      }
+    } else if (partAObj) {
+      const posA = syncedPositions.get(partA) ?? partAObj.position;
+      if (!isNonZeroVec3(localAnchorA) && !isNonZeroVec3(localAnchorB)) {
+        anchorAWorld = [cleanZero(posA[0]), cleanZero(posA[1]), cleanZero(posA[2])];
+        anchorBWorld = [cleanZero(posA[0]), cleanZero(posA[1]), cleanZero(posA[2])];
+      } else if (hasExplicitAnchorB) {
+        anchorAWorld = transformPartLocalPointToWorld(partAObj, posA, localAnchorA);
+        const baseAnchorBWorld = rawPartBObj
+          ? transformPartLocalPointToWorld(
+              rawPartBObj,
+              syncedPositions.get(rawPartBObj.id) ?? rawPartBObj.position,
+              localAnchorB
+            )
+          : localAnchorB;
+        anchorBWorld = shiftWorldAnchorWithPart(baseAnchorBWorld, partAObj.position, posA);
+      } else {
+        const worldPivot = transformPartLocalPointToWorld(partAObj, posA, localAnchorA);
+        anchorAWorld = worldPivot;
+        anchorBWorld = [...worldPivot];
+      }
+    } else {
+      anchorAWorld = [...localAnchorA];
+      anchorBWorld = [...localAnchorB];
+    }
+
     const createArgs: Record<string, unknown> = {
       joint_id: jointId,
       joint_type: joint.type,
       part_a: partA,
       part_b: partB,
       length_unit: 'm',
-      anchor_a: anchorWorld,
-      anchor_b: anchorWorld,
+      anchor_a: anchorAWorld,
+      anchor_b: anchorBWorld,
       axis: joint.axis,
     };
 
@@ -673,10 +912,18 @@ export function buildRustSceneSyncPlan(
         createArgs.ratio = joint.gearRatio;
       }
       createArgs.axis_a = joint.axis;
-      createArgs.axis_b = joint.axis;
+      createArgs.axis_b = joint.axisB ?? joint.axis;
     }
-    if (joint.limits && joint.limits.length === 2) {
-      createArgs.limits = joint.limits;
+    if (
+      joint.limits &&
+      joint.limits.length === 2 &&
+      Number.isFinite(joint.limits[0]) &&
+      Number.isFinite(joint.limits[1])
+    ) {
+      createArgs.limits = [...joint.limits];
+      if (joint.type === 'revolute') {
+        createArgs.limits_unit = 'rad';
+      }
     }
 
     operations.push({ tool: 'create_joint', args: createArgs });
@@ -745,8 +992,8 @@ export function buildRustSceneSyncPlan(
             part_a: 'ground',
             part_b: gEntry.part.id,
             length_unit: 'm',
-            anchor_a: pos,
-            anchor_b: pos,
+            anchor_a: [cleanZero(pos[0]), cleanZero(pos[1]), cleanZero(pos[2])],
+            anchor_b: [cleanZero(pos[0]), cleanZero(pos[1]), cleanZero(pos[2])],
             axis: [0, 0, 1],
           },
         });

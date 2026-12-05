@@ -1,4 +1,5 @@
 import { EngineeringWorkbench, FeaBoundaryCondition } from '../types/cad';
+import { RUST_MCP_TOOLS_COUNT, TS_MCP_TOOLS_COUNT } from './native_bridge';
 
 export interface WorkbenchMetadata {
   id: EngineeringWorkbench;
@@ -21,10 +22,19 @@ export const ENGINEERING_WORKBENCHES: WorkbenchMetadata[] = [
     rightPanelTitle: 'Геометрия и Топология (Mesh)',
   },
   {
+    id: 'sculpting',
+    label: 'Скульптинг',
+    shortLabel: '2. Скульптинг (Z-Sculpt)',
+    subtitle: 'Цифровой скульптинг в стиле ZBrush: 8 кистей, симметрия X/Y/Z/Radial, DynaMesh ×4 и MatCap-глина',
+    accentColor: '#e879f9',
+    leftPanelTitle: 'Кисти Z-Sculpt и Заготовки глины',
+    rightPanelTitle: 'Параметры мазка, Симметрия и DynaMesh',
+  },
+  {
     id: 'fea',
     label: 'Нагрузки и МКЭ',
-    shortLabel: '2. Нагрузки (МКЭ)',
-    subtitle: 'Расчет напряжений по Мизесу (TET4), граничные условия, опоры и запас прочности',
+    shortLabel: '3. Нагрузки (МКЭ)',
+    subtitle: 'Расчёт напряжений по Мизесу (TET4/TET10, пластичность и контакт), опоры и запас прочности',
     accentColor: '#ef4444',
     leftPanelTitle: 'Упругие свойства и Материал',
     rightPanelTitle: 'Нагрузки и Результаты МКЭ',
@@ -32,7 +42,7 @@ export const ENGINEERING_WORKBENCHES: WorkbenchMetadata[] = [
   {
     id: 'simulation',
     label: 'Симуляция',
-    shortLabel: '3. Симуляция',
+    shortLabel: '4. Симуляция',
     subtitle: 'Кинематика механизмов (f64 DAE), шарниры, приводы, зубчатые зацепления',
     accentColor: '#10b981',
     leftPanelTitle: 'Шарниры и Приводы (Joints)',
@@ -41,8 +51,8 @@ export const ENGINEERING_WORKBENCHES: WorkbenchMetadata[] = [
   {
     id: 'optimizer',
     label: 'Оптимизатор и MCP',
-    shortLabel: '4. Оптимизатор / MCP',
-    subtitle: 'Cost-Based оптимизация дерева DAG (SQL CBO), 41 Rust / 31 TS MCP-инструментов и QA эталоны',
+    shortLabel: '5. Оптимизатор / MCP',
+    subtitle: `Cost-Based оптимизация дерева DAG (SQL CBO), ${RUST_MCP_TOOLS_COUNT} Rust / ${TS_MCP_TOOLS_COUNT} TS MCP-инструментов и QA эталоны`,
     accentColor: '#f59e0b',
     leftPanelTitle: 'Операции дерева DAG',
     rightPanelTitle: 'Оптимизатор CBO, MCP и QA',
@@ -61,7 +71,7 @@ export interface FeaQuickLoadPreset {
 export const FEA_QUICK_LOAD_PRESETS: FeaQuickLoadPreset[] = [
   {
     id: 'kirsch_tension',
-    label: 'Пластина Кирсча 100 кН',
+    label: 'Пластина Кирша 100 кН',
     description: 'Заделка min_x, продольное растяжение max_x Fx = +100 кН (Пластина 200x200x10 мм с отверстием R=20мм)',
     fixedRegion: 'min_x',
     loadRegion: 'max_x',

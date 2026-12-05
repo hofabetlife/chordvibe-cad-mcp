@@ -12,4 +12,5 @@ coverage/
 output/
 crates/*/output/
 .mcp_live/
+.mcp-cad-tmp/
 

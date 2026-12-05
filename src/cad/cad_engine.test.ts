@@ -13,8 +13,10 @@ import {
   createSphereMesh,
   createSpurGearMesh,
   createWheelRimMesh,
+  evaluateFeatureTree,
   exportMeshToStlBinary,
   parseStlBuffer,
+  rescaleMeshForDensity,
   validatePartMesh,
 } from './primitives';
 import { runLinearFeaSolver } from './fea_solver';
@@ -43,12 +45,14 @@ import {
   RUST_MCP_TOOLS_COUNT,
   TS_MCP_TOOLS_COUNT,
   buildStandaloneNativeStlPart,
+  buildUploadedStlPart,
   getWindowsWgpuArtifactUrl,
   hydrateImportedStlPartInScene,
   resolveNativeStlMaterialSpec,
 } from './native_bridge';
 import { detectPressAssembly } from './press_simulation';
 import { ENGINEERING_WORKBENCHES } from './workbenches';
+import { buildDagInspectorEntries } from './dag_inspector';
 
 describe('MCP-CAD Core Geometry & Topological Verification Suite', () => {
   it('verifies Z-axis parity with Rust mcp-cad-core and Windows WGPU golden artifacts', () => {
@@ -1215,10 +1219,19 @@ describe('MCP-CAD Core Geometry & Topological Verification Suite', () => {
       );
     }
 
-    // 7. Verify TS workbenches metadata reflects current tool counts without stale '28'
+    // 7. Verify TS workbenches metadata reflects current tool counts without stale hardcoded counts ('28', '41 Rust')
     const optimizerBench = ENGINEERING_WORKBENCHES.find((w) => w.id === 'optimizer');
     assert.ok(optimizerBench);
     assert.ok(!optimizerBench.subtitle.includes('28'), 'Optimizer workbench subtitle must not contain stale 28 count');
+    assert.ok(!optimizerBench.subtitle.includes('41 Rust'), 'Optimizer workbench subtitle must not contain stale 41 Rust count');
+    assert.ok(
+      optimizerBench.subtitle.includes(`${RUST_MCP_TOOLS_COUNT} Rust`),
+      `Optimizer workbench subtitle must include "${RUST_MCP_TOOLS_COUNT} Rust"`
+    );
+    assert.ok(
+      optimizerBench.subtitle.includes(`${TS_MCP_TOOLS_COUNT} TS`),
+      `Optimizer workbench subtitle must include "${TS_MCP_TOOLS_COUNT} TS"`
+    );
   });
 
   it('verifies BUG-022: comprehensive coverage in physics (all joints, limits, 0s/10s), STL I/O edge cases, mid-chain modify_feature, and CSG degeneracies', () => {
@@ -1250,7 +1263,7 @@ describe('MCP-CAD Core Geometry & Topological Verification Suite', () => {
       material: 'aluminum_6061_t6',
     }).nextState;
 
-    // Revolute joint with limits
+    // Revolute joint with limits (explicit SI radians & meters)
     const jRev = executeMcpToolOnEngineState(sP3, 'create_joint', {
       joint_type: 'revolute',
       part_a: 'base',
@@ -1259,9 +1272,11 @@ describe('MCP-CAD Core Geometry & Topological Verification Suite', () => {
       anchor_b: [0, 0, 0],
       axis: [0, 0, 1],
       limits: [-Math.PI / 2, Math.PI / 2],
+      limits_unit: 'rad',
+      length_unit: 'm',
     }).nextState;
 
-    // Prismatic joint with limits
+    // Prismatic joint with limits (explicit SI meters)
     const jPrism = executeMcpToolOnEngineState(jRev, 'create_joint', {
       joint_type: 'prismatic',
       part_a: 'arm',
@@ -1270,16 +1285,20 @@ describe('MCP-CAD Core Geometry & Topological Verification Suite', () => {
       anchor_b: [0, 0, 0],
       axis: [1, 0, 0],
       limits: [-0.05, 0.05],
+      length_unit: 'm',
     }).nextState;
 
-    // Spherical joint
+    // Spherical joint (explicit SI meters)
     const jSph = executeMcpToolOnEngineState(jPrism, 'create_joint', {
       joint_type: 'spherical',
       part_a: 'base',
       part_b: 'arm',
       anchor_a: [0, 0, 0.1],
       anchor_b: [0, 0, 0],
+      length_unit: 'm',
     }).nextState;
+    assert.deepEqual(jSph.joints[2].anchor, [0, 0, 0.1]);
+    assert.deepEqual(jSph.joints[2].anchorB, [0, 0, 0]);
 
     // Fixed joint
     const jFix = executeMcpToolOnEngineState(jSph, 'create_joint', {
@@ -1296,6 +1315,7 @@ describe('MCP-CAD Core Geometry & Topological Verification Suite', () => {
       ratio: -2.5,
     }).nextState;
     assert.equal(jGear.joints.length, 5);
+    assert.equal(jGear.joints[4].anchorB, undefined);
 
     // Physics duration rejection: 0s or negative must throw
     assert.throws(
@@ -2782,6 +2802,10 @@ describe('MCP-CAD Core Geometry & Topological Verification Suite', () => {
       Number(reqArgs.ultimate_strength_mpa) * 1e6
     );
     assert.equal(respPayload.properties.hardening_modulus_pa, reqArgs.hardening_modulus_pa);
+    assert.equal(
+      respPayload.properties.hardening_modulus_gpa,
+      Number(reqArgs.hardening_modulus_pa) / 1e9
+    );
     assert.equal(respPayload.properties.fracture_strain, reqArgs.fracture_strain);
     assert.equal(respPayload.properties.fracture_energy_j_m2, reqArgs.fracture_energy_j_m2);
     assert.equal(respPayload.properties.friction_coeff, reqArgs.friction_coeff);
@@ -3267,25 +3291,46 @@ describe('MCP-CAD Core Geometry & Topological Verification Suite', () => {
       );
     }
 
-    // 4. Compute GitHub Flavored Markdown heading slugs for all ### headings in docs/MCP_API_REFERENCE.md
-    //    and verify every TOC tool link resolves to an existing document heading
+    // 4. Compute GitHub Flavored Markdown heading slugs for ALL headings (##..######) in the document
+    //    body (skipping fenced code blocks and handling duplicate slugs per github-slugger) and verify
+    //    100% of TOC links (group ## headings, ### subsections, and all 43 tools) resolve cleanly.
     const toGfmSlug = (headingText: string): string =>
       headingText
         .trim()
         .toLowerCase()
         .replace(/`/g, '')
         .replace(/[^\p{L}\p{N}_ -]/gu, '')
-        .replace(/\s+/g, '-');
+        .replace(/ /g, '-');
 
     const bodySection = apiRef.slice(tocEnd);
     const headingSlugs = new Set<string>();
+    const h2HeadingSlugs = new Set<string>();
+    const slugCounts = new Map<string, number>();
     const toolHeadings = new Map<number, string>();
-    for (const m of bodySection.matchAll(/^###\s+(.+)$/gm)) {
-      const raw = m[1].trim();
-      headingSlugs.add(toGfmSlug(raw));
-      const toolMatch = raw.match(/^(\d+)\.\s*`([a-z0-9_]+)`$/);
-      if (toolMatch) {
-        toolHeadings.set(Number(toolMatch[1]), toolMatch[2]);
+    let inCodeFence = false;
+    for (const rawLine of bodySection.split(/\r?\n/)) {
+      if (rawLine.trim().startsWith('```')) {
+        inCodeFence = !inCodeFence;
+        continue;
+      }
+      if (inCodeFence) continue;
+      const headingMatch = rawLine.match(/^(#{2,6})\s+(.+)$/);
+      if (!headingMatch) continue;
+      const level = headingMatch[1].length;
+      const raw = headingMatch[2].trim();
+      const baseSlug = toGfmSlug(raw);
+      const seen = slugCounts.get(baseSlug) ?? 0;
+      slugCounts.set(baseSlug, seen + 1);
+      const slug = seen === 0 ? baseSlug : `${baseSlug}-${seen}`;
+      headingSlugs.add(slug);
+      if (level === 2) {
+        h2HeadingSlugs.add(slug);
+      }
+      if (level === 3) {
+        const toolMatch = raw.match(/^(\d+)\.\s*`([a-z0-9_]+)`$/);
+        if (toolMatch) {
+          toolHeadings.set(Number(toolMatch[1]), toolMatch[2]);
+        }
       }
     }
 
@@ -3304,6 +3349,111 @@ describe('MCP-CAD Core Geometry & Topological Verification Suite', () => {
         toolHeadings.get(entry.index),
         entry.name,
         `TOC entry #${entry.index} ('${entry.name}') does not match section heading ('${toolHeadings.get(entry.index)}')`
+      );
+    }
+
+    // 5. P5-T40: Verify EVERY markdown anchor link inside ## Оглавление (including ## groups and ### subsections)
+    const mdAnchorLinkRe = /\[((?:`[^`]*`|[^[\]])+)\]\(#([^)]+)\)/g;
+    const allTocLinks = Array.from(
+      tocSection.matchAll(mdAnchorLinkRe),
+      (m) => ({ label: m[1], anchor: m[2] })
+    );
+    // 1 Общие положения + 2 subsections (Контракт единиц измерения, Ошибки) + 8 groups + 43 tools = 54 links
+    assert.equal(
+      allTocLinks.length,
+      54,
+      `Expected 54 total anchor links in docs/MCP_API_REFERENCE.md TOC, found ${allTocLinks.length}`
+    );
+    for (const link of allTocLinks) {
+      assert.ok(
+        headingSlugs.has(link.anchor),
+        `Broken TOC anchor '#${link.anchor}' for entry '${link.label}'`
+      );
+    }
+
+    const tocAnchorSet = new Set(allTocLinks.map((l) => l.anchor));
+    for (const h2Slug of h2HeadingSlugs) {
+      assert.ok(
+        tocAnchorSet.has(h2Slug),
+        `Top-level section '## ...' (#${h2Slug}) is missing from ## Оглавление`
+      );
+    }
+    assert.ok(
+      tocAnchorSet.has('контракт-единиц-измерения-decision-units-1'),
+      'Expected TOC to include subsection link to Контракт единиц измерения ([DECISION-UNITS-1])'
+    );
+    assert.ok(
+      tocAnchorSet.has('группа-2-параметрическое-dag-моделирование'),
+      'Expected TOC to link to fixed Группа 2 anchor'
+    );
+    assert.ok(
+      tocAnchorSet.has('группа-5-визуализация-превью-экспорт-и-импорт'),
+      'Expected TOC to link to fixed Группа 5 anchor'
+    );
+    assert.ok(
+      !tocAnchorSet.has('группа-2-параметрическое-dag-моделирование-и-тесселяция'),
+      'Legacy broken Группа 2 anchor must not appear in TOC'
+    );
+    assert.ok(
+      !tocAnchorSet.has('группа-5-визуализация-экспорт-и-импорт'),
+      'Legacy broken Группа 5 anchor must not appear in TOC'
+    );
+  });
+
+  it('verifies P5-T40: every internal markdown anchor link in docs/MCP_API_REFERENCE.md resolves to an existing GFM heading', () => {
+    const apiRef = fs.readFileSync(
+      path.resolve(process.cwd(), 'docs/MCP_API_REFERENCE.md'),
+      'utf8'
+    );
+    const toGfmSlug = (headingText: string): string =>
+      headingText
+        .trim()
+        .toLowerCase()
+        .replace(/`/g, '')
+        .replace(/[^\p{L}\p{N}_ -]/gu, '')
+        .replace(/ /g, '-');
+
+    const slugs = new Set<string>();
+    const counts = new Map<string, number>();
+    const lines = apiRef.split(/\r?\n/);
+    let inFence = false;
+    for (const line of lines) {
+      if (line.trim().startsWith('```')) {
+        inFence = !inFence;
+        continue;
+      }
+      if (inFence) continue;
+      const m = line.match(/^#{1,6}\s+(.+)$/);
+      if (!m) continue;
+      const base = toGfmSlug(m[1]);
+      const seen = counts.get(base) ?? 0;
+      counts.set(base, seen + 1);
+      slugs.add(seen === 0 ? base : `${base}-${seen}`);
+    }
+
+    const mdAnchorLinkRe = /\[((?:`[^`]*`|[^[\]])+)\]\(#([^)]+)\)/g;
+    const internalLinks: Array<{ line: number; label: string; anchor: string }> = [];
+    inFence = false;
+    for (let i = 0; i < lines.length; i++) {
+      const line = lines[i];
+      if (line.trim().startsWith('```')) {
+        inFence = !inFence;
+        continue;
+      }
+      if (inFence) continue;
+      for (const m of line.matchAll(mdAnchorLinkRe)) {
+        internalLinks.push({ line: i + 1, label: m[1], anchor: m[2] });
+      }
+    }
+
+    assert.ok(
+      internalLinks.length >= 54,
+      `Expected at least 54 internal anchor links in docs/MCP_API_REFERENCE.md, found ${internalLinks.length}`
+    );
+    for (const link of internalLinks) {
+      assert.ok(
+        slugs.has(link.anchor),
+        `Broken internal anchor '#${link.anchor}' at docs/MCP_API_REFERENCE.md:${link.line} (${link.label})`
       );
     }
   });
@@ -3589,7 +3739,20 @@ describe('MCP-CAD Core Geometry & Topological Verification Suite', () => {
       docTable.set(m[1], { required: m[2].trim(), desc: m[3].trim() });
     }
 
-    const expectedParams = Array.from(new Set([...rustSchemaParams, 'limits_unit']));
+    assert.ok(
+      rustSchemaParams.includes('limits_unit'),
+      `Expected create_joint input_schema in mod.rs to declare 'limits_unit', found: ${rustSchemaParams.join(', ')}`
+    );
+    const rustRatioDesc = String(
+      (rustSchema.properties.ratio as { description?: string } | undefined)?.description ?? ''
+    );
+    assert.ok(
+      rustRatioDesc.includes('omega_b = -ratio * omega_a') &&
+        !rustRatioDesc.includes('omega_a / omega_b'),
+      `Expected mod.rs ratio description to use omega_b = -ratio * omega_a, got: ${rustRatioDesc}`
+    );
+
+    const expectedParams = rustSchemaParams;
     for (const param of expectedParams) {
       assert.ok(
         docTable.has(param),
@@ -3836,6 +3999,8 @@ describe('MCP-CAD Core Geometry & Topological Verification Suite', () => {
     );
 
     // 2. Large-stroke press assembly (> 1.0 m prismatic limits: [0, -1.25] m) in detectPressAssembly
+    // Tall column has freeLengthM = 3.0 m -> solidHeightM = 1.35 m -> physical clearance = 1.65 m >= 1.25 m,
+    // so the 1.25 m prismatic joint limit governs maxStrokeM without being clamped by solidHeightM.
     const steelDensity = 7850;
     const aluDensity = 2700;
     const basePart = {
@@ -3846,7 +4011,7 @@ describe('MCP-CAD Core Geometry & Topological Verification Suite', () => {
       mesh: createBoxMesh(0.5, 0.5, 0.1, steelDensity),
       visible: true,
       isFixed: true,
-      position: [0, 0, -1.05] as [number, number, number],
+      position: [0, 0, -1.55] as [number, number, number],
       rotation: [0, 0, 0] as [number, number, number],
       scale: [1, 1, 1] as [number, number, number],
     };
@@ -3854,8 +4019,8 @@ describe('MCP-CAD Core Geometry & Topological Verification Suite', () => {
       id: 'tall_specimen',
       name: 'Tall Column Specimen',
       materialId: 'alu_6061',
-      dag: [{ id: 'c1', name: 'Box', type: 'box' as const, params: { width: 0.2, height: 0.2, depth: 2.0 }, enabled: true }],
-      mesh: createBoxMesh(0.2, 0.2, 2.0, aluDensity),
+      dag: [{ id: 'c1', name: 'Box', type: 'box' as const, params: { width: 0.2, height: 0.2, depth: 3.0 }, enabled: true }],
+      mesh: createBoxMesh(0.2, 0.2, 3.0, aluDensity),
       visible: true,
       isFixed: false,
       position: [0, 0, 0] as [number, number, number],
@@ -3870,7 +4035,7 @@ describe('MCP-CAD Core Geometry & Topological Verification Suite', () => {
       mesh: createBoxMesh(0.5, 0.5, 0.1, steelDensity),
       visible: true,
       isFixed: false,
-      position: [0, 0, 1.05] as [number, number, number],
+      position: [0, 0, 1.55] as [number, number, number],
       rotation: [0, 0, 0] as [number, number, number],
       scale: [1, 1, 1] as [number, number, number],
     };
@@ -3880,8 +4045,8 @@ describe('MCP-CAD Core Geometry & Topological Verification Suite', () => {
       type: 'prismatic' as const,
       partA: 'heavy_base',
       partB: 'heavy_press_ram',
-      anchor: [0, 0, -1.0] as [number, number, number],
-      anchorB: [0, 0, 1.0] as [number, number, number],
+      anchor: [0, 0, -1.5] as [number, number, number],
+      anchorB: [0, 0, 1.5] as [number, number, number],
       axis: [0, 0, 1] as [number, number, number],
       limits: [0, -1.25] as [number, number], // 1.25 m stroke (> 1.0 m!)
       motorSpeedRpm: 0,
@@ -3902,4 +4067,3490 @@ describe('MCP-CAD Core Geometry & Topological Verification Suite', () => {
       `Expected detectPressAssembly maxStrokeM to preserve 1.25 m (> 1.0 m) without dividing by 1000, got ${detected.maxStrokeM}`
     );
   });
+
+  it('verifies bake_coupled_simulation waits for full completion by default and agent docs enforce multi-frame single-call simulations', () => {
+    const coupledSimRs = fs.readFileSync(
+      path.resolve(process.cwd(), 'crates/mcp-cad-server/src/tools/coupled_sim.rs'),
+      'utf8'
+    );
+    const modRs = fs.readFileSync(
+      path.resolve(process.cwd(), 'crates/mcp-cad-server/src/tools/mod.rs'),
+      'utf8'
+    );
+    const protocolRs = fs.readFileSync(
+      path.resolve(process.cwd(), 'crates/mcp-cad-server/src/protocol.rs'),
+      'utf8'
+    );
+    const skillMd = fs.readFileSync(path.resolve(process.cwd(), 'SKILL.md'), 'utf8');
+    const agentGuideMd = fs.readFileSync(
+      path.resolve(process.cwd(), 'docs/AGENT_GUIDE.md'),
+      'utf8'
+    );
+    const apiRefMd = fs.readFileSync(
+      path.resolve(process.cwd(), 'docs/MCP_API_REFERENCE.md'),
+      'utf8'
+    );
+
+    // 1. coupled_sim.rs: status action waits for full completion unless wait_for_new_frame is true,
+    //    defaults wait_timeout_ms to 30_000 (up to 120_000), and labels Frame 0 (t=0) clearly.
+    assert.ok(
+      coupledSimRs.includes('wait_for_new_frame && latest.frames_cached > initial_frames'),
+      'coupled_sim.rs action="status" must only break on got_new_frame when wait_for_new_frame is true'
+    );
+    assert.ok(
+      coupledSimRs.includes('wait_timeout_ms.unwrap_or(30_000)'),
+      'launch_prepared_bake should default wait_timeout_ms to 30_000 ms'
+    );
+    assert.ok(
+      coupledSimRs.includes('Кадр 0 (t=0) записан'),
+      'update_live_frame_count should clarify stage_label when Frame 0 (t=0) is cached while step 1 solves'
+    );
+
+    // 2. mod.rs: bake_coupled_simulation exposes wait_for_new_frame and instructs multi-frame single-call + standard accuracy
+    assert.ok(
+      modRs.includes('"wait_for_new_frame"') &&
+        modRs.includes('Always simulate the full multi-frame event in a SINGLE') &&
+        modRs.includes("Always use accuracy_level='standard' by default"),
+      'mod.rs bake_coupled_simulation must expose wait_for_new_frame and multi-frame / standard accuracy rules'
+    );
+    assert.ok(
+      modRs.includes('NEVER call run_physics_simulation in a loop one frame/step at a time'),
+      'mod.rs run_physics_simulation must instruct agents not to loop 1 frame at a time'
+    );
+
+    // 3. protocol.rs AGENT_INSTRUCTIONS stays within 800..=1650 chars and includes all required topics
+    const instrMatch = protocolRs.match(/pub const AGENT_INSTRUCTIONS: &str = "\\\n([\s\S]*?)";/);
+    assert.ok(instrMatch, 'Could not parse AGENT_INSTRUCTIONS in protocol.rs');
+    const instructions = instrMatch[1];
+    assert.ok(
+      instructions.length >= 800 && instructions.length <= 1650,
+      `AGENT_INSTRUCTIONS length must be in 800..=1650 chars, got ${instructions.length}`
+    );
+    for (const topic of [
+      'docs/AGENT_GUIDE.md',
+      'get_scene_summary',
+      'length_unit',
+      'set_requirements',
+      'auto_check',
+      'batch_cad_operations',
+      'validate_mesh',
+      'run_fea_analysis',
+      'query_part_geometry',
+      'STALE',
+      'isError',
+      'SKILL.md',
+      'crates/',
+      '[-height/2, +height/2]',
+      'csg_union',
+      'csg_difference',
+      'radius_bottom',
+      'radius_top',
+      'cut_helical_groove',
+      'capture_viewport',
+      'open_preview_window',
+      'bake_coupled_simulation',
+      'wait_timeout_ms:30000',
+    ]) {
+      assert.ok(
+        instructions.includes(topic),
+        `AGENT_INSTRUCTIONS missing required topic '${topic}'`
+      );
+    }
+
+    // 4. docs/AGENT_GUIDE.md stays concise (<= 160 lines) and documents multi-frame simulation rules
+    const guideLineCount = agentGuideMd.split('\n').length;
+    // Note: split('\n').length on trailing newline is lines + 1; Rust .lines().count() excludes trailing empty
+    const rustLinesCount = agentGuideMd.replace(/\n$/, '').split('\n').length;
+    assert.ok(
+      rustLinesCount >= 40 && rustLinesCount <= 160,
+      `docs/AGENT_GUIDE.md must be 40..=160 lines (got ${rustLinesCount}, total split=${guideLineCount})`
+    );
+    assert.ok(
+      agentGuideMd.includes('Никогда не запускайте симуляцию по 1 кадру/шагу в цикле') &&
+        skillMd.includes('Simulate all frames in ONE call') &&
+        apiRefMd.includes('wait_for_new_frame'),
+      'SKILL.md, AGENT_GUIDE.md, and MCP_API_REFERENCE.md must include multi-frame and wait_for_new_frame docs'
+    );
+  });
+
+  it('verifies P5-T36: create_joint scales anchor_a/anchor_b/anchor by length_unit (kToM) and stores separate anchorB in parity with Rust physics.rs', () => {
+    const makeWorkspace = (): EngineStateSnapshot => {
+      let state: EngineStateSnapshot = {
+        parts: [],
+        selectedPartId: '',
+        joints: [],
+        materials: [...DEFAULT_MATERIALS],
+        feaResult: null,
+        physicsFrames: [],
+        quality: 'standard',
+        renderMode: 'shaded',
+      };
+      state = executeMcpToolOnEngineState(state, 'add_feature_primitive', {
+        part_id: 'base_t36',
+        primitive_type: 'box',
+        params: { width: 0.2, height: 0.04, depth: 0.04 },
+      }).nextState;
+      state.parts[0].isFixed = true;
+      state = executeMcpToolOnEngineState(state, 'add_feature_primitive', {
+        part_id: 'arm_t36',
+        primitive_type: 'box',
+        params: { width: 0.1, height: 0.02, depth: 0.02 },
+      }).nextState;
+      state = executeMcpToolOnEngineState(state, 'add_feature_primitive', {
+        part_id: 'tip_t36',
+        primitive_type: 'box',
+        params: { width: 0.04, height: 0.02, depth: 0.02 },
+      }).nextState;
+      return state;
+    };
+
+    const assertVec3Close = (
+      actual: [number, number, number] | undefined,
+      expected: [number, number, number],
+      label: string
+    ) => {
+      assert.ok(actual, `${label}: expected defined Vec3`);
+      for (let i = 0; i < 3; i++) {
+        assert.ok(
+          Math.abs(actual[i] - expected[i]) < 1e-12,
+          `${label}[${i}]: expected ${expected[i]}, got ${actual[i]}`
+        );
+      }
+    };
+
+    // 1. Default length_unit ('mm'): anchor_a and anchor_b scale by 1e-3 and stay separate
+    let s = makeWorkspace();
+    const resMm = executeMcpToolOnEngineState(s, 'create_joint', {
+      joint_id: 'j_rev_mm',
+      joint_type: 'revolute',
+      part_a: 'base_t36',
+      part_b: 'arm_t36',
+      anchor_a: [120, -35, 10],
+      anchor_b: [-50, 15, -5],
+      axis: [0, 0, 1],
+    });
+    assert.equal(resMm.response.length_unit, 'mm');
+    const jRevMm = resMm.nextState.joints.find((j) => j.id === 'j_rev_mm')!;
+    assertVec3Close(jRevMm.anchor, [0.12, -0.035, 0.01], 'j_rev_mm.anchor');
+    assertVec3Close(jRevMm.anchorB, [-0.05, 0.015, -0.005], 'j_rev_mm.anchorB');
+
+    // 2. Explicit length_unit ('m'): anchor_a and anchor_b preserved in SI meters
+    const resM = executeMcpToolOnEngineState(resMm.nextState, 'create_joint', {
+      joint_id: 'j_prism_m',
+      joint_type: 'prismatic',
+      part_a: 'arm_t36',
+      part_b: 'tip_t36',
+      anchor_a: [0.05, 0, 0],
+      anchor_b: [-0.02, 0.01, 0],
+      axis: [1, 0, 0],
+      length_unit: 'm',
+    });
+    assert.equal(resM.response.length_unit, 'm');
+    const jPrismM = resM.nextState.joints.find((j) => j.id === 'j_prism_m')!;
+    assertVec3Close(jPrismM.anchor, [0.05, 0, 0], 'j_prism_m.anchor');
+    assertVec3Close(jPrismM.anchorB, [-0.02, 0.01, 0], 'j_prism_m.anchorB');
+
+    // 3. Passing only anchor_b does NOT leak into anchor (anchor defaults to [0,0,0])
+    const resOnlyB = executeMcpToolOnEngineState(makeWorkspace(), 'create_joint', {
+      joint_id: 'j_only_b',
+      joint_type: 'spherical',
+      part_a: 'base_t36',
+      part_b: 'arm_t36',
+      anchor_b: [40, -20, 10],
+    });
+    const jOnlyB = resOnlyB.nextState.joints[0];
+    assertVec3Close(jOnlyB.anchor, [0, 0, 0], 'j_only_b.anchor');
+    assertVec3Close(jOnlyB.anchorB, [0.04, -0.02, 0.01], 'j_only_b.anchorB');
+
+    // 4. Legacy alias 'anchor' scales by kToM, while canonical 'anchor_a' takes precedence
+    const resLegacy = executeMcpToolOnEngineState(makeWorkspace(), 'create_joint', {
+      joint_id: 'j_legacy_anchor',
+      joint_type: 'fixed',
+      part_a: 'base_t36',
+      part_b: 'arm_t36',
+      anchor: [80, 20, -10],
+    });
+    assertVec3Close(resLegacy.nextState.joints[0].anchor, [0.08, 0.02, -0.01], 'legacy.anchor');
+    assertVec3Close(resLegacy.nextState.joints[0].anchorB, [0, 0, 0], 'legacy.anchorB');
+
+    const resPrecedence = executeMcpToolOnEngineState(makeWorkspace(), 'create_joint', {
+      joint_id: 'j_precedence',
+      joint_type: 'revolute',
+      part_a: 'base_t36',
+      part_b: 'arm_t36',
+      anchor: [999, 999, 999],
+      anchor_a: [30, 0, 0],
+      anchor_b: [-10, 0, 0],
+    });
+    assertVec3Close(resPrecedence.nextState.joints[0].anchor, [0.03, 0, 0], 'precedence.anchor');
+    assertVec3Close(resPrecedence.nextState.joints[0].anchorB, [-0.01, 0, 0], 'precedence.anchorB');
+
+    // 5. Gear joint omits anchorB by default (matches Rust CadJointType::Gear & live_sync_adapter)
+    const resGear = executeMcpToolOnEngineState(makeWorkspace(), 'create_joint', {
+      joint_id: 'j_gear_t36',
+      joint_type: 'gear',
+      part_a: 'arm_t36',
+      part_b: 'tip_t36',
+      ratio: 2.0,
+    });
+    assert.deepEqual(resGear.nextState.joints[0].anchor, [0, 0, 0]);
+    assert.equal(resGear.nextState.joints[0].anchorB, undefined);
+
+    // 6. Rust-parity validation for malformed anchor_a / anchor_b / anchor
+    for (const badPayload of [
+      { anchor_a: 'not_an_array' },
+      { anchor_a: [1, 2] },
+      { anchor_a: [1, '2', 3] },
+      { anchor_a: [Number.NaN, 0, 0] },
+      { anchor_b: [0, Number.POSITIVE_INFINITY, 0] },
+      { anchor_b: [1, 2, 3, 4] },
+      { anchor: [null, 0, 0] },
+    ]) {
+      assert.throws(
+        () =>
+          executeMcpToolOnEngineState(makeWorkspace(), 'create_joint', {
+            joint_type: 'revolute',
+            part_a: 'base_t36',
+            part_b: 'arm_t36',
+            ...badPayload,
+          }),
+        /create_joint '(anchor_a|anchor_b|anchor)/
+      );
+    }
+
+    // 7. Clone isolation: anchorB in previous state snapshot is not mutated by later tool calls
+    const origAnchorB = [...jRevMm.anchorB!];
+    jRevMm.anchorB![0] = 999;
+    assertVec3Close(
+      resM.nextState.joints.find((j) => j.id === 'j_rev_mm')!.anchorB,
+      origAnchorB as [number, number, number],
+      'cloned anchorB isolation'
+    );
+
+    // 8. End-to-end kinematics integration: hinged arm created with mm anchors pivots at SI meters
+    let kinState = makeWorkspace();
+    // Place arm_t36 centered at x = +0.15 m (length 0.1 m -> left end at x = +0.10 m)
+    // and base_t36 at x = 0 (length 0.2 m -> right end at x = +0.10 m).
+    // Joint connects base_t36 local +100 mm ([0.1,0,0] m) to arm_t36 local -50 mm ([-0.05,0,0] m).
+    kinState.parts.find((p) => p.id === 'arm_t36')!.position = [0.15, 0, 0];
+    // Put tip_t36 as a fixed obstacle at [0.1, 0.08, 0] so 90° sweep hits it only if pivot is at 0.1 m (NOT 100 m!)
+    const obstacle = kinState.parts.find((p) => p.id === 'tip_t36')!;
+    obstacle.isFixed = true;
+    obstacle.position = [0.1, 0.08, 0];
+
+    kinState = executeMcpToolOnEngineState(kinState, 'create_joint', {
+      joint_id: 'j_hinge_mm',
+      joint_type: 'revolute',
+      part_a: 'base_t36',
+      part_b: 'arm_t36',
+      anchor_a: [100, 0, 0], // 100 mm -> 0.1 m
+      anchor_b: [-50, 0, 0], // -50 mm -> -0.05 m
+      axis: [0, 0, 1],
+    }).nextState;
+
+    const mechRes = executeMcpToolOnEngineState(kinState, 'analyze_mechanism', {}).response;
+    assert.equal(mechRes.dof_numeric, 1);
+
+    const sweepRes = executeMcpToolOnEngineState(kinState, 'sweep_joint', {
+      joint_id: 'j_hinge_mm',
+      from: 0,
+      to: 90,
+      steps: 18,
+    }).response;
+    assert.equal(
+      sweepRes.status,
+      'FAIL',
+      `Expected hinged arm pivoting at SI anchor_a=0.1m / anchor_b=-0.05m to collide with obstacle at [0.1, 0.08, 0], got ${JSON.stringify(sweepRes)}`
+    );
+    assert.equal(sweepRes.first_collision_step, 16);
+    assert.equal(sweepRes.first_collision_angle_deg, 80);
+    assert.deepEqual(sweepRes.first_collision_pairs, [['arm_t36', 'tip_t36']]);
+  });
+
+  it('verifies P5-T37: define_material rejects explicit empty, whitespace, or non-string id/material_id in parity with Rust cad.rs', () => {
+    const makeBaseState = (): EngineStateSnapshot => ({
+      parts: [],
+      selectedPartId: '',
+      joints: [],
+      materials: [...DEFAULT_MATERIALS],
+      feaResult: null,
+      physicsFrames: [],
+      quality: 'standard',
+      renderMode: 'shaded',
+    });
+
+    const validProps = {
+      young_modulus_gpa: 210,
+      poisson_ratio: 0.3,
+      yield_strength_mpa: 355,
+      density_kg_m3: 7850,
+    };
+
+    // 1. Explicit empty / whitespace / non-string `id` is rejected
+    for (const badId of ['', '   ', '\t\n', null, 123, false]) {
+      const state = makeBaseState();
+      const beforeCount = state.materials.length;
+      assert.throws(
+        () =>
+          executeMcpToolOnEngineState(state, 'define_material', {
+            ...validProps,
+            id: badId,
+          }),
+        /Material 'id' cannot be empty/,
+        `Expected define_material to reject explicit id=${JSON.stringify(badId)}`
+      );
+      assert.equal(
+        state.materials.length,
+        beforeCount,
+        'Rejected define_material call must not mutate state.materials'
+      );
+    }
+
+    // 2. Explicit empty / whitespace / non-string `material_id` is rejected
+    for (const badMatId of ['', '   ', '\t\n', null, 456, true]) {
+      const state = makeBaseState();
+      assert.throws(
+        () =>
+          executeMcpToolOnEngineState(state, 'define_material', {
+            ...validProps,
+            material_id: badMatId,
+          }),
+        /Material 'material_id' cannot be empty/,
+        `Expected define_material to reject explicit material_id=${JSON.stringify(badMatId)}`
+      );
+    }
+
+    // 3. Explicit empty alias is rejected even when the other alias is valid (no silent `||` bypass)
+    assert.throws(
+      () =>
+        executeMcpToolOnEngineState(makeBaseState(), 'define_material', {
+          ...validProps,
+          material_id: '',
+          id: 'valid_fallback_id',
+        }),
+      /Material 'material_id' cannot be empty/
+    );
+    assert.throws(
+      () =>
+        executeMcpToolOnEngineState(makeBaseState(), 'define_material', {
+          ...validProps,
+          material_id: 'valid_primary_id',
+          id: '   ',
+        }),
+      /Material 'id' cannot be empty/
+    );
+
+    // 4. Omitted keys (both undefined) still auto-generate a `mat_<timestamp>` ID
+    const generated = executeMcpToolOnEngineState(
+      makeBaseState(),
+      'define_material',
+      {
+        ...validProps,
+        name: 'Auto-ID Alloy',
+      }
+    );
+    assert.match(String(generated.response.material_id), /^mat_\d+$/);
+    const autoReg = generated.nextState.materials.find(
+      (m) => m.id === generated.response.material_id
+    );
+    assert.ok(autoReg, 'Expected auto-generated material to be stored');
+    assert.equal(autoReg.name, 'Auto-ID Alloy');
+
+    // 5. Valid explicit `id` and `material_id` succeed (trimmed)
+    const viaId = executeMcpToolOnEngineState(
+      makeBaseState(),
+      'define_material',
+      {
+        ...validProps,
+        id: '  custom_s355_p5_t37  ',
+      }
+    );
+    assert.equal(viaId.response.material_id, 'custom_s355_p5_t37');
+    assert.ok(
+      viaId.nextState.materials.some((m) => m.id === 'custom_s355_p5_t37')
+    );
+
+    const viaMaterialId = executeMcpToolOnEngineState(
+      makeBaseState(),
+      'define_material',
+      {
+        ...validProps,
+        material_id: 'custom_ti_p5_t37',
+        name: 'Custom Ti P5-T37',
+      }
+    );
+    assert.equal(viaMaterialId.response.material_id, 'custom_ti_p5_t37');
+    assert.ok(
+      viaMaterialId.nextState.materials.some((m) => m.id === 'custom_ti_p5_t37')
+    );
+  });
+
+  it('verifies P5-T39: docs/MCP_API_REFERENCE.md §42 bake_coupled_simulation and §43 query_simulation_frame match all Rust mod.rs schema properties and wait_timeout_ms/async_mode contract', () => {
+    const modRs = fs.readFileSync(
+      path.resolve(process.cwd(), 'crates/mcp-cad-server/src/tools/mod.rs'),
+      'utf8'
+    );
+    const apiRef = fs.readFileSync(
+      path.resolve(process.cwd(), 'docs/MCP_API_REFERENCE.md'),
+      'utf8'
+    );
+
+    const extractRustSchemaProperties = (toolName: string): Record<string, any> => {
+      const marker = `name: "${toolName}".to_string(),`;
+      const start = modRs.indexOf(marker);
+      assert.ok(start !== -1, `Could not locate tool '${toolName}' in mod.rs`);
+      const schemaIdx = modRs.indexOf('input_schema: json!({', start);
+      assert.ok(schemaIdx !== -1, `Could not locate input_schema for '${toolName}' in mod.rs`);
+      const jsonStart = modRs.indexOf('{', schemaIdx);
+      let depth = 0;
+      let inStr = false;
+      let escaped = false;
+      let jsonEnd = -1;
+      for (let i = jsonStart; i < modRs.length; i++) {
+        const ch = modRs[i];
+        if (inStr) {
+          if (escaped) {
+            escaped = false;
+          } else if (ch === '\\') {
+            escaped = true;
+          } else if (ch === '"') {
+            inStr = false;
+          }
+          continue;
+        }
+        if (ch === '"') {
+          inStr = true;
+        } else if (ch === '{') {
+          depth++;
+        } else if (ch === '}') {
+          depth--;
+          if (depth === 0) {
+            jsonEnd = i + 1;
+            break;
+          }
+        }
+      }
+      assert.ok(jsonEnd > jsonStart, `Unbalanced json! block for '${toolName}' in mod.rs`);
+      const parsed = JSON.parse(modRs.slice(jsonStart, jsonEnd)) as {
+        properties?: Record<string, any>;
+      };
+      assert.ok(
+        parsed.properties && typeof parsed.properties === 'object',
+        `Missing properties in input_schema for '${toolName}'`
+      );
+      return parsed.properties;
+    };
+
+    const splitMarkdownRow = (line: string): string[] => {
+      const inner = line.trim().replace(/^\|/, '').replace(/\|$/, '');
+      const cells: string[] = [];
+      let buf = '';
+      for (let i = 0; i < inner.length; i++) {
+        if (inner[i] === '\\' && inner[i + 1] === '|') {
+          buf += '|';
+          i++;
+        } else if (inner[i] === '|') {
+          cells.push(buf.trim());
+          buf = '';
+        } else {
+          buf += inner[i];
+        }
+      }
+      cells.push(buf.trim());
+      return cells;
+    };
+
+    const parseSectionParamTable = (
+      sectionHeading: string,
+      nextHeading: string | null
+    ): { section: string; table: Map<string, { type: string; required: string; desc: string }> } => {
+      const start = apiRef.indexOf(sectionHeading);
+      assert.ok(start !== -1, `Could not locate '${sectionHeading}' in docs/MCP_API_REFERENCE.md`);
+      const end = nextHeading ? apiRef.indexOf(nextHeading, start) : apiRef.length;
+      assert.ok(end > start, `Could not determine end of '${sectionHeading}'`);
+      const section = apiRef.slice(start, end);
+
+      const headerIdx = section.indexOf('#### Входные параметры');
+      assert.ok(headerIdx !== -1, `Missing '#### Входные параметры' in '${sectionHeading}'`);
+      const tableLines = section
+        .slice(headerIdx)
+        .split('\n')
+        .filter((l) => l.trim().startsWith('|'));
+      assert.ok(tableLines.length >= 3, `Expected markdown table in '${sectionHeading}'`);
+
+      const table = new Map<string, { type: string; required: string; desc: string }>();
+      for (const row of tableLines.slice(2)) {
+        const cols = splitMarkdownRow(row);
+        assert.equal(
+          cols.length,
+          4,
+          `Expected 4 columns in '${sectionHeading}' parameter row (check unescaped pipes): ${row}`
+        );
+        const paramNames = Array.from(cols[0].matchAll(/`([a-z0-9_]+)`/g), (m) => m[1]);
+        assert.equal(
+          paramNames.length,
+          1,
+          `Expected exactly 1 dedicated parameter per table row in '${sectionHeading}', got ${JSON.stringify(paramNames)} in: ${cols[0]}`
+        );
+        const key = paramNames[0];
+        assert.ok(!table.has(key), `Duplicate parameter row '${key}' in '${sectionHeading}'`);
+        table.set(key, { type: cols[1], required: cols[2], desc: cols[3] });
+      }
+      return { section, table };
+    };
+
+    // 1. Verify §42 bake_coupled_simulation 1:1 parameter parity with mod.rs (all 31 properties)
+    const rustBakeProps = extractRustSchemaProperties('bake_coupled_simulation');
+    const rustBakeKeys = Object.keys(rustBakeProps);
+    assert.equal(
+      rustBakeKeys.length,
+      31,
+      `Expected 31 schema properties in mod.rs bake_coupled_simulation, found ${rustBakeKeys.length}`
+    );
+
+    const { section: bakeSection, table: bakeTable } = parseSectionParamTable(
+      '### 42. `bake_coupled_simulation`',
+      '### 43. `query_simulation_frame`'
+    );
+    assert.equal(
+      bakeTable.size,
+      rustBakeKeys.length,
+      `Expected ${rustBakeKeys.length} dedicated parameter rows in §42 bake_coupled_simulation, found ${bakeTable.size}`
+    );
+    for (const key of rustBakeKeys) {
+      assert.ok(
+        bakeTable.has(key),
+        `Parameter '${key}' from mod.rs bake_coupled_simulation is missing from docs/MCP_API_REFERENCE.md §42`
+      );
+    }
+
+    // Verify the previously-missing parameters + P5-T58 initial_overlap_mode/initial_overlap_ramp_ms + wait_for_new_frame & async_mode semantics
+    for (const requiredDocKey of [
+      'wait_timeout_ms',
+      'wait_for_new_frame',
+      'output_fps',
+      'max_frames',
+      'mesh_density',
+      'enable_plasticity',
+      'enable_fracture',
+      'enable_contact',
+      'corotated',
+      'contact_friction',
+      'initial_overlap_mode',
+      'initial_overlap_ramp_ms',
+      'length_unit',
+      'async_mode',
+    ]) {
+      assert.ok(bakeTable.has(requiredDocKey), `Expected dedicated row for '${requiredDocKey}' in §42`);
+    }
+
+    const waitTimeoutDesc = bakeTable.get('wait_timeout_ms')!.desc;
+    assert.ok(
+      waitTimeoutDesc.includes('30000') && waitTimeoutDesc.includes('120000') && waitTimeoutDesc.includes('ms'),
+      `wait_timeout_ms must document 30000 ms default and 120000 ms max, got: ${waitTimeoutDesc}`
+    );
+
+    const asyncDesc = bakeTable.get('async_mode')!.desc;
+    assert.ok(
+      asyncDesc.includes('true') &&
+        asyncDesc.includes('false') &&
+        asyncDesc.includes('wait_timeout_ms') &&
+        asyncDesc.includes('30000') &&
+        asyncDesc.includes('running') &&
+        asyncDesc.includes('job_id') &&
+        asyncDesc.includes('progress_pct') &&
+        asyncDesc.includes('frames_cached') &&
+        asyncDesc.includes('estimated_remaining_ms'),
+      `async_mode must document true, false, and omitted bounded-wait behavior returning running + progress/ETA, got: ${asyncDesc}`
+    );
+    assert.ok(
+      !asyncDesc.includes('false (по умолчанию)'),
+      'async_mode must not claim false is the default synchronous wait'
+    );
+
+    const contactFrictionDesc = bakeTable.get('contact_friction')!.desc;
+    assert.ok(
+      contactFrictionDesc.includes('0.2'),
+      `contact_friction must document default 0.2, got: ${contactFrictionDesc}`
+    );
+    const maxFramesDesc = bakeTable.get('max_frames')!.desc;
+    assert.ok(
+      maxFramesDesc.includes('1..5000') &&
+        maxFramesDesc.includes('300') &&
+        maxFramesDesc.includes('600') &&
+        maxFramesDesc.includes('1200'),
+      `max_frames must document range 1..5000 and accuracy_level defaults, got: ${maxFramesDesc}`
+    );
+    const outputFpsDesc = bakeTable.get('output_fps')!.desc;
+    assert.ok(
+      outputFpsDesc.includes('Hz') || outputFpsDesc.includes('1/s'),
+      `output_fps must document Hz / 1/s units, got: ${outputFpsDesc}`
+    );
+    const lengthUnitBakeDesc = bakeTable.get('length_unit')!.desc;
+    assert.ok(
+      lengthUnitBakeDesc.includes('"mm"') && bakeTable.get('length_unit')!.type.includes('"m"'),
+      `bake_coupled_simulation length_unit must document "mm" and "m", got: ${lengthUnitBakeDesc}`
+    );
+
+    // 2. Verify §43 query_simulation_frame 1:1 parameter parity with mod.rs (all 7 properties)
+    const rustQueryProps = extractRustSchemaProperties('query_simulation_frame');
+    const rustQueryKeys = Object.keys(rustQueryProps);
+    assert.equal(
+      rustQueryKeys.length,
+      7,
+      `Expected 7 schema properties in mod.rs query_simulation_frame, found ${rustQueryKeys.length}`
+    );
+
+    const { section: querySection, table: queryTable } = parseSectionParamTable(
+      '### 43. `query_simulation_frame`',
+      null
+    );
+    assert.equal(
+      queryTable.size,
+      rustQueryKeys.length,
+      `Expected ${rustQueryKeys.length} dedicated parameter rows in §43 query_simulation_frame, found ${queryTable.size}`
+    );
+    for (const key of rustQueryKeys) {
+      assert.ok(
+        queryTable.has(key),
+        `Parameter '${key}' from mod.rs query_simulation_frame is missing from docs/MCP_API_REFERENCE.md §43`
+      );
+    }
+
+    // 3. Validate JSON request examples in §42 and §43 against Rust schema keys
+    const verifyRequestExamples = (
+      section: string,
+      toolName: string,
+      allowedKeys: Set<string>
+    ) => {
+      const jsonBlocks = Array.from(section.matchAll(/```json\n([\s\S]*?)\n```/g), (m) => m[1]);
+      assert.ok(jsonBlocks.length >= 1, `Expected at least 1 JSON example block in '${toolName}'`);
+      for (const rawBlock of jsonBlocks) {
+        const parsed = JSON.parse(rawBlock) as Record<string, any>;
+        assert.equal(parsed.jsonrpc, '2.0');
+        assert.equal(parsed.method, 'tools/call');
+        assert.equal(parsed.params.name, toolName);
+        const args = parsed.params.arguments as Record<string, unknown>;
+        for (const argKey of Object.keys(args)) {
+          assert.ok(
+            allowedKeys.has(argKey),
+            `JSON example for '${toolName}' uses undocumented/unknown parameter '${argKey}'`
+          );
+        }
+      }
+    };
+
+    verifyRequestExamples(bakeSection, 'bake_coupled_simulation', new Set(rustBakeKeys));
+    verifyRequestExamples(querySection, 'query_simulation_frame', new Set(rustQueryKeys));
+  });
+
+  it('verifies P5-T41: evaluateFeatureTree recalculates mass/inertiaTensor by density for stl_import and runs subsequent DAG nodes', () => {
+    // 1. Parse a real binary STL cube (0.10 x 0.10 x 0.10 m => volume = 0.001 m³) at steel density (7850 kg/m³)
+    const rawBox = createBoxMesh(0.1, 0.1, 0.1, 7850);
+    const stlBuffer = exportMeshToStlBinary(rawBox, 'p5_t41_cube');
+    const stlSteel = parseStlBuffer(stlBuffer, 7850, 1.0);
+    const steelMass = stlSteel.mass;
+    const steelInertia = [...stlSteel.inertiaTensor] as [number, number, number];
+    assert.ok(Math.abs(stlSteel.volume - 0.001) < 1e-6);
+    assert.ok(Math.abs(steelMass - 7.85) < 1e-4);
+
+    // 2. Single stl_import node WITH params.mesh: changing material density (7850 -> 2700 -> 4430)
+    //    must rescale mass and inertiaTensor strictly proportionally without mutating original mesh
+    const dagWithParamsMesh = [
+      {
+        id: 'node_stl',
+        name: 'Imported Cube STL',
+        type: 'stl_import' as const,
+        params: { file_path: '/output/p5_t41_cube.stl', mesh: stlSteel },
+        enabled: true,
+      },
+    ];
+    const aluDensity = 2700;
+    const tiDensity = 4430;
+    const stlAlu = evaluateFeatureTree(dagWithParamsMesh, 'standard', aluDensity, stlSteel);
+    assert.notEqual(stlAlu, stlSteel, 'Density change must not mutate/return stale existingMesh reference');
+    assert.ok(Math.abs(stlSteel.mass - steelMass) < 1e-12, 'Original stlSteel mesh must remain unmutated');
+    assert.ok(Math.abs(stlAlu.volume - stlSteel.volume) < 1e-12);
+    assert.ok(Math.abs(stlAlu.mass - stlAlu.volume * aluDensity) < 1e-9);
+    const aluRatio = aluDensity / 7850;
+    for (let axis = 0; axis < 3; axis++) {
+      assert.ok(
+        Math.abs(stlAlu.inertiaTensor[axis] - steelInertia[axis] * aluRatio) /
+          Math.max(steelInertia[axis] * aluRatio, 1e-12) <
+          1e-9,
+        `inertiaTensor[${axis}] must scale strictly proportionally to density`
+      );
+    }
+
+    const stlTi = evaluateFeatureTree(dagWithParamsMesh, 'standard', tiDensity, stlAlu);
+    assert.ok(Math.abs(stlTi.mass - stlTi.volume * tiDensity) < 1e-9);
+    const tiRatio = tiDensity / 7850;
+    for (let axis = 0; axis < 3; axis++) {
+      assert.ok(
+        Math.abs(stlTi.inertiaTensor[axis] - steelInertia[axis] * tiRatio) /
+          Math.max(steelInertia[axis] * tiRatio, 1e-12) <
+          1e-9
+      );
+    }
+
+    // 3. Single stl_import node WITHOUT params.mesh (e.g. handleImportStlFile / live sync):
+    //    falls back to existingMesh and rescales mass & inertiaTensor
+    const dagWithoutParamsMesh = [
+      {
+        id: 'node_stl',
+        name: 'Uploaded STL',
+        type: 'stl_import' as const,
+        params: { filename: 'p5_t41_cube.stl', triangles: stlSteel.triangleCount },
+        enabled: true,
+      },
+    ];
+    const uploadedAlu = evaluateFeatureTree(dagWithoutParamsMesh, 'standard', aluDensity, stlSteel);
+    assert.equal(uploadedAlu.triangleCount, stlSteel.triangleCount);
+    assert.ok(Math.abs(uploadedAlu.mass - stlSteel.volume * aluDensity) < 1e-9);
+    for (let axis = 0; axis < 3; axis++) {
+      assert.ok(
+        Math.abs(uploadedAlu.inertiaTensor[axis] - steelInertia[axis] * aluRatio) /
+          Math.max(steelInertia[axis] * aluRatio, 1e-12) <
+          1e-9
+      );
+    }
+
+    // 3b. Zero-mass edge case in rescaleMeshForDensity recomputes box-equivalent inertia
+    const zeroMassMesh = { ...stlSteel, mass: 0, inertiaTensor: [0, 0, 0] as [number, number, number] };
+    const recoveredMesh = rescaleMeshForDensity(zeroMassMesh, aluDensity);
+    assert.ok(Math.abs(recoveredMesh.mass - stlSteel.volume * aluDensity) < 1e-9);
+    assert.ok(recoveredMesh.inertiaTensor[0] > 0 && recoveredMesh.inertiaTensor[1] > 0 && recoveredMesh.inertiaTensor[2] > 0);
+
+    // 4. stl_import + subsequent transform node (WITH params.mesh):
+    //    must run transform instead of early-returning existingMesh, and must NOT double-transform
+    //    when re-evaluated on material change with existingMesh = alreadyTransformedMesh
+    const dagWithTransform = [
+      ...dagWithParamsMesh,
+      {
+        id: 'tr_1',
+        name: 'Shift +X 0.2m',
+        type: 'transform' as const,
+        params: { translation: [0.2, 0, 0], rotation_deg: [0, 0, 0], scale: [1, 1, 1] },
+        enabled: true,
+      },
+    ];
+    const transformedSteel = evaluateFeatureTree(dagWithTransform, 'standard', 7850, stlSteel);
+    assert.ok(Math.abs(transformedSteel.boundingBox.min[0] - 0.15) < 1e-5, 'Transform must execute after stl_import');
+    assert.ok(Math.abs(transformedSteel.boundingBox.max[0] - 0.25) < 1e-5);
+    assert.ok(Math.abs(transformedSteel.mass - 7.85) < 1e-4);
+
+    const transformedAlu = evaluateFeatureTree(dagWithTransform, 'standard', aluDensity, transformedSteel);
+    assert.ok(
+      Math.abs(transformedAlu.boundingBox.min[0] - 0.15) < 1e-5 &&
+        Math.abs(transformedAlu.boundingBox.max[0] - 0.25) < 1e-5,
+      'Re-evaluating stl_import + transform on material change must NOT double-transform'
+    );
+    assert.ok(Math.abs(transformedAlu.mass - transformedAlu.volume * aluDensity) < 1e-9);
+    for (let axis = 0; axis < 3; axis++) {
+      assert.ok(
+        Math.abs(transformedAlu.inertiaTensor[axis] - transformedSteel.inertiaTensor[axis] * aluRatio) /
+          Math.max(transformedSteel.inertiaTensor[axis] * aluRatio, 1e-12) <
+          1e-9
+      );
+    }
+
+    // 4b. Disabling transform node restores the untransformed root STL mesh
+    const dagDisabledTransform = dagWithTransform.map((n) =>
+      n.id === 'tr_1' ? { ...n, enabled: false } : n
+    );
+    const revertedAlu = evaluateFeatureTree(dagDisabledTransform, 'standard', aluDensity, transformedSteel);
+    assert.ok(Math.abs(revertedAlu.boundingBox.min[0] - -0.05) < 1e-5);
+    assert.ok(Math.abs(revertedAlu.boundingBox.max[0] - 0.05) < 1e-5);
+    assert.ok(Math.abs(revertedAlu.mass - revertedAlu.volume * aluDensity) < 1e-9);
+
+    // 4c. stl_import WITHOUT params.mesh + subsequent transform using existingMesh as base
+    const dagNoMeshTransform = [
+      ...dagWithoutParamsMesh,
+      {
+        id: 'tr_1',
+        name: 'Shift +Y 0.15m',
+        type: 'transform' as const,
+        params: { translation: [0, 0.15, 0] },
+        enabled: true,
+      },
+    ];
+    const shiftedFromExisting = evaluateFeatureTree(dagNoMeshTransform, 'standard', aluDensity, stlSteel);
+    assert.ok(Math.abs(shiftedFromExisting.boundingBox.min[1] - 0.1) < 1e-5);
+    assert.ok(Math.abs(shiftedFromExisting.boundingBox.max[1] - 0.2) < 1e-5);
+    assert.ok(Math.abs(shiftedFromExisting.mass - shiftedFromExisting.volume * aluDensity) < 1e-9);
+
+    // 5. stl_import + subsequent cut_hole node:
+    //    must execute cut_hole even when existingMesh is provided, and rescale on density change
+    const dagWithHole = [
+      ...dagWithParamsMesh,
+      {
+        id: 'hole_1',
+        name: 'Through Bore Ø30mm',
+        type: 'cut_hole' as const,
+        params: { position: [0, 0, 0], normal: [0, 0, -1], radius: 0.015, depth: 0.1 },
+        enabled: true,
+      },
+    ];
+    const holedSteel = evaluateFeatureTree(dagWithHole, 'standard', 7850, stlSteel);
+    assert.ok(
+      holedSteel.volume < stlSteel.volume - 1e-5,
+      'cut_hole after stl_import must reduce volume instead of returning untouched existingMesh'
+    );
+    assert.ok(holedSteel.eulerGenus >= 1, 'Through hole on stl_import must produce genus >= 1');
+    assert.ok(Math.abs(holedSteel.mass - holedSteel.volume * 7850) < 1e-6);
+
+    const holedAlu = evaluateFeatureTree(dagWithHole, 'standard', aluDensity, holedSteel);
+    assert.ok(Math.abs(holedAlu.volume - holedSteel.volume) < 1e-9);
+    assert.ok(Math.abs(holedAlu.mass - holedAlu.volume * aluDensity) < 1e-9);
+    for (let axis = 0; axis < 3; axis++) {
+      assert.ok(
+        Math.abs(holedAlu.inertiaTensor[axis] - holedSteel.inertiaTensor[axis] * aluRatio) /
+          Math.max(holedSteel.inertiaTensor[axis] * aluRatio, 1e-12) <
+          1e-9
+      );
+    }
+
+    // 6. End-to-end MCP workflow: import_stl -> transform_part -> define_material(part_id)
+    //    and import_stl -> boolean_difference -> define_material(part_id)
+    let state: EngineStateSnapshot = {
+      parts: [],
+      selectedPartId: '',
+      joints: [],
+      materials: [...DEFAULT_MATERIALS],
+      feaResult: null,
+      physicsFrames: [],
+      quality: 'standard',
+      renderMode: 'shaded',
+    };
+    state = executeMcpToolOnEngineState(state, 'import_stl', {
+      file_path: 'output/p5_t41_part.stl',
+      part_id: 'stl_p5t41',
+      material: 'steel_1045',
+    }).nextState;
+    state = executeMcpToolOnEngineState(state, 'transform_part', {
+      part_id: 'stl_p5t41',
+      translation: [0.1, 0, 0],
+    }).nextState;
+    const beforeMatPart = state.parts.find((p) => p.id === 'stl_p5t41')!;
+    const beforeMass = beforeMatPart.mesh.mass;
+    const beforeInertia = [...beforeMatPart.mesh.inertiaTensor];
+    const beforeMinX = beforeMatPart.mesh.boundingBox.min[0];
+
+    state = executeMcpToolOnEngineState(state, 'define_material', {
+      name: 'p5t41_alu',
+      density_kg_m3: aluDensity,
+      youngs_modulus_gpa: 69,
+      poissons_ratio: 0.33,
+      yield_strength_mpa: 276,
+      part_id: 'stl_p5t41',
+    }).nextState;
+    const afterMatPart = state.parts.find((p) => p.id === 'stl_p5t41')!;
+    assert.ok(
+      Math.abs(afterMatPart.mesh.boundingBox.min[0] - beforeMinX) < 1e-6,
+      'define_material on transformed STL part must preserve exact transformed position'
+    );
+    assert.ok(
+      Math.abs(afterMatPart.mesh.mass - beforeMass * aluRatio) / Math.max(beforeMass * aluRatio, 1e-12) < 1e-9,
+      'define_material on STL part must update mass proportionally to new density'
+    );
+    for (let axis = 0; axis < 3; axis++) {
+      assert.ok(
+        Math.abs(afterMatPart.mesh.inertiaTensor[axis] - beforeInertia[axis] * aluRatio) /
+          Math.max(beforeInertia[axis] * aluRatio, 1e-12) <
+          1e-9
+      );
+    }
+
+    // 6b. STL + boolean_difference preserves CSG volume while rescaling density on material reassignment
+    state = executeMcpToolOnEngineState(state, 'import_stl', {
+      file_path: 'output/p5_t41_csg.stl',
+      part_id: 'stl_csg_target',
+      material: 'steel_1045',
+    }).nextState;
+    state = executeMcpToolOnEngineState(state, 'add_feature_primitive', {
+      part_id: 'stl_csg_tool',
+      primitive_type: 'box',
+      params: { width: 0.02, height: 0.02, depth: 0.08 },
+    }).nextState;
+    state = executeMcpToolOnEngineState(state, 'boolean_difference', {
+      target_part_id: 'stl_csg_target',
+      tool_part_id: 'stl_csg_tool',
+    }).nextState;
+    const csgBefore = state.parts.find((p) => p.id === 'stl_csg_target')!;
+    const csgVolBefore = csgBefore.mesh.volume;
+    const csgMassBefore = csgBefore.mesh.mass;
+    assert.ok(csgVolBefore < 0.05 * 0.05 * 0.05 - 1e-6);
+
+    state = executeMcpToolOnEngineState(state, 'define_material', {
+      name: 'p5t41_ti',
+      density_kg_m3: tiDensity,
+      youngs_modulus_gpa: 114,
+      poissons_ratio: 0.34,
+      yield_strength_mpa: 880,
+      part_id: 'stl_csg_target',
+    }).nextState;
+    const csgAfter = state.parts.find((p) => p.id === 'stl_csg_target')!;
+    assert.ok(Math.abs(csgAfter.mesh.volume - csgVolBefore) < 1e-9, 'CSG difference volume must be preserved');
+    assert.ok(
+      Math.abs(csgAfter.mesh.mass - csgMassBefore * tiRatio) / Math.max(csgMassBefore * tiRatio, 1e-12) < 1e-9
+    );
+  });
+
+  it('verifies P5-T25: docs/MCP_API_REFERENCE.md §37 check_gear_strength matches all Rust mod.rs schema properties including youngs_modulus_gpa and poissons_ratio', () => {
+    const modRs = fs.readFileSync(
+      path.resolve(process.cwd(), 'crates/mcp-cad-server/src/tools/mod.rs'),
+      'utf-8'
+    );
+    const apiRef = fs.readFileSync(
+      path.resolve(process.cwd(), 'docs/MCP_API_REFERENCE.md'),
+      'utf-8'
+    );
+
+    // 1. Extract check_gear_strength input_schema.properties from mod.rs
+    const marker = 'name: "check_gear_strength".to_string()';
+    const startIdx = modRs.indexOf(marker);
+    assert.ok(startIdx !== -1, 'Could not find check_gear_strength definition in mod.rs');
+    const propsIdx = modRs.indexOf('"properties": {', startIdx);
+    assert.ok(propsIdx !== -1, 'Could not find properties block for check_gear_strength in mod.rs');
+    const openBrace = modRs.indexOf('{', propsIdx);
+    let depth = 0;
+    let closeBrace = -1;
+    for (let i = openBrace; i < modRs.length; i++) {
+      if (modRs[i] === '{') depth++;
+      else if (modRs[i] === '}') {
+        depth--;
+        if (depth === 0) {
+          closeBrace = i;
+          break;
+        }
+      }
+    }
+    assert.ok(closeBrace > openBrace, 'Could not match closing brace of check_gear_strength properties');
+    const rustProps = JSON.parse(modRs.slice(openBrace, closeBrace + 1)) as Record<
+      string,
+      { type?: string; description?: string }
+    >;
+
+    assert.ok(
+      rustProps.youngs_modulus_gpa && rustProps.youngs_modulus_gpa.type === 'number',
+      'mod.rs check_gear_strength must define numeric youngs_modulus_gpa'
+    );
+    assert.ok(
+      rustProps.youngs_modulus_gpa.description?.includes('GPa'),
+      'mod.rs check_gear_strength.youngs_modulus_gpa must specify GPa'
+    );
+    assert.ok(
+      rustProps.poissons_ratio && rustProps.poissons_ratio.type === 'number',
+      'mod.rs check_gear_strength must define numeric poissons_ratio'
+    );
+    assert.ok(
+      rustProps.poissons_ratio.description?.includes('dimensionless') &&
+        rustProps.poissons_ratio.description?.includes('(-1.0, 0.5)'),
+      'mod.rs check_gear_strength.poissons_ratio must specify dimensionless and (-1.0, 0.5)'
+    );
+
+    // 2. Isolate section ### 37. `check_gear_strength` in docs/MCP_API_REFERENCE.md
+    const secHeading = '### 37. `check_gear_strength`';
+    const nextHeading = '### 38. `analyze_mechanism`';
+    const secStart = apiRef.indexOf(secHeading);
+    const secEnd = apiRef.indexOf(nextHeading, secStart);
+    assert.ok(secStart !== -1 && secEnd > secStart, 'Could not isolate section 37 in MCP_API_REFERENCE.md');
+    const sec37 = apiRef.slice(secStart, secEnd);
+
+    const tableIdx = sec37.indexOf('#### Входные параметры');
+    assert.ok(tableIdx !== -1, 'Missing #### Входные параметры in section 37');
+    const tableLines = sec37
+      .slice(tableIdx)
+      .split('\n')
+      .filter((line) => line.startsWith('| `'));
+
+    const docParams = new Map<string, { type: string; desc: string }>();
+    for (const row of tableLines) {
+      const cells = row
+        .split('|')
+        .slice(1, -1)
+        .map((c) => c.trim());
+      if (cells.length < 4) continue;
+      const names = Array.from(cells[0].matchAll(/`([^`]+)`/g), (m) => m[1]);
+      for (const name of names) {
+        docParams.set(name, { type: cells[1], desc: cells[3] });
+      }
+    }
+
+    for (const rustKey of Object.keys(rustProps)) {
+      assert.ok(
+        docParams.has(rustKey),
+        `Rust check_gear_strength parameter '${rustKey}' is missing from docs/MCP_API_REFERENCE.md §37`
+      );
+    }
+
+    const docE = docParams.get('youngs_modulus_gpa')!;
+    assert.ok(
+      docE.type.includes('number') && (docE.desc.includes('ГПа') || docE.desc.includes('GPa')),
+      `MCP_API_REFERENCE.md youngs_modulus_gpa must specify number and GPa, got: ${docE.type} | ${docE.desc}`
+    );
+    const docNu = docParams.get('poissons_ratio')!;
+    assert.ok(
+      docNu.type.includes('number') && docNu.desc.includes('(-1.0, 0.5)'),
+      `MCP_API_REFERENCE.md poissons_ratio must specify number and (-1.0, 0.5), got: ${docNu.type} | ${docNu.desc}`
+    );
+  });
+
+  it('verifies P5-T26: docs/MCP_API_REFERENCE.md §1 create_part matches all Rust mod.rs schema properties including part_id and non-empty validation', () => {
+    const modRs = fs.readFileSync(
+      path.resolve(process.cwd(), 'crates/mcp-cad-server/src/tools/mod.rs'),
+      'utf-8'
+    );
+    const apiRef = fs.readFileSync(
+      path.resolve(process.cwd(), 'docs/MCP_API_REFERENCE.md'),
+      'utf-8'
+    );
+
+    const marker = 'name: "create_part".to_string()';
+    const startIdx = modRs.indexOf(marker);
+    assert.ok(startIdx !== -1, 'Could not find create_part definition in mod.rs');
+    const propsIdx = modRs.indexOf('"properties": {', startIdx);
+    assert.ok(propsIdx !== -1, 'Could not find properties block for create_part in mod.rs');
+    const openBrace = modRs.indexOf('{', propsIdx);
+    let depth = 0;
+    let closeBrace = -1;
+    for (let i = openBrace; i < modRs.length; i++) {
+      if (modRs[i] === '{') depth++;
+      else if (modRs[i] === '}') {
+        depth--;
+        if (depth === 0) {
+          closeBrace = i;
+          break;
+        }
+      }
+    }
+    assert.ok(closeBrace > openBrace, 'Could not match closing brace of create_part properties');
+    const rustProps = JSON.parse(modRs.slice(openBrace, closeBrace + 1)) as Record<
+      string,
+      { type?: string; description?: string }
+    >;
+
+    assert.ok(
+      rustProps.part_id && rustProps.part_id.type === 'string',
+      'mod.rs create_part must define string part_id'
+    );
+    assert.ok(
+      rustProps.name && rustProps.name.type === 'string',
+      'mod.rs create_part must define string name'
+    );
+
+    const secHeading = '### 1. `create_part`';
+    const nextHeading = '### 2. `list_parts`';
+    const secStart = apiRef.indexOf(secHeading);
+    const secEnd = apiRef.indexOf(nextHeading, secStart);
+    assert.ok(secStart !== -1 && secEnd > secStart, 'Could not isolate section 1 in MCP_API_REFERENCE.md');
+    const sec1 = apiRef.slice(secStart, secEnd);
+
+    const tableIdx = sec1.indexOf('#### Входные параметры');
+    const exampleIdx = sec1.indexOf('#### Пример запроса', tableIdx);
+    assert.ok(tableIdx !== -1 && exampleIdx > tableIdx, 'Missing parameter table in section 1');
+    const tableLines = sec1
+      .slice(tableIdx, exampleIdx)
+      .split('\n')
+      .filter((line) => line.startsWith('| `'));
+
+    const docParams = new Map<string, { type: string; required: string; desc: string }>();
+    for (const row of tableLines) {
+      const cells = row
+        .split('|')
+        .slice(1, -1)
+        .map((c) => c.trim());
+      if (cells.length < 4) continue;
+      const names = Array.from(cells[0].matchAll(/`([^`]+)`/g), (m) => m[1]);
+      for (const name of names) {
+        docParams.set(name, { type: cells[1], required: cells[2], desc: cells[3] });
+      }
+    }
+
+    for (const rustKey of Object.keys(rustProps)) {
+      assert.ok(
+        docParams.has(rustKey),
+        `Rust create_part parameter '${rustKey}' is missing from docs/MCP_API_REFERENCE.md §1`
+      );
+    }
+
+    const docPartId = docParams.get('part_id')!;
+    assert.ok(
+      docPartId.type.includes('string') &&
+        docPartId.required === 'Нет' &&
+        docPartId.desc.includes('INVALID_ARGUMENT') &&
+        docPartId.desc.includes('ground') &&
+        docPartId.desc.includes('world'),
+      `MCP_API_REFERENCE.md part_id row must document optional string, INVALID_ARGUMENT, and reserved ground/world, got: ${JSON.stringify(docPartId)}`
+    );
+    const docName = docParams.get('name')!;
+    assert.ok(
+      docName.type.includes('string') &&
+        docName.required === 'Да' &&
+        docName.desc.includes('INVALID_ARGUMENT'),
+      `MCP_API_REFERENCE.md name row must document required non-empty string with INVALID_ARGUMENT, got: ${JSON.stringify(docName)}`
+    );
+  });
+
+  it('verifies P5-T42: DAG inspector summarizes internal binary params.mesh instead of JSON.stringify and CadRightSidebar uses RUST_MCP_TOOLS_COUNT (43)', () => {
+    const cubeMesh = createBoxMesh(0.1, 0.1, 0.1, 7850);
+    const stlPart = buildStandaloneNativeStlPart(
+      '/output/p5_t42_cube.stl',
+      'P5-T42 Cube',
+      cubeMesh,
+      'steel_1045',
+      'p5_t42_cube'
+    );
+    const entries = buildDagInspectorEntries(stlPart.dag[0].params);
+    const meshEntry = entries.find((e) => e.key === 'mesh');
+    assert.ok(meshEntry && meshEntry.kind === 'mesh_summary', 'params.mesh must map to compact mesh_summary');
+    if (meshEntry && meshEntry.kind === 'mesh_summary') {
+      assert.equal(meshEntry.summary, `${cubeMesh.triangleCount}Δ · ${cubeMesh.vertexCount}V`);
+      assert.ok(!meshEntry.summary.includes('"vertices"'));
+    }
+
+    const leftSrc = fs.readFileSync(
+      path.resolve(process.cwd(), 'src/components/CadLeftSidebar.tsx'),
+      'utf8'
+    );
+    const rightSrc = fs.readFileSync(
+      path.resolve(process.cwd(), 'src/components/CadRightSidebar.tsx'),
+      'utf8'
+    );
+    assert.ok(leftSrc.includes('buildDagInspectorEntries(node.params)'));
+    assert.ok(!leftSrc.includes('{JSON.stringify(val)}'));
+    assert.ok(rightSrc.includes('({RUST_MCP_TOOLS_COUNT} Rust)'));
+    assert.ok(!rightSrc.includes('(41 Rust)'));
+  });
+
+  it('verifies P5-T44: create_joint strictly validates limits_unit, computes gearRatio = teeth_a / teeth_b, and supports axis_a / axis_b in parity with Rust physics.rs', () => {
+    const makeGearWorkspace = (): EngineStateSnapshot => {
+      const baseMesh = createBoxMesh(0.2, 0.2, 0.04, 7850);
+      const gearMeshA = createCylinderMesh(0.03, 0.02, 'draft', 7850);
+      const gearMeshB = createCylinderMesh(0.06, 0.02, 'draft', 7850);
+      return {
+        parts: [
+          {
+            id: 'housing_t44',
+            name: 'Housing',
+            materialId: 'steel_1045',
+            dag: [],
+            mesh: baseMesh,
+            visible: true,
+            isFixed: true,
+            position: [0, 0, 0],
+            rotation: [0, 0, 0],
+            scale: [1, 1, 1],
+          },
+          {
+            id: 'pinion_t44',
+            name: 'Pinion',
+            materialId: 'steel_1045',
+            dag: [],
+            mesh: gearMeshA,
+            visible: true,
+            isFixed: false,
+            position: [0, 0, 0.05],
+            rotation: [0, 0, 0],
+            scale: [1, 1, 1],
+          },
+          {
+            id: 'wheel_t44',
+            name: 'Wheel',
+            materialId: 'steel_1045',
+            dag: [],
+            mesh: gearMeshB,
+            visible: true,
+            isFixed: false,
+            position: [0.1, 0, 0.05],
+            rotation: [0, 0, 0],
+            scale: [1, 1, 1],
+          },
+        ],
+        selectedPartId: 'pinion_t44',
+        joints: [],
+        materials: [...DEFAULT_MATERIALS],
+        feaResult: null,
+        physicsFrames: [],
+        quality: 'standard',
+        renderMode: 'shaded',
+      };
+    };
+
+    // 1. Valid limits_unit ('deg', 'DEG', 'rad', 'RAD', omitted/null)
+    const revDegUpper = executeMcpToolOnEngineState(makeGearWorkspace(), 'create_joint', {
+      joint_id: 'j_rev_deg_upper',
+      joint_type: 'revolute',
+      part_a: 'housing_t44',
+      part_b: 'pinion_t44',
+      limits: [-90, 90],
+      limits_unit: 'DEG',
+    }).nextState.joints[0];
+    assert.ok(revDegUpper.limits);
+    assert.ok(Math.abs(revDegUpper.limits[0] - -Math.PI / 2) < 1e-9);
+    assert.ok(Math.abs(revDegUpper.limits[1] - Math.PI / 2) < 1e-9);
+
+    const revRadUpper = executeMcpToolOnEngineState(makeGearWorkspace(), 'create_joint', {
+      joint_id: 'j_rev_rad_upper',
+      joint_type: 'revolute',
+      part_a: 'housing_t44',
+      part_b: 'pinion_t44',
+      limits: [-1.2, 1.2],
+      limits_unit: 'RAD',
+    }).nextState.joints[0];
+    assert.deepEqual(revRadUpper.limits, [-1.2, 1.2]);
+
+    const revNullUnit = executeMcpToolOnEngineState(makeGearWorkspace(), 'create_joint', {
+      joint_id: 'j_rev_null_unit',
+      joint_type: 'revolute',
+      part_a: 'housing_t44',
+      part_b: 'pinion_t44',
+      limits: [-45, 45],
+      limits_unit: null,
+    }).nextState.joints[0];
+    assert.ok(revNullUnit.limits);
+    assert.ok(Math.abs(revNullUnit.limits[0] - -Math.PI / 4) < 1e-9);
+
+    // 2. Reject invalid limits_unit values (both with and without limits)
+    for (const badLimitsUnit of ['degrees', 'radians', 'foo', '', ' deg ', 123, true, {}]) {
+      assert.throws(
+        () =>
+          executeMcpToolOnEngineState(makeGearWorkspace(), 'create_joint', {
+            joint_type: 'revolute',
+            part_a: 'housing_t44',
+            part_b: 'pinion_t44',
+            limits: [-30, 30],
+            limits_unit: badLimitsUnit,
+          }),
+        /limits_unit/,
+        `Expected invalid limits_unit=${JSON.stringify(badLimitsUnit)} with limits to throw`
+      );
+      assert.throws(
+        () =>
+          executeMcpToolOnEngineState(makeGearWorkspace(), 'create_joint', {
+            joint_type: 'revolute',
+            part_a: 'housing_t44',
+            part_b: 'pinion_t44',
+            limits_unit: badLimitsUnit,
+          }),
+        /limits_unit/,
+        `Expected invalid limits_unit=${JSON.stringify(badLimitsUnit)} without limits to throw`
+      );
+    }
+
+    // 3. Gear joint computes gearRatio = teeth_a / teeth_b, supports explicit ratio/gear_ratio & default 1.0
+    const gearTeethRes = executeMcpToolOnEngineState(makeGearWorkspace(), 'create_joint', {
+      joint_id: 'j_gear_teeth',
+      joint_type: 'gear',
+      part_a: 'pinion_t44',
+      part_b: 'wheel_t44',
+      teeth_a: 20,
+      teeth_b: 40,
+    }).nextState.joints[0];
+    assert.equal(gearTeethRes.gearRatio, 0.5);
+    assert.deepEqual(gearTeethRes.axis, [0, 0, 1]);
+    assert.deepEqual(gearTeethRes.axisB, [0, 0, 1]);
+
+    const gearRatioOverridesTeeth = executeMcpToolOnEngineState(makeGearWorkspace(), 'create_joint', {
+      joint_id: 'j_gear_override',
+      joint_type: 'gear',
+      part_a: 'pinion_t44',
+      part_b: 'wheel_t44',
+      ratio: -0.75,
+      teeth_a: 20,
+      teeth_b: 40,
+    }).nextState.joints[0];
+    assert.equal(gearRatioOverridesTeeth.gearRatio, -0.75);
+
+    const gearLegacyRatio = executeMcpToolOnEngineState(makeGearWorkspace(), 'create_joint', {
+      joint_id: 'j_gear_legacy',
+      joint_type: 'gear',
+      part_a: 'pinion_t44',
+      part_b: 'wheel_t44',
+      gear_ratio: 1.5,
+    }).nextState.joints[0];
+    assert.equal(gearLegacyRatio.gearRatio, 1.5);
+
+    const gearDefaultRatio = executeMcpToolOnEngineState(makeGearWorkspace(), 'create_joint', {
+      joint_id: 'j_gear_default',
+      joint_type: 'gear',
+      part_a: 'pinion_t44',
+      part_b: 'wheel_t44',
+    }).nextState.joints[0];
+    assert.equal(gearDefaultRatio.gearRatio, 1.0);
+
+    // 4. Reject invalid gear ratio / teeth_a / teeth_b in parity with Rust physics.rs
+    for (const badGearParams of [
+      { ratio: 0 },
+      { ratio: 1e-12 },
+      { ratio: Number.NaN },
+      { ratio: Number.POSITIVE_INFINITY },
+      { ratio: '0.5' },
+      { gear_ratio: 0 },
+      { teeth_a: 20 },
+      { teeth_b: 40 },
+      { teeth_a: 20, teeth_b: null },
+      { teeth_a: 0, teeth_b: 40 },
+      { teeth_a: -10, teeth_b: 40 },
+      { teeth_a: 20, teeth_b: 0 },
+      { teeth_a: 20, teeth_b: -5 },
+      { teeth_a: '20', teeth_b: 40 },
+      { teeth_a: Number.NaN, teeth_b: 40 },
+      { teeth_a: 1e-10, teeth_b: 1e3 },
+    ]) {
+      assert.throws(
+        () =>
+          executeMcpToolOnEngineState(makeGearWorkspace(), 'create_joint', {
+            joint_type: 'gear',
+            part_a: 'pinion_t44',
+            part_b: 'wheel_t44',
+            ...badGearParams,
+          }),
+        /create_joint/,
+        `Expected invalid gear payload ${JSON.stringify(badGearParams)} to throw`
+      );
+    }
+
+    // 5. Support axis_a / axis_b with fallback to axis, zero-vector rejection, and clone isolation
+    const gearFallbackAxis = executeMcpToolOnEngineState(makeGearWorkspace(), 'create_joint', {
+      joint_id: 'j_gear_axis_fallback',
+      joint_type: 'gear',
+      part_a: 'pinion_t44',
+      part_b: 'wheel_t44',
+      axis: [0, 1, 0],
+      axis_b: [1, 0, 0],
+      teeth_a: 18,
+      teeth_b: 36,
+    }).nextState;
+    assert.deepEqual(gearFallbackAxis.joints[0].axis, [0, 1, 0]);
+    assert.deepEqual(gearFallbackAxis.joints[0].axisB, [1, 0, 0]);
+    assert.equal(gearFallbackAxis.joints[0].gearRatio, 0.5);
+
+    // Clone isolation for axisB across subsequent tool execution
+    const snapBefore = gearFallbackAxis.joints[0];
+    const nextAfterClone = executeMcpToolOnEngineState(gearFallbackAxis, 'list_parts', {}).nextState;
+    snapBefore.axisB![0] = 99;
+    assert.deepEqual(nextAfterClone.joints[0].axisB, [1, 0, 0]);
+
+    for (const badAxes of [
+      { axis_a: [0, 0, 0], axis_b: [0, 0, 1] },
+      { axis_a: [0, 0, 1], axis_b: [0, 0, 0] },
+      { axis: [0, 0, 0] },
+      { axis_a: [1, 2] },
+      { axis_b: 'z' },
+    ]) {
+      assert.throws(
+        () =>
+          executeMcpToolOnEngineState(makeGearWorkspace(), 'create_joint', {
+            joint_type: 'gear',
+            part_a: 'pinion_t44',
+            part_b: 'wheel_t44',
+            teeth_a: 20,
+            teeth_b: 40,
+            ...badAxes,
+          }),
+        /create_joint/,
+        `Expected invalid gear axes ${JSON.stringify(badAxes)} to throw`
+      );
+    }
+
+    // 6. End-to-end bevel gear assembly (orthogonal Z and X axes) in analyze_mechanism:
+    // 2 moving gears (12 DOF) - 5 (rev Z) - 5 (rev X) - 1 (bevel gear Z->X) = 1 DOF
+    let bevelState = makeGearWorkspace();
+    bevelState = executeMcpToolOnEngineState(bevelState, 'create_joint', {
+      joint_id: 'j_rev_pinion',
+      joint_type: 'revolute',
+      part_a: 'housing_t44',
+      part_b: 'pinion_t44',
+      axis: [0, 0, 1],
+    }).nextState;
+    bevelState = executeMcpToolOnEngineState(bevelState, 'create_joint', {
+      joint_id: 'j_rev_wheel',
+      joint_type: 'revolute',
+      part_a: 'housing_t44',
+      part_b: 'wheel_t44',
+      axis: [1, 0, 0],
+    }).nextState;
+    bevelState = executeMcpToolOnEngineState(bevelState, 'create_joint', {
+      joint_id: 'j_bevel_gear',
+      joint_type: 'gear',
+      part_a: 'pinion_t44',
+      part_b: 'wheel_t44',
+      teeth_a: 15,
+      teeth_b: 30,
+      axis_a: [0, 0, 1],
+      axis_b: [1, 0, 0],
+    }).nextState;
+
+    const bevelAnalysis = executeMcpToolOnEngineState(bevelState, 'analyze_mechanism', {}).response;
+    assert.equal(bevelAnalysis.dof_numeric, 1);
+    assert.equal(bevelAnalysis.redundant_constraints, 0);
+  });
+
+  it('verifies P5-T46: revolute joint.limits clamp angle and zero angular velocity at stops in stepKinematicsAssembly and run_physics_simulation', () => {
+    let state: EngineStateSnapshot = {
+      parts: [],
+      selectedPartId: '',
+      joints: [],
+      materials: [...DEFAULT_MATERIALS],
+      feaResult: null,
+      physicsFrames: [],
+      quality: 'standard',
+      renderMode: 'shaded',
+    };
+
+    state = executeMcpToolOnEngineState(state, 'add_feature_primitive', {
+      part_id: 'hinge_arm_p5_t46',
+      primitive_type: 'box',
+      params: { width: 0.2, height: 0.04, depth: 0.04 },
+    }).nextState;
+
+    // 1. MCP create_joint (limits: [-45, 90] deg -> [-pi/4, pi/2] rad) + run_physics_simulation
+    state = executeMcpToolOnEngineState(state, 'create_joint', {
+      joint_id: 'j_hinge_p5_t46',
+      joint_type: 'revolute',
+      part_a: 'ground',
+      part_b: 'hinge_arm_p5_t46',
+      axis: [0, 0, 1],
+      limits: [-45, 90],
+    }).nextState;
+
+    const minRad = (-45 * Math.PI) / 180;
+    const maxRad = (90 * Math.PI) / 180;
+
+    state = executeMcpToolOnEngineState(state, 'set_joint_motor', {
+      joint_id: 'j_hinge_p5_t46',
+      target_velocity: 4.0, // rad/s -> 4.0 rad > pi/2 over 1.0 s
+      max_torque: 50.0,
+    }).nextState;
+
+    const simRes = executeMcpToolOnEngineState(state, 'run_physics_simulation', {
+      duration_seconds: 1.0,
+      dt: 0.02,
+    });
+    state = simRes.nextState;
+
+    const armAfterPos = state.parts.find((p) => p.id === 'hinge_arm_p5_t46')!;
+    assert.ok(
+      Math.abs(state.joints[0].currentAngleRad - maxRad) < 1e-9,
+      `Expected revolute joint angle to clamp at +pi/2 (${maxRad}), got ${state.joints[0].currentAngleRad}`
+    );
+    assert.ok(
+      Math.abs(armAfterPos.rotation[2] - maxRad) < 1e-9,
+      `Expected part rotation[2] to clamp at +pi/2 (${maxRad}), got ${armAfterPos.rotation[2]}`
+    );
+    const lastFrame = state.physicsFrames[state.physicsFrames.length - 1];
+    assert.deepEqual(lastFrame.partTransforms['hinge_arm_p5_t46'].angularVelocity, [0, 0, 0]);
+
+    // analyze_mechanism should report the joint at its upper stop with motor blocked
+    const mechReport = executeMcpToolOnEngineState(state, 'analyze_mechanism', {}).response;
+    assert.equal(mechReport.joints_at_limits.length, 1);
+    assert.equal(mechReport.joints_at_limits[0].boundary, 'max');
+    assert.equal(mechReport.joints_at_limits[0].motor_blocked, true);
+
+    // 2. Reversing motor away from upper stop moves freely with non-zero velocity, then clamps at lower stop (-45 deg)
+    state = executeMcpToolOnEngineState(state, 'set_joint_motor', {
+      joint_id: 'j_hinge_p5_t46',
+      target_velocity: -4.0,
+      max_torque: 50.0,
+    }).nextState;
+
+    // At dt = 0 (frame 0), driving away from maxL must keep negative velocity
+    const stepAwayDt0 = stepKinematicsAssembly(state.parts, state.joints, 0);
+    assert.deepEqual(stepAwayDt0.angularVelocities['hinge_arm_p5_t46'], [0, 0, -4.0]);
+
+    const stepMid = stepKinematicsAssembly(state.parts, state.joints, 0.1);
+    assert.ok(
+      Math.abs(stepMid.updatedJoints[0].currentAngleRad - (maxRad - 0.4)) < 1e-9,
+      `Expected intermediate reverse angle ${maxRad - 0.4}, got ${stepMid.updatedJoints[0].currentAngleRad}`
+    );
+    assert.deepEqual(stepMid.angularVelocities['hinge_arm_p5_t46'], [0, 0, -4.0]);
+
+    const stepMinClamp = stepKinematicsAssembly(stepMid.updatedParts, stepMid.updatedJoints, 1.0);
+    const armAfterNeg = stepMinClamp.updatedParts.find((p) => p.id === 'hinge_arm_p5_t46')!;
+    assert.ok(
+      Math.abs(stepMinClamp.updatedJoints[0].currentAngleRad - minRad) < 1e-9,
+      `Expected revolute joint angle to clamp at -pi/4 (${minRad}), got ${stepMinClamp.updatedJoints[0].currentAngleRad}`
+    );
+    assert.ok(
+      Math.abs(armAfterNeg.rotation[2] - minRad) < 1e-9,
+      `Expected part rotation[2] to clamp at -pi/4 (${minRad}), got ${armAfterNeg.rotation[2]}`
+    );
+    assert.deepEqual(stepMinClamp.angularVelocities['hinge_arm_p5_t46'], [0, 0, 0]);
+
+    // 3. Reversed tuple limits [max, min] + negative Y axis [0, -1, 0] (verifies no -0 in angularVelocities)
+    const yPart = {
+      ...armAfterPos,
+      id: 'hinge_y_neg',
+      rotation: [0, 0, 0] as [number, number, number],
+    };
+    const yJoint = {
+      id: 'j_hinge_y_neg',
+      name: 'Y Hinge',
+      type: 'revolute' as const,
+      partA: 'ground',
+      partB: 'hinge_y_neg',
+      anchor: [0, 0, 0] as [number, number, number],
+      axis: [0, -1, 0] as [number, number, number],
+      limits: [Math.PI / 3, -Math.PI / 6] as [number, number], // intentionally reversed [max, min]
+      motorSpeedRpm: 5.0,
+      motorTorqueNm: 25,
+      motorEnabled: true,
+      currentAngleRad: 0,
+    };
+    const stepY = stepKinematicsAssembly([yPart], [yJoint], 1.0);
+    assert.ok(Math.abs(stepY.updatedJoints[0].currentAngleRad - Math.PI / 3) < 1e-9);
+    assert.ok(Math.abs(stepY.updatedParts[0].rotation[1] - -Math.PI / 3) < 1e-9);
+    assert.deepEqual(stepY.angularVelocities['hinge_y_neg'], [0, 0, 0]);
+
+    // 4. Locked zero-range revolute joint [0, 0] stays locked at dt = 0 and dt > 0 in both directions
+    const lockedJoint = {
+      ...yJoint,
+      id: 'j_locked_rev',
+      axis: [1, 0, 0] as [number, number, number],
+      limits: [0, 0] as [number, number],
+      motorSpeedRpm: 10.0,
+      currentAngleRad: 0,
+    };
+    const stepLockedDt0 = stepKinematicsAssembly([yPart], [lockedJoint], 0);
+    assert.equal(stepLockedDt0.updatedJoints[0].currentAngleRad, 0);
+    assert.deepEqual(stepLockedDt0.angularVelocities['hinge_y_neg'], [0, 0, 0]);
+
+    const stepLockedPos = stepKinematicsAssembly([yPart], [lockedJoint], 0.5);
+    assert.equal(stepLockedPos.updatedJoints[0].currentAngleRad, 0);
+    assert.deepEqual(stepLockedPos.updatedParts[0].rotation, [0, 0, 0]);
+    assert.deepEqual(stepLockedPos.angularVelocities['hinge_y_neg'], [0, 0, 0]);
+
+    const stepLockedNeg = stepKinematicsAssembly(
+      [yPart],
+      [{ ...lockedJoint, motorSpeedRpm: -10.0 }],
+      0.5
+    );
+    assert.equal(stepLockedNeg.updatedJoints[0].currentAngleRad, 0);
+    assert.deepEqual(stepLockedNeg.angularVelocities['hinge_y_neg'], [0, 0, 0]);
+
+    // 5. Unlimited revolute joint and non-finite limits rotate freely without NaN
+    const freeJoint = {
+      ...yJoint,
+      id: 'j_free_rev',
+      axis: [0, 0, 1] as [number, number, number],
+      limits: undefined,
+      motorSpeedRpm: 10.0,
+      currentAngleRad: 0,
+    };
+    const stepFree = stepKinematicsAssembly([yPart], [freeJoint], 1.0);
+    assert.ok(Math.abs(stepFree.updatedJoints[0].currentAngleRad - 10.0) < 1e-9);
+    assert.deepEqual(stepFree.angularVelocities['hinge_y_neg'], [0, 0, 10.0]);
+
+    const nanLimitJoint = {
+      ...freeJoint,
+      id: 'j_nan_rev',
+      limits: [Number.NaN, Math.PI] as [number, number],
+    };
+    const stepNan = stepKinematicsAssembly([yPart], [nanLimitJoint], 0.5);
+    assert.ok(Number.isFinite(stepNan.updatedJoints[0].currentAngleRad));
+    assert.ok(Math.abs(stepNan.updatedJoints[0].currentAngleRad - 5.0) < 1e-9);
+  });
+
+  it('verifies P5-T47: detectPressAssembly clamps maxStrokeM to physical solidHeightM clearance and accounts for initialGapM without double-counting', () => {
+    const steelDensity = 7850;
+    const aluDensity = 2700;
+
+    const makePressScene = (specimenHeightM: number, initialGapM: number, limits: [number, number]) => {
+      const halfH = specimenHeightM * 0.5;
+      const basePart = {
+        id: 'p47_base',
+        name: 'Press Base',
+        materialId: 'steel_1045',
+        dag: [{ id: 'b1', name: 'Box', type: 'box' as const, params: { width: 0.5, height: 0.5, depth: 0.1 }, enabled: true }],
+        mesh: createBoxMesh(0.5, 0.5, 0.1, steelDensity),
+        visible: true,
+        isFixed: true,
+        position: [0, 0, -(halfH + 0.05)] as [number, number, number],
+        rotation: [0, 0, 0] as [number, number, number],
+        scale: [1, 1, 1] as [number, number, number],
+      };
+      const specimen = {
+        id: 'p47_specimen',
+        name: 'Column Specimen',
+        materialId: 'alu_6061',
+        dag: [{ id: 'c1', name: 'Box', type: 'box' as const, params: { width: 0.2, height: 0.2, depth: specimenHeightM }, enabled: true }],
+        mesh: createBoxMesh(0.2, 0.2, specimenHeightM, aluDensity),
+        visible: true,
+        isFixed: false,
+        position: [0, 0, 0] as [number, number, number],
+        rotation: [0, 0, 0] as [number, number, number],
+        scale: [1, 1, 1] as [number, number, number],
+      };
+      const ram = {
+        id: 'p47_ram',
+        name: 'Press Ram',
+        materialId: 'steel_1045',
+        dag: [{ id: 'p1', name: 'Box', type: 'box' as const, params: { width: 0.5, height: 0.5, depth: 0.1 }, enabled: true }],
+        mesh: createBoxMesh(0.5, 0.5, 0.1, steelDensity),
+        visible: true,
+        isFixed: false,
+        position: [0, 0, halfH + initialGapM + 0.05] as [number, number, number],
+        rotation: [0, 0, 0] as [number, number, number],
+        scale: [1, 1, 1] as [number, number, number],
+      };
+      const joint = {
+        id: 'p47_slider',
+        name: 'Press Slider',
+        type: 'prismatic' as const,
+        partA: 'p47_base',
+        partB: 'p47_ram',
+        anchor: [0, 0, -halfH] as [number, number, number],
+        anchorB: [0, 0, halfH + initialGapM] as [number, number, number],
+        axis: [0, 0, 1] as [number, number, number],
+        limits,
+        motorSpeedRpm: 0,
+        motorLinearSpeedMs: -0.5,
+        motorTorqueNm: 50000,
+        motorEnabled: true,
+        currentAngleRad: 0,
+      };
+      return detectPressAssembly([basePart, specimen, ram], [joint], DEFAULT_MATERIALS);
+    };
+
+    // 1. Specimen height 2.0 m (solidHeightM = 0.90 m, physical clearance = 1.10 m) with 1.25 m joint travel
+    //    must clamp maxStrokeM to 1.10 m so press ram never penetrates solidHeightM.
+    const clampedBySolid = makePressScene(2.0, 0.0, [0, -1.25]);
+    assert.ok(clampedBySolid, 'Expected press assembly to be detected');
+    assert.ok(Math.abs(clampedBySolid.solidHeightM - 0.9) < 1e-6);
+    assert.ok(
+      Math.abs(clampedBySolid.maxStrokeM - 1.1) < 1e-5,
+      `Expected maxStrokeM to clamp at 1.10 m (baseFaceS - pressFaceS - solidHeightM), got ${clampedBySolid.maxStrokeM}`
+    );
+
+    // 2. Non-zero air gap (initialGapM = 0.50 m) with generous joint limit (2.0 m):
+    //    total travel (initialGapM + maxStrokeM) must stop at baseFaceS - solidHeightM (no gap double-counting).
+    const withGapBaseLimited = makePressScene(2.0, 0.5, [0, -2.0]);
+    assert.ok(withGapBaseLimited, 'Expected press assembly with air gap to be detected');
+    assert.ok(Math.abs(withGapBaseLimited.initialGapM - 0.5) < 1e-5);
+    assert.ok(
+      Math.abs(withGapBaseLimited.maxStrokeM - 1.1) < 1e-5,
+      `Expected pure compression maxStrokeM = 1.10 m (not 1.60 m), got ${withGapBaseLimited.maxStrokeM}`
+    );
+    const finalPressFaceS =
+      withGapBaseLimited.pressFaceS + withGapBaseLimited.initialGapM + withGapBaseLimited.maxStrokeM;
+    assert.ok(
+      finalPressFaceS <= withGapBaseLimited.baseFaceS - withGapBaseLimited.solidHeightM + 1e-5,
+      `Press face must not penetrate past solidHeightM: finalPressFaceS=${finalPressFaceS}, limit=${withGapBaseLimited.baseFaceS - withGapBaseLimited.solidHeightM}`
+    );
+
+    // 3. Non-zero air gap (initialGapM = 0.50 m) with tighter joint limit (1.20 m):
+    //    joint travel minus air gap limits pure compression to 0.70 m (total travel = 1.20 m).
+    const withGapJointLimited = makePressScene(2.0, 0.5, [0, -1.2]);
+    assert.ok(withGapJointLimited);
+    assert.ok(
+      Math.abs(withGapJointLimited.maxStrokeM - 0.7) < 1e-5,
+      `Expected joint-limited compression maxStrokeM = 0.70 m (1.20 - 0.50), got ${withGapJointLimited.maxStrokeM}`
+    );
+
+    // 4. Non-finite prismatic limits fall back safely to freeLengthM - solidHeightM without NaN.
+    const withNanLimit = makePressScene(2.0, 0.0, [0, Number.NaN]);
+    assert.ok(withNanLimit);
+    assert.ok(Number.isFinite(withNanLimit.maxStrokeM));
+    assert.ok(Math.abs(withNanLimit.maxStrokeM - 1.1) < 1e-5);
+  });
+
+  it('verifies P5-T48: create_joint normalizes/validates joint_type, handles case-insensitive ground/world on part_a and part_b, rejects self-joints and duplicate joint_id (JOINT_ALREADY_EXISTS)', () => {
+    const makeWorkspace = (): EngineStateSnapshot => {
+      let state: EngineStateSnapshot = {
+        parts: [],
+        selectedPartId: '',
+        joints: [],
+        materials: [...DEFAULT_MATERIALS],
+        feaResult: null,
+        physicsFrames: [],
+        quality: 'standard',
+        renderMode: 'shaded',
+      };
+      state = executeMcpToolOnEngineState(state, 'add_feature_primitive', {
+        part_id: 'arm_t48',
+        primitive_type: 'box',
+        params: { width: 0.1, height: 0.04, depth: 0.04 },
+      }).nextState;
+      state = executeMcpToolOnEngineState(state, 'add_feature_primitive', {
+        part_id: 'link_t48',
+        primitive_type: 'box',
+        params: { width: 0.1, height: 0.04, depth: 0.04 },
+      }).nextState;
+      return state;
+    };
+
+    // 1. Case-insensitive joint_type normalization for all 5 supported types
+    const supportedVariants: Array<[string, string]> = [
+      ['REVOLUTE', 'revolute'],
+      ['Prismatic', 'prismatic'],
+      ['SPHERICAL', 'spherical'],
+      ['Fixed', 'fixed'],
+      ['GeAr', 'gear'],
+    ];
+    for (const [rawType, expectedType] of supportedVariants) {
+      const res = executeMcpToolOnEngineState(makeWorkspace(), 'create_joint', {
+        joint_id: `j_type_${expectedType}`,
+        joint_type: rawType,
+        part_a: 'arm_t48',
+        part_b: 'link_t48',
+      });
+      assert.equal(res.response.joint_type, expectedType);
+      assert.equal(res.nextState.joints[0].type, expectedType);
+    }
+
+    // 2. Reject missing, null, non-string, empty, whitespace-padded, and unknown joint_type
+    for (const badType of [
+      undefined,
+      null,
+      123,
+      true,
+      ['revolute'],
+      '',
+      '   ',
+      ' revolute ',
+      'hinge',
+      'ball',
+      'slider',
+      'universal',
+    ]) {
+      assert.throws(
+        () =>
+          executeMcpToolOnEngineState(makeWorkspace(), 'create_joint', {
+            joint_type: badType,
+            part_a: 'arm_t48',
+            part_b: 'link_t48',
+          }),
+        /joint_type/,
+        `Expected create_joint to reject joint_type=${JSON.stringify(badType)}`
+      );
+    }
+
+    // 3. Case-insensitive ground / world accepted on BOTH part_a and part_b
+    for (const groundToken of ['ground', 'GROUND', 'Ground', 'world', 'WORLD', 'World']) {
+      const resA = executeMcpToolOnEngineState(makeWorkspace(), 'create_joint', {
+        joint_id: `j_a_${groundToken}`,
+        joint_type: 'revolute',
+        part_a: groundToken,
+        part_b: 'arm_t48',
+      });
+      assert.equal(resA.response.part_a, 'world');
+      assert.equal(resA.response.part_b, 'arm_t48');
+      assert.equal(resA.nextState.joints[0].partA, 'world');
+      assert.equal(resA.nextState.joints[0].partB, 'arm_t48');
+
+      const resB = executeMcpToolOnEngineState(makeWorkspace(), 'create_joint', {
+        joint_id: `j_b_${groundToken}`,
+        joint_type: 'revolute',
+        part_a: 'arm_t48',
+        part_b: groundToken,
+      });
+      assert.equal(resB.response.part_a, 'arm_t48');
+      assert.equal(resB.response.part_b, 'world');
+      assert.equal(resB.nextState.joints[0].partA, 'arm_t48');
+      assert.equal(resB.nextState.joints[0].partB, 'world');
+      assert.equal(resB.nextState.joints[0].name, 'REVOLUTE (arm_t48)');
+    }
+
+    // End-to-end check: joint with part_b = 'GROUND' works in analyze_mechanism and physics
+    let reversedGroundState = executeMcpToolOnEngineState(makeWorkspace(), 'create_joint', {
+      joint_id: 'j_rev_ground_b',
+      joint_type: 'REVOLUTE',
+      part_a: 'arm_t48',
+      part_b: 'GROUND',
+      axis: [0, 0, 1],
+    }).nextState;
+    reversedGroundState = executeMcpToolOnEngineState(reversedGroundState, 'create_joint', {
+      joint_id: 'j_fix_link',
+      joint_type: 'FIXED',
+      part_a: 'link_t48',
+      part_b: 'World',
+    }).nextState;
+    const mech = executeMcpToolOnEngineState(reversedGroundState, 'analyze_mechanism', {}).response;
+    assert.equal(mech.dof_numeric, 1);
+
+    // 4. Reject self-connections (part_a == part_b, case-insensitive, and ground/world pairs)
+    const selfPairs: Array<[string, string]> = [
+      ['arm_t48', 'arm_t48'],
+      ['arm_t48', 'ARM_T48'],
+      ['ground', 'ground'],
+      ['world', 'world'],
+      ['ground', 'world'],
+      ['world', 'ground'],
+      ['GROUND', 'World'],
+      ['WORLD', 'Ground'],
+    ];
+    for (const [pA, pB] of selfPairs) {
+      assert.throws(
+        () =>
+          executeMcpToolOnEngineState(makeWorkspace(), 'create_joint', {
+            joint_type: 'revolute',
+            part_a: pA,
+            part_b: pB,
+          }),
+        /connecting a part or ground to itself/,
+        `Expected self-joint rejection for (${pA}, ${pB})`
+      );
+    }
+
+    // Also reject missing / empty / non-string part_a or part_b, and unknown part_a / part_b
+    for (const badParts of [
+      { part_a: undefined, part_b: 'arm_t48' },
+      { part_a: '', part_b: 'arm_t48' },
+      { part_a: '   ', part_b: 'arm_t48' },
+      { part_a: 42, part_b: 'arm_t48' },
+      { part_a: 'ground', part_b: undefined },
+      { part_a: 'ground', part_b: '' },
+      { part_a: 'ground', part_b: '   ' },
+      { part_a: 'ground', part_b: 99 },
+      { part_a: 'ghost_a', part_b: 'arm_t48' },
+      { part_a: 'arm_t48', part_b: 'ghost_b' },
+    ]) {
+      assert.throws(
+        () =>
+          executeMcpToolOnEngineState(makeWorkspace(), 'create_joint', {
+            joint_type: 'revolute',
+            ...badParts,
+          }),
+        /part_a|part_b/
+      );
+    }
+
+    // 5. Duplicate joint_id (including via id alias and surrounding whitespace) rejected with JOINT_ALREADY_EXISTS
+    const firstRes = executeMcpToolOnEngineState(makeWorkspace(), 'create_joint', {
+      joint_id: 'j_unique_t48',
+      joint_type: 'revolute',
+      part_a: 'ground',
+      part_b: 'arm_t48',
+      axis: [0, 0, 1],
+    });
+    const stateWithFirst = firstRes.nextState;
+    assert.equal(stateWithFirst.joints.length, 1);
+
+    for (const dupPayload of [
+      { joint_id: 'j_unique_t48' },
+      { joint_id: '  j_unique_t48  ' },
+      { id: 'j_unique_t48' },
+    ]) {
+      assert.throws(
+        () =>
+          executeMcpToolOnEngineState(stateWithFirst, 'create_joint', {
+            ...dupPayload,
+            joint_type: 'fixed',
+            part_a: 'arm_t48',
+            part_b: 'link_t48',
+          }),
+        /JOINT_ALREADY_EXISTS/,
+        `Expected JOINT_ALREADY_EXISTS for ${JSON.stringify(dupPayload)}`
+      );
+    }
+    // Original joint must remain untouched (no silent overwrite)
+    assert.equal(stateWithFirst.joints.length, 1);
+    assert.equal(stateWithFirst.joints[0].type, 'revolute');
+    assert.equal(stateWithFirst.joints[0].partB, 'arm_t48');
+
+    // 6. Auto-generated joint_id avoids colliding with an existing custom 'joint_2'
+    const customCollisionState = executeMcpToolOnEngineState(makeWorkspace(), 'create_joint', {
+      joint_id: 'joint_2',
+      joint_type: 'fixed',
+      part_a: 'ground',
+      part_b: 'arm_t48',
+    }).nextState;
+    const autoRes = executeMcpToolOnEngineState(customCollisionState, 'create_joint', {
+      joint_type: 'revolute',
+      part_a: 'arm_t48',
+      part_b: 'link_t48',
+    });
+    assert.equal(autoRes.response.joint_id, 'joint_3');
+    assert.equal(autoRes.nextState.joints.length, 2);
+  });
+
+  it('verifies P5-T50: create_part and import_stl reject explicit empty/whitespace/non-string part_id, id, name and reserved ground/world IDs in parity with Rust cad.rs', () => {
+    const makeBaseState = (): EngineStateSnapshot => ({
+      parts: [],
+      selectedPartId: '',
+      joints: [],
+      materials: [...DEFAULT_MATERIALS],
+      feaResult: null,
+      physicsFrames: [],
+      quality: 'standard',
+      renderMode: 'shaded',
+    });
+
+    const emptyStrings = ['', '   ', '\t\n'];
+    const nonStrings: unknown[] = [null, 123, false, true, {}, []];
+    const reservedVariants = [
+      'ground',
+      'GROUND',
+      'Ground',
+      '  ground  ',
+      '\tGROUND\n',
+      'world',
+      'WORLD',
+      'World',
+      '  world  ',
+      '\tWorld\n',
+    ];
+
+    // 1. create_part: explicit empty/whitespace/non-string part_id and id alias
+    for (const bad of emptyStrings) {
+      const state = makeBaseState();
+      assert.throws(
+        () => executeMcpToolOnEngineState(state, 'create_part', { part_id: bad }),
+        /INVALID_ARGUMENT: Argument 'part_id' cannot be empty/,
+        `create_part must reject empty/whitespace part_id=${JSON.stringify(bad)}`
+      );
+      assert.equal(state.parts.length, 0);
+
+      assert.throws(
+        () => executeMcpToolOnEngineState(state, 'create_part', { id: bad }),
+        /INVALID_ARGUMENT: Argument 'id' cannot be empty/,
+        `create_part must reject empty/whitespace id=${JSON.stringify(bad)}`
+      );
+      assert.equal(state.parts.length, 0);
+    }
+
+    for (const bad of nonStrings) {
+      const state = makeBaseState();
+      assert.throws(
+        () => executeMcpToolOnEngineState(state, 'create_part', { part_id: bad }),
+        /INVALID_ARGUMENT: Argument 'part_id' must be a non-empty string/,
+        `create_part must reject non-string part_id=${JSON.stringify(bad)}`
+      );
+      assert.throws(
+        () => executeMcpToolOnEngineState(state, 'create_part', { id: bad }),
+        /INVALID_ARGUMENT: Argument 'id' must be a non-empty string/,
+        `create_part must reject non-string id=${JSON.stringify(bad)}`
+      );
+      assert.equal(state.parts.length, 0);
+    }
+
+    // No silent || bypass when one alias is invalid and the other is valid
+    assert.throws(
+      () =>
+        executeMcpToolOnEngineState(makeBaseState(), 'create_part', {
+          part_id: '',
+          id: 'valid_fallback_part',
+        }),
+      /INVALID_ARGUMENT: Argument 'part_id' cannot be empty/
+    );
+    assert.throws(
+      () =>
+        executeMcpToolOnEngineState(makeBaseState(), 'create_part', {
+          part_id: 'valid_primary_part',
+          id: '   ',
+        }),
+      /INVALID_ARGUMENT: Argument 'id' cannot be empty/
+    );
+    assert.throws(
+      () =>
+        executeMcpToolOnEngineState(makeBaseState(), 'create_part', {
+          part_id: 'valid_primary_part',
+          id: 'WORLD',
+        }),
+      /INVALID_ARGUMENT: Part id 'WORLD' is reserved/
+    );
+
+    // 2. create_part: explicit empty/whitespace/non-string name
+    for (const badName of emptyStrings) {
+      const state = makeBaseState();
+      assert.throws(
+        () =>
+          executeMcpToolOnEngineState(state, 'create_part', {
+            part_id: 'valid_part_p5t50',
+            name: badName,
+          }),
+        /INVALID_ARGUMENT: Argument 'name' cannot be empty/,
+        `create_part must reject empty/whitespace name=${JSON.stringify(badName)}`
+      );
+      assert.equal(state.parts.length, 0);
+    }
+    for (const badName of nonStrings) {
+      assert.throws(
+        () =>
+          executeMcpToolOnEngineState(makeBaseState(), 'create_part', {
+            part_id: 'valid_part_p5t50',
+            name: badName,
+          }),
+        /INVALID_ARGUMENT: Argument 'name' must be a non-empty string/,
+        `create_part must reject non-string name=${JSON.stringify(badName)}`
+      );
+    }
+
+    // 3. create_part: reserved 'ground' / 'world' IDs (case-insensitive, padded)
+    for (const reserved of reservedVariants) {
+      assert.throws(
+        () => executeMcpToolOnEngineState(makeBaseState(), 'create_part', { part_id: reserved }),
+        /INVALID_ARGUMENT: Part id '[^']+' is reserved \('ground' and 'world' are reserved static physics anchors\)/,
+        `create_part must reject reserved part_id=${JSON.stringify(reserved)}`
+      );
+      assert.throws(
+        () => executeMcpToolOnEngineState(makeBaseState(), 'create_part', { id: reserved }),
+        /INVALID_ARGUMENT: Part id '[^']+' is reserved \('ground' and 'world' are reserved static physics anchors\)/,
+        `create_part must reject reserved id=${JSON.stringify(reserved)}`
+      );
+    }
+
+    // 4. create_part: valid omitted defaults & trimmed explicit values
+    const autoCreated = executeMcpToolOnEngineState(makeBaseState(), 'create_part', {});
+    assert.match(String(autoCreated.response.part_id), /^part_\d+$/);
+    assert.equal(autoCreated.nextState.parts.length, 1);
+    assert.equal(autoCreated.nextState.parts[0].name, autoCreated.response.part_id);
+
+    const trimmedCreated = executeMcpToolOnEngineState(makeBaseState(), 'create_part', {
+      part_id: '  bracket_p5t50  ',
+      name: '  Main Bracket  ',
+    });
+    assert.equal(trimmedCreated.response.part_id, 'bracket_p5t50');
+    assert.equal(trimmedCreated.nextState.parts[0].id, 'bracket_p5t50');
+    assert.equal(trimmedCreated.nextState.parts[0].name, 'Main Bracket');
+
+    const viaIdAlias = executeMcpToolOnEngineState(makeBaseState(), 'create_part', {
+      id: '  shaft_alias_p5t50  ',
+    });
+    assert.equal(viaIdAlias.response.part_id, 'shaft_alias_p5t50');
+    assert.equal(viaIdAlias.nextState.parts[0].name, 'shaft_alias_p5t50');
+
+    // 5. import_stl: explicit empty/whitespace/non-string part_id, id, and name
+    const validStl = { file_path: 'output/p5_t50_test.stl' };
+    for (const bad of emptyStrings) {
+      const state = makeBaseState();
+      assert.throws(
+        () => executeMcpToolOnEngineState(state, 'import_stl', { ...validStl, part_id: bad }),
+        /INVALID_ARGUMENT: Argument 'part_id' cannot be empty/
+      );
+      assert.throws(
+        () => executeMcpToolOnEngineState(state, 'import_stl', { ...validStl, id: bad }),
+        /INVALID_ARGUMENT: Argument 'id' cannot be empty/
+      );
+      assert.throws(
+        () =>
+          executeMcpToolOnEngineState(state, 'import_stl', {
+            ...validStl,
+            part_id: 'stl_ok_p5t50',
+            name: bad,
+          }),
+        /INVALID_ARGUMENT: Argument 'name' cannot be empty/
+      );
+      assert.equal(state.parts.length, 0);
+    }
+
+    for (const bad of nonStrings) {
+      assert.throws(
+        () => executeMcpToolOnEngineState(makeBaseState(), 'import_stl', { ...validStl, part_id: bad }),
+        /INVALID_ARGUMENT: Argument 'part_id' must be a non-empty string/
+      );
+      assert.throws(
+        () => executeMcpToolOnEngineState(makeBaseState(), 'import_stl', { ...validStl, id: bad }),
+        /INVALID_ARGUMENT: Argument 'id' must be a non-empty string/
+      );
+      assert.throws(
+        () =>
+          executeMcpToolOnEngineState(makeBaseState(), 'import_stl', {
+            ...validStl,
+            part_id: 'stl_ok_p5t50',
+            name: bad,
+          }),
+        /INVALID_ARGUMENT: Argument 'name' must be a non-empty string/
+      );
+    }
+
+    assert.throws(
+      () =>
+        executeMcpToolOnEngineState(makeBaseState(), 'import_stl', {
+          ...validStl,
+          part_id: '',
+          id: 'valid_stl_alias',
+        }),
+      /INVALID_ARGUMENT: Argument 'part_id' cannot be empty/
+    );
+
+    // 6. import_stl: reserved 'ground' / 'world' IDs (case-insensitive, padded)
+    for (const reserved of reservedVariants) {
+      assert.throws(
+        () => executeMcpToolOnEngineState(makeBaseState(), 'import_stl', { ...validStl, part_id: reserved }),
+        /INVALID_ARGUMENT: Part id '[^']+' is reserved \('ground' and 'world' are reserved static physics anchors\)/
+      );
+      assert.throws(
+        () => executeMcpToolOnEngineState(makeBaseState(), 'import_stl', { ...validStl, id: reserved }),
+        /INVALID_ARGUMENT: Part id '[^']+' is reserved \('ground' and 'world' are reserved static physics anchors\)/
+      );
+    }
+
+    // 7. import_stl: valid omitted defaults & trimmed explicit values
+    const defaultImported = executeMcpToolOnEngineState(makeBaseState(), 'import_stl', validStl);
+    assert.equal(defaultImported.response.part_id, 'imported_stl_part');
+    assert.equal(defaultImported.nextState.parts[0].name, 'imported_stl_part');
+
+    const trimmedImported = executeMcpToolOnEngineState(makeBaseState(), 'import_stl', {
+      ...validStl,
+      part_id: '  stl_gear_p5t50  ',
+      name: '  Imported Gear  ',
+    });
+    assert.equal(trimmedImported.response.part_id, 'stl_gear_p5t50');
+    assert.equal(trimmedImported.nextState.parts[0].id, 'stl_gear_p5t50');
+    assert.equal(trimmedImported.nextState.parts[0].name, 'Imported Gear');
+
+    const viaStlIdAlias = executeMcpToolOnEngineState(makeBaseState(), 'import_stl', {
+      ...validStl,
+      id: '  stl_alias_p5t50  ',
+    });
+    assert.equal(viaStlIdAlias.response.part_id, 'stl_alias_p5t50');
+    assert.equal(viaStlIdAlias.nextState.parts[0].name, 'stl_alias_p5t50');
+  });
+
+  it('verifies P5-T52: README.md navigation anchors, test badge, and internal anchors / local links across key Markdown docs resolve cleanly', () => {
+    const repoRoot = process.cwd();
+
+    const toGfmSlug = (headingText: string): string =>
+      headingText
+        .trim()
+        .toLowerCase()
+        .replace(/`/g, '')
+        .replace(/\[([^\]]+)\]\([^)]+\)/g, '$1')
+        .replace(/[^\p{L}\p{N}_ -]/gu, '')
+        .replace(/ /g, '-');
+
+    const collectGfmHeadingSlugs = (markdown: string): Set<string> => {
+      const slugs = new Set<string>();
+      const counts = new Map<string, number>();
+      let inFence = false;
+      for (const rawLine of markdown.split(/\r?\n/)) {
+        if (rawLine.trim().startsWith('```')) {
+          inFence = !inFence;
+          continue;
+        }
+        if (inFence) continue;
+        const m = rawLine.match(/^#{1,6}\s+(.+)$/);
+        if (!m) continue;
+        const base = toGfmSlug(m[1]);
+        const seen = counts.get(base) ?? 0;
+        counts.set(base, seen + 1);
+        slugs.add(seen === 0 ? base : `${base}-${seen}`);
+      }
+      return slugs;
+    };
+
+    const slugCache = new Map<string, Set<string>>();
+    const getSlugsForFile = (absFilePath: string): Set<string> => {
+      let cached = slugCache.get(absFilePath);
+      if (!cached) {
+        cached = collectGfmHeadingSlugs(fs.readFileSync(absFilePath, 'utf8'));
+        slugCache.set(absFilePath, cached);
+      }
+      return cached;
+    };
+
+    const mdLinkRe = /(?<!!)\[((?:`[^`]*`|[^[\]])+)\]\(([^)\s]+)(?:\s+"[^"]*")?\)/g;
+
+    const keyMarkdownDocs = [
+      'README.md',
+      'PROJECT_CONTEXT.md',
+      'TASKS.md',
+      'SKILL.md',
+      'CHANGELOG.md',
+      'PRD.md',
+      'docs/PROGRESS.md',
+      'docs/MCP_API_REFERENCE.md',
+      'docs/AGENT_GUIDE.md',
+      'docs/ARCHITECTURE.md',
+      'docs/DECISIONS.md',
+      'docs/UNITS.md',
+      'docs/FEA_ACCURACY.md',
+      'docs/PHYSICS_FEA_ACCURACY.md',
+      'docs/BENCH_BASELINE_RUST.md',
+      'docs/CLAUDE_DESKTOP_SETUP.md',
+      'docs/ANTIGRAVITY_SETUP.md',
+    ];
+
+    let totalInternalAnchorsChecked = 0;
+    let totalLocalLinksChecked = 0;
+
+    for (const relDocPath of keyMarkdownDocs) {
+      const absDocPath = path.resolve(repoRoot, relDocPath);
+      assert.ok(fs.existsSync(absDocPath), `Expected key Markdown doc to exist: ${relDocPath}`);
+      const content = fs.readFileSync(absDocPath, 'utf8');
+      const ownSlugs = getSlugsForFile(absDocPath);
+      const lines = content.split(/\r?\n/);
+      let inFence = false;
+
+      for (let i = 0; i < lines.length; i++) {
+        const line = lines[i];
+        if (line.trim().startsWith('```')) {
+          inFence = !inFence;
+          continue;
+        }
+        if (inFence) continue;
+
+        for (const match of line.matchAll(mdLinkRe)) {
+          const label = match[1];
+          const rawTarget = match[2];
+          if (/^(https?:|mailto:|data:)/i.test(rawTarget)) continue;
+
+          if (rawTarget.startsWith('#')) {
+            const anchor = decodeURIComponent(rawTarget.slice(1));
+            totalInternalAnchorsChecked += 1;
+            assert.ok(
+              ownSlugs.has(anchor),
+              `Broken internal anchor '#${anchor}' at ${relDocPath}:${i + 1} (${label})`
+            );
+          } else {
+            const hashIdx = rawTarget.indexOf('#');
+            const filePart = hashIdx >= 0 ? rawTarget.slice(0, hashIdx) : rawTarget;
+            const hashPart = hashIdx >= 0 ? rawTarget.slice(hashIdx + 1) : '';
+            const resolvedTarget = path.resolve(path.dirname(absDocPath), decodeURIComponent(filePart));
+            totalLocalLinksChecked += 1;
+            assert.ok(
+              fs.existsSync(resolvedTarget),
+              `Broken relative link '${rawTarget}' at ${relDocPath}:${i + 1} (${label})`
+            );
+            if (hashPart && fs.statSync(resolvedTarget).isFile() && resolvedTarget.endsWith('.md')) {
+              const targetSlugs = getSlugsForFile(resolvedTarget);
+              const decodedAnchor = decodeURIComponent(hashPart);
+              assert.ok(
+                targetSlugs.has(decodedAnchor),
+                `Broken cross-file anchor '${rawTarget}' at ${relDocPath}:${i + 1} (${label})`
+              );
+            }
+          }
+        }
+      }
+    }
+
+    assert.ok(
+      totalInternalAnchorsChecked >= 60,
+      `Expected at least 60 internal anchors across key docs, checked ${totalInternalAnchorsChecked}`
+    );
+    assert.ok(
+      totalLocalLinksChecked >= 100,
+      `Expected at least 100 local relative links across key docs, checked ${totalLocalLinksChecked}`
+    );
+
+    // Specific regression assertions for P5-T52:
+    const readme = fs.readFileSync(path.resolve(repoRoot, 'README.md'), 'utf8');
+    assert.ok(
+      readme.includes('[Инструменты MCP](#-сводная-таблица-инструментов-mcp-43-tools)'),
+      'README.md must link to the 43-tools MCP table anchor'
+    );
+    assert.ok(
+      readme.includes(
+        '[AI-Native Возможности](#-ai-native-cad-experience-новые-горизонты-для-ии-агентов)'
+      ),
+      'README.md must link to the full AI-Native CAD Experience heading anchor'
+    );
+    assert.ok(
+      !readme.includes('#-сводная-таблица-инструментов-mcp-41-tools'),
+      'README.md must not retain legacy broken 41-tools anchor'
+    );
+    assert.ok(
+      !readme.includes('(#-ai-native-cad-experience)'),
+      'README.md must not retain legacy broken AI-Native anchor'
+    );
+
+    const badgeMatch = readme.match(
+      /\[!\[Tests\]\(https:\/\/img\.shields\.io\/badge\/tests-Rust%20(\d+)%2F(\d+)%20%7C%20TS%20(\d+)%2F(\d+)-brightgreen\.svg\)\]\(TASKS\.md\)/
+    );
+    assert.ok(badgeMatch, 'README.md must contain a properly formatted Rust | TS Tests badge');
+    const rustPassed = Number(badgeMatch[1]);
+    const rustTotal = Number(badgeMatch[2]);
+    const tsPassed = Number(badgeMatch[3]);
+    const tsTotal = Number(badgeMatch[4]);
+    assert.equal(rustPassed, rustTotal, 'README.md Rust test badge must show 100% passing count');
+    assert.equal(tsPassed, tsTotal, 'README.md TS test badge must show 100% passing count');
+    assert.ok(rustTotal >= 441, `README.md Rust test badge count must be updated (>= 441), got ${rustTotal}`);
+    assert.ok(tsTotal >= 141, `README.md TS test badge count must be updated (>= 141), got ${tsTotal}`);
+    assert.ok(
+      !readme.includes('Rust%20348%2F348') && !readme.includes('TS%2053%2F53'),
+      'README.md must not contain stale 348/348 or 53/53 test badge counters'
+    );
+
+    const projectContext = fs.readFileSync(path.resolve(repoRoot, 'PROJECT_CONTEXT.md'), 'utf8');
+    assert.ok(
+      !projectContext.includes('](agent_prompts/P1_kernel_migration.md)'),
+      'PROJECT_CONTEXT.md must not contain broken link to missing agent_prompts/P1_kernel_migration.md'
+    );
+    assert.ok(
+      projectContext.includes('[`docs/agent_tasks/P1-T4-report.md`](docs/agent_tasks/P1-T4-report.md)'),
+      'PROJECT_CONTEXT.md section 5.7 must reference existing docs/agent_tasks/P1-T4-report.md'
+    );
+  });
+
+  it('verifies P5-T53: handleImportStlFile preserves params.mesh and mcp_dispatcher forwards/backfills part.mesh for stl_import DAG operations', () => {
+    // Non-cube STL block (0.12 x 0.08 x 0.06 m => volume = 5.76e-4 m³, clearly distinct from 0.05³ = 1.25e-4 m³ fallback cube)
+    const rawBlock = createBoxMesh(0.12, 0.08, 0.06, 7850);
+    const stlBuffer = exportMeshToStlBinary(rawBlock, 'p5_t53_block');
+    const parsedBlock = parseStlBuffer(stlBuffer, 7850, 1.0);
+    const baseVolume = parsedBlock.volume;
+    const aluDensity = 2700;
+    const aluRatio = aluDensity / 7850;
+    assert.ok(Math.abs(baseVolume - 0.12 * 0.08 * 0.06) < 1e-6);
+
+    // 1. buildUploadedStlPart (used by handleImportStlFile in src/App.tsx) saves parsedMesh in node_stl.params.mesh
+    const uploadedPart = buildUploadedStlPart('custom_bracket.stl', parsedBlock);
+    assert.equal(uploadedPart.id, 'custom_bracket');
+    assert.equal(uploadedPart.dag.length, 1);
+    assert.equal(uploadedPart.dag[0].type, 'stl_import');
+    assert.equal(uploadedPart.dag[0].params.filename, 'custom_bracket.stl');
+    assert.equal(uploadedPart.dag[0].params.triangles, parsedBlock.triangleCount);
+    assert.equal(
+      uploadedPart.dag[0].params.mesh,
+      parsedBlock,
+      'buildUploadedStlPart must persist parsedMesh inside node_stl.params.mesh'
+    );
+
+    // DAG inspector still formats params.mesh as compact summary without raw TypedArray dump
+    const inspectorEntries = buildDagInspectorEntries(uploadedPart.dag[0].params);
+    const meshEntry = inspectorEntries.find((e) => e.key === 'mesh');
+    assert.ok(meshEntry && meshEntry.kind === 'mesh_summary');
+
+    // Regression guard: src/App.tsx handleImportStlFile uses buildUploadedStlPart
+    const appSource = fs.readFileSync(
+      path.resolve(process.cwd(), 'src/App.tsx'),
+      'utf8'
+    );
+    assert.ok(
+      appSource.includes('buildUploadedStlPart(file.name, parsedMesh)'),
+      'handleImportStlFile in src/App.tsx must construct uploaded STL parts via buildUploadedStlPart'
+    );
+
+    const makeState = (part: typeof uploadedPart): EngineStateSnapshot => ({
+      parts: [part],
+      selectedPartId: part.id,
+      joints: [],
+      materials: [...DEFAULT_MATERIALS],
+      feaResult: null,
+      physicsFrames: [],
+      quality: 'standard',
+      renderMode: 'shaded',
+    });
+
+    // 2. Uploaded STL: transform_part -> material change (onAssignMaterial & define_material) must NOT double-transform
+    let stUploaded = executeMcpToolOnEngineState(
+      makeState(uploadedPart),
+      'transform_part',
+      { part_id: uploadedPart.id, translation: [0.2, 0, 0] }
+    ).nextState;
+    const afterTransform = stUploaded.parts[0];
+    assert.ok(Math.abs(afterTransform.mesh.boundingBox.min[0] - 0.14) < 1e-5);
+    assert.ok(Math.abs(afterTransform.mesh.boundingBox.max[0] - 0.26) < 1e-5);
+
+    // Simulate UI onAssignMaterial(partId, 'alu_6061')
+    const afterAssignAlu = evaluateFeatureTree(
+      afterTransform.dag,
+      'standard',
+      aluDensity,
+      afterTransform.mesh
+    );
+    assert.ok(
+      Math.abs(afterAssignAlu.boundingBox.min[0] - 0.14) < 1e-5 &&
+        Math.abs(afterAssignAlu.boundingBox.max[0] - 0.26) < 1e-5,
+      'onAssignMaterial on transformed uploaded STL must NOT double-transform'
+    );
+    assert.ok(
+      Math.abs(afterAssignAlu.mass - afterTransform.mesh.mass * aluRatio) /
+        Math.max(afterTransform.mesh.mass * aluRatio, 1e-12) <
+        1e-9
+    );
+
+    // Also verify via MCP define_material(part_id)
+    stUploaded = executeMcpToolOnEngineState(stUploaded, 'define_material', {
+      name: 'p5t53_alu',
+      density_kg_m3: aluDensity,
+      youngs_modulus_gpa: 69,
+      poissons_ratio: 0.33,
+      yield_strength_mpa: 276,
+      part_id: uploadedPart.id,
+    }).nextState;
+    assert.ok(Math.abs(stUploaded.parts[0].mesh.boundingBox.min[0] - 0.14) < 1e-5);
+    assert.ok(Math.abs(stUploaded.parts[0].mesh.boundingBox.max[0] - 0.26) < 1e-5);
+
+    // 3. Legacy / Live-Sync STL WITHOUT params.mesh: transform_part backfills node_stl.params.mesh before transforming
+    const makeLegacyStlPart = (id: string) => ({
+      id,
+      name: `${id}.stl`,
+      materialId: 'steel_1045',
+      dag: [
+        {
+          id: 'node_stl',
+          name: `Live Sync STL (${id}.stl)`,
+          type: 'stl_import' as const,
+          params: { filename: `${id}.stl`, triangles: parsedBlock.triangleCount },
+          enabled: true,
+        },
+      ],
+      mesh: parsedBlock,
+      visible: true,
+      position: [0, 0, 0] as [number, number, number],
+      rotation: [0, 0, 0] as [number, number, number],
+      scale: [1, 1, 1] as [number, number, number],
+    });
+
+    let stLegacyTransform = executeMcpToolOnEngineState(
+      makeState(makeLegacyStlPart('legacy_tr')),
+      'transform_part',
+      { part_id: 'legacy_tr', translation: [0.15, 0, 0] }
+    ).nextState;
+    const legacyTrPart = stLegacyTransform.parts[0];
+    assert.ok(
+      legacyTrPart.dag[0].params.mesh &&
+        legacyTrPart.dag[0].params.mesh.vertices.length === parsedBlock.vertices.length,
+      'transform_part must backfill original pre-transform mesh into stl_import.params.mesh'
+    );
+    assert.ok(
+      Math.abs(legacyTrPart.dag[0].params.mesh.boundingBox.min[0] - -0.06) < 1e-5,
+      'Backfilled stl_import.params.mesh must hold untransformed original bounding box'
+    );
+    assert.ok(Math.abs(legacyTrPart.mesh.boundingBox.min[0] - 0.09) < 1e-5);
+
+    // Subsequent material reassignment must NOT double-transform
+    const legacyTrAlu = evaluateFeatureTree(
+      legacyTrPart.dag,
+      'standard',
+      aluDensity,
+      legacyTrPart.mesh
+    );
+    assert.ok(
+      Math.abs(legacyTrAlu.boundingBox.min[0] - 0.09) < 1e-5 &&
+        Math.abs(legacyTrAlu.boundingBox.max[0] - 0.21) < 1e-5,
+      'Material reassignment after transform_part on legacy STL must NOT double-transform'
+    );
+    // Disabling transform restores original untransformed STL geometry
+    const legacyTrReverted = evaluateFeatureTree(
+      legacyTrPart.dag.map((n) => (n.type === 'transform' ? { ...n, enabled: false } : n)),
+      'standard',
+      aluDensity,
+      legacyTrPart.mesh
+    );
+    assert.ok(Math.abs(legacyTrReverted.boundingBox.min[0] - -0.06) < 1e-5);
+    assert.ok(Math.abs(legacyTrReverted.boundingBox.max[0] - 0.06) < 1e-5);
+
+    // 4. Legacy / Live-Sync STL WITHOUT params.mesh: cut_hole -> modify_feature must preserve STL geometry (not reset to 50mm cube)
+    const cutHoleRes = executeMcpToolOnEngineState(
+      makeState(makeLegacyStlPart('legacy_hole')),
+      'cut_hole',
+      {
+        part_id: 'legacy_hole',
+        position: [0, 0, 0],
+        normal: [0, 0, -1],
+        radius: 0.015,
+        through: true,
+      }
+    );
+    const holeFeatureId = String(cutHoleRes.response.feature_id);
+    const holedPart = cutHoleRes.nextState.parts[0];
+    assert.ok(
+      Math.abs(holedPart.mesh.boundingBox.max[0] - holedPart.mesh.boundingBox.min[0] - 0.12) < 1e-4,
+      'cut_hole on STL without params.mesh must preserve 120mm X span instead of resetting to 50mm cube'
+    );
+    assert.ok(
+      holedPart.mesh.volume > 4.0e-4 && holedPart.mesh.volume < baseVolume - 2e-5,
+      `cut_hole volume (${holedPart.mesh.volume}) must reflect 120x80x60mm STL minus Ø30mm bore`
+    );
+    assert.ok(holedPart.mesh.eulerGenus >= 1, 'Through hole on STL must produce genus >= 1');
+    assert.ok(
+      holedPart.dag[0].params.mesh,
+      'cut_hole must backfill base STL mesh into node_stl.params.mesh'
+    );
+
+    // modify_feature shrinks hole radius from 15mm -> 8mm: volume must increase and stay on the 120x80x60mm STL
+    const modHoleRes = executeMcpToolOnEngineState(
+      cutHoleRes.nextState,
+      'modify_feature',
+      {
+        part_id: 'legacy_hole',
+        feature_id: holeFeatureId,
+        params: { radius: 0.008 },
+      }
+    );
+    const modHoledPart = modHoleRes.nextState.parts[0];
+    assert.ok(
+      Math.abs(modHoledPart.mesh.boundingBox.max[0] - modHoledPart.mesh.boundingBox.min[0] - 0.12) < 1e-4,
+      'modify_feature on STL hole must preserve 120mm X span'
+    );
+    assert.ok(
+      modHoledPart.mesh.volume > holedPart.mesh.volume + 1e-5 &&
+        modHoledPart.mesh.volume < baseVolume,
+      'Shrinking hole radius via modify_feature must increase volume relative to original STL'
+    );
+
+    // 5. Legacy STL WITHOUT params.mesh: cut_helical_groove (metric_60) preserves STL geometry instead of 50mm fallback cube
+    const grooveRes = executeMcpToolOnEngineState(
+      makeState(makeLegacyStlPart('legacy_helix')),
+      'cut_helical_groove',
+      {
+        part_id: 'legacy_helix',
+        helix_radius: 0.01,
+        groove_radius: 0.001,
+        pitch: 0.002,
+        height: 0.02,
+        profile_type: 'metric_60',
+      }
+    );
+    const groovedPart = grooveRes.nextState.parts[0];
+    assert.ok(
+      Math.abs(groovedPart.mesh.boundingBox.max[0] - groovedPart.mesh.boundingBox.min[0] - 0.12) < 1e-4 &&
+        Math.abs(groovedPart.mesh.volume - baseVolume) < 1e-5,
+      'cut_helical_groove on STL without params.mesh must forward part.mesh instead of resetting to 50mm cube'
+    );
+
+    // 6. Direct modify_feature on a multi-node STL DAG whose node_stl still lacks params.mesh
+    const multiNodeNoMeshPart = {
+      ...makeLegacyStlPart('legacy_direct_mod'),
+      dag: [
+        {
+          id: 'node_stl',
+          name: 'Legacy STL',
+          type: 'stl_import' as const,
+          params: { filename: 'legacy_direct_mod.stl', triangles: parsedBlock.triangleCount },
+          enabled: true,
+        },
+        {
+          id: 'hole_existing',
+          name: 'Existing Hole',
+          type: 'cut_hole' as const,
+          params: {
+            position: [0, 0, 0],
+            normal: [0, 0, -1],
+            radius: 0.012,
+            depth: 0.12,
+          },
+          enabled: true,
+        },
+      ],
+    };
+    const directModRes = executeMcpToolOnEngineState(
+      makeState(multiNodeNoMeshPart),
+      'modify_feature',
+      {
+        part_id: 'legacy_direct_mod',
+        feature_id: 'hole_existing',
+        params: { radius: 0.01 },
+      }
+    );
+    const directModPart = directModRes.nextState.parts[0];
+    assert.ok(
+      Math.abs(directModPart.mesh.boundingBox.max[0] - directModPart.mesh.boundingBox.min[0] - 0.12) < 1e-4 &&
+        directModPart.mesh.volume > 4.5e-4,
+      'modify_feature must forward part.mesh to evaluateFeatureTree so stl_import without params.mesh never resets to 50mm cube'
+    );
+  });
+
+  it('verifies P5-T54: evaluateFeatureTree re-executes boolean_union, boolean_difference, and boolean_intersection via params.tool_mesh on material, quality, and modify_feature updates', () => {
+    const steelDensity = 7850;
+    const aluDensity = 2700;
+    const tiDensity = 4430;
+    const aluRatio = aluDensity / steelDensity;
+    const tiRatio = tiDensity / steelDensity;
+
+    // 0. Static acyclic dependency check: csg_bsp.ts must not import ./primitives
+    const csgBspSrc = fs.readFileSync(
+      path.resolve(process.cwd(), 'src/cad/csg_bsp.ts'),
+      'utf-8'
+    );
+    assert.ok(
+      !csgBspSrc.includes("from './primitives'") &&
+        !csgBspSrc.includes('from "./primitives"'),
+      'csg_bsp.ts must not circularly import ./primitives'
+    );
+
+    const makeEmptyState = (): EngineStateSnapshot => ({
+      parts: [],
+      selectedPartId: '',
+      joints: [],
+      materials: [...DEFAULT_MATERIALS],
+      feaResult: null,
+      physicsFrames: [],
+      quality: 'standard',
+      renderMode: 'shaded',
+    });
+
+    // 1. boolean_difference on parametric box: onAssignMaterial, define_material, tessellate_part, modify_feature
+    let state = makeEmptyState();
+    state = executeMcpToolOnEngineState(state, 'add_feature_primitive', {
+      part_id: 'diff_base',
+      primitive_type: 'box',
+      params: { width: 0.1, height: 0.06, depth: 0.04 },
+      material: 'steel_1045',
+    }).nextState;
+    state = executeMcpToolOnEngineState(state, 'add_feature_primitive', {
+      part_id: 'diff_tool',
+      primitive_type: 'box',
+      params: { width: 0.03, height: 0.03, depth: 0.08 },
+      material: 'steel_1045',
+    }).nextState;
+    state = executeMcpToolOnEngineState(state, 'boolean_difference', {
+      target_part_id: 'diff_base',
+      tool_part_id: 'diff_tool',
+    }).nextState;
+
+    const diffSteel = state.parts.find((p) => p.id === 'diff_base')!;
+    const expectedDiffVol = 0.1 * 0.06 * 0.04 - 0.03 * 0.03 * 0.04; // 0.000204 m^3
+    assert.ok(
+      Math.abs(diffSteel.mesh.volume - expectedDiffVol) < 1e-6,
+      `Initial boolean_difference volume mismatch: got ${diffSteel.mesh.volume}, expected ${expectedDiffVol}`
+    );
+
+    // 1a. Simulate UI onAssignMaterial (steel -> alu -> ti)
+    const diffAluMesh = evaluateFeatureTree(
+      diffSteel.dag,
+      'standard',
+      aluDensity,
+      diffSteel.mesh
+    );
+    assert.ok(
+      Math.abs(diffAluMesh.volume - expectedDiffVol) < 1e-6,
+      'onAssignMaterial on boolean_difference part must preserve CSG volume instead of reverting to base box'
+    );
+    assert.ok(
+      Math.abs(diffAluMesh.mass - expectedDiffVol * aluDensity) /
+        (expectedDiffVol * aluDensity) <
+        1e-5,
+      'onAssignMaterial must recompute mass for new density'
+    );
+    for (let axis = 0; axis < 3; axis++) {
+      assert.ok(
+        Math.abs(diffAluMesh.inertiaTensor[axis] - diffSteel.mesh.inertiaTensor[axis] * aluRatio) /
+          Math.max(diffSteel.mesh.inertiaTensor[axis] * aluRatio, 1e-12) <
+          1e-5,
+        `boolean_difference inertiaTensor[${axis}] must scale proportionally to density`
+      );
+    }
+
+    // 1b. MCP define_material(part_id) -> tiDensity
+    state = executeMcpToolOnEngineState(state, 'define_material', {
+      name: 'p5t54_ti',
+      density_kg_m3: tiDensity,
+      youngs_modulus_gpa: 114,
+      poissons_ratio: 0.34,
+      yield_strength_mpa: 880,
+      part_id: 'diff_base',
+    }).nextState;
+    const diffTi = state.parts.find((p) => p.id === 'diff_base')!;
+    assert.ok(
+      Math.abs(diffTi.mesh.volume - expectedDiffVol) < 1e-6,
+      'define_material(part_id) must preserve boolean_difference volume'
+    );
+    assert.ok(
+      Math.abs(diffTi.mesh.mass - diffSteel.mesh.mass * tiRatio) /
+        Math.max(diffSteel.mesh.mass * tiRatio, 1e-12) <
+        1e-5
+    );
+
+    // 1c. MCP modify_feature on base box (width: 0.10 -> 0.12) must re-apply boolean_difference
+    state = executeMcpToolOnEngineState(state, 'modify_feature', {
+      part_id: 'diff_base',
+      feature_id: diffTi.dag[0].id,
+      params: { width: 0.12 },
+    }).nextState;
+    const diffModified = state.parts.find((p) => p.id === 'diff_base')!;
+    const expectedModifiedDiffVol = 0.12 * 0.06 * 0.04 - 0.03 * 0.03 * 0.04; // 0.000252 m^3
+    assert.ok(
+      Math.abs(diffModified.mesh.volume - expectedModifiedDiffVol) < 1e-6,
+      `modify_feature must re-apply boolean_difference: got ${diffModified.mesh.volume}, expected ${expectedModifiedDiffVol}`
+    );
+    assert.ok(
+      Math.abs(diffModified.mesh.mass - expectedModifiedDiffVol * tiDensity) /
+        (expectedModifiedDiffVol * tiDensity) <
+        1e-5
+    );
+
+    // 1d. Disabling boolean_difference restores unmodified base box
+    const diffDisabledMesh = evaluateFeatureTree(
+      diffModified.dag.map((n) =>
+        n.type === 'boolean_difference' ? { ...n, enabled: false } : n
+      ),
+      'standard',
+      tiDensity,
+      diffModified.mesh
+    );
+    assert.ok(
+      Math.abs(diffDisabledMesh.volume - 0.12 * 0.06 * 0.04) < 1e-6,
+      'Disabling boolean_difference node must restore full base box volume'
+    );
+
+    // 2. tessellate_part (draft -> high) on cylinder + boolean_difference
+    let cylState = makeEmptyState();
+    cylState.quality = 'draft';
+    cylState = executeMcpToolOnEngineState(cylState, 'add_feature_primitive', {
+      part_id: 'cyl_base',
+      primitive_type: 'cylinder',
+      params: { radius: 0.03, height: 0.04 },
+      material: 'steel_1045',
+    }).nextState;
+    cylState = executeMcpToolOnEngineState(cylState, 'add_feature_primitive', {
+      part_id: 'cyl_cutter',
+      primitive_type: 'box',
+      params: { width: 0.02, height: 0.08, depth: 0.02 },
+      material: 'steel_1045',
+    }).nextState;
+    cylState = executeMcpToolOnEngineState(cylState, 'boolean_difference', {
+      target_part_id: 'cyl_base',
+      tool_part_id: 'cyl_cutter',
+    }).nextState;
+
+    const cylDraft = cylState.parts.find((p) => p.id === 'cyl_base')!;
+    const solidCylVol = Math.PI * 0.03 * 0.03 * 0.04;
+    const expectedCylCutVol = solidCylVol - 0.02 * 0.02 * 0.04;
+    assert.ok(Math.abs(cylDraft.mesh.volume - expectedCylCutVol) < 3e-6);
+
+    cylState = executeMcpToolOnEngineState(cylState, 'tessellate_part', {
+      part_id: 'cyl_base',
+      quality: 'high',
+    }).nextState;
+    const cylHigh = cylState.parts.find((p) => p.id === 'cyl_base')!;
+    assert.ok(
+      cylHigh.mesh.triangleCount > cylDraft.mesh.triangleCount,
+      'tessellate_part draft -> high must refine base cylinder mesh'
+    );
+    assert.ok(
+      Math.abs(cylHigh.mesh.volume - expectedCylCutVol) < 2e-6 &&
+        cylHigh.mesh.volume < solidCylVol - 1e-5,
+      'tessellate_part must preserve boolean_difference cutout instead of reverting to solid cylinder'
+    );
+    assert.ok(
+      Math.abs(cylHigh.mesh.mass - cylHigh.mesh.volume * steelDensity) < 1e-6
+    );
+
+    // 3. boolean_union and boolean_intersection across material reassignment & modify_feature
+    const boxA = createBoxMesh(0.06, 0.04, 0.04, steelDensity);
+    const shiftedTool = applyTransformToMesh(
+      createBoxMesh(0.06, 0.04, 0.04, steelDensity),
+      [0.03, 0, 0],
+      [0, 0, 0],
+      [1, 1, 1],
+      steelDensity
+    );
+    const unionDag = [
+      {
+        id: 'u_base',
+        name: 'Base Box',
+        type: 'box' as const,
+        params: { width: 0.06, height: 0.04, depth: 0.04 },
+        enabled: true,
+      },
+      {
+        id: 'u_csg',
+        name: 'CSG UNION',
+        type: 'boolean_union' as const,
+        params: { tool_part_id: 'tool_shift', tool_mesh: shiftedTool },
+        enabled: true,
+      },
+    ];
+    const unionSteel = evaluateFeatureTree(unionDag, 'standard', steelDensity);
+    const expectedUnionVol = 0.09 * 0.04 * 0.04; // 0.000144 m^3
+    assert.ok(
+      Math.abs(unionSteel.volume - expectedUnionVol) < 1e-6 &&
+        unionSteel.volume > boxA.volume + 3e-5,
+      `evaluateFeatureTree boolean_union volume mismatch: got ${unionSteel.volume}, expected ${expectedUnionVol}`
+    );
+    const unionAlu = evaluateFeatureTree(unionDag, 'standard', aluDensity, unionSteel);
+    assert.ok(Math.abs(unionAlu.volume - expectedUnionVol) < 1e-6);
+    assert.ok(
+      Math.abs(unionAlu.mass - expectedUnionVol * aluDensity) /
+        (expectedUnionVol * aluDensity) <
+        1e-5
+    );
+    for (let axis = 0; axis < 3; axis++) {
+      assert.ok(
+        Math.abs(unionAlu.inertiaTensor[axis] - unionSteel.inertiaTensor[axis] * aluRatio) /
+          Math.max(unionSteel.inertiaTensor[axis] * aluRatio, 1e-12) <
+          1e-5
+      );
+    }
+
+    const interDag = [
+      {
+        id: 'i_base',
+        name: 'Base Box',
+        type: 'box' as const,
+        params: { width: 0.06, height: 0.04, depth: 0.04 },
+        enabled: true,
+      },
+      {
+        id: 'i_csg',
+        name: 'CSG INTERSECTION',
+        type: 'boolean_intersection' as const,
+        params: { tool_part_id: 'tool_shift', tool_mesh: shiftedTool },
+        enabled: true,
+      },
+    ];
+    const interSteel = evaluateFeatureTree(interDag, 'standard', steelDensity);
+    const expectedInterVol = 0.03 * 0.04 * 0.04; // 0.000048 m^3
+    assert.ok(
+      Math.abs(interSteel.volume - expectedInterVol) < 1e-6 &&
+        interSteel.volume < boxA.volume - 3e-5,
+      `evaluateFeatureTree boolean_intersection volume mismatch: got ${interSteel.volume}, expected ${expectedInterVol}`
+    );
+    const interAlu = evaluateFeatureTree(interDag, 'standard', aluDensity, interSteel);
+    assert.ok(Math.abs(interAlu.volume - expectedInterVol) < 1e-6);
+    assert.ok(
+      Math.abs(interAlu.mass - expectedInterVol * aluDensity) /
+        (expectedInterVol * aluDensity) <
+        1e-5
+    );
+    for (let axis = 0; axis < 3; axis++) {
+      assert.ok(
+        Math.abs(interAlu.inertiaTensor[axis] - interSteel.inertiaTensor[axis] * aluRatio) /
+          Math.max(interSteel.inertiaTensor[axis] * aluRatio, 1e-12) <
+          1e-5
+      );
+    }
+
+    // 4. stl_import + transform + boolean_difference (and stl_import + boolean_difference + transform)
+    const stlBaseBox = createBoxMesh(0.08, 0.08, 0.04, steelDensity);
+    const stlParsed = parseStlBuffer(
+      exportMeshToStlBinary(stlBaseBox, 'p5_t54_stl'),
+      steelDensity,
+      1.0
+    );
+    const stlPart = buildUploadedStlPart('p5_t54_stl.stl', stlParsed, 'stl_combo');
+    const shiftedCutTool = applyTransformToMesh(
+      createBoxMesh(0.02, 0.02, 0.08, steelDensity),
+      [0.05, 0, 0],
+      [0, 0, 0],
+      [1, 1, 1],
+      steelDensity
+    );
+    const stlTrBoolDag = [
+      ...stlPart.dag,
+      {
+        id: 'tr_shift',
+        name: 'Shift +X 50mm',
+        type: 'transform' as const,
+        params: { translation: [0.05, 0, 0] },
+        enabled: true,
+      },
+      {
+        id: 'csg_cut',
+        name: 'CSG DIFFERENCE',
+        type: 'boolean_difference' as const,
+        params: { tool_part_id: 'cut_tool', tool_mesh: shiftedCutTool },
+        enabled: true,
+      },
+    ];
+    const expectedStlCutVol = 0.08 * 0.08 * 0.04 - 0.02 * 0.02 * 0.04; // 0.00024 m^3
+    const stlTrBoolSteel = evaluateFeatureTree(
+      stlTrBoolDag,
+      'standard',
+      steelDensity,
+      stlParsed
+    );
+    assert.ok(Math.abs(stlTrBoolSteel.boundingBox.min[0] - 0.01) < 1e-4);
+    assert.ok(Math.abs(stlTrBoolSteel.boundingBox.max[0] - 0.09) < 1e-4);
+    assert.ok(Math.abs(stlTrBoolSteel.volume - expectedStlCutVol) < 1e-6);
+
+    // Re-evaluating with existingMesh = stlTrBoolSteel must NOT double-transform and must keep cutout
+    const stlTrBoolAlu = evaluateFeatureTree(
+      stlTrBoolDag,
+      'standard',
+      aluDensity,
+      stlTrBoolSteel
+    );
+    assert.ok(Math.abs(stlTrBoolAlu.boundingBox.min[0] - 0.01) < 1e-4);
+    assert.ok(Math.abs(stlTrBoolAlu.boundingBox.max[0] - 0.09) < 1e-4);
+    assert.ok(Math.abs(stlTrBoolAlu.volume - expectedStlCutVol) < 1e-6);
+    assert.ok(
+      Math.abs(stlTrBoolAlu.mass - expectedStlCutVol * aluDensity) /
+        (expectedStlCutVol * aluDensity) <
+        1e-5
+    );
+
+    // 4b. Legacy stl_import WITHOUT params.mesh passed to MCP boolean_difference backfills params.mesh
+    const legacyStlNoMesh = {
+      id: 'legacy_stl_csg',
+      name: 'Legacy STL',
+      materialId: 'steel_1045',
+      dag: [
+        {
+          id: 'node_stl',
+          name: 'Legacy STL',
+          type: 'stl_import' as const,
+          params: { filename: 'legacy.stl', triangles: stlParsed.triangleCount },
+          enabled: true,
+        },
+      ],
+      mesh: stlParsed,
+      visible: true,
+      position: [0, 0, 0] as [number, number, number],
+      rotation: [0, 0, 0] as [number, number, number],
+      scale: [1, 1, 1] as [number, number, number],
+    };
+    const centeredCutTool = createBoxMesh(0.02, 0.02, 0.08, steelDensity);
+    let legacyState: EngineStateSnapshot = {
+      ...makeEmptyState(),
+      parts: [
+        legacyStlNoMesh,
+        {
+          id: 'legacy_cutter',
+          name: 'Cutter',
+          materialId: 'steel_1045',
+          dag: [
+            {
+              id: 'cut_box',
+              name: 'Cutter Box',
+              type: 'box' as const,
+              params: { width: 0.02, height: 0.02, depth: 0.08 },
+              enabled: true,
+            },
+          ],
+          mesh: centeredCutTool,
+          visible: true,
+          position: [0, 0, 0],
+          rotation: [0, 0, 0],
+          scale: [1, 1, 1],
+        },
+      ],
+      selectedPartId: 'legacy_stl_csg',
+    };
+    legacyState = executeMcpToolOnEngineState(legacyState, 'boolean_difference', {
+      target_part_id: 'legacy_stl_csg',
+      tool_part_id: 'legacy_cutter',
+    }).nextState;
+    const backfilledStlPart = legacyState.parts.find((p) => p.id === 'legacy_stl_csg')!;
+    assert.ok(
+      backfilledStlPart.dag[0].params.mesh &&
+        backfilledStlPart.dag[0].params.mesh.vertices.length > 0,
+      'boolean_difference on legacy stl_import without params.mesh must backfill base STL mesh'
+    );
+    const legacyDisabledBool = evaluateFeatureTree(
+      backfilledStlPart.dag.map((n) =>
+        n.type === 'boolean_difference' ? { ...n, enabled: false } : n
+      ),
+      'standard',
+      steelDensity,
+      backfilledStlPart.mesh
+    );
+    assert.ok(
+      Math.abs(legacyDisabledBool.volume - stlParsed.volume) < 1e-6,
+      'Disabling boolean_difference after backfill must recover full original STL volume'
+    );
+
+    // 4c. Live-Sync stl_import + boolean_difference WITHOUT binary buffers preserves existingMesh rescaled
+    const liveSyncNoBuffersDag = [
+      {
+        id: 'live_stl',
+        name: 'Live STL',
+        type: 'stl_import' as const,
+        params: { source: 'mcp_live_sync' },
+        enabled: true,
+      },
+      {
+        id: 'live_bool',
+        name: 'Live CSG',
+        type: 'boolean_difference' as const,
+        params: { tool_part_id: 'remote_tool' },
+        enabled: true,
+      },
+    ];
+    const liveSyncAlu = evaluateFeatureTree(
+      liveSyncNoBuffersDag,
+      'standard',
+      aluDensity,
+      backfilledStlPart.mesh
+    );
+    assert.ok(Math.abs(liveSyncAlu.volume - backfilledStlPart.mesh.volume) < 1e-9);
+    assert.ok(
+      Math.abs(liveSyncAlu.mass - backfilledStlPart.mesh.volume * aluDensity) < 1e-9
+    );
+
+    // 5. Plain-array serialized tool_mesh (without normals) and missing tool_mesh safety
+    const plainArrayToolMesh = {
+      vertices: Array.from(centeredCutTool.vertices),
+      indices: Array.from(centeredCutTool.indices),
+    };
+    const plainToolMeshResult = evaluateFeatureTree(
+      [
+        {
+          id: 'b_plain',
+          name: 'Base',
+          type: 'box' as const,
+          params: { width: 0.08, height: 0.08, depth: 0.04 },
+          enabled: true,
+        },
+        {
+          id: 'csg_plain',
+          name: 'CSG Plain',
+          type: 'boolean_difference' as const,
+          params: { tool_mesh: plainArrayToolMesh },
+          enabled: true,
+        },
+      ],
+      'standard',
+      aluDensity
+    );
+    assert.ok(
+      Math.abs(plainToolMeshResult.volume - expectedStlCutVol) < 1e-6,
+      'Plain-array serialized tool_mesh without normals must still execute CSG cleanly'
+    );
+
+    const missingToolResult = evaluateFeatureTree(
+      [
+        {
+          id: 'b_miss',
+          name: 'Base',
+          type: 'box' as const,
+          params: { width: 0.08, height: 0.08, depth: 0.04 },
+          enabled: true,
+        },
+        {
+          id: 'csg_miss',
+          name: 'CSG Missing',
+          type: 'boolean_difference' as const,
+          params: { tool_part_id: 'deleted_tool' },
+          enabled: true,
+        },
+      ],
+      'standard',
+      steelDensity
+    );
+    assert.ok(Math.abs(missingToolResult.volume - 0.08 * 0.08 * 0.04) < 1e-6);
+
+    // 6. cut_hole before boolean_union flushes pendingHoles prior to CSG
+    const holeThenUnion = evaluateFeatureTree(
+      [
+        {
+          id: 'b_hu',
+          name: 'Base Plate',
+          type: 'box' as const,
+          params: { width: 0.08, height: 0.04, depth: 0.04 },
+          enabled: true,
+        },
+        {
+          id: 'h_hu',
+          name: 'Center Bore',
+          type: 'cut_hole' as const,
+          params: {
+            position: [0, 0, 0],
+            normal: [0, 0, -1],
+            radius: 0.008,
+            depth: 0.06,
+          },
+          enabled: true,
+        },
+        {
+          id: 'u_hu',
+          name: 'Side Boss',
+          type: 'boolean_union' as const,
+          params: {
+            tool_mesh: applyTransformToMesh(
+              createBoxMesh(0.04, 0.04, 0.04, steelDensity),
+              [0.05, 0, 0],
+              [0, 0, 0],
+              [1, 1, 1],
+              steelDensity
+            ),
+          },
+          enabled: true,
+        },
+      ],
+      'standard',
+      steelDensity
+    );
+    assert.ok(
+      holeThenUnion.boundingBox.max[0] > 0.065 &&
+        holeThenUnion.volume > 0.08 * 0.04 * 0.04,
+      'cut_hole followed by boolean_union must preserve both the flushed hole and unioned boss'
+    );
+  });
+
+  it('verifies P5-T59: normalizeMaterialSpec supports hardening_modulus_gpa alias and define_material returns hardening_modulus_gpa and ultimate_strength_mpa in parity with Rust', () => {
+    // 1. normalizeMaterialSpec parses hardening_modulus_gpa (GPa -> Pa)
+    const fromGpa = normalizeMaterialSpec({
+      id: 'p5_t59_norm_gpa',
+      young_modulus_gpa: 210,
+      poisson_ratio: 0.3,
+      yield_strength_mpa: 450,
+      density_kg_m3: 7850,
+      ultimate_strength_mpa: 720,
+      hardening_modulus_gpa: 3.25,
+    });
+    assert.equal(validateMaterialSpec(fromGpa).valid, true);
+    assert.ok(Math.abs(fromGpa.hardeningModulusPa - 3.25e9) < 1e-3);
+    assert.ok(Math.abs(fromGpa.ultimateStrengthPa - 720e6) < 1e-3);
+
+    // 2. Explicit hardening_modulus_gpa = 0 overrides ductile default (0.01 * E)
+    const zeroGpa = normalizeMaterialSpec({
+      id: 'p5_t59_zero_gpa',
+      young_modulus_gpa: 200,
+      poisson_ratio: 0.3,
+      yield_strength_mpa: 300,
+      density_kg_m3: 7850,
+      hardening_modulus_gpa: 0,
+    });
+    assert.equal(validateMaterialSpec(zeroGpa).valid, true);
+    assert.equal(zeroGpa.hardeningModulusPa, 0);
+
+    // 3. Precedence: hardeningModulusPa > hardening_modulus_pa > hardening_modulus_gpa
+    const precPa = normalizeMaterialSpec({
+      id: 'p5_t59_prec_pa',
+      young_modulus_gpa: 200,
+      poisson_ratio: 0.3,
+      yield_strength_mpa: 300,
+      density_kg_m3: 7850,
+      hardening_modulus_pa: 1.5e9,
+      hardening_modulus_gpa: 9.0,
+    });
+    assert.equal(precPa.hardeningModulusPa, 1.5e9);
+
+    const precCamel = normalizeMaterialSpec({
+      id: 'p5_t59_prec_camel',
+      young_modulus_gpa: 200,
+      poisson_ratio: 0.3,
+      yield_strength_mpa: 300,
+      density_kg_m3: 7850,
+      hardeningModulusPa: 2.2e9,
+      hardening_modulus_pa: 1.5e9,
+      hardening_modulus_gpa: 9.0,
+    });
+    assert.equal(precCamel.hardeningModulusPa, 2.2e9);
+
+    const nullPaFallback = normalizeMaterialSpec({
+      id: 'p5_t59_null_pa_fallback',
+      young_modulus_gpa: 200,
+      poisson_ratio: 0.3,
+      yield_strength_mpa: 300,
+      density_kg_m3: 7850,
+      hardening_modulus_pa: null,
+      hardening_modulus_gpa: 2.5,
+    });
+    assert.ok(Math.abs(nullPaFallback.hardeningModulusPa - 2.5e9) < 1e-3);
+
+    // 4. Negative or invalid non-numeric hardening_modulus_gpa is rejected
+    for (const badGpa of [-0.25, Number.NaN, Number.POSITIVE_INFINITY, 'abc', '', '   ', true, false]) {
+      const badSpec = normalizeMaterialSpec({
+        id: 'p5_t59_bad_gpa',
+        young_modulus_gpa: 200,
+        poisson_ratio: 0.3,
+        yield_strength_mpa: 300,
+        density_kg_m3: 7850,
+        hardening_modulus_gpa: badGpa,
+      });
+      const valRes = validateMaterialSpec(badSpec);
+      assert.equal(valRes.valid, false, `Expected hardening_modulus_gpa=${JSON.stringify(badGpa)} to fail`);
+      assert.throws(() => assertValidMaterialSpec(badSpec), /hardeningModulusPa/);
+    }
+
+    const makeBaseState = (): EngineStateSnapshot => ({
+      parts: [],
+      selectedPartId: '',
+      joints: [],
+      materials: [...DEFAULT_MATERIALS],
+      feaResult: null,
+      physicsFrames: [],
+      quality: 'standard',
+      renderMode: 'shaded',
+    });
+
+    // 5. TS define_material accepts hardening_modulus_gpa & ultimate_strength_mpa and returns both in response
+    const resGpa = executeMcpToolOnEngineState(makeBaseState(), 'define_material', {
+      id: 'p5_t59_custom_steel',
+      name: 'P5-T59 Custom Steel',
+      young_modulus_gpa: 210,
+      poisson_ratio: 0.3,
+      yield_strength_mpa: 650,
+      density_kg_m3: 7850,
+      ultimate_strength_mpa: 1020,
+      hardening_modulus_gpa: 3.25,
+    });
+    assert.equal(resGpa.response.status, 'defined');
+    assert.equal(resGpa.response.material_id, 'p5_t59_custom_steel');
+    assert.ok(Math.abs(Number(resGpa.response.ultimate_strength_pa) - 1020e6) < 1e-3);
+    assert.ok(Math.abs(Number(resGpa.response.ultimate_strength_mpa) - 1020) < 1e-9);
+    assert.ok(Math.abs(Number(resGpa.response.hardening_modulus_pa) - 3.25e9) < 1e-3);
+    assert.ok(Math.abs(Number(resGpa.response.hardening_modulus_gpa) - 3.25) < 1e-12);
+
+    const stored = resGpa.nextState.materials.find((m) => m.id === 'p5_t59_custom_steel');
+    assert.ok(stored, 'Expected custom material to be stored in state.materials');
+    assert.ok(Math.abs(stored.hardeningModulusPa - 3.25e9) < 1e-3);
+    assert.ok(Math.abs(stored.ultimateStrengthPa - 1020e6) < 1e-3);
+
+    // 6. TS define_material with hardening_modulus_gpa = 0 overrides ductile default
+    const resZero = executeMcpToolOnEngineState(makeBaseState(), 'define_material', {
+      id: 'p5_t59_elastic_perfectly_plastic',
+      young_modulus_gpa: 200,
+      poisson_ratio: 0.3,
+      yield_strength_mpa: 350,
+      density_kg_m3: 7850,
+      hardening_modulus_gpa: 0,
+    });
+    assert.equal(resZero.response.hardening_modulus_pa, 0);
+    assert.equal(resZero.response.hardening_modulus_gpa, 0);
+    const storedZero = resZero.nextState.materials.find((m) => m.id === 'p5_t59_elastic_perfectly_plastic');
+    assert.equal(storedZero?.hardeningModulusPa, 0);
+
+    // 7. Precedence in TS define_material: hardening_modulus_pa beats hardening_modulus_gpa
+    const resPrec = executeMcpToolOnEngineState(makeBaseState(), 'define_material', {
+      id: 'p5_t59_prec',
+      young_modulus_gpa: 200,
+      poisson_ratio: 0.3,
+      yield_strength_mpa: 350,
+      density_kg_m3: 7850,
+      hardening_modulus_pa: 1.5e9,
+      hardening_modulus_gpa: 9.0,
+    });
+    assert.ok(Math.abs(Number(resPrec.response.hardening_modulus_pa) - 1.5e9) < 1e-3);
+    assert.ok(Math.abs(Number(resPrec.response.hardening_modulus_gpa) - 1.5) < 1e-12);
+
+    // 8. TS define_material rejects negative or invalid hardening_modulus_gpa without mutating state
+    for (const badVal of [-0.25, '', true, 'invalid']) {
+      const state = makeBaseState();
+      const beforeCount = state.materials.length;
+      assert.throws(
+        () =>
+          executeMcpToolOnEngineState(state, 'define_material', {
+            id: 'p5_t59_rejected',
+            young_modulus_gpa: 200,
+            poisson_ratio: 0.3,
+            yield_strength_mpa: 350,
+            density_kg_m3: 7850,
+            hardening_modulus_gpa: badVal,
+          }),
+        /hardeningModulusPa/
+      );
+      assert.equal(state.materials.length, beforeCount);
+    }
+  });
+
+  it('verifies P5-T66: ENGINEERING_WORKBENCHES[optimizer].subtitle interpolates RUST_MCP_TOOLS_COUNT and TS_MCP_TOOLS_COUNT without hardcoded counts', () => {
+    const optimizerBench = ENGINEERING_WORKBENCHES.find((w) => w.id === 'optimizer');
+    assert.ok(optimizerBench, 'Optimizer workbench metadata must exist');
+    assert.ok(
+      optimizerBench.subtitle.includes(`${RUST_MCP_TOOLS_COUNT} Rust / ${TS_MCP_TOOLS_COUNT} TS`),
+      `Optimizer subtitle must include "${RUST_MCP_TOOLS_COUNT} Rust / ${TS_MCP_TOOLS_COUNT} TS", got "${optimizerBench.subtitle}"`
+    );
+    assert.ok(!optimizerBench.subtitle.includes('28'), 'Must not contain stale 28 count');
+    assert.ok(!optimizerBench.subtitle.includes('41 Rust'), 'Must not contain stale 41 Rust count');
+    assert.ok(!optimizerBench.subtitle.includes('31 TS'), 'Must not contain stale 31 TS count');
+
+    const workbenchesSrc = fs.readFileSync(
+      path.resolve(process.cwd(), 'src/cad/workbenches.ts'),
+      'utf8'
+    );
+    assert.ok(
+      workbenchesSrc.includes('RUST_MCP_TOOLS_COUNT') && workbenchesSrc.includes('TS_MCP_TOOLS_COUNT'),
+      'src/cad/workbenches.ts must import and interpolate RUST_MCP_TOOLS_COUNT and TS_MCP_TOOLS_COUNT'
+    );
+    assert.ok(
+      workbenchesSrc.includes('${RUST_MCP_TOOLS_COUNT} Rust / ${TS_MCP_TOOLS_COUNT} TS'),
+      'src/cad/workbenches.ts must use dynamic template interpolation for MCP tool counts'
+    );
+  });
+
+  it('verifies P5-T67: optimizeCadFeatureTree and optimize_feature_tree preserve Float32Array/Uint32Array buffers in params.mesh and params.tool_mesh', () => {
+    // 1. stl_import with binary params.mesh + inverse transforms (R1_TRANSFORM_FUSION)
+    const rawStlBox = createBoxMesh(0.12, 0.08, 0.04, 7850);
+    const stlBuffer = exportMeshToStlBinary(rawStlBox, 'p5_t67_stl');
+    const stlMesh = parseStlBuffer(stlBuffer, 7850, 1.0);
+    assert.ok(stlMesh.vertices instanceof Float32Array);
+    assert.ok(stlMesh.normals instanceof Float32Array);
+    assert.ok(stlMesh.indices instanceof Uint32Array);
+
+    const stlDag = [
+      {
+        id: 'stl_root',
+        name: 'Imported Bracket STL',
+        type: 'stl_import' as const,
+        params: { file_path: '/output/p5_t67_stl.stl', mesh: stlMesh },
+        enabled: true,
+      },
+      {
+        id: 'tr_pos',
+        name: 'Shift +20mm X',
+        type: 'transform' as const,
+        params: { translation: [0.02, 0, 0], rotation_deg: [0, 0, 0], scale: [1, 1, 1] },
+        enabled: true,
+      },
+      {
+        id: 'tr_neg',
+        name: 'Shift -20mm X',
+        type: 'transform' as const,
+        params: { translation: [-0.02, 0, 0], rotation_deg: [0, 0, 0], scale: [1, 1, 1] },
+        enabled: true,
+      },
+    ];
+
+    const stlReport = optimizeCadFeatureTree(
+      'p5_t67_stl_part',
+      'STL Opt Part',
+      stlDag,
+      'standard',
+      7850
+    );
+    assert.ok(
+      stlReport.bestPlan.appliedRules.some((r) => r.ruleId === 'R1_TRANSFORM_FUSION'),
+      'R1 must fuse inverse transforms on stl_import DAG'
+    );
+    assert.equal(stlReport.bestPlan.dag.length, 1);
+    assert.equal(stlReport.invariantCheck.equivalenceVerified, true);
+    assert.equal(stlReport.invariantCheck.watertightAfter, true);
+    assert.ok(stlReport.invariantCheck.volumeDeltaPct < 0.01);
+
+    for (const plan of stlReport.candidatePlans) {
+      const stlNode = plan.dag.find((n) => n.type === 'stl_import');
+      assert.ok(stlNode, `Plan ${plan.planId} must retain stl_import node`);
+      assert.ok(
+        stlNode.params.mesh.vertices instanceof Float32Array,
+        `Plan ${plan.planId} params.mesh.vertices must remain Float32Array`
+      );
+      assert.ok(
+        stlNode.params.mesh.normals instanceof Float32Array,
+        `Plan ${plan.planId} params.mesh.normals must remain Float32Array`
+      );
+      assert.ok(
+        stlNode.params.mesh.indices instanceof Uint32Array,
+        `Plan ${plan.planId} params.mesh.indices must remain Uint32Array`
+      );
+      assert.equal(stlNode.params.mesh.vertices, stlMesh.vertices);
+    }
+
+    const reEvaluatedStl = evaluateFeatureTree(stlReport.bestPlan.dag, 'standard', 7850);
+    assert.ok(
+      Math.abs(reEvaluatedStl.volume - stlMesh.volume) < 1e-7,
+      `Expected preserved STL volume ${stlMesh.volume}, got ${reEvaluatedStl.volume}`
+    );
+    assert.equal(reEvaluatedStl.triangleCount, stlMesh.triangleCount);
+
+    // 2. boolean_difference and boolean_union with binary params.tool_mesh + transforms
+    const cutterMesh = createBoxMesh(0.03, 0.03, 0.08, 7850);
+    assert.ok(cutterMesh.vertices instanceof Float32Array);
+    assert.ok(cutterMesh.indices instanceof Uint32Array);
+
+    const expectedDiffVol = 0.1 * 0.06 * 0.04 - 0.03 * 0.03 * 0.04; // 0.000204 m^3
+    const boolDiffDag = [
+      {
+        id: 'base_box',
+        name: 'Base Box',
+        type: 'box' as const,
+        params: { width: 0.1, height: 0.06, depth: 0.04 },
+        enabled: true,
+      },
+      {
+        id: 'csg_diff',
+        name: 'Cut Slot',
+        type: 'boolean_difference' as const,
+        params: { tool_part_id: 'cutter', tool_mesh: cutterMesh },
+        enabled: true,
+      },
+      {
+        id: 'tr_a',
+        name: 'Shift +15mm Y',
+        type: 'transform' as const,
+        params: { translation: [0, 0.015, 0], rotation_deg: [0, 0, 0], scale: [1, 1, 1] },
+        enabled: true,
+      },
+      {
+        id: 'tr_b',
+        name: 'Shift +5mm Y',
+        type: 'transform' as const,
+        params: { translation: [0, 0.005, 0], rotation_deg: [0, 0, 0], scale: [1, 1, 1] },
+        enabled: true,
+      },
+    ];
+
+    const boolReport = optimizeCadFeatureTree(
+      'p5_t67_bool_part',
+      'Bool Opt Part',
+      boolDiffDag,
+      'standard',
+      7850
+    );
+    assert.ok(
+      boolReport.bestPlan.appliedRules.some((r) => r.ruleId === 'R1_TRANSFORM_FUSION'),
+      'R1 must fuse transforms in boolean_difference DAG'
+    );
+    assert.equal(boolReport.invariantCheck.volumeDeltaPct, 0);
+    assert.equal(
+      boolReport.invariantCheck.genusAfter,
+      boolReport.invariantCheck.genusBefore
+    );
+    assert.equal(
+      boolReport.invariantCheck.watertightAfter,
+      boolReport.invariantCheck.watertightBefore
+    );
+    assert.ok(
+      Math.abs(boolReport.invariantCheck.volumeBeforeM3 - expectedDiffVol) < 1e-6
+    );
+    assert.ok(
+      Math.abs(boolReport.invariantCheck.volumeAfterM3 - expectedDiffVol) < 1e-6
+    );
+
+    for (const plan of boolReport.candidatePlans) {
+      const boolNode = plan.dag.find((n) => n.type === 'boolean_difference');
+      assert.ok(boolNode, `Plan ${plan.planId} must retain boolean_difference node`);
+      assert.ok(
+        boolNode.params.tool_mesh.vertices instanceof Float32Array,
+        `Plan ${plan.planId} params.tool_mesh.vertices must remain Float32Array`
+      );
+      assert.ok(
+        boolNode.params.tool_mesh.normals instanceof Float32Array,
+        `Plan ${plan.planId} params.tool_mesh.normals must remain Float32Array`
+      );
+      assert.ok(
+        boolNode.params.tool_mesh.indices instanceof Uint32Array,
+        `Plan ${plan.planId} params.tool_mesh.indices must remain Uint32Array`
+      );
+      assert.equal(boolNode.params.tool_mesh.vertices, cutterMesh.vertices);
+    }
+
+    // Mutating plain transform array in optimized plan must not mutate originalDag
+    const fusedTr = boolReport.bestPlan.dag.find((n) => n.type === 'transform');
+    if (!fusedTr) {
+      throw new Error('Expected fused transform node in bestPlan.dag');
+    }
+    fusedTr.params.translation[1] = 123.456;
+    assert.equal(boolDiffDag[2].params.translation?.[1], 0.015);
+    assert.equal(boolDiffDag[3].params.translation?.[1], 0.005);
+
+    // 3. End-to-end MCP optimize_feature_tree (apply: true) preserves TypedArrays in part.dag
+    let mcpState: EngineStateSnapshot = {
+      parts: [],
+      selectedPartId: '',
+      joints: [],
+      materials: [...DEFAULT_MATERIALS],
+      feaResult: null,
+      physicsFrames: [],
+      quality: 'standard',
+      renderMode: 'shaded',
+    };
+    mcpState = executeMcpToolOnEngineState(mcpState, 'add_feature_primitive', {
+      part_id: 'opt_bool_part',
+      primitive_type: 'box',
+      params: { width: 0.1, height: 0.06, depth: 0.04 },
+      material: 'steel_1045',
+    }).nextState;
+    mcpState = executeMcpToolOnEngineState(mcpState, 'add_feature_primitive', {
+      part_id: 'opt_bool_tool',
+      primitive_type: 'box',
+      params: { width: 0.03, height: 0.03, depth: 0.08 },
+      material: 'steel_1045',
+    }).nextState;
+    mcpState = executeMcpToolOnEngineState(mcpState, 'boolean_difference', {
+      target_part_id: 'opt_bool_part',
+      tool_part_id: 'opt_bool_tool',
+    }).nextState;
+    mcpState = executeMcpToolOnEngineState(mcpState, 'transform_part', {
+      part_id: 'opt_bool_part',
+      translation: [10, 0, 0],
+    }).nextState;
+    mcpState = executeMcpToolOnEngineState(mcpState, 'transform_part', {
+      part_id: 'opt_bool_part',
+      translation: [-10, 0, 0],
+    }).nextState;
+
+    const optMcpRes = executeMcpToolOnEngineState(mcpState, 'optimize_feature_tree', {
+      part_id: 'opt_bool_part',
+      apply: true,
+    });
+    assert.equal(optMcpRes.response.status, 'optimized_and_applied');
+    assert.equal(optMcpRes.response.invariants.volumeDeltaPct, 0);
+    const optimizedPart = optMcpRes.nextState.parts.find(
+      (p) => p.id === 'opt_bool_part'
+    )!;
+    assert.ok(Math.abs(optimizedPart.mesh.volume - expectedDiffVol) < 1e-6);
+    const optBoolNode = optimizedPart.dag.find((n) => n.type === 'boolean_difference')!;
+    assert.ok(optBoolNode.params.tool_mesh.vertices instanceof Float32Array);
+    assert.ok(optBoolNode.params.tool_mesh.normals instanceof Float32Array);
+    assert.ok(optBoolNode.params.tool_mesh.indices instanceof Uint32Array);
+  });
 });
+

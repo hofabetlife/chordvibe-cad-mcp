@@ -2717,19 +2717,21 @@ impl PhysicsWorld {
 
             let mut solver_ctx = ClosedLoopSolver::new(
                 &sim_world,
-                joint_id,
-                &reference_part_id,
-                &driven_part_id,
-                is_revolute,
-                anchor_ref,
-                anchor_driven,
-                axis_vec.normalize(),
-                pos_ref_0,
-                rot_ref_0,
-                pos_drv_0,
-                rot_drv_0,
+                DrivenJointInput {
+                    driven_joint_id: joint_id,
+                    reference_part_id: &reference_part_id,
+                    driven_part_id: &driven_part_id,
+                    is_revolute,
+                    anchor_ref,
+                    anchor_driven,
+                    local_axis_ref: axis_vec.normalize(),
+                    pos_ref_0,
+                    rot_ref_0,
+                    pos_drv_0,
+                    rot_drv_0,
+                    driven_as_constraint: include_ref_as_free,
+                },
                 free_parts,
-                include_ref_as_free,
             );
 
             for step_idx in 0..=steps {
@@ -2738,7 +2740,7 @@ impl PhysicsWorld {
 
                 if lockup_step.is_some() {
                     // Once locked up along the monotonic sweep, subsequent steps remain unreachable.
-                    let residual = solver_ctx.last_failed_residual;
+                    let residual = solver_ctx.state.last_failed_residual;
                     samples.push(SweepStepResult {
                         step_index: step_idx,
                         value: q_val,
@@ -2759,7 +2761,7 @@ impl PhysicsWorld {
                         if residual > max_closure_residual {
                             max_closure_residual = residual;
                         }
-                        for (pid, (pk, rk)) in &solver_ctx.poses {
+                        for (pid, (pk, rk)) in &solver_ctx.state.poses {
                             if !is_fixed_or_ground(pid, &sim_world) {
                                 let qk = mat_to_quat_arr(rk);
                                 let _ = sim_world.set_part_pose(pid, [pk.x, pk.y, pk.z], qk);
@@ -2900,7 +2902,23 @@ struct LoopJointEntry {
     gear_theta_b: f64,
 }
 
-struct ClosedLoopSolver {
+struct DrivenJointInput<'a> {
+    driven_joint_id: &'a str,
+    reference_part_id: &'a str,
+    driven_part_id: &'a str,
+    is_revolute: bool,
+    anchor_ref: Vector3<f64>,
+    anchor_driven: Vector3<f64>,
+    local_axis_ref: Vector3<f64>,
+    pos_ref_0: Vector3<f64>,
+    rot_ref_0: Matrix3<f64>,
+    pos_drv_0: Vector3<f64>,
+    rot_drv_0: Matrix3<f64>,
+    driven_as_constraint: bool,
+}
+
+/// Kinematic definition of the actuated joint driving a closed-loop sweep.
+struct DrivenJointKinematics {
     reference_part_id: String,
     driven_part_id: String,
     is_revolute: bool,
@@ -2912,34 +2930,101 @@ struct ClosedLoopSolver {
     pivot_world: Vector3<f64>,
     world_axis: nalgebra::Unit<Vector3<f64>>,
     driven_as_constraint: bool,
+}
+
+impl DrivenJointKinematics {
+    fn from_input(input: &DrivenJointInput<'_>) -> Self {
+        let pivot_world = input.pos_ref_0 + input.rot_ref_0 * input.anchor_ref;
+        let world_axis = nalgebra::Unit::new_normalize(input.rot_ref_0 * input.local_axis_ref);
+        Self {
+            reference_part_id: input.reference_part_id.to_string(),
+            driven_part_id: input.driven_part_id.to_string(),
+            is_revolute: input.is_revolute,
+            anchor_ref: input.anchor_ref,
+            anchor_driven: input.anchor_driven,
+            local_axis_ref: input.local_axis_ref,
+            rot_ref_0: input.rot_ref_0,
+            rot_drv_0: input.rot_drv_0,
+            pivot_world,
+            world_axis,
+            driven_as_constraint: input.driven_as_constraint,
+        }
+    }
+
+    fn driven_world_pose(&self, q_val: f64) -> (Vector3<f64>, Matrix3<f64>) {
+        if self.is_revolute {
+            let delta_rot =
+                nalgebra::Rotation3::from_axis_angle(&self.world_axis, q_val).into_inner();
+            let rk = delta_rot * self.rot_drv_0;
+            let pk = self.pivot_world - rk * self.anchor_driven;
+            (pk, rk)
+        } else {
+            let rk = self.rot_drv_0;
+            let pk = self.pivot_world - rk * self.anchor_driven
+                + self.world_axis.into_inner() * q_val;
+            (pk, rk)
+        }
+    }
+}
+
+/// Free-body indexing and active joint list participating in the closed loop.
+struct LoopTopology {
     free_parts: Vec<String>,
     free_index: HashMap<String, usize>,
     joints: Vec<LoopJointEntry>,
-    poses: HashMap<String, (Vector3<f64>, Matrix3<f64>)>,
+}
+
+/// Dimensionless scaling and convergence tolerances derived from mechanism span.
+struct LoopTolerances {
     char_len: f64,
     pos_tol: f64,
     rot_tol: f64,
+}
+
+impl LoopTolerances {
+    fn from_points(points: &[Vector3<f64>]) -> Self {
+        let mut max_span = 0.0_f64;
+        for i in 0..points.len() {
+            for j in (i + 1)..points.len() {
+                let d = (points[i] - points[j]).norm();
+                if d > max_span {
+                    max_span = d;
+                }
+            }
+        }
+        let char_len = if max_span > 1e-6 {
+            max_span.clamp(1e-3, 100.0)
+        } else {
+            0.1
+        };
+        let pos_tol = (char_len * 1e-3).clamp(2e-5, 5e-4);
+        Self {
+            char_len,
+            pos_tol,
+            rot_tol: 1e-3,
+        }
+    }
+}
+
+/// Mutable pose and continuation state across sweep steps.
+struct LoopSolveState {
+    poses: HashMap<String, (Vector3<f64>, Matrix3<f64>)>,
     current_q: f64,
     last_failed_residual: f64,
 }
 
+struct ClosedLoopSolver {
+    driven: DrivenJointKinematics,
+    topology: LoopTopology,
+    tolerances: LoopTolerances,
+    state: LoopSolveState,
+}
+
 impl ClosedLoopSolver {
-    #[allow(clippy::too_many_arguments)]
     fn new(
         world: &PhysicsWorld,
-        driven_joint_id: &str,
-        reference_part_id: &str,
-        driven_part_id: &str,
-        is_revolute: bool,
-        anchor_ref: Vector3<f64>,
-        anchor_driven: Vector3<f64>,
-        local_axis_ref: Vector3<f64>,
-        pos_ref_0: Vector3<f64>,
-        rot_ref_0: Matrix3<f64>,
-        pos_drv_0: Vector3<f64>,
-        rot_drv_0: Matrix3<f64>,
+        input: DrivenJointInput<'_>,
         free_parts: Vec<String>,
-        driven_as_constraint: bool,
     ) -> Self {
         let free_set: std::collections::HashSet<String> = free_parts.iter().cloned().collect();
         let free_index: HashMap<String, usize> = free_parts
@@ -2959,14 +3044,14 @@ impl ClosedLoopSolver {
             let Some(rec) = world.joints.get(&jid) else {
                 continue;
             };
-            let is_driven = jid == driven_joint_id;
-            if is_driven && !driven_as_constraint {
+            let is_driven = jid == input.driven_joint_id;
+            if is_driven && !input.driven_as_constraint {
                 continue;
             }
             let touches_free = free_set.contains(&rec.part_a) || free_set.contains(&rec.part_b);
             let touches_driven_only = free_parts.is_empty()
                 && !is_driven
-                && (rec.part_a == driven_part_id || rec.part_b == driven_part_id);
+                && (rec.part_a == input.driven_part_id || rec.part_b == input.driven_part_id);
             if !touches_free && !touches_driven_only && !is_driven {
                 continue;
             }
@@ -2997,97 +3082,57 @@ impl ClosedLoopSolver {
         }
 
         poses
-            .entry(reference_part_id.to_string())
-            .or_insert((pos_ref_0, rot_ref_0));
+            .entry(input.reference_part_id.to_string())
+            .or_insert((input.pos_ref_0, input.rot_ref_0));
         poses
-            .entry(driven_part_id.to_string())
-            .or_insert((pos_drv_0, rot_drv_0));
-        points_for_scale.push(pos_ref_0 + rot_ref_0 * anchor_ref);
-        points_for_scale.push(pos_drv_0 + rot_drv_0 * anchor_driven);
+            .entry(input.driven_part_id.to_string())
+            .or_insert((input.pos_drv_0, input.rot_drv_0));
+        points_for_scale.push(input.pos_ref_0 + input.rot_ref_0 * input.anchor_ref);
+        points_for_scale.push(input.pos_drv_0 + input.rot_drv_0 * input.anchor_driven);
 
-        let mut max_span = 0.0_f64;
-        for i in 0..points_for_scale.len() {
-            for j in (i + 1)..points_for_scale.len() {
-                let d = (points_for_scale[i] - points_for_scale[j]).norm();
-                if d > max_span {
-                    max_span = d;
-                }
-            }
-        }
-        let char_len = if max_span > 1e-6 {
-            max_span.clamp(1e-3, 100.0)
-        } else {
-            0.1
-        };
-        let pos_tol = (char_len * 1e-3).clamp(2e-5, 5e-4);
-        let rot_tol = 1e-3;
-
-        let pivot_world = pos_ref_0 + rot_ref_0 * anchor_ref;
-        let world_axis = nalgebra::Unit::new_normalize(rot_ref_0 * local_axis_ref);
+        let tolerances = LoopTolerances::from_points(&points_for_scale);
+        let driven = DrivenJointKinematics::from_input(&input);
 
         Self {
-            reference_part_id: reference_part_id.to_string(),
-            driven_part_id: driven_part_id.to_string(),
-            is_revolute,
-            anchor_ref,
-            anchor_driven,
-            local_axis_ref,
-            rot_ref_0,
-            rot_drv_0,
-            pivot_world,
-            world_axis,
-            driven_as_constraint,
-            free_parts,
-            free_index,
-            joints,
-            poses,
-            char_len,
-            pos_tol,
-            rot_tol,
-            current_q: 0.0,
-            last_failed_residual: 0.0,
-        }
-    }
-
-    fn driven_world_pose(&self, q_val: f64) -> (Vector3<f64>, Matrix3<f64>) {
-        if self.is_revolute {
-            let delta_rot =
-                nalgebra::Rotation3::from_axis_angle(&self.world_axis, q_val).into_inner();
-            let rk = delta_rot * self.rot_drv_0;
-            let pk = self.pivot_world - rk * self.anchor_driven;
-            (pk, rk)
-        } else {
-            let rk = self.rot_drv_0;
-            let pk = self.pivot_world - rk * self.anchor_driven
-                + self.world_axis.into_inner() * q_val;
-            (pk, rk)
+            driven,
+            topology: LoopTopology {
+                free_parts,
+                free_index,
+                joints,
+            },
+            tolerances,
+            state: LoopSolveState {
+                poses,
+                current_q: 0.0,
+                last_failed_residual: 0.0,
+            },
         }
     }
 
     fn advance_to(&mut self, q_target: f64) -> Result<f64, f64> {
-        let dq_total = q_target - self.current_q;
-        if dq_total.abs() <= 1e-12 && self.current_q.abs() <= 1e-12 {
+        let dq_total = q_target - self.state.current_q;
+        if dq_total.abs() <= 1e-12 && self.state.current_q.abs() <= 1e-12 {
             return self.solve_single_q(q_target);
         }
 
-        let max_substep = if self.is_revolute {
+        let max_substep = if self.driven.is_revolute {
             3.0_f64.to_radians()
         } else {
-            (self.char_len * 0.05).max(1e-4)
+            (self.tolerances.char_len * 0.05).max(1e-4)
         };
         let n_sub = ((dq_total.abs() / max_substep).ceil() as usize).clamp(1, 2000);
-        let q_start = self.current_q;
+        let q_start = self.state.current_q;
         let mut last_res = 0.0;
 
         for s in 1..=n_sub {
             let q_sub = q_start + dq_total * (s as f64) / (n_sub as f64);
             match self.solve_single_q(q_sub) {
                 Ok(res) => {
-                    self.current_q = q_sub;
+                    self.state.current_q = q_sub;
                     last_res = res;
                 }
                 Err(res) => {
-                    self.last_failed_residual = res;
+                    self.state.last_failed_residual = res;
                     return Err(res);
                 }
             }
@@ -3096,19 +3141,23 @@ impl ClosedLoopSolver {
     }
 
     fn solve_single_q(&mut self, q_val: f64) -> Result<f64, f64> {
-        let base_poses = self.poses.clone();
+        let base_poses = self.state.poses.clone();
         let base_gears: Vec<(f64, f64)> = self
+            .topology
             .joints
             .iter()
             .map(|j| (j.gear_theta_a, j.gear_theta_b))
             .collect();
 
-        if !self.driven_as_constraint {
-            let drv_pose = self.driven_world_pose(q_val);
-            self.poses.insert(self.driven_part_id.clone(), drv_pose);
+        if !self.driven.driven_as_constraint {
+            let drv_pose = self.driven.driven_world_pose(q_val);
+            self.state
+                .poses
+                .insert(self.driven.driven_part_id.clone(), drv_pose);
         }
 
         let total_rows: usize = self
+            .topology
             .joints
             .iter()
             .map(|j| {
@@ -3124,10 +3173,18 @@ impl ClosedLoopSolver {
             return Ok(0.0);
         }
 
-        let n_free = self.free_parts.len();
+        let n_free = self.topology.free_parts.len();
         if n_free == 0 {
-            let eval = self.evaluate_system(q_val, &self.poses, &base_poses, &base_gears, false);
-            if eval.max_pos_err <= self.pos_tol && eval.max_rot_err <= self.rot_tol {
+            let eval = self.evaluate_system(
+                q_val,
+                &self.state.poses,
+                &base_poses,
+                &base_gears,
+                false,
+            );
+            if eval.max_pos_err <= self.tolerances.pos_tol
+                && eval.max_rot_err <= self.tolerances.rot_tol
+            {
                 return Ok(eval.phys_norm);
             }
             return Err(eval.phys_norm);
@@ -3138,9 +3195,15 @@ impl ClosedLoopSolver {
         let mut lambda_factor = 1e-9_f64;
 
         for _iter in 0..max_iters {
-            let eval = self.evaluate_system(q_val, &self.poses, &base_poses, &base_gears, true);
-            if eval.max_pos_err <= self.pos_tol
-                && eval.max_rot_err <= self.rot_tol
+            let eval = self.evaluate_system(
+                q_val,
+                &self.state.poses,
+                &base_poses,
+                &base_gears,
+                true,
+            );
+            if eval.max_pos_err <= self.tolerances.pos_tol
+                && eval.max_rot_err <= self.tolerances.rot_tol
                 && eval.scaled_norm <= 1e-4
             {
                 self.commit_gear_angles(&base_poses, &base_gears);
@@ -3175,13 +3238,13 @@ impl ClosedLoopSolver {
                 }
 
                 for alpha in [1.0_f64, 0.5, 0.25] {
-                    let mut trial_poses = self.poses.clone();
-                    for (idx, pid) in self.free_parts.iter().enumerate() {
+                    let mut trial_poses = self.state.poses.clone();
+                    for (idx, pid) in self.topology.free_parts.iter().enumerate() {
                         let base = 6 * idx;
                         let dp = Vector3::new(
-                            dx_scaled[base] * self.char_len * alpha,
-                            dx_scaled[base + 1] * self.char_len * alpha,
-                            dx_scaled[base + 2] * self.char_len * alpha,
+                            dx_scaled[base] * self.tolerances.char_len * alpha,
+                            dx_scaled[base + 1] * self.tolerances.char_len * alpha,
+                            dx_scaled[base + 2] * self.tolerances.char_len * alpha,
                         );
                         let dtheta = Vector3::new(
                             dx_scaled[base + 3] * alpha,
@@ -3197,7 +3260,7 @@ impl ClosedLoopSolver {
                     let trial_eval =
                         self.evaluate_system(q_val, &trial_poses, &base_poses, &base_gears, false);
                     if trial_eval.scaled_norm < eval.scaled_norm - 1e-14 {
-                        self.poses = trial_poses;
+                        self.state.poses = trial_poses;
                         lambda_factor = (try_lambda / s_max * 0.3).clamp(1e-11, 1e2);
                         accepted = true;
                         break;
@@ -3215,13 +3278,21 @@ impl ClosedLoopSolver {
             }
         }
 
-        let final_eval = self.evaluate_system(q_val, &self.poses, &base_poses, &base_gears, false);
-        if final_eval.max_pos_err <= self.pos_tol && final_eval.max_rot_err <= self.rot_tol {
+        let final_eval = self.evaluate_system(
+            q_val,
+            &self.state.poses,
+            &base_poses,
+            &base_gears,
+            false,
+        );
+        if final_eval.max_pos_err <= self.tolerances.pos_tol
+            && final_eval.max_rot_err <= self.tolerances.rot_tol
+        {
             self.commit_gear_angles(&base_poses, &base_gears);
             Ok(final_eval.phys_norm)
         } else {
             let err_res = final_eval.phys_norm;
-            self.poses = base_poses;
+            self.state.poses = base_poses;
             Err(err_res)
         }
     }
@@ -3231,10 +3302,10 @@ impl ClosedLoopSolver {
         base_poses: &HashMap<String, (Vector3<f64>, Matrix3<f64>)>,
         base_gears: &[(f64, f64)],
     ) {
-        for (idx, entry) in self.joints.iter_mut().enumerate() {
+        for (idx, entry) in self.topology.joints.iter_mut().enumerate() {
             if let CadJointType::Gear { axis_a, axis_b, .. } = &entry.record.joint_type {
-                let (_, ra_cur) = self.poses[&entry.record.part_a];
-                let (_, rb_cur) = self.poses[&entry.record.part_b];
+                let (_, ra_cur) = self.state.poses[&entry.record.part_a];
+                let (_, rb_cur) = self.state.poses[&entry.record.part_b];
                 let (_, ra_base) = base_poses[&entry.record.part_a];
                 let (_, rb_base) = base_poses[&entry.record.part_b];
                 let (_, _, ua) = local_orthonormal_basis(*axis_a, Vector3::z());
@@ -3256,6 +3327,7 @@ impl ClosedLoopSolver {
         build_jacobian: bool,
     ) -> SystemEvalResult {
         let total_rows: usize = self
+            .topology
             .joints
             .iter()
             .map(|j| {
@@ -3266,7 +3338,7 @@ impl ClosedLoopSolver {
                 }
             })
             .sum();
-        let total_cols = 6 * self.free_parts.len();
+        let total_cols = 6 * self.topology.free_parts.len();
 
         let mut phi_phys = nalgebra::DVector::<f64>::zeros(total_rows);
         let mut phi_scaled = nalgebra::DVector::<f64>::zeros(total_rows);
@@ -3279,28 +3351,28 @@ impl ClosedLoopSolver {
         let mut max_pos_err = 0.0_f64;
         let mut max_rot_err = 0.0_f64;
         let mut row = 0usize;
-        let inv_len = 1.0 / self.char_len;
+        let inv_len = 1.0 / self.tolerances.char_len;
 
-        for (j_idx, entry) in self.joints.iter().enumerate() {
+        for (j_idx, entry) in self.topology.joints.iter().enumerate() {
             if entry.is_driven_constraint {
-                let (pa, ra) = poses[&self.reference_part_id];
-                let (pb, rb) = poses[&self.driven_part_id];
-                let col_a = self.free_index.get(&self.reference_part_id).copied();
-                let col_b = self.free_index.get(&self.driven_part_id).copied();
+                let (pa, ra) = poses[&self.driven.reference_part_id];
+                let (pb, rb) = poses[&self.driven.driven_part_id];
+                let col_a = self.topology.free_index.get(&self.driven.reference_part_id).copied();
+                let col_b = self.topology.free_index.get(&self.driven.driven_part_id).copied();
 
-                let s_loc = if self.is_revolute {
+                let s_loc = if self.driven.is_revolute {
                     Vector3::zeros()
                 } else {
-                    self.local_axis_ref * q_val
+                    self.driven.local_axis_ref * q_val
                 };
-                let eff_anchor_a = self.anchor_ref + s_loc;
+                let eff_anchor_a = self.driven.anchor_ref + s_loc;
                 let r_a = pa + ra * eff_anchor_a;
-                let r_b = pb + rb * self.anchor_driven;
+                let r_b = pb + rb * self.driven.anchor_driven;
                 let dp = r_a - r_b;
 
-                let rel_0 = self.rot_ref_0.transpose() * self.rot_drv_0;
-                let target_rel = if self.is_revolute {
-                    let axis_unit = nalgebra::Unit::new_normalize(self.local_axis_ref);
+                let rel_0 = self.driven.rot_ref_0.transpose() * self.driven.rot_drv_0;
+                let target_rel = if self.driven.is_revolute {
+                    let axis_unit = nalgebra::Unit::new_normalize(self.driven.local_axis_ref);
                     nalgebra::Rotation3::from_axis_angle(&axis_unit, q_val).into_inner() * rel_0
                 } else {
                     rel_0
@@ -3322,7 +3394,11 @@ impl ClosedLoopSolver {
                 if let Some(ref mut j_mat) = j_mat_opt {
                     let virtual_fixed = CadJointType::Fixed {
                         anchor_a: [eff_anchor_a.x, eff_anchor_a.y, eff_anchor_a.z],
-                        anchor_b: [self.anchor_driven.x, self.anchor_driven.y, self.anchor_driven.z],
+                        anchor_b: [
+                            self.driven.anchor_driven.x,
+                            self.driven.anchor_driven.y,
+                            self.driven.anchor_driven.z,
+                        ],
                     };
                     virtual_fixed.fill_jacobian_rows(j_mat, row, col_a, col_b, pa, ra, pb, rb);
                     scale_jacobian_block_rows(j_mat, row..row + 3, total_cols, inv_len);
@@ -3334,8 +3410,8 @@ impl ClosedLoopSolver {
             let jrec = &entry.record;
             let (pa, ra) = poses[&jrec.part_a];
             let (pb, rb) = poses[&jrec.part_b];
-            let col_a = self.free_index.get(&jrec.part_a).copied();
-            let col_b = self.free_index.get(&jrec.part_b).copied();
+            let col_a = self.topology.free_index.get(&jrec.part_a).copied();
+            let col_b = self.topology.free_index.get(&jrec.part_b).copied();
 
             let rows_added = match &jrec.joint_type {
                 CadJointType::Fixed { anchor_a, anchor_b } => {
@@ -3491,11 +3567,11 @@ impl ClosedLoopSolver {
         }
 
         if let Some(ref mut j_mat) = j_mat_opt {
-            for idx in 0..self.free_parts.len() {
+            for idx in 0..self.topology.free_parts.len() {
                 let base_col = 6 * idx;
                 for c in 0..3 {
                     for r in 0..total_rows {
-                        j_mat[(r, base_col + c)] *= self.char_len;
+                        j_mat[(r, base_col + c)] *= self.tolerances.char_len;
                     }
                 }
             }
@@ -4242,22 +4318,24 @@ mod tests {
 
         let mut solver = ClosedLoopSolver::new(
             &world,
-            "j_drive",
-            "base",
-            "crank",
-            true,
-            Vector3::zeros(),
-            Vector3::zeros(),
-            Vector3::z(),
-            Vector3::zeros(),
-            Matrix3::identity(),
-            Vector3::zeros(),
-            Matrix3::identity(),
+            DrivenJointInput {
+                driven_joint_id: "j_drive",
+                reference_part_id: "base",
+                driven_part_id: "crank",
+                is_revolute: true,
+                anchor_ref: Vector3::zeros(),
+                anchor_driven: Vector3::zeros(),
+                local_axis_ref: Vector3::z(),
+                pos_ref_0: Vector3::zeros(),
+                rot_ref_0: Matrix3::identity(),
+                pos_drv_0: Vector3::zeros(),
+                rot_drv_0: Matrix3::identity(),
+                driven_as_constraint: true,
+            },
             vec!["slider".to_string()],
-            true,
         );
 
-        let mut drifted_poses = solver.poses.clone();
+        let mut drifted_poses = solver.state.poses.clone();
         let mut r_drifted = Matrix3::identity();
         r_drifted[(0, 0)] = 1.0 + 2.0 * f64::EPSILON;
         r_drifted[(1, 1)] = 1.0 + 2.0 * f64::EPSILON;
@@ -4268,8 +4346,14 @@ mod tests {
             (Vector3::new(0.1, 0.0, 0.0), r_drifted),
         );
 
-        let base_gears = vec![(0.0, 0.0); solver.joints.len()];
-        let eval = solver.evaluate_system(0.0, &drifted_poses, &solver.poses, &base_gears, true);
+        let base_gears = vec![(0.0, 0.0); solver.topology.joints.len()];
+        let eval = solver.evaluate_system(
+            0.0,
+            &drifted_poses,
+            &solver.state.poses,
+            &base_gears,
+            true,
+        );
         assert!(eval.phys_norm.is_finite(), "phys_norm must be finite");
         assert!(eval.scaled_norm.is_finite(), "scaled_norm must be finite");
         assert!(eval.max_rot_err.is_finite(), "max_rot_err must be finite");
@@ -4279,10 +4363,10 @@ mod tests {
         );
         assert!(eval.max_rot_err < 1e-12);
 
-        let base_poses = solver.poses.clone();
-        solver.poses = drifted_poses;
+        let base_poses = solver.state.poses.clone();
+        solver.state.poses = drifted_poses;
         solver.commit_gear_angles(&base_poses, &base_gears);
-        for j in &solver.joints {
+        for j in &solver.topology.joints {
             assert!(j.gear_theta_a.is_finite());
             assert!(j.gear_theta_b.is_finite());
         }

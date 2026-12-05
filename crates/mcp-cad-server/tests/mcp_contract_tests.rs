@@ -141,8 +141,8 @@ async fn test_mcp_tools_list() {
         .as_array()
         .expect("tools must be an array");
 
-    // Must declare all 43 tools
-    assert_eq!(tools.len(), 43, "Server must expose exactly 43 MCP tools");
+    // Must declare all 45 tools
+    assert_eq!(tools.len(), 45, "Server must expose exactly 45 MCP tools");
 
     let expected_tools = [
         "create_part",
@@ -188,6 +188,8 @@ async fn test_mcp_tools_list() {
         "apply_recipe",
         "bake_coupled_simulation",
         "query_simulation_frame",
+        "sculpt_stroke",
+        "subdivide_mesh",
     ];
 
     let mut found_names = HashSet::new();
@@ -2283,6 +2285,140 @@ async fn test_mcp_define_material() {
         }
     })).await;
     assert_tool_error(&resp);
+
+    // 7. P5-T24: Register custom material with hardening_modulus_gpa and ultimate_strength_mpa
+    let resp = rpc_call(&state, json!({
+        "jsonrpc": "2.0",
+        "id": 846,
+        "method": "tools/call",
+        "params": {
+            "name": "define_material",
+            "arguments": {
+                "id": "inconel_718_custom",
+                "name": "Inconel 718 Custom",
+                "young_modulus_gpa": 205.0,
+                "poisson_ratio": 0.29,
+                "yield_strength_mpa": 1035.0,
+                "density_kg_m3": 8190.0,
+                "ultimate_strength_mpa": 1240.0,
+                "hardening_modulus_gpa": 2.4,
+                "fracture_strain": 0.12,
+                "fracture_energy_j_m2": 22000.0,
+                "friction_coeff": 0.28,
+                "failure_mode": "ductile"
+            }
+        }
+    })).await;
+    assert_eq!(resp["id"], 846);
+    assert!(resp["error"].is_null());
+    let inc_data: Value = serde_json::from_str(resp["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+    assert_eq!(inc_data["status"], "material_registered");
+    assert!((inc_data["properties"]["ultimate_strength_mpa"].as_f64().unwrap() - 1240.0).abs() < 1e-9);
+    assert!((inc_data["properties"]["ultimate_strength_pa"].as_f64().unwrap() - 1240e6).abs() < 1.0);
+    assert!((inc_data["properties"]["hardening_modulus_gpa"].as_f64().unwrap() - 2.4).abs() < 1e-9);
+    assert!((inc_data["properties"]["hardening_modulus_pa"].as_f64().unwrap() - 2.4e9).abs() < 1.0);
+
+    // 8. P5-T24: Validation rejects negative hardening_modulus_gpa
+    let resp = rpc_call(&state, json!({
+        "jsonrpc": "2.0",
+        "id": 847,
+        "method": "tools/call",
+        "params": {
+            "name": "define_material",
+            "arguments": {
+                "id": "bad_hardening_gpa_rpc",
+                "young_modulus_gpa": 200.0,
+                "poisson_ratio": 0.30,
+                "yield_strength_mpa": 400.0,
+                "hardening_modulus_gpa": -1.5,
+                "density_kg_m3": 7850.0
+            }
+        }
+    })).await;
+    assert_tool_error(&resp);
+
+    // 9. P5-T60: Strict validation rejects non-null invalid types for optional Phase 5 fields and name
+    let invalid_optional_cases = [
+        ("name", json!(123)),
+        ("name", json!("   ")),
+        ("failure_mode", json!(123)),
+        ("failure_mode", json!(true)),
+        ("ultimate_strength_pa", json!("500e6")),
+        ("ultimate_strength_mpa", json!(true)),
+        ("hardening_modulus_pa", json!([])),
+        ("hardening_modulus_gpa", json!("abc")),
+        ("fracture_strain", json!(true)),
+        ("fracture_energy_j_m2", json!({})),
+        ("friction_coeff", json!("0.2")),
+    ];
+    for (idx, (field, bad_val)) in invalid_optional_cases.into_iter().enumerate() {
+        let mut args = json!({
+            "id": "p5_t60_invalid_rpc_mat",
+            "young_modulus_gpa": 200.0,
+            "poisson_ratio": 0.30,
+            "yield_strength_mpa": 400.0,
+            "density_kg_m3": 7850.0
+        });
+        args[field] = bad_val.clone();
+        let resp = rpc_call(&state, json!({
+            "jsonrpc": "2.0",
+            "id": 848 + idx,
+            "method": "tools/call",
+            "params": {
+                "name": "define_material",
+                "arguments": args
+            }
+        })).await;
+        let env = parse_error_envelope(&resp);
+        assert_eq!(env.error.code, "INVALID_ARGUMENT", "field={field} bad_val={bad_val}");
+        assert_eq!(env.error.param.as_deref(), Some(field), "field={field} bad_val={bad_val}");
+    }
+
+    // Ensure rejected RPC calls did not register the material
+    let bad_part_resp = rpc_call(&state, json!({
+        "jsonrpc": "2.0",
+        "id": 870,
+        "method": "tools/call",
+        "params": {
+            "name": "create_part",
+            "arguments": {
+                "name": "should_fail",
+                "material": "p5_t60_invalid_rpc_mat"
+            }
+        }
+    })).await;
+    let bad_part_env = parse_error_envelope(&bad_part_resp);
+    assert_eq!(bad_part_env.error.code, "UNKNOWN_MATERIAL");
+
+    // 10. P5-T60: Explicit null optional parameters still fall back to defaults
+    let resp = rpc_call(&state, json!({
+        "jsonrpc": "2.0",
+        "id": 871,
+        "method": "tools/call",
+        "params": {
+            "name": "define_material",
+            "arguments": {
+                "id": "p5_t60_null_rpc_mat",
+                "name": null,
+                "young_modulus_gpa": 200.0,
+                "poisson_ratio": 0.30,
+                "yield_strength_mpa": 400.0,
+                "density_kg_m3": 7850.0,
+                "ultimate_strength_pa": null,
+                "ultimate_strength_mpa": null,
+                "hardening_modulus_pa": null,
+                "hardening_modulus_gpa": null,
+                "fracture_strain": null,
+                "fracture_energy_j_m2": null,
+                "friction_coeff": null,
+                "failure_mode": null
+            }
+        }
+    })).await;
+    let null_data = parse_content(&resp);
+    assert_eq!(null_data["status"], "material_registered");
+    assert_eq!(null_data["properties"]["name"], "p5_t60_null_rpc_mat");
+    assert_eq!(null_data["properties"]["failure_mode"], "ductile");
 }
 
 #[tokio::test]
@@ -2615,7 +2751,7 @@ async fn test_bug015_create_joint_and_create_part_schema_contract() {
     })).await;
 
     let tools = list_resp["result"]["tools"].as_array().unwrap();
-    assert_eq!(tools.len(), 43, "tools/list must expose all 43 MCP tools");
+    assert_eq!(tools.len(), 45, "tools/list must expose all 45 MCP tools");
 
     let create_part_tool = tools.iter().find(|t| t["name"] == "create_part").unwrap();
     assert!(
@@ -4776,7 +4912,7 @@ async fn test_mcp_p2_t10_initialize_instructions_and_tool_descriptions_contract(
     let tools = list_resp["result"]["tools"]
         .as_array()
         .expect("tools must be an array");
-    assert_eq!(tools.len(), 43);
+    assert_eq!(tools.len(), 45);
 
     for tool in tools {
         let name = tool["name"].as_str().unwrap();
@@ -4840,6 +4976,61 @@ async fn test_mcp_p2_t10_initialize_instructions_and_tool_descriptions_contract(
             assert!(
                 !desc.contains("steel_structural_aisi1020 / steel_1045"),
                 "create_part description must not treat steel_1045 as an alias of steel_structural_aisi1020"
+            );
+        } else if name == "define_material" {
+            // P5-T24: top-level description must document all Phase 5 constitutive parameters & hardening_modulus_gpa
+            for kw in [
+                "ultimate_strength_mpa",
+                "ultimate_strength_pa",
+                "hardening_modulus_gpa",
+                "hardening_modulus_pa",
+                "fracture_strain",
+                "fracture_energy_j_m2",
+                "friction_coeff",
+                "failure_mode",
+            ] {
+                assert!(
+                    desc.contains(kw),
+                    "define_material description must document Phase 5 parameter '{kw}': '{desc}'"
+                );
+            }
+            let h_gpa_desc = tool["inputSchema"]["properties"]["hardening_modulus_gpa"]["description"]
+                .as_str()
+                .expect("define_material inputSchema must expose hardening_modulus_gpa with description");
+            assert!(
+                h_gpa_desc.contains("GPa"),
+                "define_material.hardening_modulus_gpa description must specify GPa: '{h_gpa_desc}'"
+            );
+        } else if name == "check_gear_strength" {
+            // P5-T25: inputSchema and description must document youngs_modulus_gpa (GPa) and poissons_ratio ((-1.0, 0.5))
+            for kw in ["youngs_modulus_gpa", "poissons_ratio", "GPa", "dimensionless", "(-1.0, 0.5)"] {
+                assert!(
+                    desc.contains(kw),
+                    "check_gear_strength description must document '{kw}': '{desc}'"
+                );
+            }
+            let e_prop = tool["inputSchema"]["properties"]
+                .get("youngs_modulus_gpa")
+                .expect("check_gear_strength inputSchema must expose youngs_modulus_gpa");
+            assert_eq!(e_prop["type"].as_str(), Some("number"));
+            let e_desc = e_prop["description"]
+                .as_str()
+                .expect("check_gear_strength.youngs_modulus_gpa must have description");
+            assert!(
+                e_desc.contains("GPa"),
+                "check_gear_strength.youngs_modulus_gpa description must specify GPa: '{e_desc}'"
+            );
+
+            let nu_prop = tool["inputSchema"]["properties"]
+                .get("poissons_ratio")
+                .expect("check_gear_strength inputSchema must expose poissons_ratio");
+            assert_eq!(nu_prop["type"].as_str(), Some("number"));
+            let nu_desc = nu_prop["description"]
+                .as_str()
+                .expect("check_gear_strength.poissons_ratio must have description");
+            assert!(
+                nu_desc.contains("dimensionless") && nu_desc.contains("(-1.0, 0.5)"),
+                "check_gear_strength.poissons_ratio description must specify dimensionless and (-1.0, 0.5): '{nu_desc}'"
             );
         }
     }
@@ -10238,6 +10429,22 @@ async fn test_mcp_p3_t8_check_gear_strength_contract() {
     assert!(props.get("power_watts").is_some());
     assert!(props.get("speed_rpm").is_some());
     assert!(props.get("material").is_some());
+    assert!(props.get("youngs_modulus_gpa").is_some());
+    assert!(props.get("poissons_ratio").is_some());
+    assert_eq!(props["youngs_modulus_gpa"]["type"], json!("number"));
+    assert_eq!(props["poissons_ratio"]["type"], json!("number"));
+    assert!(
+        props["youngs_modulus_gpa"]["description"]
+            .as_str()
+            .is_some_and(|d| d.contains("GPa")),
+        "check_gear_strength.youngs_modulus_gpa must document GPa"
+    );
+    assert!(
+        props["poissons_ratio"]["description"]
+            .as_str()
+            .is_some_and(|d| d.contains("dimensionless") && d.contains("(-1.0, 0.5)")),
+        "check_gear_strength.poissons_ratio must document dimensionless range (-1.0, 0.5)"
+    );
     assert!(props.get("mating_teeth").is_some());
 
     // 2. Acceptance criteria manual calculation:
@@ -10387,6 +10594,110 @@ async fn test_mcp_p3_t8_check_gear_strength_contract() {
             .is_some_and(|arr| !arr.is_empty()),
         "UNKNOWN_MATERIAL for mating_material must include builtin_materials list"
     );
+
+    // 6. P5-T25: Unregistered custom material succeeds when full manual overrides
+    //    (yield_strength_mpa + youngs_modulus_gpa + poissons_ratio) are provided via JSON-RPC
+    let custom_override_resp = rpc_call(
+        &state,
+        json!({
+            "jsonrpc": "2.0",
+            "id": 3907,
+            "method": "tools/call",
+            "params": {
+                "name": "check_gear_strength",
+                "arguments": {
+                    "module": 3.0,
+                    "teeth": 20,
+                    "face_width": 30.0,
+                    "torque": 100.0,
+                    "material": "custom_bronze_gear",
+                    "yield_strength_mpa": 300.0,
+                    "youngs_modulus_gpa": 110.0,
+                    "poissons_ratio": 0.34,
+                    "manufacturing_method": "static"
+                }
+            }
+        }),
+    )
+    .await;
+    assert_ne!(custom_override_resp["result"]["isError"], json!(true));
+    let custom_res: Value = serde_json::from_str(
+        custom_override_resp["result"]["content"][0]["text"]
+            .as_str()
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(custom_res["material"].as_str(), Some("custom_bronze_gear"));
+    let expected_cp_mpa_half =
+        (1.0_f64 / (std::f64::consts::PI * 2.0 * (1.0 - 0.34_f64 * 0.34_f64) / 110.0e9)).sqrt()
+            / 1000.0;
+    assert!(
+        (custom_res["elastic_coefficient_cp_mpa_half"].as_f64().unwrap() - expected_cp_mpa_half)
+            .abs()
+            < 1e-2,
+        "Expected Hertz Cp to reflect youngs_modulus_gpa=110 GPa and poissons_ratio=0.34"
+    );
+
+    // 7. P5-T62: Strict type and physical range validation returns INVALID_ARGUMENT with expected param
+    let invalid_cases = [
+        ("torque", json!(-100.0)),
+        ("torque", json!(0.0)),
+        ("allowable_bending_stress_mpa", json!(0.0)),
+        ("allowable_bending_stress_mpa", json!(-50.0)),
+        ("allowable_contact_stress_mpa", json!(0.0)),
+        ("allowable_contact_stress_mpa", json!(-100.0)),
+        ("mating_teeth", json!(0)),
+        ("mating_teeth", json!(2)),
+        ("mating_teeth", json!("40")),
+        ("pressure_angle_deg", json!(0.0)),
+        ("pressure_angle_deg", json!(90.0)),
+        ("pressure_angle_deg", json!("20")),
+        ("manufacturing_method", json!("laser_sintered")),
+        ("manufacturing_method", json!(123)),
+        ("youngs_modulus_gpa", json!("205")),
+        ("poissons_ratio", json!(true)),
+        ("yield_strength_mpa", json!("250")),
+        ("speed_rpm", json!("1500")),
+    ];
+
+    for (param_name, bad_value) in invalid_cases {
+        let mut args = json!({
+            "module": 3.0,
+            "teeth": 20,
+            "face_width": 30.0,
+            "torque": 100.0,
+            "material": "steel_structural_aisi1020"
+        });
+        args[param_name] = bad_value.clone();
+        let bad_resp = rpc_call(
+            &state,
+            json!({
+                "jsonrpc": "2.0",
+                "id": 3908,
+                "method": "tools/call",
+                "params": {
+                    "name": "check_gear_strength",
+                    "arguments": args
+                }
+            }),
+        )
+        .await;
+        assert_eq!(
+            bad_resp["result"]["isError"],
+            json!(true),
+            "Expected error for {param_name}={bad_value}"
+        );
+        let env = parse_error_envelope(&bad_resp);
+        assert_eq!(
+            env.error.code, "INVALID_ARGUMENT",
+            "Expected INVALID_ARGUMENT for {param_name}={bad_value}"
+        );
+        assert_eq!(
+            env.error.param.as_deref(),
+            Some(param_name),
+            "Expected param='{param_name}' for value={bad_value}"
+        );
+    }
 }
 
 #[tokio::test]
@@ -11756,4 +12067,1439 @@ async fn test_mcp_p5_t19_create_part_material_schema_sync() {
             "create_part failed for material '{mat_arg}': {resp:?}"
         );
     }
+}
+
+#[tokio::test]
+async fn test_mcp_p5_t26_create_part_empty_name_part_id_and_docs_contract() {
+    let state = EngineState::new()
+        .expect("EngineState initialization failed")
+        .into_shared();
+
+    // 1. Empty / whitespace-only `name` returns ErrorEnvelope with code == "INVALID_ARGUMENT", param == "name"
+    for (idx, bad_name) in ["", "   ", "\t\n"].iter().enumerate() {
+        let resp = rpc_call(
+            &state,
+            json!({
+                "jsonrpc": "2.0",
+                "id": 7100 + idx as i64,
+                "method": "tools/call",
+                "params": {
+                    "name": "create_part",
+                    "arguments": {
+                        "name": bad_name,
+                        "material": "aluminum_6061_t6"
+                    }
+                }
+            }),
+        )
+        .await;
+        assert_eq!(
+            resp["result"]["isError"], true,
+            "Expected isError=true for bad_name={bad_name:?}: {resp:?}"
+        );
+        let text = resp["result"]["content"][0]["text"]
+            .as_str()
+            .expect("error content text");
+        let env: Value = serde_json::from_str(text).expect("ErrorEnvelope JSON");
+        assert_eq!(env["error"]["code"], "INVALID_ARGUMENT");
+        assert_eq!(env["error"]["param"], "name");
+    }
+
+    // 2. Empty / whitespace-only / non-string / whitespace-padded reserved `part_id` (and alias `id`)
+    //    return ErrorEnvelope with code == "INVALID_ARGUMENT", param == "part_id"
+    for (idx, bad_args) in [
+        json!({ "name": "Bracket", "material": "aluminum_6061_t6", "part_id": "" }),
+        json!({ "name": "Bracket", "material": "aluminum_6061_t6", "part_id": "   " }),
+        json!({ "name": "Bracket", "material": "aluminum_6061_t6", "part_id": "\t\n" }),
+        json!({ "name": "Bracket", "material": "aluminum_6061_t6", "id": "" }),
+        json!({ "name": "Bracket", "material": "aluminum_6061_t6", "id": "  " }),
+        json!({ "name": "Bracket", "material": "aluminum_6061_t6", "part_id": 42 }),
+        json!({ "name": "Bracket", "material": "aluminum_6061_t6", "part_id": "  ground  " }),
+    ]
+    .iter()
+    .enumerate()
+    {
+        let resp = rpc_call(
+            &state,
+            json!({
+                "jsonrpc": "2.0",
+                "id": 7120 + idx as i64,
+                "method": "tools/call",
+                "params": {
+                    "name": "create_part",
+                    "arguments": bad_args
+                }
+            }),
+        )
+        .await;
+        assert_eq!(
+            resp["result"]["isError"], true,
+            "Expected isError=true for args={bad_args}: {resp:?}"
+        );
+        let text = resp["result"]["content"][0]["text"]
+            .as_str()
+            .expect("error content text");
+        let env: Value = serde_json::from_str(text).expect("ErrorEnvelope JSON");
+        assert_eq!(env["error"]["code"], "INVALID_ARGUMENT");
+        assert_eq!(env["error"]["param"], "part_id");
+    }
+
+    // 3. Verify scene remains completely empty after rejected calls
+    let list_empty_resp = rpc_call(
+        &state,
+        json!({
+            "jsonrpc": "2.0",
+            "id": 7140,
+            "method": "tools/call",
+            "params": { "name": "list_parts", "arguments": {} }
+        }),
+    )
+    .await;
+    let list_empty = parse_content(&list_empty_resp);
+    assert_eq!(list_empty["parts_count"], 0);
+
+    // 4. Valid call with trimmed custom `part_id` and `name`, plus omitted `part_id`
+    let created_resp = rpc_call(
+        &state,
+        json!({
+            "jsonrpc": "2.0",
+            "id": 7141,
+            "method": "tools/call",
+            "params": {
+                "name": "create_part",
+                "arguments": {
+                    "part_id": "  p5t26_bracket  ",
+                    "name": "  Support Bracket  ",
+                    "material": "aluminum_6061_t6"
+                }
+            }
+        }),
+    )
+    .await;
+    let created = parse_content(&created_resp);
+    assert_eq!(created["part_id"], "p5t26_bracket");
+
+    let created_auto_resp = rpc_call(
+        &state,
+        json!({
+            "jsonrpc": "2.0",
+            "id": 7142,
+            "method": "tools/call",
+            "params": {
+                "name": "create_part",
+                "arguments": {
+                    "name": "Auto Part",
+                    "material": "steel_structural_aisi1020"
+                }
+            }
+        }),
+    )
+    .await;
+    let created_auto = parse_content(&created_auto_resp);
+    assert!(
+        created_auto["part_id"]
+            .as_str()
+            .is_some_and(|s| s.starts_with("part-")),
+        "Expected auto-generated part_id: {created_auto:?}"
+    );
+
+    // 5. Verify docs/MCP_API_REFERENCE.md §1 `create_part` table documents all schema properties including `part_id`
+    let list_resp = rpc_call(
+        &state,
+        json!({ "jsonrpc": "2.0", "id": 7143, "method": "tools/list" }),
+    )
+    .await;
+    let create_part_tool = list_resp["result"]["tools"]
+        .as_array()
+        .expect("tools array")
+        .iter()
+        .find(|t| t["name"] == "create_part")
+        .expect("create_part schema");
+    let schema_props = create_part_tool["inputSchema"]["properties"]
+        .as_object()
+        .expect("create_part properties");
+    assert!(schema_props.contains_key("part_id"));
+
+    let api_ref_path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .unwrap()
+        .parent()
+        .unwrap()
+        .join("docs/MCP_API_REFERENCE.md");
+    let api_ref = std::fs::read_to_string(&api_ref_path)
+        .expect("docs/MCP_API_REFERENCE.md must exist");
+    let create_part_section = api_ref
+        .split("### 1. `create_part`")
+        .nth(1)
+        .and_then(|s| s.split("### 2. `list_parts`").next())
+        .expect("create_part section in docs/MCP_API_REFERENCE.md");
+    let params_table = create_part_section
+        .split("#### Входные параметры")
+        .nth(1)
+        .and_then(|s| s.split("#### Пример запроса").next())
+        .expect("create_part input parameters table");
+
+    for prop_key in schema_props.keys() {
+        let row_marker = format!("| `{prop_key}` |");
+        assert!(
+            params_table.contains(&row_marker),
+            "docs/MCP_API_REFERENCE.md §1 create_part table missing parameter row '{row_marker}'"
+        );
+    }
+}
+
+#[tokio::test]
+async fn test_mcp_p5_t43_create_joint_limits_unit_and_ratio_contract() {
+    let state = EngineState::new()
+        .expect("EngineState initialization failed")
+        .into_shared();
+
+    // 1. Verify tools/list exposes limits_unit and accurate ratio / Units descriptions for create_joint
+    let list_resp = rpc_call(
+        &state,
+        json!({ "jsonrpc": "2.0", "id": 7200, "method": "tools/list" }),
+    )
+    .await;
+    let create_joint_tool = list_resp["result"]["tools"]
+        .as_array()
+        .expect("tools array")
+        .iter()
+        .find(|t| t["name"] == "create_joint")
+        .expect("create_joint tool definition");
+
+    let desc = create_joint_tool["description"]
+        .as_str()
+        .expect("create_joint description");
+    assert!(
+        desc.contains("limits_unit") && desc.contains("deg") && desc.contains("rad"),
+        "create_joint description must document limits_unit ('deg' / 'rad'): {desc}"
+    );
+    assert!(
+        desc.contains("omega_b = -ratio * omega_a") && !desc.contains("omega_a / omega_b"),
+        "create_joint description must document omega_b = -ratio * omega_a (not inverted omega_a / omega_b): {desc}"
+    );
+
+    let props = create_joint_tool["inputSchema"]["properties"]
+        .as_object()
+        .expect("create_joint properties");
+    let limits_unit_prop = props
+        .get("limits_unit")
+        .expect("create_joint inputSchema.properties must include limits_unit");
+    assert_eq!(limits_unit_prop["type"], "string");
+    assert_eq!(limits_unit_prop["enum"], json!(["deg", "rad"]));
+
+    let ratio_desc = props["ratio"]["description"]
+        .as_str()
+        .expect("ratio description");
+    assert!(
+        ratio_desc.contains("omega_b = -ratio * omega_a")
+            && ratio_desc.contains("-omega_b / omega_a")
+            && !ratio_desc.contains("omega_a / omega_b"),
+        "create_joint ratio description must document omega_b = -ratio * omega_a: {ratio_desc}"
+    );
+
+    let limits_desc = props["limits"]["description"]
+        .as_str()
+        .expect("limits description");
+    assert!(
+        limits_desc.contains("limits_unit") && limits_desc.contains("rad"),
+        "create_joint limits description must mention limits_unit ('deg' / 'rad'): {limits_desc}"
+    );
+
+    // 2. Create a valid part with geometry for joint tests
+    let create_part_resp = rpc_call(
+        &state,
+        json!({
+            "jsonrpc": "2.0",
+            "id": 7201,
+            "method": "tools/call",
+            "params": {
+                "name": "create_part",
+                "arguments": {
+                    "part_id": "p5t43_rotor",
+                    "name": "P5-T43 Rotor",
+                    "material": "steel_structural_aisi1020"
+                }
+            }
+        }),
+    )
+    .await;
+    assert_ne!(create_part_resp["result"]["isError"], true);
+
+    let add_prim_resp = rpc_call(
+        &state,
+        json!({
+            "jsonrpc": "2.0",
+            "id": 7202,
+            "method": "tools/call",
+            "params": {
+                "name": "add_feature_primitive",
+                "arguments": {
+                    "part_id": "p5t43_rotor",
+                    "primitive_type": "cylinder",
+                    "params": { "radius": 25.0, "height": 40.0 }
+                }
+            }
+        }),
+    )
+    .await;
+    assert_ne!(add_prim_resp["result"]["isError"], true);
+
+    // 3. Reject invalid limits_unit values (unknown strings, whitespace-padded, empty, non-strings)
+    //    both when limits are provided and when limits are omitted
+    let invalid_units = [
+        json!("degrees"),
+        json!("radians"),
+        json!("foo"),
+        json!(""),
+        json!("   "),
+        json!(" deg "),
+        json!(123),
+        json!(true),
+        json!([]),
+        json!({}),
+    ];
+
+    for (idx, bad_unit) in invalid_units.iter().enumerate() {
+        for (with_limits, suffix) in [(true, 0), (false, 100)] {
+            let mut arguments = json!({
+                "joint_id": format!("j_bad_{idx}_{suffix}"),
+                "joint_type": "revolute",
+                "part_a": "ground",
+                "part_b": "p5t43_rotor",
+                "axis": [0.0, 0.0, 1.0],
+                "limits_unit": bad_unit
+            });
+            if with_limits {
+                arguments["limits"] = json!([-45.0, 45.0]);
+            }
+
+            let resp = rpc_call(
+                &state,
+                json!({
+                    "jsonrpc": "2.0",
+                    "id": 7210 + idx as i64 + suffix as i64,
+                    "method": "tools/call",
+                    "params": {
+                        "name": "create_joint",
+                        "arguments": arguments
+                    }
+                }),
+            )
+            .await;
+
+            assert_eq!(
+                resp["result"]["isError"], true,
+                "Expected isError=true for limits_unit={bad_unit} (with_limits={with_limits}): {resp:?}"
+            );
+            let text = resp["result"]["content"][0]["text"]
+                .as_str()
+                .expect("error content text");
+            let env: Value = serde_json::from_str(text).expect("ErrorEnvelope JSON");
+            assert_eq!(
+                env["error"]["code"], "INVALID_ARGUMENT",
+                "Expected INVALID_ARGUMENT for limits_unit={bad_unit}: {env:?}"
+            );
+            assert_eq!(
+                env["error"]["param"], "limits_unit",
+                "Expected param='limits_unit' for limits_unit={bad_unit}: {env:?}"
+            );
+            let hint = env["error"]["hint"].as_str().unwrap_or("");
+            assert!(
+                hint.contains("'deg'") && hint.contains("'rad'"),
+                "Expected hint to list 'deg' and 'rad': {hint}"
+            );
+        }
+    }
+
+    // Also verify invalid ratio (zero and non-numeric) error hints use omega_b = -ratio * omega_a (not omega_a / omega_b)
+    for (idx, bad_ratio) in [json!(0.0), json!("not_a_number")].into_iter().enumerate() {
+        let bad_ratio_resp = rpc_call(
+            &state,
+            json!({
+                "jsonrpc": "2.0",
+                "id": 7350 + idx as i64,
+                "method": "tools/call",
+                "params": {
+                    "name": "create_joint",
+                    "arguments": {
+                        "joint_id": format!("j_bad_ratio_{idx}"),
+                        "joint_type": "gear",
+                        "part_a": "ground",
+                        "part_b": "p5t43_rotor",
+                        "ratio": bad_ratio
+                    }
+                }
+            }),
+        )
+        .await;
+        assert_eq!(bad_ratio_resp["result"]["isError"], true);
+        let bad_ratio_env: Value = serde_json::from_str(
+            bad_ratio_resp["result"]["content"][0]["text"]
+                .as_str()
+                .expect("bad ratio error text"),
+        )
+        .expect("ErrorEnvelope JSON");
+        assert_eq!(bad_ratio_env["error"]["code"], "INVALID_ARGUMENT");
+        assert_eq!(bad_ratio_env["error"]["param"], "ratio");
+        let ratio_hint = bad_ratio_env["error"]["hint"].as_str().unwrap_or("");
+        assert!(
+            ratio_hint.contains("omega_b = -ratio * omega_a")
+                && !ratio_hint.contains("omega_a / omega_b"),
+            "ratio error hint must document omega_b = -ratio * omega_a for ratio={bad_ratio}: {ratio_hint}"
+        );
+    }
+
+    // 4. Verify valid limits_unit variants (omitted, null, "deg", "DEG", "rad", "RAD") store exact SI radians
+    let valid_cases = [
+        (
+            "j_omitted",
+            None,
+            [-45.0, 90.0],
+            [-45.0_f64.to_radians(), 90.0_f64.to_radians()],
+        ),
+        (
+            "j_null",
+            Some(Value::Null),
+            [-30.0, 60.0],
+            [-30.0_f64.to_radians(), 60.0_f64.to_radians()],
+        ),
+        (
+            "j_deg_lower",
+            Some(json!("deg")),
+            [-90.0, 90.0],
+            [-std::f64::consts::FRAC_PI_2, std::f64::consts::FRAC_PI_2],
+        ),
+        (
+            "j_deg_upper",
+            Some(json!("DEG")),
+            [-180.0, 180.0],
+            [-std::f64::consts::PI, std::f64::consts::PI],
+        ),
+        (
+            "j_rad_lower",
+            Some(json!("rad")),
+            [-0.5, 1.25],
+            [-0.5, 1.25],
+        ),
+        (
+            "j_rad_upper",
+            Some(json!("RAD")),
+            [-1.5, 2.0],
+            [-1.5, 2.0],
+        ),
+    ];
+
+    for (idx, (jid, unit_opt, input_limits, expected_rad)) in valid_cases.into_iter().enumerate() {
+        let mut arguments = json!({
+            "joint_id": jid,
+            "joint_type": "revolute",
+            "part_a": "ground",
+            "part_b": "p5t43_rotor",
+            "axis": [0.0, 0.0, 1.0],
+            "limits": input_limits
+        });
+        if let Some(u) = unit_opt {
+            arguments["limits_unit"] = u;
+        }
+
+        let resp = rpc_call(
+            &state,
+            json!({
+                "jsonrpc": "2.0",
+                "id": 7360 + idx as i64,
+                "method": "tools/call",
+                "params": {
+                    "name": "create_joint",
+                    "arguments": arguments
+                }
+            }),
+        )
+        .await;
+        assert_ne!(
+            resp["result"]["isError"], true,
+            "Expected create_joint '{jid}' to succeed: {resp:?}"
+        );
+
+        let guard = state.read();
+        let rec = guard
+            .physics_world
+            .joints()
+            .get(jid)
+            .expect("joint must be registered in physics_world");
+        match rec.joint_type {
+            mcp_cad_physics::joint::CadJointType::Revolute { limits: Some(stored), .. } => {
+                assert!(
+                    (stored[0] - expected_rad[0]).abs() < 1e-12
+                        && (stored[1] - expected_rad[1]).abs() < 1e-12,
+                    "Joint '{jid}' expected stored SI radians {expected_rad:?}, got {stored:?}"
+                );
+            }
+            ref other => panic!("Expected Revolute with limits for '{jid}', got {other:?}"),
+        }
+    }
+
+    // 5. Verify prismatic joints also reject invalid limits_unit and keep limits in active length_unit
+    let bad_prism_resp = rpc_call(
+        &state,
+        json!({
+            "jsonrpc": "2.0",
+            "id": 7380,
+            "method": "tools/call",
+            "params": {
+                "name": "create_joint",
+                "arguments": {
+                    "joint_id": "j_prism_bad_unit",
+                    "joint_type": "prismatic",
+                    "part_a": "ground",
+                    "part_b": "p5t43_rotor",
+                    "axis": [1.0, 0.0, 0.0],
+                    "limits": [-50.0, 50.0],
+                    "limits_unit": "mm"
+                }
+            }
+        }),
+    )
+    .await;
+    assert_eq!(bad_prism_resp["result"]["isError"], true);
+    let bad_prism_env: Value = serde_json::from_str(
+        bad_prism_resp["result"]["content"][0]["text"]
+            .as_str()
+            .expect("prismatic bad limits_unit text"),
+    )
+    .expect("ErrorEnvelope JSON");
+    assert_eq!(bad_prism_env["error"]["code"], "INVALID_ARGUMENT");
+    assert_eq!(bad_prism_env["error"]["param"], "limits_unit");
+
+    let valid_prism_resp = rpc_call(
+        &state,
+        json!({
+            "jsonrpc": "2.0",
+            "id": 7381,
+            "method": "tools/call",
+            "params": {
+                "name": "create_joint",
+                "arguments": {
+                    "joint_id": "j_prism_valid_unit",
+                    "joint_type": "prismatic",
+                    "part_a": "ground",
+                    "part_b": "p5t43_rotor",
+                    "axis": [1.0, 0.0, 0.0],
+                    "limits": [-50.0, 100.0],
+                    "limits_unit": "rad"
+                }
+            }
+        }),
+    )
+    .await;
+    assert_ne!(valid_prism_resp["result"]["isError"], true);
+    let guard = state.read();
+    match guard.physics_world.joints().get("j_prism_valid_unit").expect("prismatic joint").joint_type {
+        mcp_cad_physics::joint::CadJointType::Prismatic { limits: Some(stored), .. } => {
+            assert!(
+                (stored[0] - (-0.05)).abs() < 1e-12 && (stored[1] - 0.10).abs() < 1e-12,
+                "Prismatic joint limits must remain scaled by length_unit (mm -> m), got {stored:?}"
+            );
+        }
+        ref other => panic!("Expected Prismatic with limits, got {other:?}"),
+    }
+}
+
+#[tokio::test]
+async fn test_mcp_p5_t51_coupled_sim_strict_validation_and_tolerance_units() {
+    let state = EngineState::new()
+        .expect("EngineState initialization failed")
+        .into_shared();
+
+    // 1. Verify tools/list schema documents tolerance + length_unit on fixed_faces and loads
+    let list_resp = rpc_call(
+        &state,
+        json!({
+            "jsonrpc": "2.0",
+            "id": 7400,
+            "method": "tools/list"
+        }),
+    )
+    .await;
+    let tools = list_resp["result"]["tools"]
+        .as_array()
+        .expect("tools must be an array");
+    let bake_tool = tools
+        .iter()
+        .find(|t| t["name"] == "bake_coupled_simulation")
+        .expect("bake_coupled_simulation tool must exist");
+    let fixed_desc = bake_tool["inputSchema"]["properties"]["fixed_faces"]["description"]
+        .as_str()
+        .expect("fixed_faces description");
+    let loads_desc = bake_tool["inputSchema"]["properties"]["loads"]["description"]
+        .as_str()
+        .expect("loads description");
+    assert!(
+        fixed_desc.contains("tolerance") && fixed_desc.contains("length_unit"),
+        "fixed_faces description must document tolerance in active length_unit, got: {fixed_desc}"
+    );
+    assert!(
+        loads_desc.contains("tolerance") && loads_desc.contains("length_unit"),
+        "loads description must document tolerance in active length_unit, got: {loads_desc}"
+    );
+
+    // 2. Create a simple beam part (100x20x20 mm)
+    let _ = parse_content(
+        &rpc_call(
+            &state,
+            json!({
+                "jsonrpc": "2.0",
+                "id": 7401,
+                "method": "tools/call",
+                "params": {
+                    "name": "create_part",
+                    "arguments": {
+                        "part_id": "p5t51_beam",
+                        "name": "P5-T51 Beam",
+                        "material": "steel_structural_aisi1020"
+                    }
+                }
+            }),
+        )
+        .await,
+    );
+    let _ = parse_content(
+        &rpc_call(
+            &state,
+            json!({
+                "jsonrpc": "2.0",
+                "id": 7402,
+                "method": "tools/call",
+                "params": {
+                    "name": "add_feature_primitive",
+                    "arguments": {
+                        "part_id": "p5t51_beam",
+                        "primitive_type": "box",
+                        "params": { "width": 100.0, "height": 20.0, "depth": 20.0 }
+                    }
+                }
+            }),
+        )
+        .await,
+    );
+
+    // 3. Reject negative / non-numeric / non-integer parameters in bake_coupled_simulation
+    let invalid_bake_cases: Vec<(&str, Value)> = vec![
+        ("contact_friction", json!(-0.5)),
+        ("contact_friction", json!("0.2")),
+        ("max_frames", json!(-1)),
+        ("max_frames", json!(4.5)),
+        ("max_frames", json!("10")),
+        ("dt_ms", json!("1.0")),
+        ("dt_min_ms", json!("0.01")),
+        ("dt_max_ms", json!(false)),
+        ("output_fps", json!("60")),
+        ("hht_alpha", json!("-0.05")),
+        ("wait_timeout_ms", json!(-10)),
+        ("wait_timeout_ms", json!("30000")),
+        ("duration_s", json!("0.02")),
+    ];
+    for (idx, (param, bad_val)) in invalid_bake_cases.into_iter().enumerate() {
+        let resp = rpc_call(
+            &state,
+            json!({
+                "jsonrpc": "2.0",
+                "id": 7410 + idx as i64,
+                "method": "tools/call",
+                "params": {
+                    "name": "bake_coupled_simulation",
+                    "arguments": {
+                        "action": "bake",
+                        "part_ids": ["p5t51_beam"],
+                        param: bad_val
+                    }
+                }
+            }),
+        )
+        .await;
+        assert_eq!(
+            resp["result"]["isError"], true,
+            "bake_coupled_simulation must reject {param}={bad_val}: {resp:?}"
+        );
+        let env: Value = serde_json::from_str(
+            resp["result"]["content"][0]["text"]
+                .as_str()
+                .expect("error text"),
+        )
+        .expect("ErrorEnvelope JSON");
+        assert_eq!(env["error"]["code"], "INVALID_ARGUMENT");
+        assert_eq!(env["error"]["param"], param);
+    }
+
+    // Also reject invalid wait_timeout_ms on action='status'
+    let bad_status_resp = rpc_call(
+        &state,
+        json!({
+            "jsonrpc": "2.0",
+            "id": 7440,
+            "method": "tools/call",
+            "params": {
+                "name": "bake_coupled_simulation",
+                "arguments": {
+                    "action": "status",
+                    "wait_timeout_ms": -50
+                }
+            }
+        }),
+    )
+    .await;
+    assert_eq!(bad_status_resp["result"]["isError"], true);
+    let bad_status_env: Value = serde_json::from_str(
+        bad_status_resp["result"]["content"][0]["text"]
+            .as_str()
+            .expect("status error text"),
+    )
+    .expect("ErrorEnvelope JSON");
+    assert_eq!(bad_status_env["error"]["code"], "INVALID_ARGUMENT");
+    assert_eq!(bad_status_env["error"]["param"], "wait_timeout_ms");
+
+    // 4. Reject invalid fixed_faces[].tolerance and loads[].tolerance
+    let bad_tol_resp = rpc_call(
+        &state,
+        json!({
+            "jsonrpc": "2.0",
+            "id": 7441,
+            "method": "tools/call",
+            "params": {
+                "name": "bake_coupled_simulation",
+                "arguments": {
+                    "action": "bake",
+                    "part_ids": ["p5t51_beam"],
+                    "fixed_faces": [{"part_id": "p5t51_beam", "face": "min_x", "tolerance": -2.0}]
+                }
+            }
+        }),
+    )
+    .await;
+    assert_eq!(bad_tol_resp["result"]["isError"], true);
+    let bad_tol_env: Value = serde_json::from_str(
+        bad_tol_resp["result"]["content"][0]["text"]
+            .as_str()
+            .expect("tolerance error text"),
+    )
+    .expect("ErrorEnvelope JSON");
+    assert_eq!(bad_tol_env["error"]["code"], "INVALID_ARGUMENT");
+    assert_eq!(bad_tol_env["error"]["param"], "fixed_faces[].tolerance");
+
+    // 5. Run a quick valid bake with mm tolerance (2.0 mm => 0.002 m), then validate query_simulation_frame
+    let bake = parse_content(
+        &rpc_call(
+            &state,
+            json!({
+                "jsonrpc": "2.0",
+                "id": 7450,
+                "method": "tools/call",
+                "params": {
+                    "name": "bake_coupled_simulation",
+                    "arguments": {
+                        "action": "bake",
+                        "accuracy_level": "standard",
+                        "part_ids": ["p5t51_beam"],
+                        "duration_s": 0.004,
+                        "dt_ms": 1.0,
+                        "enable_fracture": false,
+                        "length_unit": "mm",
+                        "fixed_faces": [{"part_id": "p5t51_beam", "face": "min_x", "tolerance": 2.0}],
+                        "loads": [{"part_id": "p5t51_beam", "face": "max_x", "force": [0.0, -250.0, 0.0], "tolerance": 2.0}]
+                    }
+                }
+            }),
+        )
+        .await,
+    );
+    assert_eq!(bake["status"], "completed");
+    let sim_id = bake["simulation_id"].as_str().expect("simulation_id");
+
+    // Negative frame_index must return FRAME_OUT_OF_RANGE with param == "frame_index"
+    let neg_frame_resp = rpc_call(
+        &state,
+        json!({
+            "jsonrpc": "2.0",
+            "id": 7451,
+            "method": "tools/call",
+            "params": {
+                "name": "query_simulation_frame",
+                "arguments": {
+                    "simulation_id": sim_id,
+                    "frame_index": -1
+                }
+            }
+        }),
+    )
+    .await;
+    assert_eq!(neg_frame_resp["result"]["isError"], true);
+    let neg_frame_env: Value = serde_json::from_str(
+        neg_frame_resp["result"]["content"][0]["text"]
+            .as_str()
+            .expect("neg frame text"),
+    )
+    .expect("ErrorEnvelope JSON");
+    assert_eq!(neg_frame_env["error"]["code"], "FRAME_OUT_OF_RANGE");
+    assert_eq!(neg_frame_env["error"]["param"], "frame_index");
+
+    // Non-integer frame_index and non-numeric time_s must return INVALID_ARGUMENT
+    for (idx, (param, bad_val)) in [
+        ("frame_index", json!(1.5)),
+        ("frame_index", json!("0")),
+        ("frame_index", json!(true)),
+        ("time_s", json!("0.001")),
+        ("time_s", json!(-0.01)),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let resp = rpc_call(
+            &state,
+            json!({
+                "jsonrpc": "2.0",
+                "id": 7460 + idx as i64,
+                "method": "tools/call",
+                "params": {
+                    "name": "query_simulation_frame",
+                    "arguments": {
+                        "simulation_id": sim_id,
+                        param: bad_val
+                    }
+                }
+            }),
+        )
+        .await;
+        assert_eq!(
+            resp["result"]["isError"], true,
+            "query_simulation_frame must reject {param}={bad_val}: {resp:?}"
+        );
+        let env: Value = serde_json::from_str(
+            resp["result"]["content"][0]["text"]
+                .as_str()
+                .expect("query error text"),
+        )
+        .expect("ErrorEnvelope JSON");
+        assert_eq!(env["error"]["code"], "INVALID_ARGUMENT");
+        assert_eq!(env["error"]["param"], param);
+    }
+
+    // Explicit null frame_index must still return the latest solved frame
+    let latest = parse_content(
+        &rpc_call(
+            &state,
+            json!({
+                "jsonrpc": "2.0",
+                "id": 7470,
+                "method": "tools/call",
+                "params": {
+                    "name": "query_simulation_frame",
+                    "arguments": {
+                        "simulation_id": sim_id,
+                        "frame_index": null
+                    }
+                }
+            }),
+        )
+        .await,
+    );
+    assert_eq!(latest["simulation_id"], sim_id);
+    assert_eq!(
+        latest["frame_index"].as_u64().unwrap(),
+        latest["total_frames"].as_u64().unwrap() - 1
+    );
+}
+
+#[tokio::test]
+async fn test_mcp_p5_t58_bake_coupled_simulation_initial_overlap_mode_contract() {
+    let state = EngineState::new()
+        .expect("EngineState initialization failed")
+        .into_shared();
+
+    // 1. Verify tools/list exposes initial_overlap_mode and initial_overlap_ramp_ms on bake_coupled_simulation
+    let list_resp = rpc_call(
+        &state,
+        json!({
+            "jsonrpc": "2.0",
+            "id": 7500,
+            "method": "tools/list"
+        }),
+    )
+    .await;
+    let tools = list_resp["result"]["tools"]
+        .as_array()
+        .expect("tools must be an array");
+    let bake_tool = tools
+        .iter()
+        .find(|t| t["name"] == "bake_coupled_simulation")
+        .expect("bake_coupled_simulation tool must exist");
+    let props = &bake_tool["inputSchema"]["properties"];
+    assert_eq!(props["initial_overlap_mode"]["type"], json!("string"));
+    assert_eq!(
+        props["initial_overlap_mode"]["enum"],
+        json!(["offset", "ramp_in", "strict"])
+    );
+    assert_eq!(props["initial_overlap_ramp_ms"]["type"], json!("number"));
+    let ramp_desc = props["initial_overlap_ramp_ms"]["description"]
+        .as_str()
+        .expect("initial_overlap_ramp_ms description");
+    assert!(
+        ramp_desc.contains("milliseconds") && ramp_desc.contains("(ms"),
+        "initial_overlap_ramp_ms description must document milliseconds (ms), got: {ramp_desc}"
+    );
+
+    // 2. Create two slightly overlapping blocks (by 0.25 mm along X) to verify initial_overlap_mode behavior end-to-end
+    for (idx, (pid, x_mm)) in [("p5t58_block_a", 0.0), ("p5t58_block_b", 19.75)]
+        .into_iter()
+        .enumerate()
+    {
+        let _ = parse_content(
+            &rpc_call(
+                &state,
+                json!({
+                    "jsonrpc": "2.0",
+                    "id": 7501 + (idx as i64) * 2,
+                    "method": "tools/call",
+                    "params": {
+                        "name": "create_part",
+                        "arguments": {
+                            "part_id": pid,
+                            "name": pid,
+                            "material": "steel_structural_aisi1020"
+                        }
+                    }
+                }),
+            )
+            .await,
+        );
+        let _ = parse_content(
+            &rpc_call(
+                &state,
+                json!({
+                    "jsonrpc": "2.0",
+                    "id": 7502 + (idx as i64) * 2,
+                    "method": "tools/call",
+                    "params": {
+                        "name": "add_feature_primitive",
+                        "arguments": {
+                            "part_id": pid,
+                            "primitive_type": "box",
+                            "params": {
+                                "width": 20.0,
+                                "height": 20.0,
+                                "depth": 20.0,
+                                "position": [x_mm, 0.0, 0.0]
+                            }
+                        }
+                    }
+                }),
+            )
+            .await,
+        );
+    }
+
+    // 3. Reject invalid initial_overlap_mode and initial_overlap_ramp_ms via JSON-RPC ErrorEnvelope
+    let invalid_cases: Vec<(&str, Value)> = vec![
+        ("initial_overlap_mode", json!("invalid_mode")),
+        ("initial_overlap_mode", json!(42)),
+        ("initial_overlap_mode", json!(true)),
+        ("initial_overlap_ramp_ms", json!(0.0)),
+        ("initial_overlap_ramp_ms", json!(-2.0)),
+        ("initial_overlap_ramp_ms", json!("1.0")),
+    ];
+    for (idx, (param, bad_val)) in invalid_cases.into_iter().enumerate() {
+        let resp = rpc_call(
+            &state,
+            json!({
+                "jsonrpc": "2.0",
+                "id": 7510 + idx as i64,
+                "method": "tools/call",
+                "params": {
+                    "name": "bake_coupled_simulation",
+                    "arguments": {
+                        "action": "bake",
+                        "part_ids": ["p5t58_block_a", "p5t58_block_b"],
+                        param: bad_val
+                    }
+                }
+            }),
+        )
+        .await;
+        let env = parse_error_envelope(&resp);
+        assert_eq!(env.error.code, "INVALID_ARGUMENT");
+        assert_eq!(env.error.param.as_deref(), Some(param));
+    }
+
+    // 4. Run bake_coupled_simulation with initial_overlap_mode="ramp_in" and initial_overlap_ramp_ms=1.0
+    let bake_ramp = parse_content(
+        &rpc_call(
+            &state,
+            json!({
+                "jsonrpc": "2.0",
+                "id": 7520,
+                "method": "tools/call",
+                "params": {
+                    "name": "bake_coupled_simulation",
+                    "arguments": {
+                        "action": "bake",
+                        "accuracy_level": "standard",
+                        "part_ids": ["p5t58_block_a", "p5t58_block_b"],
+                        "duration_s": 0.002,
+                        "dt_ms": 1.0,
+                        "enable_fracture": false,
+                        "initial_overlap_mode": "ramp_in",
+                        "initial_overlap_ramp_ms": 1.0,
+                        "fixed_faces": [{"part_id": "p5t58_block_a", "face": "min_x"}]
+                    }
+                }
+            }),
+        )
+        .await,
+    );
+    assert_eq!(bake_ramp["status"], "completed");
+    let events = bake_ramp["events"].as_array().expect("events array");
+    let overlap_ev = events
+        .iter()
+        .find(|e| e["kind"] == "initial_contact_overlap")
+        .expect("expected initial_contact_overlap diagnostic event");
+    let desc = overlap_ev["description"].as_str().unwrap_or("");
+    assert!(
+        desc.contains("RampIn"),
+        "Expected RampIn mode in initial_contact_overlap event description, got: {desc}"
+    );
+}
+
+#[tokio::test]
+async fn test_mcp_sculpt_primitives_subdivide_stroke_and_project_roundtrip() {
+    let state = EngineState::new()
+        .expect("EngineState initialization failed")
+        .into_shared();
+
+    // 1. Create clay sphere part in default 'mm' units
+    parse_content(
+        &rpc_call(
+            &state,
+            json!({
+                "jsonrpc": "2.0",
+                "id": 9801,
+                "method": "tools/call",
+                "params": {
+                    "name": "create_part",
+                    "arguments": {
+                        "part_id": "sculpt_head",
+                        "name": "Sculpt Bust",
+                        "material": "pla_filament_3dprint"
+                    }
+                }
+            }),
+        )
+        .await,
+    );
+
+    let add_res = parse_content(
+        &rpc_call(
+            &state,
+            json!({
+                "jsonrpc": "2.0",
+                "id": 9802,
+                "method": "tools/call",
+                "params": {
+                    "name": "add_feature_primitive",
+                    "arguments": {
+                        "part_id": "sculpt_head",
+                        "primitive_type": "sculpt_clay_sphere",
+                        "params": { "radius": 36.0, "subdivisions": 2 }
+                    }
+                }
+            }),
+        )
+        .await,
+    );
+    assert_eq!(add_res["primitive_type"], "sculpt_clay_sphere");
+
+    // 2. Subdivide 1x (320 -> 1280 tris)
+    let sub_res = parse_content(
+        &rpc_call(
+            &state,
+            json!({
+                "jsonrpc": "2.0",
+                "id": 9803,
+                "method": "tools/call",
+                "params": {
+                    "name": "subdivide_mesh",
+                    "arguments": {
+                        "part_id": "sculpt_head",
+                        "iterations": 1,
+                        "smooth_factor": 0.12
+                    }
+                }
+            }),
+        )
+        .await,
+    );
+    assert_eq!(sub_res["triangles_count"], 1280);
+
+    // 3. Apply a symmetric clay_buildup stroke with dyntopo in 'mm' and another in 'm'
+    let stroke_mm = parse_content(
+        &rpc_call(
+            &state,
+            json!({
+                "jsonrpc": "2.0",
+                "id": 9804,
+                "method": "tools/call",
+                "params": {
+                    "name": "sculpt_stroke",
+                    "arguments": {
+                        "part_id": "sculpt_head",
+                        "brush": "clay_buildup",
+                        "radius_mm": 14.0,
+                        "strength": 0.65,
+                        "symmetry_x": true,
+                        "radial_count": 2,
+                        "dyntopo_enabled": true,
+                        "points": [{
+                            "position": [16.0, 0.0, 32.0],
+                            "normal": [0.45, 0.0, 0.89],
+                            "delta": [1.0, 0.0, 2.0]
+                        }]
+                    }
+                }
+            }),
+        )
+        .await,
+    );
+    assert!(stroke_mm["triangles_count"].as_u64().unwrap() >= 1280);
+
+    let stroke_m = parse_content(
+        &rpc_call(
+            &state,
+            json!({
+                "jsonrpc": "2.0",
+                "id": 9805,
+                "method": "tools/call",
+                "params": {
+                    "name": "sculpt_stroke",
+                    "arguments": {
+                        "part_id": "sculpt_head",
+                        "brush": "inflate",
+                        "radius_mm": 12.0,
+                        "strength": 0.45,
+                        "symmetry_x": true,
+                        "dyntopo_enabled": true,
+                        "length_unit": "m",
+                        "points": [{
+                            "position": [0.0, 0.015, 0.032],
+                            "normal": [0.0, 0.42, 0.90]
+                        }]
+                    }
+                }
+            }),
+        )
+        .await,
+    );
+    assert_eq!(stroke_m["length_unit"], "m");
+
+    // 4. Validate mesh watertightness and save/load roundtrip
+    let val_res = parse_content(
+        &rpc_call(
+            &state,
+            json!({
+                "jsonrpc": "2.0",
+                "id": 9806,
+                "method": "tools/call",
+                "params": {
+                    "name": "validate_mesh",
+                    "arguments": { "part_id": "sculpt_head" }
+                }
+            }),
+        )
+        .await,
+    );
+    assert_eq!(val_res["topology"]["is_watertight"], true);
+    assert_eq!(val_res["topology"]["non_manifold_edges_count"], 0);
+
+    let proj_path = std::env::temp_dir().join(format!("sculpt_project_{}.json", uuid::Uuid::new_v4()));
+    parse_content(
+        &rpc_call(
+            &state,
+            json!({
+                "jsonrpc": "2.0",
+                "id": 9807,
+                "method": "tools/call",
+                "params": {
+                    "name": "save_project",
+                    "arguments": { "path": proj_path.to_str().unwrap() }
+                }
+            }),
+        )
+        .await,
+    );
+
+    let state2 = EngineState::new().unwrap().into_shared();
+    parse_content(
+        &rpc_call(
+            &state2,
+            json!({
+                "jsonrpc": "2.0",
+                "id": 9808,
+                "method": "tools/call",
+                "params": {
+                    "name": "load_project",
+                    "arguments": { "path": proj_path.to_str().unwrap() }
+                }
+            }),
+        )
+        .await,
+    );
+    let _ = std::fs::remove_file(&proj_path);
+
+    let tree_res = parse_content(
+        &rpc_call(
+            &state2,
+            json!({
+                "jsonrpc": "2.0",
+                "id": 9809,
+                "method": "tools/call",
+                "params": {
+                    "name": "get_feature_tree",
+                    "arguments": { "part_id": "sculpt_head" }
+                }
+            }),
+        )
+        .await,
+    );
+    assert_eq!(tree_res["dag"].as_array().unwrap().len(), 4);
+
+    // 5. Verify sculpt_bust_blank primitive too
+    parse_content(
+        &rpc_call(
+            &state,
+            json!({
+                "jsonrpc": "2.0",
+                "id": 9810,
+                "method": "tools/call",
+                "params": {
+                    "name": "create_part",
+                    "arguments": {
+                        "part_id": "sculpt_bust",
+                        "name": "Bust Blank",
+                        "material": "pla_filament_3dprint"
+                    }
+                }
+            }),
+        )
+        .await,
+    );
+    let bust_res = parse_content(
+        &rpc_call(
+            &state,
+            json!({
+                "jsonrpc": "2.0",
+                "id": 9811,
+                "method": "tools/call",
+                "params": {
+                    "name": "add_feature_primitive",
+                    "arguments": {
+                        "part_id": "sculpt_bust",
+                        "primitive_type": "sculpt_bust_blank",
+                        "params": { "scale": 40.0, "subdivisions": 2 }
+                    }
+                }
+            }),
+        )
+        .await,
+    );
+    assert_eq!(bust_res["primitive_type"], "sculpt_bust_blank");
+}
+
+#[tokio::test]
+async fn test_mcp_p5_t64_import_stl_early_validation_and_create_part_is_fixed_contract() {
+    let state = EngineState::new()
+        .expect("EngineState initialization failed")
+        .into_shared();
+
+    let parse_content = |resp: &Value| -> Value {
+        let text = resp["result"]["content"][0]["text"]
+            .as_str()
+            .expect("content[0].text must be string");
+        serde_json::from_str(text).expect("content[0].text must be valid JSON")
+    };
+
+    // 1. create_part rejects non-boolean non-null `is_fixed` with INVALID_ARGUMENT (param: "is_fixed")
+    for (idx, bad_fixed) in [json!("true"), json!("false"), json!(1), json!(0), json!([]), json!({})]
+        .iter()
+        .enumerate()
+    {
+        let resp = rpc_call(
+            &state,
+            json!({
+                "jsonrpc": "2.0",
+                "id": 9900 + idx as i64,
+                "method": "tools/call",
+                "params": {
+                    "name": "create_part",
+                    "arguments": {
+                        "name": "Bracket",
+                        "material": "aluminum_6061_t6",
+                        "is_fixed": bad_fixed
+                    }
+                }
+            }),
+        )
+        .await;
+        assert_eq!(resp["result"]["isError"], true, "bad_fixed={bad_fixed}: {resp:?}");
+        let env = parse_content(&resp);
+        assert_eq!(env["error"]["code"], "INVALID_ARGUMENT");
+        assert_eq!(env["error"]["param"], "is_fixed");
+    }
+
+    // Create one baseline part with explicit `is_fixed: null` (must default to false)
+    let create_ok = rpc_call(
+        &state,
+        json!({
+            "jsonrpc": "2.0",
+            "id": 9910,
+            "method": "tools/call",
+            "params": {
+                "name": "create_part",
+                "arguments": {
+                    "part_id": "p5t64_existing",
+                    "name": "P5T64 Baseline",
+                    "material": "aluminum_6061_t6",
+                    "is_fixed": null
+                }
+            }
+        }),
+    )
+    .await;
+    assert_ne!(create_ok["result"]["isError"], true);
+    let create_data = parse_content(&create_ok);
+    assert_eq!(create_data["is_fixed"], false);
+
+    // 2. import_stl rejects empty/whitespace/wrong-type/reserved/duplicate/unknown-material
+    //    BEFORE filesystem I/O (using a nonexistent STL path so IO_ERROR must NOT trigger).
+    let nonexistent_stl = "./output/nonexistent_p5t64_contract.stl";
+    let invalid_cases = [
+        ("INVALID_ARGUMENT", "filepath", json!({})),
+        ("INVALID_ARGUMENT", "filepath", json!({ "filepath": "" })),
+        ("INVALID_ARGUMENT", "filepath", json!({ "filepath": "   " })),
+        ("INVALID_ARGUMENT", "filepath", json!({ "filepath": 123 })),
+        ("INVALID_ARGUMENT", "file_path", json!({ "file_path": "  " })),
+        ("INVALID_ARGUMENT", "file_path", json!({ "file_path": false })),
+        ("INVALID_ARGUMENT", "file_path", json!({ "filepath": nonexistent_stl, "file_path": "" })),
+        ("INVALID_ARGUMENT", "name", json!({ "filepath": nonexistent_stl, "name": "" })),
+        ("INVALID_ARGUMENT", "name", json!({ "filepath": nonexistent_stl, "name": "   " })),
+        ("INVALID_ARGUMENT", "name", json!({ "filepath": nonexistent_stl, "name": 42 })),
+        ("INVALID_ARGUMENT", "part_id", json!({ "filepath": nonexistent_stl, "part_id": "" })),
+        ("INVALID_ARGUMENT", "part_id", json!({ "filepath": nonexistent_stl, "id": "  " })),
+        ("INVALID_ARGUMENT", "part_id", json!({ "filepath": nonexistent_stl, "part_id": 123 })),
+        ("INVALID_ARGUMENT", "part_id", json!({ "filepath": nonexistent_stl, "part_id": "  ground  " })),
+        ("INVALID_ARGUMENT", "part_id", json!({ "filepath": nonexistent_stl, "id": "WORLD" })),
+        ("INVALID_ARGUMENT", "material", json!({ "filepath": nonexistent_stl, "material": "" })),
+        ("INVALID_ARGUMENT", "material", json!({ "filepath": nonexistent_stl, "material": 99 })),
+        ("INVALID_ARGUMENT", "is_fixed", json!({ "filepath": nonexistent_stl, "is_fixed": "true" })),
+        ("INVALID_ARGUMENT", "is_fixed", json!({ "filepath": nonexistent_stl, "is_fixed": 1 })),
+        ("PART_ALREADY_EXISTS", "part_id", json!({ "filepath": nonexistent_stl, "part_id": "  p5t64_existing  " })),
+        ("UNKNOWN_MATERIAL", "material", json!({ "filepath": nonexistent_stl, "material": "vibranium" })),
+    ];
+
+    for (idx, (expected_code, expected_param, bad_args)) in invalid_cases.iter().enumerate() {
+        let resp = rpc_call(
+            &state,
+            json!({
+                "jsonrpc": "2.0",
+                "id": 9920 + idx as i64,
+                "method": "tools/call",
+                "params": {
+                    "name": "import_stl",
+                    "arguments": bad_args
+                }
+            }),
+        )
+        .await;
+        assert_eq!(resp["result"]["isError"], true, "args={bad_args}: {resp:?}");
+        let env = parse_content(&resp);
+        assert_eq!(env["error"]["code"], *expected_code, "args={bad_args}: {env:?}");
+        assert_eq!(env["error"]["param"], *expected_param, "args={bad_args}: {env:?}");
+    }
+
+    // Scene still contains only the single baseline part
+    let list_resp = rpc_call(
+        &state,
+        json!({
+            "jsonrpc": "2.0",
+            "id": 9960,
+            "method": "tools/call",
+            "params": { "name": "list_parts", "arguments": {} }
+        }),
+    )
+    .await;
+    assert_eq!(parse_content(&list_resp)["parts_count"], 1);
+
+    // 3. Export a valid STL and import via `filepath: null` + `file_path` + `is_fixed: null`
+    let _ = rpc_call(
+        &state,
+        json!({
+            "jsonrpc": "2.0",
+            "id": 9961,
+            "method": "tools/call",
+            "params": {
+                "name": "add_feature_primitive",
+                "arguments": {
+                    "part_id": "p5t64_existing",
+                    "primitive_type": "box",
+                    "params": { "width": 20.0, "height": 15.0, "depth": 10.0 }
+                }
+            }
+        }),
+    )
+    .await;
+
+    let tmp_dir = std::env::temp_dir().join(format!("mcpcad_p5t64_contract_{}", uuid::Uuid::new_v4().simple()));
+    let stl_path = tmp_dir.join("p5t64_contract.stl");
+    let exp_resp = rpc_call(
+        &state,
+        json!({
+            "jsonrpc": "2.0",
+            "id": 9962,
+            "method": "tools/call",
+            "params": {
+                "name": "export_stl",
+                "arguments": {
+                    "part_id": "p5t64_existing",
+                    "filepath": stl_path.to_str().unwrap(),
+                    "binary": true
+                }
+            }
+        }),
+    )
+    .await;
+    assert_ne!(exp_resp["result"]["isError"], true);
+
+    let imp_ok = rpc_call(
+        &state,
+        json!({
+            "jsonrpc": "2.0",
+            "id": 9963,
+            "method": "tools/call",
+            "params": {
+                "name": "import_stl",
+                "arguments": {
+                    "filepath": null,
+                    "file_path": stl_path.to_str().unwrap(),
+                    "part_id": "  p5t64_imported  ",
+                    "name": "  Contract STL  ",
+                    "material": null,
+                    "is_fixed": null
+                }
+            }
+        }),
+    )
+    .await;
+    assert_ne!(imp_ok["result"]["isError"], true, "imp_ok={imp_ok:?}");
+    let imp_data = parse_content(&imp_ok);
+    assert_eq!(imp_data["part_id"], "p5t64_imported");
+    assert_eq!(imp_data["name"], "Contract STL");
+    assert_eq!(imp_data["is_fixed"], false);
+
+    let _ = std::fs::remove_dir_all(tmp_dir);
 }

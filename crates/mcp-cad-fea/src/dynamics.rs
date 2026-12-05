@@ -22,14 +22,23 @@ use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 
 use crate::boundary::{BoundaryConditions, HubNodeSelector, ResolvedBoundary};
-use crate::contact::{AnalyticalRigidSurface, ContactPairSpec, DeformedSurfaceMesh};
+use crate::contact::{
+    build_crack_self_contact_stencils_for_body, evaluate_crack_self_contact_for_body,
+    measure_crack_self_penetration_for_body, update_crack_self_contact_multipliers,
+    AnalyticalRigidSurface, ContactPairSpec, ContactSolverOptions, CrackFacePair,
+    CrackSelfContactStencil, DeformedSurfaceMesh, EvaluatedCrackSelfContact,
+    SelfContactSearchParams,
+};
 use crate::damage::{
     effective_stiffness_factor, evaluate_element_damage, DamageMaterialParams, ElementDamageState,
 };
 use crate::elasticity::{von_mises_from_voigt, GaussPointState, J2MaterialParams};
 use crate::element::{rotate_voigt_stress, Tet10Element, Tet4Element, Vector12, Vector30};
 use crate::error::FeaError;
-use crate::fracture::{partition_fractured_body, DetachedFragment};
+use crate::fracture::{
+    apply_face_splitting_step_with_map, compute_face_splitting_stiffness_scales,
+    partition_fractured_body, ConservationCheck, DetachedFragment, FractureTopologyMode,
+};
 use crate::solver::{CsrMatrix, SolverOptions};
 use crate::sparse_solver::{
     solve_linear_robust, solve_spd_newton_cached, LinearSolverKind, SparseSolverCache,
@@ -114,6 +123,25 @@ impl TimeForceCurve {
     }
 }
 
+/// Strategy for handling initial geometric overlap ($g_0 < 0$) between contact surfaces at $t = 0$ (`P5-T23`).
+#[derive(Debug, Clone, Copy, PartialEq, Default, Serialize, Deserialize)]
+pub enum InitialContactOverlapMode {
+    /// Suppress non-physical $t = 0$ penalty impulse by recording a per-node initial gap offset
+    /// $\Delta g_0 = (\delta_{\text{smooth}} - g_0)^+$ that decays monotonically after accepted steps
+    /// as the node separates (default; prevents explosive shock on coarse / zero-backlash meshes).
+    #[default]
+    Offset,
+    /// Start stress-free at $t = 0$ ($\Delta g(0) = \Delta g_0$) and smoothly resolve the initial
+    /// interference over `duration_s` seconds via a $C^2$ cosine ramp (for shrink / press fits).
+    RampIn {
+        /// Ramp-in duration in seconds (clamped to $\ge \Delta t_0$ when $\le 0$).
+        duration_s: f64,
+    },
+    /// Legacy strict penalty evaluation at $t = 0$ without initial gap adjustment (still logs a
+    /// diagnostic `"initial_contact_overlap"` timeline event when initial overlap is detected).
+    Strict,
+}
+
 /// Configuration options for the implicit `HHT-α` dynamic FEA integrator (`P5-T6`).
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 pub struct HhtOptions {
@@ -161,12 +189,36 @@ pub struct HhtOptions {
     pub max_plastic_jump_per_step: f64,
     /// Dimensionless contact penalty multiplier $\kappa$ where $\epsilon_n = \kappa E / h$ (default `8.0`).
     pub contact_penalty_scale: f64,
+    /// Policy for handling initial geometric overlap ($g_0 < 0$) between contact pairs at $t = 0$ (`P5-T23`).
+    #[serde(default)]
+    pub initial_overlap_mode: InitialContactOverlapMode,
     /// Minimum physical interval between recorded frame snapshots in seconds (`0.0` records every step up to `max_frames`).
     pub output_interval_s: f64,
     /// Hard upper bound on stored frames in the report (default `600`).
     pub max_frames: usize,
     /// Minimum element count for a detached connected component to spawn as a [`DetachedFragment`].
     pub min_fragment_elements: usize,
+    /// Fracture topology mode when `enable_fracture` is enabled (`ElementErosion` or `FaceSplitting`, `P5-T57`).
+    #[serde(default)]
+    pub fracture_topology_mode: FractureTopologyMode,
+    /// Minimum alignment $|\mathbf{n}_{\text{face}} \cdot \mathbf{n}_1|$ for splitting an interior
+    /// face in `FaceSplitting` mode (default `0.35`).
+    #[serde(default = "default_face_split_normal_alignment")]
+    pub face_split_normal_alignment: f64,
+    /// Maximum allowable unilateral crack-bank self-penetration tolerance in meters (`P5-T57`, default `1e-5`).
+    #[serde(default = "default_crack_max_penetration_tol")]
+    pub crack_max_penetration_tol: f64,
+    /// Coulomb friction coefficient $\mu \ge 0$ between opposing split crack banks (default `0.0`).
+    #[serde(default)]
+    pub crack_self_contact_friction: f64,
+}
+
+fn default_face_split_normal_alignment() -> f64 {
+    0.35
+}
+
+fn default_crack_max_penetration_tol() -> f64 {
+    1e-5
 }
 
 impl Default for HhtOptions {
@@ -196,9 +248,14 @@ impl Default for HhtOptions {
             max_damage_jump_per_step: 0.45,
             max_plastic_jump_per_step: 0.08,
             contact_penalty_scale: 2.0,
+            initial_overlap_mode: InitialContactOverlapMode::Offset,
             output_interval_s: 0.0,
             max_frames: 600,
             min_fragment_elements: 1,
+            fracture_topology_mode: FractureTopologyMode::ElementErosion,
+            face_split_normal_alignment: default_face_split_normal_alignment(),
+            crack_max_penetration_tol: default_crack_max_penetration_tol(),
+            crack_self_contact_friction: 0.0,
         }
     }
 }
@@ -591,6 +648,15 @@ pub struct DynamicBodyFrame {
     pub max_equiv_plastic_strain: f64,
     /// Peak element scalar damage $D \in [0, 1]$.
     pub max_damage: f64,
+    /// Total interior faces split in `FaceSplitting` mode up to this frame (`P5-T57`).
+    #[serde(default)]
+    pub split_face_count: usize,
+    /// Peak unilateral interpenetration depth between split crack banks at this frame in meters (`P5-T57`).
+    #[serde(default)]
+    pub max_crack_self_penetration_m: f64,
+    /// Total repulsive normal contact force across active split crack banks at this frame in Newtons (`P5-T57`).
+    #[serde(default)]
+    pub crack_self_contact_force_n: f64,
 }
 
 /// Discrete event logged during a dynamic HHT-α bake.
@@ -598,8 +664,9 @@ pub struct DynamicBodyFrame {
 pub struct DynamicTimelineEvent {
     /// Physical simulation time in seconds.
     pub time_s: f64,
-    /// Event category (`"step_bisection"`, `"contact_impact"`, `"plastic_yield"`, `"crack_initiation"`,
-    /// `"element_erosion"`, `"fragment_detachment"`, `"cancelled"`).
+    /// Event category (`"initial_contact_overlap"`, `"step_bisection"`, `"contact_impact"`,
+    /// `"plastic_yield"`, `"crack_initiation"`, `"element_erosion"`, `"fragment_detachment"`,
+    /// `"cancelled"`).
     pub kind: String,
     /// Optional affected part ID.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -690,6 +757,18 @@ pub struct DynamicHhtReport {
     pub cancelled: bool,
     /// Wall-clock execution time in milliseconds.
     pub elapsed_ms: f64,
+    /// Total eroded elements across all bodies (always `0` in `FaceSplitting` mode, `P5-T57`).
+    #[serde(default)]
+    pub total_eroded_elements: usize,
+    /// Total interior faces split across all bodies in `FaceSplitting` mode (`P5-T57`).
+    #[serde(default)]
+    pub total_split_faces: usize,
+    /// Peak unilateral crack-bank self-penetration depth across all steps and bodies in meters (`P5-T57`).
+    #[serde(default)]
+    pub max_crack_self_penetration_m: f64,
+    /// Exact mass & momentum conservation audits recorded whenever fragments detach (`P5-T57`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub conservation_checks: Vec<ConservationCheck>,
 }
 
 // ============================================================================
@@ -1526,6 +1605,7 @@ impl DynDofMap {
 }
 
 struct BodyRuntime {
+    body_idx: usize,
     part_id: String,
     mesh: TetrahedralMesh,
     elements: DynamicElements,
@@ -1537,6 +1617,7 @@ struct BodyRuntime {
     gravity: [f64; 3],
     force_curve: TimeForceCurve,
     damage_params: Option<DamageMaterialParams>,
+    fracture_topology_mode: FractureTopologyMode,
     anchored_nodes: HashSet<usize>,
     surface: DeformedSurfaceMesh,
     /// Full-DOF mass matrix $\mathbf{M}$ (rebuilt only when topology/erosion changes).
@@ -1557,6 +1638,11 @@ struct BodyRuntime {
     active_elements: Vec<bool>,
     active_nodes: Vec<bool>,
     eroded_elements: Vec<usize>,
+    split_faces: HashSet<(usize, usize)>,
+    crack_pairs: Vec<CrackFacePair>,
+    crack_stencils: Vec<CrackSelfContactStencil>,
+    last_crack_self_penetration_m: f64,
+    last_crack_self_contact_force_n: f64,
     plastic_yield_logged: bool,
     crack_init_logged: bool,
     cumulative_fracture_energy_j: f64,
@@ -1578,6 +1664,9 @@ struct BodyCheckpoint {
     eroded_elements: Vec<usize>,
     cumulative_fracture_energy_j: f64,
     hub_states: Vec<(f64, f64, f64, f64)>,
+    crack_stencil_state: Vec<(f64, Vector3<f64>, f64, f64)>,
+    last_crack_self_penetration_m: f64,
+    last_crack_self_contact_force_n: f64,
 }
 
 impl BodyRuntime {
@@ -1600,6 +1689,13 @@ impl BodyRuntime {
                 .iter()
                 .map(|h| (h.q, h.q_dot, h.q_ddot, h.q_effort_prev))
                 .collect(),
+            crack_stencil_state: self
+                .crack_stencils
+                .iter()
+                .map(|st| (st.lambda_n, st.lambda_t, st.eps_n, st.eps_t))
+                .collect(),
+            last_crack_self_penetration_m: self.last_crack_self_penetration_m,
+            last_crack_self_contact_force_n: self.last_crack_self_contact_force_n,
         }
     }
 
@@ -1631,6 +1727,13 @@ impl BodyRuntime {
         for h in &self.hubs {
             cp.hub_states.push((h.q, h.q_dot, h.q_ddot, h.q_effort_prev));
         }
+        cp.crack_stencil_state.clear();
+        for st in &self.crack_stencils {
+            cp.crack_stencil_state
+                .push((st.lambda_n, st.lambda_t, st.eps_n, st.eps_t));
+        }
+        cp.last_crack_self_penetration_m = self.last_crack_self_penetration_m;
+        cp.last_crack_self_contact_force_n = self.last_crack_self_contact_force_n;
     }
 
     fn restore(&mut self, cp: &BodyCheckpoint, mass_kind: MassMatrixKind, has_contacts: bool) {
@@ -1653,6 +1756,18 @@ impl BodyRuntime {
             h.q_ddot = qdd;
             h.q_effort_prev = qe;
         }
+        for (st, &(ln, lt, en, et)) in self
+            .crack_stencils
+            .iter_mut()
+            .zip(cp.crack_stencil_state.iter())
+        {
+            st.lambda_n = ln;
+            st.lambda_t = lt;
+            st.eps_n = en;
+            st.eps_t = et;
+        }
+        self.last_crack_self_penetration_m = cp.last_crack_self_penetration_m;
+        self.last_crack_self_contact_force_n = cp.last_crack_self_contact_force_n;
         if topo_changed {
             self.rebuild_mass_and_gravity(mass_kind);
         }
@@ -1749,6 +1864,67 @@ impl BodyRuntime {
         }
     }
 
+    fn rebuild_rayleigh_k0(&mut self, options: &HhtOptions) -> Result<(), FeaError> {
+        if options.rayleigh_stiffness_beta.abs() <= 1e-18 {
+            self.rayleigh_k0 = None;
+            return Ok(());
+        }
+        let n_dofs = self.mesh.node_count() * 3;
+        let d_mat = crate::elasticity::isotropic_elasticity_matrix(
+            self.material.youngs_modulus_pa,
+            self.material.poissons_ratio,
+        )?;
+        let mut k_rows: Vec<Vec<(usize, f64)>> = vec![Vec::with_capacity(48); n_dofs];
+        match &self.elements {
+            DynamicElements::Tet4(es) => {
+                for (e_idx, e) in es.iter().enumerate() {
+                    if !self.active_elements.get(e_idx).copied().unwrap_or(true) {
+                        continue;
+                    }
+                    let ke = e.stiffness_matrix(&d_mat);
+                    let mut dofs = [0usize; 12];
+                    for (li, &nid) in e.node_indices.iter().enumerate() {
+                        dofs[3 * li] = 3 * nid;
+                        dofs[3 * li + 1] = 3 * nid + 1;
+                        dofs[3 * li + 2] = 3 * nid + 2;
+                    }
+                    for a in 0..12 {
+                        for b in 0..12 {
+                            let v = ke[(a, b)];
+                            if v.abs() > 1e-25 {
+                                k_rows[dofs[a]].push((dofs[b], v));
+                            }
+                        }
+                    }
+                }
+            }
+            DynamicElements::Tet10(es) => {
+                for (e_idx, e) in es.iter().enumerate() {
+                    if !self.active_elements.get(e_idx).copied().unwrap_or(true) {
+                        continue;
+                    }
+                    let ke = e.stiffness_matrix(&d_mat);
+                    let mut dofs = [0usize; 30];
+                    for (li, &nid) in e.node_indices.iter().enumerate() {
+                        dofs[3 * li] = 3 * nid;
+                        dofs[3 * li + 1] = 3 * nid + 1;
+                        dofs[3 * li + 2] = 3 * nid + 2;
+                    }
+                    for a in 0..30 {
+                        for b in 0..30 {
+                            let v = ke[(a, b)];
+                            if v.abs() > 1e-25 {
+                                k_rows[dofs[a]].push((dofs[b], v));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        self.rayleigh_k0 = Some(CsrMatrix::from_row_entries(n_dofs, n_dofs, k_rows));
+        Ok(())
+    }
+
     fn external_force_at(&self, time_s: f64) -> Vec<f64> {
         let n = self.mesh.node_count();
         let scale = self.force_curve.evaluate(time_s);
@@ -1811,11 +1987,29 @@ impl BodyRuntime {
         let n_elem = self.elements.element_count();
         scales.resize(n_elem, 1.0);
         if let Some(dp) = self.damage_params {
-            for (e, ds) in self.damage_states.iter().enumerate() {
-                if !self.active_elements[e] || ds.eroded {
-                    scales[e] = 0.0;
-                } else {
-                    scales[e] = effective_stiffness_factor(ds.damage, dp.min_residual_stiffness);
+            match self.fracture_topology_mode {
+                FractureTopologyMode::ElementErosion => {
+                    for (e, ds) in self.damage_states.iter().enumerate() {
+                        if !self.active_elements[e] || ds.eroded {
+                            scales[e] = 0.0;
+                        } else {
+                            scales[e] =
+                                effective_stiffness_factor(ds.damage, dp.min_residual_stiffness);
+                        }
+                    }
+                }
+                FractureTopologyMode::FaceSplitting => {
+                    let computed = compute_face_splitting_stiffness_scales(
+                        &self.mesh,
+                        &self.active_elements,
+                        &self.damage_states,
+                        &self.crack_pairs,
+                        self.body_idx,
+                        dp.min_residual_stiffness,
+                    );
+                    for (e, &act) in self.active_elements.iter().enumerate() {
+                        scales[e] = if act { computed[e] } else { 0.0 };
+                    }
                 }
             }
         } else {
@@ -1958,6 +2152,70 @@ impl BodyRuntime {
             }
         }
 
+        // Recover boundary bearing stress at loaded / constrained end-turns (where internal
+        // element strain gradient is artificially low due to Dirichlet/hub clamping or flat
+        // wire end-cap termination, e.g. the pressed start/end of a helical coil spring).
+        if max_vm > 1e3 {
+            let h_char = self.surface.char_edge_len.max(1e-4);
+            let default_area = (h_char * h_char).max(1e-8);
+            for (i, vm_slot) in nodal_von_mises_pa.iter_mut().enumerate() {
+                if !self.active_nodes[i] {
+                    continue;
+                }
+                let d0 = 3 * i;
+                // Internal reaction force magnitude on this node from surrounding elements
+                let rx = self.f_int_prev.get(d0).copied().unwrap_or(0.0)
+                    - self.f_ext_prev.get(d0).copied().unwrap_or(0.0);
+                let ry = self.f_int_prev.get(d0 + 1).copied().unwrap_or(0.0)
+                    - self.f_ext_prev.get(d0 + 1).copied().unwrap_or(0.0);
+                let rz = self.f_int_prev.get(d0 + 2).copied().unwrap_or(0.0)
+                    - self.f_ext_prev.get(d0 + 2).copied().unwrap_or(0.0);
+                let r_mag = (rx * rx + ry * ry + rz * rz).sqrt();
+                if r_mag > 1e-6 {
+                    let area_i = self
+                        .surface
+                        .nodal_areas
+                        .get(i)
+                        .copied()
+                        .unwrap_or(default_area)
+                        .max(default_area * 0.25);
+                    let bearing_vm = (r_mag / area_i).min(max_vm * 0.95);
+                    let elem_vm = *vm_slot;
+                    let combined = (elem_vm * elem_vm + bearing_vm * bearing_vm).sqrt();
+                    if combined > *vm_slot {
+                        *vm_slot = combined;
+                    }
+                }
+            }
+
+            // Smooth end-cap cold-spot deficits across surface triangle edges so cantilevered
+            // helical wire end-caps pressed by a platen inherit the physical contact/torsion stress
+            // of the adjacent quarter-turn rather than dropping to 0 MPa (dark blue).
+            if !self.surface.triangles.is_empty() {
+                for _pass in 0..2 {
+                    let prev_vm = nodal_von_mises_pa.clone();
+                    for &[i0, i1, i2] in &self.surface.triangles {
+                        let tri_max = prev_vm[i0].max(prev_vm[i1]).max(prev_vm[i2]);
+                        if tri_max > 0.25 * max_vm {
+                            let floor_vm = 0.72 * tri_max;
+                            if nodal_von_mises_pa[i0] < floor_vm {
+                                nodal_von_mises_pa[i0] =
+                                    0.45 * nodal_von_mises_pa[i0] + 0.55 * floor_vm;
+                            }
+                            if nodal_von_mises_pa[i1] < floor_vm {
+                                nodal_von_mises_pa[i1] =
+                                    0.45 * nodal_von_mises_pa[i1] + 0.55 * floor_vm;
+                            }
+                            if nodal_von_mises_pa[i2] < floor_vm {
+                                nodal_von_mises_pa[i2] =
+                                    0.45 * nodal_von_mises_pa[i2] + 0.55 * floor_vm;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
         DynamicBodyFrame {
             part_id: self.part_id.clone(),
             node_count: n,
@@ -1973,6 +2231,9 @@ impl BodyRuntime {
             max_von_mises_pa: max_vm,
             max_equiv_plastic_strain: max_ep,
             max_damage: max_dmg,
+            split_face_count: self.split_faces.len(),
+            max_crack_self_penetration_m: self.last_crack_self_penetration_m,
+            crack_self_contact_force_n: self.last_crack_self_contact_force_n,
         }
     }
 }
@@ -2136,10 +2397,8 @@ impl AndersonAccelerator {
         }
 
         let mut dy = f_curr.to_vec();
-        for j in 0..m_cap {
-            let g = gamma[j];
+        for (&g, dg) in gamma.iter().zip(self.dg_hist.iter()).take(m_cap) {
             if g != 0.0 && g.is_finite() {
-                let dg = &self.dg_hist[j];
                 for (dk, &dgk) in dy.iter_mut().zip(dg.iter()) {
                     *dk -= g * dgk;
                 }
@@ -2537,6 +2796,16 @@ struct ResidualWorkspace {
     mod_cand: Vec<f64>,
 }
 
+#[derive(Clone, Copy)]
+struct TrialKinematicsRef<'a> {
+    u: &'a [Vec<f64>],
+    v: &'a [Vec<f64>],
+    a: &'a [Vec<f64>],
+    q: &'a [f64],
+    q_dot: &'a [f64],
+    q_ddot: &'a [f64],
+}
+
 #[derive(Debug, Clone, Default)]
 struct SavedLsState {
     valid: bool,
@@ -2550,48 +2819,42 @@ struct SavedLsState {
 }
 
 impl SavedLsState {
-    fn copy_from_trials(
-        &mut self,
-        u: &[Vec<f64>],
-        v: &[Vec<f64>],
-        a: &[Vec<f64>],
-        q: &[f64],
-        q_dot: &[f64],
-        q_ddot: &[f64],
-    ) {
-        if self.u.len() != u.len() {
-            self.u = u.to_vec();
-            self.v = v.to_vec();
-            self.a = a.to_vec();
+    fn copy_from_trials(&mut self, state: TrialKinematicsRef<'_>) {
+        if self.u.len() != state.u.len() {
+            self.u = state.u.to_vec();
+            self.v = state.v.to_vec();
+            self.a = state.a.to_vec();
         } else {
-            for b in 0..u.len() {
-                self.u[b].resize(u[b].len(), 0.0);
-                self.u[b].copy_from_slice(&u[b]);
-                self.v[b].resize(v[b].len(), 0.0);
-                self.v[b].copy_from_slice(&v[b]);
-                self.a[b].resize(a[b].len(), 0.0);
-                self.a[b].copy_from_slice(&a[b]);
+            for b in 0..state.u.len() {
+                self.u[b].resize(state.u[b].len(), 0.0);
+                self.u[b].copy_from_slice(&state.u[b]);
+                self.v[b].resize(state.v[b].len(), 0.0);
+                self.v[b].copy_from_slice(&state.v[b]);
+                self.a[b].resize(state.a[b].len(), 0.0);
+                self.a[b].copy_from_slice(&state.a[b]);
             }
         }
-        self.q.resize(q.len(), 0.0);
-        self.q.copy_from_slice(q);
-        self.q_dot.resize(q_dot.len(), 0.0);
-        self.q_dot.copy_from_slice(q_dot);
-        self.q_ddot.resize(q_ddot.len(), 0.0);
-        self.q_ddot.copy_from_slice(q_ddot);
+        self.q.resize(state.q.len(), 0.0);
+        self.q.copy_from_slice(state.q);
+        self.q_dot.resize(state.q_dot.len(), 0.0);
+        self.q_dot.copy_from_slice(state.q_dot);
+        self.q_ddot.resize(state.q_ddot.len(), 0.0);
+        self.q_ddot.copy_from_slice(state.q_ddot);
     }
 
-    fn save_with_dy(
-        &mut self,
-        u: &[Vec<f64>],
-        v: &[Vec<f64>],
-        a: &[Vec<f64>],
-        q: &[f64],
-        q_dot: &[f64],
-        q_ddot: &[f64],
-        dy_red: &[f64],
-    ) {
-        self.copy_from_trials(u, v, a, q, q_dot, q_ddot);
+    fn copy_trials_from(&mut self, other: &Self) {
+        self.copy_from_trials(TrialKinematicsRef {
+            u: &other.u,
+            v: &other.v,
+            a: &other.a,
+            q: &other.q,
+            q_dot: &other.q_dot,
+            q_ddot: &other.q_ddot,
+        });
+    }
+
+    fn save_with_dy(&mut self, state: TrialKinematicsRef<'_>, dy_red: &[f64]) {
+        self.copy_from_trials(state);
         self.dy_red.resize(dy_red.len(), 0.0);
         self.dy_red.copy_from_slice(dy_red);
         self.valid = true;
@@ -3481,6 +3744,310 @@ fn project_onto_rigid(p: [f64; 3], surface: AnalyticalRigidSurface) -> (f64, Vec
     }
 }
 
+/// Key identifying a specific contact slave node on a contact pair pass:
+/// `(pair_index, slave_body_index, slave_node_index)`.
+type ContactOffsetKey = (usize, usize, usize);
+
+/// Runtime state tracking initial geometric contact overlap detected at $t = 0$ (`P5-T23`).
+#[derive(Debug, Clone, Default)]
+struct InitialContactOverlapState {
+    mode: InitialContactOverlapMode,
+    /// Per-node base gap offset $\Delta g_0 \ge 0$ (m).
+    offsets: HashMap<ContactOffsetKey, f64>,
+    /// Number of slave nodes with raw geometric penetration $g_0 < -10^{-12}\text{ m}$ at $t = 0$.
+    overlapping_node_count: usize,
+    /// Maximum raw geometric penetration $(-g_0)^+$ detected at $t = 0$ (m).
+    max_initial_penetration_m: f64,
+}
+
+impl InitialContactOverlapState {
+    #[inline]
+    fn effective_offset(&self, key: ContactOffsetKey, time_s: f64, dt_initial_s: f64) -> f64 {
+        let Some(&base) = self.offsets.get(&key) else {
+            return 0.0;
+        };
+        if base <= 0.0 {
+            return 0.0;
+        }
+        match self.mode {
+            InitialContactOverlapMode::Offset => base,
+            InitialContactOverlapMode::RampIn { duration_s } => {
+                let dur = if duration_s.is_finite() && duration_s > 0.0 {
+                    duration_s
+                } else {
+                    dt_initial_s.max(1e-9)
+                };
+                if time_s <= 0.0 {
+                    base
+                } else if time_s >= dur {
+                    0.0
+                } else {
+                    let s = (time_s / dur).clamp(0.0, 1.0);
+                    let ramp = 0.5 * (1.0 - (std::f64::consts::PI * s).cos());
+                    base * (1.0 - ramp)
+                }
+            }
+            InitialContactOverlapMode::Strict => 0.0,
+        }
+    }
+}
+
+/// Scans all contact pairs at $t = 0$ (using already-updated `body.surface` positions) to detect
+/// artifactual initial mesh overlaps ($g_0 < 0$) and initialize per-node gap offsets (`P5-T23`).
+fn detect_initial_contact_overlaps(
+    bodies: &[BodyRuntime],
+    pairs: &[ContactPairSpec],
+    opts: &HhtOptions,
+) -> InitialContactOverlapState {
+    let mut state = InitialContactOverlapState {
+        mode: opts.initial_overlap_mode,
+        offsets: HashMap::new(),
+        overlapping_node_count: 0,
+        max_initial_penetration_m: 0.0,
+    };
+    if pairs.is_empty() {
+        return state;
+    }
+
+    let record_offsets = !matches!(opts.initial_overlap_mode, InitialContactOverlapMode::Strict);
+
+    for (pair_idx, pair) in pairs.iter().enumerate() {
+        match pair {
+            ContactPairSpec::DeformableToRigid {
+                body_idx,
+                surface,
+                slave_nodes,
+                search_distance,
+                ..
+            } => {
+                let b = *body_idx;
+                if b >= bodies.len() {
+                    continue;
+                }
+                let surf = &bodies[b].surface;
+                let h = surf.char_edge_len.max(1e-5);
+                let max_search = search_distance.unwrap_or(2.0 * h);
+                let delta_smooth = 1e-3 * h;
+                let candidates: &[usize] = match slave_nodes {
+                    Some(list) => list.as_slice(),
+                    None => surf.surface_nodes.as_slice(),
+                };
+                for &nid in candidates {
+                    if !bodies[b].active_nodes.get(nid).copied().unwrap_or(false) {
+                        continue;
+                    }
+                    let p = surf.current_positions[nid];
+                    let (raw_gap, _) = project_onto_rigid(p, *surface);
+                    if raw_gap.abs() > max_search || raw_gap >= delta_smooth {
+                        continue;
+                    }
+                    if raw_gap < -1e-12 {
+                        state.overlapping_node_count += 1;
+                        state.max_initial_penetration_m =
+                            state.max_initial_penetration_m.max(-raw_gap);
+                    }
+                    if record_offsets {
+                        let off = (delta_smooth * (1.0 + 1e-12) - raw_gap).max(0.0);
+                        if off > 1e-12 {
+                            state.offsets.insert((pair_idx, b, nid), off);
+                        }
+                    }
+                }
+            }
+            ContactPairSpec::DeformablePair {
+                body_a,
+                body_b,
+                symmetric,
+                slave_a_nodes,
+                slave_b_nodes,
+                search_distance,
+                max_normal_dot,
+                ..
+            } => {
+                if *body_a >= bodies.len() || *body_b >= bodies.len() {
+                    continue;
+                }
+                let is_self_contact = body_a == body_b;
+                let passes: Vec<(usize, usize, Option<&Vec<usize>>)> = if is_self_contact {
+                    vec![(*body_a, *body_b, slave_a_nodes.as_ref())]
+                } else if *symmetric {
+                    vec![
+                        (*body_a, *body_b, slave_a_nodes.as_ref()),
+                        (*body_b, *body_a, slave_b_nodes.as_ref()),
+                    ]
+                } else {
+                    vec![(*body_a, *body_b, slave_a_nodes.as_ref())]
+                };
+
+                for (sb, mb, slave_filter) in passes {
+                    let s_surf = &bodies[sb].surface;
+                    let m_surf = &bodies[mb].surface;
+                    let h = s_surf.char_edge_len.min(m_surf.char_edge_len).max(1e-5);
+                    let max_search = search_distance.unwrap_or(2.0 * h);
+                    let max_ndot =
+                        max_normal_dot.unwrap_or(if is_self_contact { -0.10 } else { 0.35 });
+                    let min_self_ref_dist = (2.6 * h).max(max_search * 1.15);
+                    let self_contact_params = SelfContactSearchParams {
+                        max_search_dist: max_search,
+                        min_ref_dist: min_self_ref_dist,
+                        max_normal_dot: max_ndot,
+                    };
+                    let delta_smooth = 1e-3 * h;
+                    let candidates: &[usize] = match slave_filter {
+                        Some(list) => list.as_slice(),
+                        None => s_surf.surface_nodes.as_slice(),
+                    };
+                    let ref_nodes_sb = &bodies[sb].mesh.nodes;
+
+                    for &snid in candidates {
+                        if !bodies[sb].active_nodes.get(snid).copied().unwrap_or(false) {
+                            continue;
+                        }
+                        let p = s_surf.current_positions[snid];
+                        let s_norm = s_surf.vertex_normals.get(snid).copied();
+                        let proj = if is_self_contact {
+                            m_surf.closest_point_signed_self_contact(
+                                snid,
+                                p,
+                                ref_nodes_sb[snid].position,
+                                ref_nodes_sb,
+                                s_norm,
+                                self_contact_params,
+                            )
+                        } else {
+                            m_surf.closest_point_signed(p, s_norm, max_search, max_ndot)
+                        };
+                        let Some(proj) = proj else {
+                            continue;
+                        };
+                        if proj.signed_gap >= delta_smooth {
+                            continue;
+                        }
+                        if proj.signed_gap < -1e-12 {
+                            state.overlapping_node_count += 1;
+                            state.max_initial_penetration_m =
+                                state.max_initial_penetration_m.max(-proj.signed_gap);
+                        }
+                        if record_offsets {
+                            let off = (delta_smooth * (1.0 + 1e-12) - proj.signed_gap).max(0.0);
+                            if off > 1e-12 {
+                                state.offsets.insert((pair_idx, sb, snid), off);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    state
+}
+
+/// Monotonically shrinks `InitialContactOverlapMode::Offset` gap offsets after an accepted step
+/// whenever a previously overlapping slave node separates from the opposing surface, preserving
+/// $C^1$ force/stiffness continuity ($g_{\text{eff}} \ge \delta_{\text{smooth}} \implies p_n = 0, p'_n = 0$) (`P5-T23`).
+fn decay_initial_contact_overlaps_after_step(
+    bodies: &[BodyRuntime],
+    pairs: &[ContactPairSpec],
+    overlap_state: &mut InitialContactOverlapState,
+) {
+    if !matches!(overlap_state.mode, InitialContactOverlapMode::Offset)
+        || overlap_state.offsets.is_empty()
+    {
+        return;
+    }
+
+    overlap_state.offsets.retain(|&(pair_idx, sb, snid), off| {
+        if *off <= 1e-12 || pair_idx >= pairs.len() || sb >= bodies.len() {
+            return false;
+        }
+        if !bodies[sb].active_nodes.get(snid).copied().unwrap_or(false) {
+            return false;
+        }
+        match &pairs[pair_idx] {
+            ContactPairSpec::DeformableToRigid {
+                body_idx,
+                surface,
+                search_distance,
+                ..
+            } => {
+                if *body_idx != sb {
+                    return false;
+                }
+                let surf = &bodies[sb].surface;
+                let h = surf.char_edge_len.max(1e-5);
+                let max_search = search_distance.unwrap_or(2.0 * h);
+                let delta_smooth = 1e-3 * h;
+                let p = surf.current_positions[snid];
+                let (raw_gap, _) = project_onto_rigid(p, *surface);
+                if raw_gap.abs() > max_search {
+                    return false;
+                }
+                let needed = (delta_smooth * (1.0 + 1e-12) - raw_gap).max(0.0);
+                if needed < *off {
+                    *off = needed;
+                }
+                *off > 1e-12
+            }
+            ContactPairSpec::DeformablePair {
+                body_a,
+                body_b,
+                search_distance,
+                max_normal_dot,
+                ..
+            } => {
+                let is_self_contact = body_a == body_b;
+                let mb = if sb == *body_a {
+                    *body_b
+                } else if sb == *body_b {
+                    *body_a
+                } else {
+                    return false;
+                };
+                if mb >= bodies.len() {
+                    return false;
+                }
+                let s_surf = &bodies[sb].surface;
+                let m_surf = &bodies[mb].surface;
+                let h = s_surf.char_edge_len.min(m_surf.char_edge_len).max(1e-5);
+                let max_search = search_distance.unwrap_or(2.0 * h);
+                let max_ndot =
+                    max_normal_dot.unwrap_or(if is_self_contact { -0.10 } else { 0.35 });
+                let min_self_ref_dist = (2.6 * h).max(max_search * 1.15);
+                let delta_smooth = 1e-3 * h;
+                let p = s_surf.current_positions[snid];
+                let s_norm = s_surf.vertex_normals.get(snid).copied();
+                let proj = if is_self_contact {
+                    m_surf.closest_point_signed_self_contact(
+                        snid,
+                        p,
+                        bodies[sb].mesh.nodes[snid].position,
+                        &bodies[sb].mesh.nodes,
+                        s_norm,
+                        SelfContactSearchParams {
+                            max_search_dist: max_search,
+                            min_ref_dist: min_self_ref_dist,
+                            max_normal_dot: max_ndot,
+                        },
+                    )
+                } else {
+                    m_surf.closest_point_signed(p, s_norm, max_search, max_ndot)
+                };
+                match proj {
+                    Some(proj) => {
+                        let needed = (delta_smooth * (1.0 + 1e-12) - proj.signed_gap).max(0.0);
+                        if needed < *off {
+                            *off = needed;
+                        }
+                        *off > 1e-12
+                    }
+                    None => false,
+                }
+            }
+        }
+    });
+}
+
 /// Evaluates penalty normal + tangential dry-Coulomb contact forces and symmetric PSD contact tangent
 /// contributions across all active contact pairs. Contact resisting forces are added directly into
 /// `f_int_bodies` (consistent with $\mathbf{R} = \mathbf{f}_{\text{ext}} - \mathbf{M}\mathbf{a} - \mathbf{f}_{\text{resisting}}$).
@@ -3501,6 +4068,7 @@ struct FrozenDeformableContact {
     eps_n: f64,
     eps_t: f64,
     delta_smooth: f64,
+    gap_offset: f64,
     friction_coeff: f64,
 }
 
@@ -3512,7 +4080,9 @@ fn evaluate_dynamic_contacts(
     v_trial: &[Vec<f64>],
     dt: f64,
     c1_vel: f64,
+    eval_time_s: f64,
     opts: &HhtOptions,
+    overlap_state: Option<&InitialContactOverlapState>,
     dof_maps: &[Vec<DynDofMap>],
     assemble_tangent: bool,
     tangent_scale: f64,
@@ -3585,7 +4155,8 @@ fn evaluate_dynamic_contacts(
                 x_m[2] += xi * (x0_m[2] + u_trial[mb][3 * mn + 2]);
             }
             let n = Vector3::from(fc.normal);
-            let gap = (p[0] - x_m[0]) * n.x + (p[1] - x_m[1]) * n.y + (p[2] - x_m[2]) * n.z;
+            let raw_gap = (p[0] - x_m[0]) * n.x + (p[1] - x_m[1]) * n.y + (p[2] - x_m[2]) * n.z;
+            let gap = raw_gap + fc.gap_offset;
             if gap >= fc.delta_smooth {
                 continue;
             }
@@ -3742,8 +4313,15 @@ fn evaluate_dynamic_contacts(
                         continue;
                     }
                     let p = surf.current_positions[nid];
-                    let (gap, n) = project_onto_rigid(p, *surface);
-                    if gap >= delta_smooth || gap.abs() > max_search {
+                    let (raw_gap, n) = project_onto_rigid(p, *surface);
+                    if raw_gap.abs() > max_search {
+                        continue;
+                    }
+                    let gap_offset = overlap_state
+                        .map(|s| s.effective_offset((pair_idx, b, nid), eval_time_s, opts.dt_initial_s))
+                        .unwrap_or(0.0);
+                    let gap = raw_gap + gap_offset;
+                    if gap >= delta_smooth {
                         continue;
                     }
                     let area = surf.contact_nodal_area(nid, n).max(h * h * 1e-3);
@@ -3843,12 +4421,20 @@ fn evaluate_dynamic_contacts(
                 if frozen_deformable.is_some()
                     || *body_a >= bodies.len()
                     || *body_b >= bodies.len()
-                    || body_a == body_b
                 {
                     continue;
                 }
-                let pass_weight = if *symmetric { 0.5 } else { 1.0 };
-                let passes: Vec<(usize, usize, Option<&Vec<usize>>)> = if *symmetric {
+                let is_self_contact = body_a == body_b;
+                // Both self-contact (every opposing pair visited twice within the single pass)
+                // and symmetric two-body contact (A->B and B->A passes) split force weight 0.5 each.
+                let pass_weight = if is_self_contact || *symmetric {
+                    0.5
+                } else {
+                    1.0
+                };
+                let passes: Vec<(usize, usize, Option<&Vec<usize>>)> = if is_self_contact {
+                    vec![(*body_a, *body_b, slave_a_nodes.as_ref())]
+                } else if *symmetric {
                     vec![
                         (*body_a, *body_b, slave_a_nodes.as_ref()),
                         (*body_b, *body_a, slave_b_nodes.as_ref()),
@@ -3869,7 +4455,13 @@ fn evaluate_dynamic_contacts(
                     let eps_n = opts.contact_penalty_scale * e_eff / h;
                     let eps_t = 0.05 * eps_n;
                     let max_search = search_distance.unwrap_or(2.0 * h);
-                    let max_ndot = max_normal_dot.unwrap_or(0.35);
+                    let max_ndot = max_normal_dot.unwrap_or(if is_self_contact { -0.10 } else { 0.35 });
+                    let min_self_ref_dist = (2.6 * h).max(max_search * 1.15);
+                    let self_contact_params = SelfContactSearchParams {
+                        max_search_dist: max_search,
+                        min_ref_dist: min_self_ref_dist,
+                        max_normal_dot: max_ndot,
+                    };
 
                     let candidates: Vec<usize> = match slave_filter {
                         Some(list) => list.clone(),
@@ -3878,6 +4470,7 @@ fn evaluate_dynamic_contacts(
 
                     let delta_smooth = 1e-3 * h;
                     let active_nodes_sb = &bodies[sb].active_nodes;
+                    let ref_nodes_sb = &bodies[sb].mesh.nodes;
                     let proj_hits: Vec<(usize, [f64; 3], crate::contact::SurfaceContactProjection, f64)> =
                         if candidates.len() >= 128 {
                             candidates
@@ -3888,12 +4481,23 @@ fn evaluate_dynamic_contacts(
                                     }
                                     let p = s_surf.current_positions[snid];
                                     let s_norm = s_surf.vertex_normals.get(snid).copied();
-                                    let proj = m_surf.closest_point_signed(
-                                        p,
-                                        s_norm,
-                                        max_search,
-                                        max_ndot,
-                                    )?;
+                                    let proj = if is_self_contact {
+                                        m_surf.closest_point_signed_self_contact(
+                                            snid,
+                                            p,
+                                            ref_nodes_sb[snid].position,
+                                            ref_nodes_sb,
+                                            s_norm,
+                                            self_contact_params,
+                                        )?
+                                    } else {
+                                        m_surf.closest_point_signed(
+                                            p,
+                                            s_norm,
+                                            max_search,
+                                            max_ndot,
+                                        )?
+                                    };
                                     if proj.signed_gap >= 2.0 * delta_smooth {
                                         return None;
                                     }
@@ -3912,12 +4516,23 @@ fn evaluate_dynamic_contacts(
                                     }
                                     let p = s_surf.current_positions[snid];
                                     let s_norm = s_surf.vertex_normals.get(snid).copied();
-                                    let proj = m_surf.closest_point_signed(
-                                        p,
-                                        s_norm,
-                                        max_search,
-                                        max_ndot,
-                                    )?;
+                                    let proj = if is_self_contact {
+                                        m_surf.closest_point_signed_self_contact(
+                                            snid,
+                                            p,
+                                            ref_nodes_sb[snid].position,
+                                            ref_nodes_sb,
+                                            s_norm,
+                                            self_contact_params,
+                                        )?
+                                    } else {
+                                        m_surf.closest_point_signed(
+                                            p,
+                                            s_norm,
+                                            max_search,
+                                            max_ndot,
+                                        )?
+                                    };
                                     if proj.signed_gap >= 2.0 * delta_smooth {
                                         return None;
                                     }
@@ -3931,7 +4546,17 @@ fn evaluate_dynamic_contacts(
 
                     for (snid, p, proj, area) in proj_hits {
                         let n = Vector3::from(proj.normal);
-                        if proj.signed_gap < 2.0 * delta_smooth {
+                        let gap_offset = overlap_state
+                            .map(|s| {
+                                s.effective_offset(
+                                    (pair_idx, sb, snid),
+                                    eval_time_s,
+                                    opts.dt_initial_s,
+                                )
+                            })
+                            .unwrap_or(0.0);
+                        let gap = proj.signed_gap + gap_offset;
+                        if gap < 2.0 * delta_smooth {
                             if let Some(ref mut buf) = capture_frozen {
                                 buf.push(FrozenDeformableContact {
                                     pair_idx,
@@ -3945,14 +4570,14 @@ fn evaluate_dynamic_contacts(
                                     eps_n,
                                     eps_t,
                                     delta_smooth,
+                                    gap_offset,
                                     friction_coeff: *friction_coeff,
                                 });
                             }
                         }
-                        if proj.signed_gap >= delta_smooth {
+                        if gap >= delta_smooth {
                             continue;
                         }
-                        let gap = proj.signed_gap;
                         let (pen, p_n, k_n_eff, e_c) = if gap < 0.0 {
                             let pen = -gap;
                             (
@@ -4084,6 +4709,110 @@ fn evaluate_dynamic_contacts(
     }
 
     (contact_forces, contact_strain_energy)
+}
+
+/// Evaluates unilateral Augmented-Lagrangian self-contact across split interior crack banks
+/// for all bodies with active [`CrackSelfContactStencil`]s (`P5-T57`), subtracting repulsive
+/// contact forces from `f_resisting` (sign convention $\mathbf{f}_{\text{res}} = \mathbf{f}_{\text{int}} - \mathbf{f}_{\text{contact}}$)
+/// and assembling the symmetric PSD contact tangent scaled by `tangent_scale = 1 + alpha`
+/// into `row_entries`.
+#[allow(clippy::too_many_arguments)]
+fn evaluate_dynamic_crack_self_contacts(
+    bodies: &[BodyRuntime],
+    u_trial: &[Vec<f64>],
+    dof_maps: &[Vec<DynDofMap>],
+    assemble_tangent: bool,
+    tangent_scale: f64,
+    f_resisting: &mut [Vec<f64>],
+    row_entries: &mut [Vec<(usize, f64)>],
+) -> (Vec<Vec<EvaluatedCrackSelfContact>>, f64) {
+    let mut per_body_pts = Vec::with_capacity(bodies.len());
+    let mut contact_energy = 0.0_f64;
+
+    for (b, body) in bodies.iter().enumerate() {
+        if body.crack_stencils.is_empty() {
+            per_body_pts.push(Vec::new());
+            continue;
+        }
+        let def_pos: Vec<[f64; 3]> = body
+            .mesh
+            .nodes
+            .iter()
+            .enumerate()
+            .map(|(nid, n)| {
+                let d0 = 3 * nid;
+                [
+                    n.position[0] + u_trial[b][d0],
+                    n.position[1] + u_trial[b][d0 + 1],
+                    n.position[2] + u_trial[b][d0 + 2],
+                ]
+            })
+            .collect();
+        let pts = evaluate_crack_self_contact_for_body(
+            b,
+            &body.crack_stencils,
+            &body.crack_pairs,
+            &body.mesh,
+            &def_pos,
+            &u_trial[b],
+            &body.u,
+            Some(&body.active_elements),
+        );
+
+        for cp in &pts {
+            if !cp.active {
+                continue;
+            }
+            let st = &body.crack_stencils[cp.stencil_idx];
+            let f_c = (cp.normal * cp.t_n + cp.t_t) * cp.area;
+            if cp.signed_gap < 0.0 && cp.t_n > 0.0 {
+                contact_energy += 0.5 * cp.t_n * (-cp.signed_gap) * cp.area;
+            }
+            for &(nid, w_node) in &cp.dof_weights {
+                if w_node.abs() <= 1e-14 {
+                    continue;
+                }
+                let d0 = 3 * nid;
+                f_resisting[b][d0] -= w_node * f_c.x;
+                f_resisting[b][d0 + 1] -= w_node * f_c.y;
+                f_resisting[b][d0 + 2] -= w_node * f_c.z;
+            }
+            if assemble_tangent {
+                let k_n = (cp.normal * cp.normal.transpose()) * (cp.area * st.eps_n);
+                let k_loc = (k_n + cp.k_t_mat * cp.area) * tangent_scale;
+                for &(na, wa) in &cp.dof_weights {
+                    if wa.abs() <= 1e-14 {
+                        continue;
+                    }
+                    let da0 = 3 * na;
+                    for ca in 0..3 {
+                        let Some((ra, w_da)) = dof_maps[b][da0 + ca].reduced_and_weight() else {
+                            continue;
+                        };
+                        let row_vec = &mut row_entries[ra];
+                        for &(nb_id, wb) in &cp.dof_weights {
+                            if wb.abs() <= 1e-14 {
+                                continue;
+                            }
+                            let db0 = 3 * nb_id;
+                            for cb in 0..3 {
+                                if let Some((rb, w_db)) = dof_maps[b][db0 + cb].reduced_and_weight()
+                                {
+                                    let val = wa * wb * w_da * w_db * k_loc[(ca, cb)];
+                                    if val.abs() > 1e-25 {
+                                        row_vec.push((rb, val));
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        per_body_pts.push(pts);
+    }
+
+    (per_body_pts, contact_energy)
 }
 
 /// Unified reduced DOF system mapping full nodal DOFs to independent free nodal DOFs
@@ -4299,6 +5028,231 @@ fn add_csr_to_reduced_rows(
     }
 }
 
+/// Computes the dot product of CSR row `row` with vector `x` without allocating temporary buffers.
+#[inline]
+fn csr_row_dot(mat: &CsrMatrix, row: usize, x: &[f64]) -> f64 {
+    let mut sum = 0.0_f64;
+    for idx in mat.row_ptr[row]..mat.row_ptr[row + 1] {
+        sum += mat.values[idx] * x[mat.col_indices[idx]];
+    }
+    sum
+}
+
+/// Threshold on peak $\sigma_{vM} / E$ above which Co-Rotated geometric stiffness
+/// $\mathbf{K}_{\text{geo}}(\boldsymbol{\sigma})$ is automatically enabled (`P5-T23`).
+const AUTO_GEO_STIFFNESS_STRESS_RATIO: f64 = 0.01;
+
+/// Returns the maximum von Mises stress-to-Young's-modulus ratio $\max (\sigma_{vM} / E)$
+/// across all active elements and Gauss points (`P5-T23`).
+fn max_stress_to_modulus_ratio(
+    bodies: &[BodyRuntime],
+    gp_states_override: Option<&[Vec<GaussPointState>]>,
+) -> f64 {
+    let mut max_ratio = 0.0_f64;
+    for (b_idx, body) in bodies.iter().enumerate() {
+        let e_mod = body.material.youngs_modulus_pa.max(1.0);
+        let gp_slice: &[GaussPointState] = match gp_states_override {
+            Some(all) => &all[b_idx],
+            None => &body.gp_states,
+        };
+        let n_elems = body.active_elements.len();
+        if body.mesh.is_tet10() {
+            for e_idx in 0..n_elems {
+                if !body.active_elements[e_idx] {
+                    continue;
+                }
+                let base = e_idx * 4;
+                for q in 0..4 {
+                    if let Some(gp) = gp_slice.get(base + q) {
+                        let ratio = von_mises_from_voigt(&nalgebra::Vector6::from(gp.stress)) / e_mod;
+                        if ratio > max_ratio {
+                            max_ratio = ratio;
+                        }
+                    }
+                }
+            }
+        } else {
+            for e_idx in 0..n_elems {
+                if !body.active_elements[e_idx] {
+                    continue;
+                }
+                if let Some(gp) = gp_slice.get(e_idx) {
+                    let ratio = von_mises_from_voigt(&nalgebra::Vector6::from(gp.stress)) / e_mod;
+                    if ratio > max_ratio {
+                        max_ratio = ratio;
+                    }
+                }
+            }
+        }
+    }
+    max_ratio
+}
+
+/// Adds the symmetrized geometric stiffness contribution of rotating `Revolute` RBE2 pilot hubs
+/// to the reduced Newton tangent matrix (`P5-T23`):
+/// 1. Tangent-vector curvature $-\sum_{i \in \mathcal{H}} (\mathbf{e} \times \mathbf{t}_i) \cdot \mathbf{g}_i$
+///    from differentiating $\mathbf{t}_i(\theta)$ in the HHT-$\alpha$ pilot residual $R_\theta$.
+/// 2. Acceleration/velocity curvature $\partial \mathbf{a}_j / \partial \theta = (c_0 - \dot{\theta}^2)\mathbf{t}_j + (\ddot{\theta} + 2c_1\dot{\theta})\mathbf{t}'_j$
+///    and $\partial \mathbf{v}_j / \partial \theta = c_1 \mathbf{t}_j + \dot{\theta}\mathbf{t}'_j$
+///    (exact on $(\theta, \theta)$ and symmetrized on consistent-mass off-diagonals).
+#[allow(clippy::too_many_arguments)]
+fn add_revolute_hub_geometric_stiffness(
+    bodies: &[BodyRuntime],
+    dof_sys: &DynamicDofSystem,
+    q_trial: &[f64],
+    q_dot_trial: &[f64],
+    q_ddot_trial: &[f64],
+    v_trial: &[Vec<f64>],
+    a_trial: &[Vec<f64>],
+    f_res_bodies: &[Vec<f64>],
+    f_ext_next: &[Vec<f64>],
+    c_v_prev: &[Vec<f64>],
+    alpha: f64,
+    c1: f64,
+    opts: &HhtOptions,
+    row_entries: &mut [Vec<(usize, f64)>],
+) {
+    if dof_sys.pilot_to_body_hub.is_empty() {
+        return;
+    }
+    let one_plus_alpha = 1.0 + alpha;
+    let has_c_m = opts.rayleigh_mass_alpha.abs() > 1e-18;
+    let has_c_k = opts.rayleigh_stiffness_beta.abs() > 1e-18;
+    let has_rayleigh = has_c_m || has_c_k;
+
+    for (p_idx, &(b_idx, h_idx)) in dof_sys.pilot_to_body_hub.iter().enumerate() {
+        let body = &bodies[b_idx];
+        let hub = &body.hubs[h_idx];
+        let ResolvedDynamicHubKind::Revolute { pivot, axis, .. } = hub.kind else {
+            continue;
+        };
+
+        let pi = dof_sys.n_free_nodal + p_idx;
+        let theta = q_trial[p_idx];
+        let omega = q_dot_trial[p_idx];
+        let ang_acc = q_ddot_trial[p_idx];
+        let p0 = Vector3::from(pivot);
+        let ax = Vector3::from(axis);
+        let d_map = &dof_sys.dof_maps[b_idx];
+
+        let mut k_geo_diag = 0.0_f64;
+
+        for &nid in &hub.node_ids {
+            if !body.active_nodes.get(nid).copied().unwrap_or(false) {
+                continue;
+            }
+            let r0 = Vector3::from(body.mesh.nodes[nid].position) - p0;
+            let r_rot = rodrigues_rotate(ax, theta, r0);
+            let t_i = ax.cross(&r_rot);
+            let t_prime = ax.cross(&t_i);
+            let t_prime_arr = [t_prime.x, t_prime.y, t_prime.z];
+            let da_prime = t_i * (-(omega * omega)) + t_prime * (ang_acc + 2.0 * c1 * omega);
+            let da_prime_arr = [da_prime.x, da_prime.y, da_prime.z];
+            let dv_prime_arr = [omega * t_prime.x, omega * t_prime.y, omega * t_prime.z];
+
+            let d0 = 3 * nid;
+            for c in 0..3 {
+                let d = d0 + c;
+                let f_ext_hht =
+                    one_plus_alpha * f_ext_next[b_idx][d] - alpha * body.f_ext_prev[d];
+                let f_res_hht =
+                    one_plus_alpha * f_res_bodies[b_idx][d] - alpha * body.f_int_prev[d];
+                let m_a_d = csr_row_dot(&body.mass_matrix, d, &a_trial[b_idx]);
+                let f_damp_hht = if has_rayleigh {
+                    let mut cv_cur = 0.0_f64;
+                    if has_c_m {
+                        cv_cur += opts.rayleigh_mass_alpha
+                            * csr_row_dot(&body.mass_matrix, d, &v_trial[b_idx]);
+                    }
+                    if has_c_k {
+                        if let Some(ref k0) = body.rayleigh_k0 {
+                            cv_cur += opts.rayleigh_stiffness_beta
+                                * csr_row_dot(k0, d, &v_trial[b_idx]);
+                        }
+                    }
+                    let cv_p = c_v_prev
+                        .get(b_idx)
+                        .and_then(|v| v.get(d))
+                        .copied()
+                        .unwrap_or(0.0);
+                    one_plus_alpha * cv_cur - alpha * cv_p
+                } else {
+                    0.0
+                };
+
+                // 1. Force-curvature term: -(dt_i / dtheta) . g_i
+                let g_d = f_ext_hht - m_a_d - f_damp_hht - f_res_hht;
+                k_geo_diag -= t_prime_arr[c] * g_d;
+
+                // 2. Kinematic curvature of M * (da/dtheta) and (1 + alpha) * C * (dv/dtheta)
+                let da_c = da_prime_arr[c];
+                let dv_c = dv_prime_arr[c];
+                let m_coeff = da_c
+                    + if has_c_m {
+                        one_plus_alpha * opts.rayleigh_mass_alpha * dv_c
+                    } else {
+                        0.0
+                    };
+                if m_coeff.abs() > 1e-25 {
+                    let start = body.mass_matrix.row_ptr[d];
+                    let end = body.mass_matrix.row_ptr[d + 1];
+                    for idx in start..end {
+                        let col = body.mass_matrix.col_indices[idx];
+                        let m_val = body.mass_matrix.values[idx];
+                        match d_map[col] {
+                            DynDofMap::Coupled {
+                                reduced_idx,
+                                weight,
+                            } if reduced_idx == pi => {
+                                k_geo_diag += weight * m_val * m_coeff;
+                            }
+                            DynDofMap::Free(fi) => {
+                                let sym_val = 0.5 * m_val * m_coeff;
+                                if sym_val.abs() > 1e-25 {
+                                    row_entries[fi].push((pi, sym_val));
+                                    row_entries[pi].push((fi, sym_val));
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+                if has_c_k && dv_c.abs() > 1e-25 {
+                    if let Some(ref k0) = body.rayleigh_k0 {
+                        let k0_coeff = one_plus_alpha * opts.rayleigh_stiffness_beta * dv_c;
+                        let start = k0.row_ptr[d];
+                        let end = k0.row_ptr[d + 1];
+                        for idx in start..end {
+                            let col = k0.col_indices[idx];
+                            let k_val = k0.values[idx];
+                            match d_map[col] {
+                                DynDofMap::Coupled {
+                                    reduced_idx,
+                                    weight,
+                                } if reduced_idx == pi => {
+                                    k_geo_diag += weight * k_val * k0_coeff;
+                                }
+                                DynDofMap::Free(fi) => {
+                                    let sym_val = 0.5 * k_val * k0_coeff;
+                                    if sym_val.abs() > 1e-25 {
+                                        row_entries[fi].push((pi, sym_val));
+                                        row_entries[pi].push((fi, sym_val));
+                                    }
+                                }
+                                _ => {}
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        if k_geo_diag.abs() > 1e-25 {
+            row_entries[pi].push((pi, k_geo_diag));
+        }
+    }
+}
+
 /// Computes per-hub reaction forces, torques, coordinates, and velocities across all bodies (`P5-T14`).
 #[allow(clippy::too_many_arguments)]
 fn compute_all_hub_reactions(
@@ -4422,6 +5376,7 @@ fn compute_initial_accelerations(
     bodies: &mut [BodyRuntime],
     pairs: &[ContactPairSpec],
     opts: &HhtOptions,
+    overlap_state: &InitialContactOverlapState,
 ) -> Result<(f64, f64, Vec<DynamicContactForce>, Vec<DynamicHubReaction>), FeaError> {
     let dof_sys = DynamicDofSystem::build(bodies, None);
     let mut dummy_rows: Vec<Vec<(usize, f64)>> = Vec::new();
@@ -4458,7 +5413,9 @@ fn compute_initial_accelerations(
         &v_curr,
         opts.dt_initial_s,
         0.0,
+        0.0,
         opts,
+        Some(overlap_state),
         &dof_sys.dof_maps,
         false,
         0.0,
@@ -4738,10 +5695,11 @@ where
     let dt_max = options.dt_max_s.max(options.dt_initial_s);
 
     // 1. Initialize per-body runtime structures and compute worst-case explicit CFL step
+    let mut work_pairs: Vec<ContactPairSpec> = pairs.to_vec();
     let mut bodies = Vec::with_capacity(body_specs.len());
     let mut cfl_critical_dt_s = f64::INFINITY;
 
-    for spec in body_specs {
+    for (body_idx, spec) in body_specs.into_iter().enumerate() {
         if spec.density_kg_m3 <= 0.0 || !spec.density_kg_m3.is_finite() {
             return Err(FeaError::General(format!(
                 "Invalid density_kg_m3 ({}) for body '{}'",
@@ -4948,6 +5906,7 @@ where
         };
 
         let mut rt = BodyRuntime {
+            body_idx,
             part_id: spec.part_id,
             mesh: spec.mesh,
             elements,
@@ -4959,6 +5918,7 @@ where
             gravity: spec.gravity,
             force_curve: spec.force_curve,
             damage_params: spec.damage_params,
+            fracture_topology_mode: options.fracture_topology_mode,
             anchored_nodes,
             surface,
             mass_matrix: CsrMatrix::from_row_entries(n_dofs, n_dofs, vec![Vec::new(); n_dofs]),
@@ -4975,6 +5935,11 @@ where
             active_elements,
             active_nodes,
             eroded_elements: Vec::new(),
+            split_faces: HashSet::new(),
+            crack_pairs: Vec::new(),
+            crack_stencils: Vec::new(),
+            last_crack_self_penetration_m: 0.0,
+            last_crack_self_contact_force_n: 0.0,
             plastic_yield_logged: false,
             crack_init_logged: false,
             cumulative_fracture_energy_j: 0.0,
@@ -4990,16 +5955,33 @@ where
         cfl_critical_dt_s = 1e-6;
     }
 
-    // 2. Consistent initial acceleration a_0 at t = 0
+    // 2. Detect initial geometric contact overlaps at t = 0 and compute consistent a_0 (`P5-T23`)
+    let mut overlap_state = detect_initial_contact_overlaps(&bodies, &work_pairs, &options);
     let (init_we, init_wp, init_contacts, init_hub_reactions) =
-        compute_initial_accelerations(&mut bodies, pairs, &options)?;
+        compute_initial_accelerations(&mut bodies, &work_pairs, &options, &overlap_state)?;
     let init_ke: f64 = bodies.iter().map(BodyRuntime::kinetic_energy).sum();
     let initial_mech_energy = init_ke + init_we;
 
     let mut frames: Vec<DynamicFrameSnapshot> = Vec::new();
     let mut events: Vec<DynamicTimelineEvent> = Vec::new();
     let mut all_detached_fragments: Vec<DetachedFragment> = Vec::new();
+    let mut conservation_checks: Vec<ConservationCheck> = Vec::new();
+    let mut max_crack_self_pen_overall = 0.0_f64;
     let mut cumulative_ext_work = 0.0_f64;
+
+    if overlap_state.overlapping_node_count > 0 {
+        events.push(DynamicTimelineEvent {
+            time_s: 0.0,
+            kind: "initial_contact_overlap".to_string(),
+            part_id: None,
+            description: format!(
+                "Initial contact overlap detected at t=0 ({} slave node(s), max penetration = {:.4} mm); policy = {:?}",
+                overlap_state.overlapping_node_count,
+                overlap_state.max_initial_penetration_m * 1e3,
+                overlap_state.mode
+            ),
+        });
+    }
 
     // Frame 0 (initial state at t = 0)
     frames.push(DynamicFrameSnapshot {
@@ -5061,7 +6043,7 @@ where
     let max_frames = options.max_frames.max(2);
     let mut linear_cache = SparseSolverCache::default();
     let mut cached_single_csr: Option<CachedSingleBodyTangentCsr> = None;
-    let mut cached_single_dof_sys: Option<(usize, DynamicDofSystem)> = None;
+    let mut cached_single_dof_sys: Option<((usize, usize), DynamicDofSystem)> = None;
     let mut single_force_ws = SingleBodyForceWorkspace::new();
     let mut res_ws = ResidualWorkspace::default();
     let mut ls_res_ws = ResidualWorkspace::default();
@@ -5104,22 +6086,29 @@ where
             let c0 = 1.0 / (beta * step_dt * step_dt);
             let c1 = gamma / (beta * step_dt);
 
+            let any_crack_stencils = bodies.iter().any(|b| !b.crack_stencils.is_empty());
             let single_no_pilot = bodies.len() == 1
-                && pairs.is_empty()
+                && work_pairs.is_empty()
+                && !any_crack_stencils
                 && bodies[0].hubs.iter().all(|h| !h.is_pilot());
             let curr_active_elems_step = if single_no_pilot {
                 bodies[0].active_elements.iter().filter(|&&a| a).count()
             } else {
                 0
             };
+            let curr_node_count_step = if single_no_pilot {
+                bodies[0].mesh.node_count()
+            } else {
+                0
+            };
             let mut owned_dof_sys;
             let dof_sys: &mut DynamicDofSystem = if single_no_pilot {
+                let key = (curr_active_elems_step, curr_node_count_step);
                 let cache_ok = cached_single_dof_sys
                     .as_ref()
-                    .is_some_and(|(cnt, _)| *cnt == curr_active_elems_step);
+                    .is_some_and(|(k, _)| *k == key);
                 if !cache_ok {
-                    cached_single_dof_sys =
-                        Some((curr_active_elems_step, DynamicDofSystem::build(&bodies, None)));
+                    cached_single_dof_sys = Some((key, DynamicDofSystem::build(&bodies, None)));
                 }
                 &mut cached_single_dof_sys.as_mut().expect("cached dof_sys").1
             } else {
@@ -5267,6 +6256,11 @@ where
                 Vec::new()
             };
             let mut final_contacts: Vec<DynamicContactForce> = Vec::new();
+            let mut final_crack_pts: Vec<Vec<EvaluatedCrackSelfContact>> =
+                vec![Vec::new(); bodies.len()];
+            let mut final_crack_pen_per_body = vec![0.0_f64; bodies.len()];
+            let mut final_crack_force_per_body = vec![0.0_f64; bodies.len()];
+            let mut crack_pen_converged = true;
             let mut final_we = 0.0_f64;
             let mut final_wp = 0.0_f64;
             let mut final_pilot_efforts = vec![0.0_f64; n_pilots];
@@ -5275,20 +6269,24 @@ where
             let mut step_ls_triggers = 0usize;
 
             if n_red > 0 {
-                let mut frozen_contacts: Option<Vec<FrozenDeformableContact>> = None;
-                let mut cached_ldlt_reuse_count = 0usize;
-                let mut aa = AndersonAccelerator::new(5);
-                let mut last_applied_du: Option<Vec<f64>> = None;
-                let mut ls_triggered_prev_iter = false;
-                let mut consecutive_ls = 0usize;
-                let mut r0_step_norm = f64::INFINITY;
-                let mut prev_r_norm = f64::INFINITY;
-                ls_prev.valid = false;
-                let use_single_fast = bodies.len() == 1 && pairs.is_empty() && n_pilots == 0;
+                let mut step_opts = options;
+                if options.corotated
+                    && !step_opts.include_geometric_stiffness
+                    && (step_bisections >= 1
+                        || max_stress_to_modulus_ratio(&bodies, None)
+                            >= AUTO_GEO_STIFFNESS_STRESS_RATIO)
+                {
+                    step_opts.include_geometric_stiffness = true;
+                }
+                let use_single_fast = bodies.len() == 1
+                    && work_pairs.is_empty()
+                    && n_pilots == 0
+                    && !any_crack_stencils;
                 let curr_active_elems = curr_active_elems_step;
                 let can_reuse_prev_step_ldlt = use_single_fast
                     && step_bisections == 0
                     && prev_step_ls_count == 0
+                    && step_opts.include_geometric_stiffness == options.include_geometric_stiffness
                     && linear_cache.last_ldlt.as_ref().is_some_and(|f| f.dimension() == n_red)
                     && linear_cache.last_ldlt_age >= 1
                     && linear_cache.last_ldlt_age <= 8
@@ -5296,25 +6294,42 @@ where
                     && linear_cache.last_ldlt_dt > 0.0
                     && (linear_cache.last_ldlt_dt - step_dt).abs() <= 1e-12 * step_dt;
 
-                for iter in 0..options.max_newton_iterations {
-                    iters_used = iter + 1;
-                    dof_sys.refresh_pilot_weights(&bodies, &q_trial);
+                let max_crack_al_iters = if any_crack_stencils { 16usize } else { 1usize };
+                let mut prev_crack_al_pen = f64::INFINITY;
+                let mut prev_crack_rel_lam = f64::INFINITY;
 
-                    let mut row_entries: Vec<Vec<(usize, f64)>> = Vec::new();
-                    let mut tangent_assembled = false;
-                    let mut f_res_bodies = Vec::with_capacity(bodies.len());
-                    let mut trial_gp_bodies = Vec::with_capacity(bodies.len());
-                    let mut trial_rot_bodies = Vec::with_capacity(bodies.len());
-                    let mut iter_we = 0.0_f64;
-                    let mut iter_wp = 0.0_f64;
+                for al_iter in 0..max_crack_al_iters {
+                    converged = false;
+                    let mut frozen_contacts: Option<Vec<FrozenDeformableContact>> = None;
+                    let mut cached_ldlt_reuse_count = 0usize;
+                    let mut aa = AndersonAccelerator::new(5);
+                    let mut last_applied_du: Option<Vec<f64>> = None;
+                    let mut ls_triggered_prev_iter = false;
+                    let mut consecutive_ls = 0usize;
+                    let mut r0_step_norm = f64::INFINITY;
+                    let mut prev_r_norm = f64::INFINITY;
+                    ls_prev.valid = false;
 
-                    let eval_forces_only = iter >= 1 || can_reuse_prev_step_ldlt;
-                    let m_scale = c0 + (1.0 + alpha) * c1 * options.rayleigh_mass_alpha;
-                    let ck_scale = if options.rayleigh_stiffness_beta.abs() > 1e-18 {
-                        (1.0 + alpha) * c1 * options.rayleigh_stiffness_beta
-                    } else {
-                        0.0
-                    };
+                    for iter in 0..options.max_newton_iterations {
+                        iters_used += 1;
+                        dof_sys.refresh_pilot_weights(&bodies, &q_trial);
+
+                        let mut row_entries: Vec<Vec<(usize, f64)>> = Vec::new();
+                        let mut tangent_assembled = false;
+                        let mut f_res_bodies = Vec::with_capacity(bodies.len());
+                        let mut trial_gp_bodies = Vec::with_capacity(bodies.len());
+                        let mut trial_rot_bodies = Vec::with_capacity(bodies.len());
+                        let mut iter_we = 0.0_f64;
+                        let mut iter_wp = 0.0_f64;
+
+                        let eval_forces_only =
+                            iter >= 1 || (al_iter == 0 && can_reuse_prev_step_ldlt);
+                        let m_scale = c0 + (1.0 + alpha) * c1 * options.rayleigh_mass_alpha;
+                        let ck_scale = if options.rayleigh_stiffness_beta.abs() > 1e-18 {
+                            (1.0 + alpha) * c1 * options.rayleigh_stiffness_beta
+                        } else {
+                            0.0
+                        };
                     let mut prebuilt_k_eff: Option<CsrMatrix> = None;
 
                     if !eval_forces_only {
@@ -5328,7 +6343,7 @@ where
                             let (forces_opt, k_mat) = cached.assemble(
                                 &bodies[0],
                                 &u_trial[0],
-                                &options,
+                                &step_opts,
                                 1.0 + alpha,
                                 m_scale,
                                 ck_scale,
@@ -5348,7 +6363,7 @@ where
                                 let (f_int, gp, rots, we, wp) = evaluate_body_continuum(
                                     body,
                                     &u_trial[b],
-                                    &options,
+                                    &step_opts,
                                     true,
                                     &dof_sys.dof_maps[b],
                                     1.0 + alpha,
@@ -5382,7 +6397,7 @@ where
                         let (f_int, gp, rots, we, wp) = evaluate_body_continuum_forces_ws(
                             &bodies[0],
                             &u_trial[0],
-                            &options,
+                            &step_opts,
                             &mut single_force_ws,
                         );
                         f_res_bodies.push(f_int);
@@ -5393,7 +6408,7 @@ where
                     } else {
                         for (b, body) in bodies.iter().enumerate() {
                             let (f_int, gp, rots, we, wp) =
-                                evaluate_body_continuum_forces(body, &u_trial[b], &options);
+                                evaluate_body_continuum_forces(body, &u_trial[b], &step_opts);
                             f_res_bodies.push(f_int);
                             trial_gp_bodies.push(gp);
                             trial_rot_bodies.push(rots);
@@ -5407,12 +6422,14 @@ where
                     // freeze the master-facet pairing for the remaining polishing iterations of this step.
                     let (mut contacts, contact_e) = evaluate_dynamic_contacts(
                         &bodies,
-                        pairs,
+                        &work_pairs,
                         &u_trial,
                         &v_trial,
                         step_dt,
                         c1,
-                        &options,
+                        t_next,
+                        &step_opts,
+                        Some(&overlap_state),
                         &dof_sys.dof_maps,
                         tangent_assembled,
                         if tangent_assembled { 1.0 + alpha } else { 0.0 },
@@ -5422,6 +6439,21 @@ where
                         None,
                     );
                     iter_we += contact_e;
+
+                    let (mut iter_crack_pts, crack_contact_e) = if any_crack_stencils {
+                        evaluate_dynamic_crack_self_contacts(
+                            &bodies,
+                            &u_trial,
+                            &dof_sys.dof_maps,
+                            tangent_assembled,
+                            if tangent_assembled { 1.0 + alpha } else { 0.0 },
+                            &mut f_res_bodies,
+                            &mut row_entries,
+                        )
+                    } else {
+                        (Vec::new(), 0.0)
+                    };
+                    iter_we += crack_contact_e;
 
                     // Pilot actuation / motor / damping / spring / limit contributions
                     let mut pilot_efforts = vec![0.0_f64; n_pilots];
@@ -5443,11 +6475,29 @@ where
                             }
                         }
                     }
+                    if tangent_assembled && prebuilt_k_eff.is_none() {
+                        add_revolute_hub_geometric_stiffness(
+                            &bodies,
+                            dof_sys,
+                            &q_trial,
+                            &q_dot_trial,
+                            &q_ddot_trial,
+                            &v_trial,
+                            &a_trial,
+                            &f_res_bodies,
+                            &f_ext_next,
+                            &c_v_prev,
+                            alpha,
+                            c1,
+                            &step_opts,
+                            &mut row_entries,
+                        );
+                    }
 
                     // Compute HHT-α dynamic residual R on reduced DOFs (free nodal + pilots)
                     let (mut r_norm, _f_ref, mut rel_res) = compute_hht_residual_into(
                         &bodies,
-                        &dof_sys,
+                        dof_sys,
                         &v_trial,
                         &a_trial,
                         &f_res_bodies,
@@ -5490,15 +6540,9 @@ where
                                 f64::INFINITY
                             };
                             let mut s = 0.5_f64;
-                            for _ls in 0..5 {
-                                ls_cand.copy_from_trials(
-                                    &ls_prev.u,
-                                    &ls_prev.v,
-                                    &ls_prev.a,
-                                    &ls_prev.q,
-                                    &ls_prev.q_dot,
-                                    &ls_prev.q_ddot,
-                                );
+                            let max_ls_halvings = if any_crack_stencils { 8 } else { 5 };
+                            for _ls in 0..max_ls_halvings {
+                                ls_cand.copy_trials_from(&ls_prev);
 
                                 for (fi, &(b, d)) in dof_sys.free_to_body_dof.iter().enumerate() {
                                     ls_cand.u[b][d] += s * ls_prev.dy_red[fi];
@@ -5558,12 +6602,14 @@ where
                                 let mut dummy = Vec::new();
                                 let (contacts_c, ce_c) = evaluate_dynamic_contacts(
                                     &bodies,
-                                    pairs,
+                                    &work_pairs,
                                     &ls_cand.u,
                                     &ls_cand.v,
                                     step_dt,
                                     c1,
-                                    &options,
+                                    t_next,
+                                    &step_opts,
+                                    Some(&overlap_state),
                                     &dof_sys.dof_maps,
                                     false,
                                     0.0,
@@ -5573,6 +6619,20 @@ where
                                     None,
                                 );
                                 we_cand += ce_c;
+                                let (crack_pts_c, crack_ce_c) = if any_crack_stencils {
+                                    evaluate_dynamic_crack_self_contacts(
+                                        &bodies,
+                                        &ls_cand.u,
+                                        &dof_sys.dof_maps,
+                                        false,
+                                        0.0,
+                                        &mut f_cand,
+                                        &mut dummy,
+                                    )
+                                } else {
+                                    (Vec::new(), 0.0)
+                                };
+                                we_cand += crack_ce_c;
                                 let mut pilots_cand = vec![0.0_f64; n_pilots];
                                 for (p_idx, &(b_idx, h_idx)) in
                                     dof_sys.pilot_to_body_hub.iter().enumerate()
@@ -5589,7 +6649,7 @@ where
                                 }
                                 let (rc_norm, _f_ref_c, rel_cand) = compute_hht_residual_into(
                                     &bodies,
-                                    &dof_sys,
+                                    dof_sys,
                                     &ls_cand.v,
                                     &ls_cand.a,
                                     &f_cand,
@@ -5619,6 +6679,7 @@ where
                                     trial_gp_bodies = gp_cand;
                                     trial_rot_bodies = rots_cand;
                                     contacts = contacts_c;
+                                    iter_crack_pts = crack_pts_c;
                                     iter_we = we_cand;
                                     iter_wp = wp_cand;
                                     pilot_efforts = pilots_cand;
@@ -5674,10 +6735,35 @@ where
                         final_gp = trial_gp_bodies;
                         final_rots = trial_rot_bodies;
                         final_contacts = contacts;
+                        if any_crack_stencils {
+                            final_crack_pts = iter_crack_pts;
+                        }
                         final_we = iter_we;
                         final_wp = iter_wp;
                         final_pilot_efforts = pilot_efforts;
                         break;
+                    }
+
+                    // Automatically enable Co-Rotated geometric stiffness K_geo(sigma) when trial
+                    // stresses reach >= 1% of Young's modulus or when backtracking line search /
+                    // slow Newton contraction indicates geometric nonlinearity (`P5-T23`).
+                    if options.corotated && !step_opts.include_geometric_stiffness {
+                        let high_stress_trial =
+                            max_stress_to_modulus_ratio(&bodies, Some(&trial_gp_bodies))
+                                >= AUTO_GEO_STIFFNESS_STRESS_RATIO;
+                        let ls_or_slow_stagnation = trigger_ls
+                            || (iter >= 3
+                                && prev_r_norm.is_finite()
+                                && r_norm > 0.5 * prev_r_norm);
+                        if high_stress_trial || ls_or_slow_stagnation {
+                            step_opts.include_geometric_stiffness = true;
+                            tangent_assembled = false;
+                            prebuilt_k_eff = None;
+                            cached_ldlt_reuse_count = 0;
+                            linear_cache.last_ldlt = None;
+                            aa.reset();
+                            last_applied_du = None;
+                        }
                     }
 
                     // Solve K_eff * dy = R (reuse recent same-dt LDL^T with Anderson acceleration)
@@ -5687,7 +6773,10 @@ where
                         && linear_cache.last_ldlt_dt > 0.0
                         && (linear_cache.last_ldlt_dt - step_dt).abs() <= 1e-12 * step_dt;
                     let is_stale_prev_step = linear_cache.last_ldlt_age >= 1;
-                    let max_reuse = if is_stale_prev_step { 8 } else { 8 };
+                    // Both current-step and previous-step LDL^T factors share the same 8-iteration
+                    // Modified-Newton cap; stale previous-step factors are separately gated by the
+                    // stricter `contraction_ok` criterion below so non-contracting steps refactor immediately.
+                    const MAX_CACHED_LDLT_REUSE: usize = 8;
                     let contraction_ok = if is_stale_prev_step {
                         (iter == 0 && can_reuse_prev_step_ldlt)
                             || (prev_r_norm.is_finite()
@@ -5707,7 +6796,7 @@ where
                         && use_single_fast
                         && reusable_ldlt
                         && !ls_triggered_prev_iter
-                        && cached_ldlt_reuse_count < max_reuse
+                        && cached_ldlt_reuse_count < MAX_CACHED_LDLT_REUSE
                         && contraction_ok;
                     if allow_mod_newton {
                         if let Some(factor) = linear_cache.last_ldlt.as_ref() {
@@ -5761,7 +6850,7 @@ where
                             let (_, k_mat) = cached.assemble(
                                 &bodies[0],
                                 &u_trial[0],
-                                &options,
+                                &step_opts,
                                 1.0 + alpha,
                                 m_scale,
                                 ck_scale,
@@ -5776,7 +6865,7 @@ where
                                     let (f_int, _, _, _, _) = evaluate_body_continuum(
                                         body,
                                         &u_trial[b],
-                                        &options,
+                                        &step_opts,
                                         true,
                                         &dof_sys.dof_maps[b],
                                         1.0 + alpha,
@@ -5802,16 +6891,18 @@ where
                                     }
                                 }
                                 let capture_this_iter =
-                                    iter == 4 && frozen_contacts.is_none() && !pairs.is_empty();
+                                    iter == 4 && frozen_contacts.is_none() && !work_pairs.is_empty();
                                 let mut captured_frozen = Vec::new();
                                 let _ = evaluate_dynamic_contacts(
                                     &bodies,
-                                    pairs,
+                                    &work_pairs,
                                     &u_trial,
                                     &v_trial,
                                     step_dt,
                                     c1,
-                                    &options,
+                                    t_next,
+                                    &step_opts,
+                                    Some(&overlap_state),
                                     &dof_sys.dof_maps,
                                     true,
                                     1.0 + alpha,
@@ -5826,6 +6917,17 @@ where
                                 );
                                 if capture_this_iter && !captured_frozen.is_empty() {
                                     frozen_contacts = Some(captured_frozen);
+                                }
+                                if any_crack_stencils {
+                                    let _ = evaluate_dynamic_crack_self_contacts(
+                                        &bodies,
+                                        &u_trial,
+                                        &dof_sys.dof_maps,
+                                        true,
+                                        1.0 + alpha,
+                                        &mut dummy_f,
+                                        &mut row_entries,
+                                    );
                                 }
                                 for (p_idx, &(b_idx, h_idx)) in
                                     dof_sys.pilot_to_body_hub.iter().enumerate()
@@ -5844,6 +6946,22 @@ where
                                         row_entries[pi].push((pi, k_scaled));
                                     }
                                 }
+                                add_revolute_hub_geometric_stiffness(
+                                    &bodies,
+                                    dof_sys,
+                                    &q_trial,
+                                    &q_dot_trial,
+                                    &q_ddot_trial,
+                                    &v_trial,
+                                    &a_trial,
+                                    &f_res_bodies,
+                                    &f_ext_next,
+                                    &c_v_prev,
+                                    alpha,
+                                    c1,
+                                    &step_opts,
+                                    &mut row_entries,
+                                );
                             }
                             let built = CsrMatrix::from_row_entries(n_red, n_red, row_entries);
                             if use_single_fast {
@@ -5900,12 +7018,14 @@ where
                     prev_r_norm = r_norm;
                     if options.enable_line_search {
                         ls_prev.save_with_dy(
-                            &u_trial,
-                            &v_trial,
-                            &a_trial,
-                            &q_trial,
-                            &q_dot_trial,
-                            &q_ddot_trial,
+                            TrialKinematicsRef {
+                                u: &u_trial,
+                                v: &v_trial,
+                                a: &a_trial,
+                                q: &q_trial,
+                                q_dot: &q_dot_trial,
+                                q_ddot: &q_ddot_trial,
+                            },
                             &dy_red,
                         );
                     }
@@ -5976,12 +7096,14 @@ where
                         }
                         let (contacts_f, ce_f) = evaluate_dynamic_contacts(
                             &bodies,
-                            pairs,
+                            &work_pairs,
                             &u_trial,
                             &v_trial,
                             step_dt,
                             c1,
-                            &options,
+                            t_next,
+                            &step_opts,
+                            Some(&overlap_state),
                             &dof_sys.dof_maps,
                             false,
                             0.0,
@@ -5990,6 +7112,19 @@ where
                             frozen_contacts.as_deref(),
                             None,
                         );
+                        let (crack_pts_f, crack_ce_f) = if any_crack_stencils {
+                            evaluate_dynamic_crack_self_contacts(
+                                &bodies,
+                                &u_trial,
+                                &dof_sys.dof_maps,
+                                false,
+                                0.0,
+                                &mut f_final,
+                                &mut dummy,
+                            )
+                        } else {
+                            (Vec::new(), 0.0)
+                        };
                         for (p_idx, &(b_idx, h_idx)) in
                             dof_sys.pilot_to_body_hub.iter().enumerate()
                         {
@@ -6008,10 +7143,100 @@ where
                         final_gp = gp_final;
                         final_rots = rot_final;
                         final_contacts = contacts_f;
-                        final_we = we_f + ce_f;
+                        if any_crack_stencils {
+                            final_crack_pts = crack_pts_f;
+                        }
+                        final_we = we_f + ce_f + crack_ce_f;
                         final_wp = wp_f;
                         break;
                     }
+                    } // end Newton loop
+
+                    if !converged || !any_crack_stencils {
+                        break;
+                    }
+
+                    // Augmented Lagrangian outer update for unilateral crack-bank self-contact (`P5-T57`)
+                    let mut worst_crack_pen = 0.0_f64;
+                    let mut total_lam_diff_sq = 0.0_f64;
+                    let mut total_lam_norm_sq = 0.0_f64;
+                    let mut any_crack_active = false;
+                    for b in 0..bodies.len() {
+                        if bodies[b].crack_stencils.is_empty() {
+                            final_crack_pen_per_body[b] = 0.0;
+                            final_crack_force_per_body[b] = 0.0;
+                            continue;
+                        }
+                        let def_pos_b: Vec<[f64; 3]> = bodies[b]
+                            .mesh
+                            .nodes
+                            .iter()
+                            .enumerate()
+                            .map(|(nid, n)| {
+                                let d0 = 3 * nid;
+                                [
+                                    n.position[0] + u_trial[b][d0],
+                                    n.position[1] + u_trial[b][d0 + 1],
+                                    n.position[2] + u_trial[b][d0 + 2],
+                                ]
+                            })
+                            .collect();
+                        let body_pen = measure_crack_self_penetration_for_body(
+                            b,
+                            &bodies[b].crack_pairs,
+                            &bodies[b].mesh,
+                            &def_pos_b,
+                            Some(&bodies[b].active_elements),
+                        );
+                        final_crack_pen_per_body[b] = body_pen;
+                        worst_crack_pen = worst_crack_pen.max(body_pen);
+                        let body_force: f64 = final_crack_pts[b]
+                            .iter()
+                            .filter(|cp| cp.active && cp.t_n > 0.0)
+                            .map(|cp| cp.t_n * cp.area)
+                            .sum();
+                        final_crack_force_per_body[b] = body_force;
+
+                        let (lds, lns, act) = update_crack_self_contact_multipliers(
+                            &mut bodies[b].crack_stencils,
+                            &final_crack_pts[b],
+                        );
+                        total_lam_diff_sq += lds;
+                        total_lam_norm_sq += lns;
+                        any_crack_active |= act;
+                    }
+
+                    let rel_lam = if total_lam_norm_sq > 1e-12 {
+                        (total_lam_diff_sq / total_lam_norm_sq).sqrt()
+                    } else {
+                        total_lam_diff_sq.sqrt()
+                    };
+                    let pen_ok = worst_crack_pen <= options.crack_max_penetration_tol;
+                    let lam_ok = !any_crack_active || rel_lam <= 1e-2;
+                    crack_pen_converged = pen_ok;
+                    if pen_ok && lam_ok && (al_iter >= 1 || !any_crack_active) {
+                        break;
+                    }
+
+                    let pen_stalled = worst_crack_pen > options.crack_max_penetration_tol
+                        && worst_crack_pen > 0.4 * prev_crack_al_pen;
+                    let lam_stalled = any_crack_active
+                        && al_iter >= 2
+                        && rel_lam > 1e-2
+                        && rel_lam > 0.65 * prev_crack_rel_lam;
+                    if pen_stalled || lam_stalled {
+                        let mult = if pen_stalled { 3.0 } else { 2.0 };
+                        for body in &mut bodies {
+                            for st in &mut body.crack_stencils {
+                                let cap_n = st.initial_eps_n * 1e4;
+                                let cap_t = st.initial_eps_t * 1e4;
+                                st.eps_n = (st.eps_n * mult).min(cap_n);
+                                st.eps_t = (st.eps_t * mult).min(cap_t);
+                            }
+                        }
+                    }
+                    prev_crack_al_pen = worst_crack_pen;
+                    prev_crack_rel_lam = rel_lam;
                 }
             }
 
@@ -6068,8 +7293,12 @@ where
                                     DynamicElements::Tet10(_) => {
                                         let base = e_idx * 4;
                                         let mut sw_avg = Vector6::zeros();
+                                        let mut best_stress = Vector6::zeros();
+                                        let mut best_score = -1.0_f64;
                                         let mut ep_max = 0.0_f64;
                                         let mut dep_max = 0.0_f64;
+                                        let use_peak_gp = options.fracture_topology_mode
+                                            == FractureTopologyMode::FaceSplitting;
                                         for q in 0..4 {
                                             let gp_old = &body.gp_states[base + q];
                                             let gp_new = &final_gp[b][base + q];
@@ -6078,10 +7307,21 @@ where
                                                 r[0][0], r[0][1], r[0][2], r[1][0], r[1][1],
                                                 r[1][2], r[2][0], r[2][1], r[2][2],
                                             ]);
-                                            sw_avg += rotate_voigt_stress(
+                                            let sw_q = rotate_voigt_stress(
                                                 &rot,
                                                 &Vector6::from(gp_new.stress),
-                                            ) * 0.25;
+                                            );
+                                            if use_peak_gp {
+                                                let vm = von_mises_from_voigt(&sw_q);
+                                                let (p, _) = crate::damage::principal_stresses_and_directions(&sw_q);
+                                                let score = vm.max(p[0].max(0.0));
+                                                if score > best_score {
+                                                    best_score = score;
+                                                    best_stress = sw_q;
+                                                }
+                                            } else {
+                                                sw_avg += sw_q * 0.25;
+                                            }
                                             ep_max = ep_max.max(gp_new.equivalent_plastic_strain);
                                             dep_max = dep_max.max(
                                                 (gp_new.equivalent_plastic_strain
@@ -6089,7 +7329,8 @@ where
                                                     .max(0.0),
                                             );
                                         }
-                                        (sw_avg, ep_max, dep_max)
+                                        let sw_out = if use_peak_gp { best_stress } else { sw_avg };
+                                        (sw_out, ep_max, dep_max)
                                     }
                                 };
                                 let upd = evaluate_element_damage(
@@ -6119,12 +7360,17 @@ where
                 && step_dt > dt_min * 1.5
                 && step_bisections < options.max_bisections_per_step
                 && (max_damage_jump > options.max_damage_jump_per_step
-                    || max_plastic_jump > options.max_plastic_jump_per_step);
+                    || max_plastic_jump > options.max_plastic_jump_per_step
+                    || (any_crack_stencils && !crack_pen_converged));
 
             if !converged || sudden_event_bisect {
                 // Roll back and bisect Δt
                 for (b, body) in bodies.iter_mut().enumerate() {
-                    body.restore(&checkpoints[b], options.mass_matrix_kind, !pairs.is_empty());
+                    body.restore(
+                        &checkpoints[b],
+                        options.mass_matrix_kind,
+                        !work_pairs.is_empty(),
+                    );
                 }
                 if step_dt <= dt_min * 1.01 || step_bisections >= options.max_bisections_per_step {
                     if converged {
@@ -6144,6 +7390,8 @@ where
                     total_bisections += 1;
                     let reason = if !converged {
                         "Newton non-convergence"
+                    } else if any_crack_stencils && !crack_pen_converged {
+                        "crack self-contact penetration"
                     } else if max_damage_jump > options.max_damage_jump_per_step {
                         "damage/fracture shock"
                     } else {
@@ -6253,7 +7501,11 @@ where
                         std::mem::take(&mut final_rots[0]),
                     );
                 }
-                if !pairs.is_empty() {
+                body.last_crack_self_penetration_m = final_crack_pen_per_body[b];
+                body.last_crack_self_contact_force_n = final_crack_force_per_body[b];
+                max_crack_self_pen_overall =
+                    max_crack_self_pen_overall.max(final_crack_pen_per_body[b]);
+                if !work_pairs.is_empty() {
                     body.surface.update_from_displacements(&body.mesh, &body.u);
                 }
 
@@ -6273,8 +7525,9 @@ where
                     });
                 }
 
-                // Commit damage & element erosion + detached fragment extraction
+                // Commit damage & element erosion / face splitting + detached fragment extraction
                 let mut newly_eroded = Vec::new();
+                let mut newly_failed_split = Vec::new();
                 let pre_event_active: Vec<usize> = body
                     .active_elements
                     .iter()
@@ -6297,9 +7550,18 @@ where
                     body.damage_states[e_idx] = new_ds;
                     body.cumulative_fracture_energy_j += d_gf;
                     if eroded_now && body.active_elements[e_idx] {
-                        body.active_elements[e_idx] = false;
-                        body.eroded_elements.push(e_idx);
-                        newly_eroded.push(e_idx);
+                        match body.fracture_topology_mode {
+                            FractureTopologyMode::ElementErosion => {
+                                body.active_elements[e_idx] = false;
+                                body.eroded_elements.push(e_idx);
+                                newly_eroded.push(e_idx);
+                            }
+                            FractureTopologyMode::FaceSplitting => {
+                                // Keep element active (zero eroded mass!); schedule interior face split
+                                body.damage_states[e_idx].eroded = true;
+                                newly_failed_split.push(e_idx);
+                            }
+                        }
                     }
                 }
 
@@ -6320,7 +7582,7 @@ where
                     let def_pos = body.deformed_positions_slice();
                     let nod_vel = body.nodal_velocities_slice();
                     let empty_splits = HashSet::new();
-                    let (detached, _cons) = partition_fractured_body(
+                    let (detached, cons_opt) = partition_fractured_body(
                         b,
                         &body.part_id,
                         total_steps + 1,
@@ -6337,6 +7599,9 @@ where
                         &mut body.next_fragment_counter,
                         Some(&body.element_volumes),
                     );
+                    if let Some(c) = cons_opt {
+                        conservation_checks.push(c);
+                    }
                     if !detached.is_empty() {
                         for frag in &detached {
                             events.push(DynamicTimelineEvent {
@@ -6355,7 +7620,199 @@ where
                     }
                     body.recompute_active_nodes();
                     body.rebuild_mass_and_gravity(options.mass_matrix_kind);
+                    body.rebuild_rayleigh_k0(&options)?;
+                    body.update_hub_inertia_estimates();
+                    cached_single_dof_sys = None;
+                    cached_single_csr = None;
+                    linear_cache.last_ldlt = None;
+                } else if !newly_failed_split.is_empty() {
+                    let mut u_prev_scratch = body.u.clone();
+                    let mut def_pos = body.deformed_positions_slice();
+                    let (newly_split, duplicated_nodes) = apply_face_splitting_step_with_map(
+                        b,
+                        &mut body.mesh,
+                        &mut body.u,
+                        &mut u_prev_scratch,
+                        &mut def_pos,
+                        &body.active_elements,
+                        &body.damage_states,
+                        &newly_failed_split,
+                        &mut body.split_faces,
+                        &mut body.crack_pairs,
+                        &body.anchored_nodes,
+                        options.face_split_normal_alignment,
+                    );
+                    if newly_split > 0 {
+                        events.push(DynamicTimelineEvent {
+                            time_s: t_next,
+                            kind: "face_splitting".to_string(),
+                            part_id: Some(body.part_id.clone()),
+                            description: format!(
+                                "Split {} interior face(s) in '{}' ({} duplicated node(s), total split: {})",
+                                newly_split,
+                                body.part_id,
+                                duplicated_nodes.len(),
+                                body.split_faces.len()
+                            ),
+                        });
+
+                        if !duplicated_nodes.is_empty() {
+                            for &(orig_nid, new_nid) in &duplicated_nodes {
+                                let d0 = 3 * orig_nid;
+                                body.v
+                                    .extend_from_slice(&[body.v[d0], body.v[d0 + 1], body.v[d0 + 2]]);
+                                body.a
+                                    .extend_from_slice(&[body.a[d0], body.a[d0 + 1], body.a[d0 + 2]]);
+                                body.f_int_prev.extend_from_slice(&[0.0, 0.0, 0.0]);
+                                body.f_ext_prev.extend_from_slice(&[0.0, 0.0, 0.0]);
+                                body.boundary.nodal_forces.push([0.0, 0.0, 0.0]);
+                                let act_orig = body.active_nodes.get(orig_nid).copied().unwrap_or(true);
+                                body.active_nodes.push(act_orig);
+
+                                // Propagate duplicated slave nodes to active contact pairs & overlap offsets
+                                for (pair_idx, pair) in work_pairs.iter_mut().enumerate() {
+                                    match pair {
+                                        ContactPairSpec::DeformableToRigid {
+                                            body_idx,
+                                            slave_nodes,
+                                            ..
+                                        } if *body_idx == b => {
+                                            if let Some(list) = slave_nodes {
+                                                if list.contains(&orig_nid) && !list.contains(&new_nid) {
+                                                    list.push(new_nid);
+                                                }
+                                            }
+                                            if let Some(&off) =
+                                                overlap_state.offsets.get(&(pair_idx, b, orig_nid))
+                                            {
+                                                overlap_state
+                                                    .offsets
+                                                    .insert((pair_idx, b, new_nid), off);
+                                            }
+                                        }
+                                        ContactPairSpec::DeformablePair {
+                                            body_a,
+                                            body_b,
+                                            slave_a_nodes,
+                                            slave_b_nodes,
+                                            ..
+                                        } => {
+                                            if *body_a == b {
+                                                if let Some(list) = slave_a_nodes {
+                                                    if list.contains(&orig_nid)
+                                                        && !list.contains(&new_nid)
+                                                    {
+                                                        list.push(new_nid);
+                                                    }
+                                                }
+                                            }
+                                            if *body_b == b {
+                                                if let Some(list) = slave_b_nodes {
+                                                    if list.contains(&orig_nid)
+                                                        && !list.contains(&new_nid)
+                                                    {
+                                                        list.push(new_nid);
+                                                    }
+                                                }
+                                            }
+                                            if *body_a == b || *body_b == b {
+                                                if let Some(&off) = overlap_state
+                                                    .offsets
+                                                    .get(&(pair_idx, b, orig_nid))
+                                                {
+                                                    overlap_state
+                                                        .offsets
+                                                        .insert((pair_idx, b, new_nid), off);
+                                                }
+                                            }
+                                        }
+                                        _ => {}
+                                    }
+                                }
+                            }
+                            body.elements = DynamicElements::from_mesh(&body.mesh)?;
+                        }
+
+                        // Detect detached connected components with ZERO eroded elements
+                        let nod_vel = body.nodal_velocities_slice();
+                        let (detached, cons_opt) = partition_fractured_body(
+                            b,
+                            &body.part_id,
+                            total_steps + 1,
+                            &body.mesh,
+                            &def_pos,
+                            &nod_vel,
+                            body.density_kg_m3,
+                            &mut body.active_elements,
+                            &body.split_faces,
+                            &body.anchored_nodes,
+                            &pre_event_active,
+                            &[],
+                            options.min_fragment_elements,
+                            &mut body.next_fragment_counter,
+                            Some(&body.element_volumes),
+                        );
+                        if let Some(c) = cons_opt {
+                            conservation_checks.push(c);
+                        }
+                        if !detached.is_empty() {
+                            for frag in &detached {
+                                events.push(DynamicTimelineEvent {
+                                    time_s: t_next,
+                                    kind: "fragment_detachment".to_string(),
+                                    part_id: Some(body.part_id.clone()),
+                                    description: format!(
+                                        "Detached fragment '{}' ({} elems, {:.4} kg, zero mass erosion)",
+                                        frag.fragment_id,
+                                        frag.element_indices.len(),
+                                        frag.kinematics.mass_kg
+                                    ),
+                                });
+                            }
+                            all_detached_fragments.extend(detached);
+                        }
+
+                        body.recompute_active_nodes();
+                        body.rebuild_mass_and_gravity(options.mass_matrix_kind);
+                        body.rebuild_rayleigh_k0(&options)?;
+                        body.update_hub_inertia_estimates();
+                        if !work_pairs.is_empty() || !duplicated_nodes.is_empty() {
+                            body.surface = DeformedSurfaceMesh::from_tetra_mesh(&body.mesh);
+                            body.surface.update_from_displacements(&body.mesh, &body.u);
+                        }
+
+                        let crack_contact_opts = ContactSolverOptions {
+                            penalty_scale: options.contact_penalty_scale,
+                            max_penetration_tol: options.crack_max_penetration_tol,
+                            ..ContactSolverOptions::default()
+                        };
+                        body.crack_stencils = build_crack_self_contact_stencils_for_body(
+                            b,
+                            &body.mesh,
+                            &body.material,
+                            &body.crack_pairs,
+                            Some(&body.active_elements),
+                            &body.crack_stencils,
+                            crack_contact_opts,
+                            options.crack_self_contact_friction,
+                        );
+
+                        // Refresh split-mesh HHT previous-step force vectors so -alpha * (f_ext_prev - f_int_prev)
+                        // is balanced across both newly separated crack banks.
+                        body.f_ext_prev = body.external_force_at(t_next);
+                        body.f_int_prev =
+                            evaluate_body_continuum_forces(body, &body.u, &options).0;
+
+                        cached_single_dof_sys = None;
+                        cached_single_csr = None;
+                        linear_cache.last_ldlt = None;
+                    }
                 }
+            }
+
+            // Decay initial contact gap offsets monotonically as previously overlapping nodes separate (`P5-T23`)
+            if !work_pairs.is_empty() {
+                decay_initial_contact_overlaps_after_step(&bodies, &work_pairs, &mut overlap_state);
             }
 
             // Log first contact impact event
@@ -6498,6 +7955,9 @@ where
         0.0
     };
 
+    let total_eroded_elements: usize = bodies.iter().map(|b| b.eroded_elements.len()).sum();
+    let total_split_faces: usize = bodies.iter().map(|b| b.split_faces.len()).sum();
+
     Ok(DynamicHhtReport {
         frames,
         events,
@@ -6514,6 +7974,10 @@ where
         max_energy_drift_pct,
         cancelled,
         elapsed_ms: start_wall.elapsed().as_secs_f64() * 1000.0,
+        total_eroded_elements,
+        total_split_faces,
+        max_crack_self_penetration_m: max_crack_self_pen_overall,
+        conservation_checks,
     })
 }
 
@@ -6575,5 +8039,336 @@ mod tests {
             ..HhtOptions::default()
         };
         assert!((opts_clamped.clamped_alpha() - (-0.3)).abs() < 1e-15);
+    }
+
+    #[test]
+    fn test_p5_t23_initial_overlap_offset_ramp_and_strict_policies() {
+        let key: ContactOffsetKey = (0, 0, 7);
+        let mut offsets = HashMap::new();
+        offsets.insert(key, 2.5e-4);
+
+        let st_offset = InitialContactOverlapState {
+            mode: InitialContactOverlapMode::Offset,
+            offsets: offsets.clone(),
+            overlapping_node_count: 1,
+            max_initial_penetration_m: 2.4e-4,
+        };
+        assert!((st_offset.effective_offset(key, 0.0, 1e-4) - 2.5e-4).abs() < 1e-15);
+        assert!((st_offset.effective_offset(key, 0.01, 1e-4) - 2.5e-4).abs() < 1e-15);
+
+        let st_ramp = InitialContactOverlapState {
+            mode: InitialContactOverlapMode::RampIn { duration_s: 0.002 },
+            offsets: offsets.clone(),
+            overlapping_node_count: 1,
+            max_initial_penetration_m: 2.4e-4,
+        };
+        assert!((st_ramp.effective_offset(key, 0.0, 1e-4) - 2.5e-4).abs() < 1e-15);
+        assert!((st_ramp.effective_offset(key, 0.001, 1e-4) - 1.25e-4).abs() < 1e-12);
+        assert!((st_ramp.effective_offset(key, 0.002, 1e-4) - 0.0).abs() < 1e-15);
+        assert!((st_ramp.effective_offset(key, 0.005, 1e-4) - 0.0).abs() < 1e-15);
+
+        let st_strict = InitialContactOverlapState {
+            mode: InitialContactOverlapMode::Strict,
+            offsets,
+            overlapping_node_count: 1,
+            max_initial_penetration_m: 2.4e-4,
+        };
+        assert_eq!(st_strict.effective_offset(key, 0.0, 1e-4), 0.0);
+    }
+
+    #[test]
+    fn test_p5_t23_revolute_hub_geometric_stiffness_matches_finite_difference() {
+        use crate::tetra_mesh::{TetElement, TetNode};
+        use mcp_cad_core::material::MaterialRegistry;
+
+        // Build a single-layer 2x1x1 hex block offset radially from pivot [0, 0, 0] along +X:
+        // x in [0.02, 0.08], y in [-0.01, 0.01], z in [-0.01, 0.01]
+        let (nx, ny, nz) = (2usize, 1usize, 1usize);
+        let origin = [0.02, -0.01, -0.01];
+        let dims = [0.06, 0.02, 0.02];
+        let mut nodes = Vec::new();
+        for k in 0..=nz {
+            let z = origin[2] + dims[2] * (k as f64) / (nz as f64);
+            for j in 0..=ny {
+                let y = origin[1] + dims[1] * (j as f64) / (ny as f64);
+                for i in 0..=nx {
+                    let x = origin[0] + dims[0] * (i as f64) / (nx as f64);
+                    nodes.push(TetNode::new(nodes.len(), [x, y, z]));
+                }
+            }
+        }
+        let idx = |i: usize, j: usize, k: usize| -> usize { (k * (ny + 1) + j) * (nx + 1) + i };
+        let mut elements = Vec::new();
+        for k in 0..nz {
+            for j in 0..ny {
+                for i in 0..nx {
+                    let v000 = idx(i, j, k);
+                    let v100 = idx(i + 1, j, k);
+                    let v010 = idx(i, j + 1, k);
+                    let v110 = idx(i + 1, j + 1, k);
+                    let v001 = idx(i, j, k + 1);
+                    let v101 = idx(i + 1, j, k + 1);
+                    let v011 = idx(i, j + 1, k + 1);
+                    let v111 = idx(i + 1, j + 1, k + 1);
+                    let tets = [
+                        [v000, v100, v110, v111],
+                        [v000, v110, v010, v111],
+                        [v000, v010, v011, v111],
+                        [v000, v011, v001, v111],
+                        [v000, v001, v101, v111],
+                        [v000, v101, v100, v111],
+                    ];
+                    for mut tet in tets {
+                        let p = tet.map(|n| Vector3::from(nodes[n].position));
+                        if (p[1] - p[0]).dot(&(p[2] - p[0]).cross(&(p[3] - p[0]))) < 0.0 {
+                            tet.swap(2, 3);
+                        }
+                        elements.push(TetElement::new(elements.len(), tet));
+                    }
+                }
+            }
+        }
+        let mesh = TetrahedralMesh::new(nodes, elements);
+        let reg = MaterialRegistry::new();
+        let steel = reg.get("steel_structural_aisi1020").unwrap().clone();
+        let j2 = J2MaterialParams::from_material(&steel).unwrap();
+
+        let hub_spec = DynamicHubCoupling::Revolute {
+            name: Some("test_rev".to_string()),
+            pivot: [0.0, 0.0, 0.0],
+            axis: [0.0, 0.0, 1.0],
+            selector: HubNodeSelector::AabbFace {
+                face: crate::boundary::AabbFace::MinX,
+                tolerance: 1e-6,
+            },
+            drive: DynamicRevoluteDrive::FreeTorque {
+                applied_torque_nm: 15.0,
+                viscous_damping_nm_s_per_rad: 0.2,
+                torsional_stiffness_nm_per_rad: 50.0,
+                reference_angle_rad: 0.0,
+                limits: None,
+            },
+        };
+
+        for mass_kind in [MassMatrixKind::Lumped, MassMatrixKind::Consistent] {
+            let opts = HhtOptions {
+                alpha: -0.05,
+                mass_matrix_kind: mass_kind,
+                rayleigh_mass_alpha: 12.0,
+                rayleigh_stiffness_beta: 0.0,
+                corotated: true,
+                include_geometric_stiffness: true,
+                enable_plasticity: false,
+                enable_fracture: false,
+                ..HhtOptions::default()
+            };
+            let alpha = opts.clamped_alpha();
+            let beta = opts.beta();
+            let gamma = opts.gamma();
+            let dt = 2e-4;
+            let c0 = 1.0 / (beta * dt * dt);
+            let c1 = gamma / (beta * dt);
+
+            let dyn_elems = DynamicElements::from_mesh(&mesh).unwrap();
+            let elem_vols = dyn_elems.element_volumes();
+            let n_nodes = mesh.node_count();
+            let n_dofs = n_nodes * 3;
+            let n_elems = dyn_elems.element_count();
+            let resolved_bc = BoundaryConditions::new()
+                .resolve_allowing_unconstrained(&mesh)
+                .unwrap();
+            let resolved_hub = ResolvedDynamicHub::from_spec(&hub_spec, &mesh, 0).unwrap();
+            let eye = [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]];
+
+            let mut rt = BodyRuntime {
+                body_idx: 0,
+                part_id: "arm".to_string(),
+                mesh: mesh.clone(),
+                elements: dyn_elems,
+                element_volumes: elem_vols,
+                material: j2,
+                density_kg_m3: steel.density_kg_m3,
+                boundary: resolved_bc,
+                hubs: vec![resolved_hub],
+                gravity: [0.0, -9.81, 0.0],
+                force_curve: TimeForceCurve::Constant(1.0),
+                damage_params: None,
+                fracture_topology_mode: FractureTopologyMode::ElementErosion,
+                anchored_nodes: HashSet::new(),
+                surface: DeformedSurfaceMesh::from_tetra_mesh(&mesh),
+                mass_matrix: CsrMatrix::from_row_entries(n_dofs, n_dofs, vec![Vec::new(); n_dofs]),
+                rayleigh_k0: None,
+                gravity_force: vec![0.0; n_dofs],
+                u: vec![0.0; n_dofs],
+                v: vec![0.0; n_dofs],
+                a: vec![0.0; n_dofs],
+                f_int_prev: vec![0.0; n_dofs],
+                f_ext_prev: vec![0.0; n_dofs],
+                gp_states: vec![GaussPointState::default(); n_elems],
+                gp_rotations: vec![eye; n_elems],
+                damage_states: vec![ElementDamageState::default(); n_elems],
+                active_elements: vec![true; n_elems],
+                active_nodes: vec![true; n_nodes],
+                eroded_elements: Vec::new(),
+                split_faces: HashSet::new(),
+                crack_pairs: Vec::new(),
+                crack_stencils: Vec::new(),
+                last_crack_self_penetration_m: 0.0,
+                last_crack_self_contact_force_n: 0.0,
+                plastic_yield_logged: false,
+                crack_init_logged: false,
+                cumulative_fracture_energy_j: 0.0,
+                next_fragment_counter: 0,
+            };
+            rt.rebuild_mass_and_gravity(mass_kind);
+            rt.update_hub_inertia_estimates();
+
+            // Apply a large radial tensile stretch (15% strain => sigma ~ 0.15 E!) plus finite rotation
+            let theta0 = 0.35_f64;
+            let q_tilde = 0.33_f64;
+            let q_dot_tilde = 18.0_f64;
+            let q_dot0 = q_dot_tilde + c1 * (theta0 - q_tilde);
+            let q_ddot0 = c0 * (theta0 - q_tilde);
+
+            let mut u_base = vec![0.0; n_dofs];
+            let mut v_base = vec![0.0; n_dofs];
+            let mut a_base = vec![0.0; n_dofs];
+            for i in 0..n_nodes {
+                let p = Vector3::from(mesh.nodes[i].position);
+                let p_stretched = Vector3::new(p.x * 1.15, p.y, p.z);
+                let p_rot = rodrigues_rotate(Vector3::new(0.0, 0.0, 1.0), theta0, p_stretched);
+                let u_i = p_rot - p;
+                u_base[3 * i] = u_i.x;
+                u_base[3 * i + 1] = u_i.y;
+                u_base[3 * i + 2] = u_i.z;
+                v_base[3 * i] = -q_dot0 * p_rot.y;
+                v_base[3 * i + 1] = q_dot0 * p_rot.x;
+                a_base[3 * i] = -q_ddot0 * p_rot.y - q_dot0 * q_dot0 * p_rot.x;
+                a_base[3 * i + 1] = q_ddot0 * p_rot.x - q_dot0 * q_dot0 * p_rot.y;
+            }
+            rt.hubs[0].apply_kinematics_to_nodes(
+                &rt.mesh,
+                &rt.active_nodes,
+                theta0,
+                q_dot0,
+                q_ddot0,
+                &mut u_base,
+                &mut v_base,
+                &mut a_base,
+            );
+            // Also inject non-zero previous-step force to exercise the HHT -alpha * f_prev terms
+            rt.f_int_prev = evaluate_body_continuum_forces(&rt, &u_base, &opts).0;
+            for v in &mut rt.f_int_prev {
+                *v *= 0.85;
+            }
+            let f_ext_next = vec![rt.external_force_at(dt)];
+            rt.f_ext_prev = rt.external_force_at(0.0);
+            let c_v_prev = vec![rt.damping_force(&v_base, &opts)];
+
+            let bodies = vec![rt];
+            let mut dof_sys = DynamicDofSystem::build(&bodies, Some(&[theta0]));
+            let pi = dof_sys.n_free_nodal;
+
+            // Helper to evaluate scalar pilot residual R_theta(theta) holding free nodal DOFs fixed
+            let eval_r_theta = |theta: f64| -> f64 {
+                let q_dot = q_dot_tilde + c1 * (theta - q_tilde);
+                let q_ddot = c0 * (theta - q_tilde);
+                let mut u_t = [u_base.clone()];
+                let mut v_t = [v_base.clone()];
+                let mut a_t = [a_base.clone()];
+                bodies[0].hubs[0].apply_kinematics_to_nodes(
+                    &bodies[0].mesh,
+                    &bodies[0].active_nodes,
+                    theta,
+                    q_dot,
+                    q_ddot,
+                    &mut u_t[0],
+                    &mut v_t[0],
+                    &mut a_t[0],
+                );
+                let mut ds = DynamicDofSystem::build(&bodies, Some(&[theta]));
+                ds.refresh_pilot_weights(&bodies, &[theta]);
+                let (f_int, _, _, _, _) = evaluate_body_continuum_forces(&bodies[0], &u_t[0], &opts);
+                let (q_eff, _) =
+                    bodies[0].hubs[0].eval_pilot_effort_and_tangent(theta, q_dot, dt, c1, dt);
+                let mut ws = ResidualWorkspace::default();
+                let _ = compute_hht_residual_into(
+                    &bodies,
+                    &ds,
+                    &v_t,
+                    &a_t,
+                    &[f_int],
+                    &f_ext_next,
+                    &c_v_prev,
+                    &[q_eff],
+                    alpha,
+                    &opts,
+                    &mut ws,
+                );
+                ws.r_red[pi]
+            };
+
+            let eps = 1e-7;
+            let k_fd = -(eval_r_theta(theta0 + eps) - eval_r_theta(theta0 - eps)) / (2.0 * eps);
+
+            // Assemble analytical tangent WITHOUT vs WITH add_revolute_hub_geometric_stiffness
+            dof_sys.refresh_pilot_weights(&bodies, &[theta0]);
+            let mut row_entries = vec![Vec::new(); dof_sys.n_reduced];
+            let (f_int0, _, _, _, _) = evaluate_body_continuum(
+                &bodies[0],
+                &u_base,
+                &opts,
+                true,
+                &dof_sys.dof_maps[0],
+                1.0 + alpha,
+                &mut row_entries,
+            );
+            let m_scale = c0 + (1.0 + alpha) * c1 * opts.rayleigh_mass_alpha;
+            add_csr_to_reduced_rows(&bodies[0].mass_matrix, &dof_sys.dof_maps[0], m_scale, &mut row_entries);
+            let (_, k_pilot) =
+                bodies[0].hubs[0].eval_pilot_effort_and_tangent(theta0, q_dot0, dt, c1, dt);
+            row_entries[pi].push((pi, (1.0 + alpha) * k_pilot));
+
+            let k_without_hub_geo: f64 = row_entries[pi]
+                .iter()
+                .filter(|&&(col, _)| col == pi)
+                .map(|&(_, v)| v)
+                .sum();
+
+            add_revolute_hub_geometric_stiffness(
+                &bodies,
+                &dof_sys,
+                &[theta0],
+                &[q_dot0],
+                &[q_ddot0],
+                &[v_base.clone()],
+                &[a_base.clone()],
+                &[f_int0],
+                &f_ext_next,
+                &c_v_prev,
+                alpha,
+                c1,
+                &opts,
+                &mut row_entries,
+            );
+
+            let k_with_hub_geo: f64 = row_entries[pi]
+                .iter()
+                .filter(|&&(col, _)| col == pi)
+                .map(|&(_, v)| v)
+                .sum();
+
+            let rel_err_with = (k_with_hub_geo - k_fd).abs() / k_fd.abs().max(1.0);
+            let rel_err_without = (k_without_hub_geo - k_fd).abs() / k_fd.abs().max(1.0);
+
+            assert!(
+                rel_err_with < 1e-5,
+                "Revolute hub tangent ({mass_kind:?}) must match FD to < 1e-5: k_anal={k_with_hub_geo:.6e}, k_fd={k_fd:.6e}, rel_err={rel_err_with:.3e}"
+            );
+            assert!(
+                rel_err_without > 1e-2,
+                "Expected missing hub geometric stiffness to cause > 1% tangent error under 0.15E stress ({mass_kind:?}), got {rel_err_without:.3e}"
+            );
+        }
     }
 }

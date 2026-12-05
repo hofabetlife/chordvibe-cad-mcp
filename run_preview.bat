@@ -11,6 +11,11 @@ echo.
 
 cd /d "%~dp0"
 set "EXE_PATH=%~dp0target\release\mcp-cad-server.exe"
+if not exist "%EXE_PATH%" (
+    if exist "%~dp0target\x86_64-pc-windows-gnu\release\mcp-cad-server.exe" (
+        set "EXE_PATH=%~dp0target\x86_64-pc-windows-gnu\release\mcp-cad-server.exe"
+    )
+)
 
 :: 1. Проверяем наличие Node.js (npm)
 where npm >nul 2>nul
@@ -21,7 +26,7 @@ echo.
 
 :: 2. Запускаем фоновый Rust MCP-демон, если бинарник скомпилирован
 if exist "%EXE_PATH%" (
-    echo [OK] Найден Rust CAD kernel daemon: target\release\mcp-cad-server.exe
+    echo [OK] Найден Rust CAD kernel daemon: %EXE_PATH%
     echo [INFO] Запуск фонового MCP-CAD SSE демона на порту 8080...
     start "MCP-CAD-Daemon" /min "%EXE_PATH%" --mode sse --port 8080
     timeout /t 1 /nobreak >nul

@@ -110,6 +110,100 @@ impl LengthUnit {
     }
 }
 
+/// Synchronized in-memory FEA results cache keeping reports, part revisions, named load cases,
+/// and tetrahedral heatmap meshes consistent across mutations and rollbacks.
+#[derive(Debug, Default, Clone)]
+pub struct FeaCache {
+    /// Latest FEA analysis reports keyed by `part_id`.
+    pub reports: HashMap<String, FeaReport>,
+    /// Part geometry `revision` at the time each entry in `reports` was computed.
+    pub revisions: HashMap<String, u64>,
+    /// Named FEA load cases keyed by `(part_id, fea_case)` storing `(FeaReport, part_revision)`.
+    pub case_reports: HashMap<(String, String), (FeaReport, u64)>,
+    /// Tetrahedral meshes associated with the last FEA analysis for heatmaps.
+    pub meshes: HashMap<String, TetrahedralMesh>,
+}
+
+impl FeaCache {
+    /// Records a completed FEA solve atomically across latest report, revision, optional named case, and tet mesh.
+    pub fn record(
+        &mut self,
+        part_id: &str,
+        part_revision: u64,
+        fea_case: Option<&str>,
+        report: FeaReport,
+        tet_mesh: TetrahedralMesh,
+    ) {
+        self.reports.insert(part_id.to_string(), report.clone());
+        self.revisions.insert(part_id.to_string(), part_revision);
+        if let Some(case_name) = fea_case {
+            self.case_reports.insert(
+                (part_id.to_string(), case_name.to_string()),
+                (report, part_revision),
+            );
+        }
+        self.meshes.insert(part_id.to_string(), tet_mesh);
+    }
+
+    /// Removes all cached FEA reports, revisions, named load cases, and meshes for `part_id`.
+    pub fn remove_part(&mut self, part_id: &str) {
+        self.reports.remove(part_id);
+        self.revisions.remove(part_id);
+        self.case_reports.retain(|(pid, _), _| pid != part_id);
+        self.meshes.remove(part_id);
+    }
+
+    /// Clears all cached FEA entries across every map.
+    pub fn clear(&mut self) {
+        self.reports.clear();
+        self.revisions.clear();
+        self.case_reports.clear();
+        self.meshes.clear();
+    }
+
+    /// Returns true if both a report and tetrahedral mesh exist for rendering a heatmap.
+    pub fn has_heatmap_data(&self, part_id: &str) -> bool {
+        self.reports.contains_key(part_id) && self.meshes.contains_key(part_id)
+    }
+
+    /// Returns the latest FEA report for `part_id` together with the part revision at solve time.
+    pub fn report_with_revision(&self, part_id: &str) -> Option<(&FeaReport, u64)> {
+        self.reports.get(part_id).map(|rep| {
+            let rev = self.revisions.get(part_id).copied().unwrap_or(0);
+            (rep, rev)
+        })
+    }
+
+    /// Looks up a named FEA load case for `part_id`, falling back to the latest report if absent.
+    pub fn lookup_case_or_latest(
+        &self,
+        part_id: &str,
+        fea_case: Option<&str>,
+    ) -> Option<(&FeaReport, u64)> {
+        if let Some(case_name) = fea_case {
+            if let Some((rep, rev)) = self
+                .case_reports
+                .get(&(part_id.to_string(), case_name.to_string()))
+            {
+                return Some((rep, *rev));
+            }
+        }
+        self.report_with_revision(part_id)
+    }
+}
+
+/// Transactional snapshot of mutable engineering project state for atomic batch/recipe rollback.
+#[derive(Clone)]
+pub struct EngineSnapshot {
+    pub length_unit: LengthUnit,
+    pub parts: HashMap<String, Part>,
+    pub materials: MaterialRegistry,
+    pub physics_world: PhysicsWorld,
+    pub fea: FeaCache,
+    pub last_simulation: Option<SimulationSummary>,
+    pub requirements: crate::tools::requirements::RequirementsState,
+}
+
 /// In-memory state of the MCP-CAD engine.
 pub struct EngineState {
     /// Active linear length unit at the MCP boundary (defaults to `LengthUnit::Mm`).
@@ -120,14 +214,8 @@ pub struct EngineState {
     pub parts: HashMap<String, Part>,
     /// Double-precision (`f64`) DAE physics and kinematics simulation world.
     pub physics_world: PhysicsWorld,
-    /// Latest FEA analysis reports keyed by `part_id`.
-    pub last_fea_reports: HashMap<String, FeaReport>,
-    /// Part geometry `revision` at the time each entry in `last_fea_reports` was computed.
-    pub last_fea_revisions: HashMap<String, u64>,
-    /// Named FEA load cases keyed by `(part_id, fea_case)` storing `(FeaReport, part_revision)`.
-    pub fea_case_reports: HashMap<(String, String), (FeaReport, u64)>,
-    /// Tetrahedral meshes associated with the last FEA analysis for heatmaps.
-    pub last_fea_meshes: HashMap<String, TetrahedralMesh>,
+    /// Synchronized FEA reports, revisions, named load cases, and tetrahedral heatmap meshes.
+    pub fea: FeaCache,
     /// Most recent physics simulation results and telemetry.
     pub last_simulation: Option<SimulationSummary>,
     /// Declared engineering requirements (`set_requirements` / `check_requirements`) and `auto_check` config.
@@ -163,10 +251,7 @@ impl EngineState {
             materials: MaterialRegistry::new(),
             parts: HashMap::new(),
             physics_world: PhysicsWorld::new(),
-            last_fea_reports: HashMap::new(),
-            last_fea_revisions: HashMap::new(),
-            fea_case_reports: HashMap::new(),
-            last_fea_meshes: HashMap::new(),
+            fea: FeaCache::default(),
             last_simulation: None,
             requirements: crate::tools::requirements::RequirementsState::default(),
             offscreen_renderer: renderer,
@@ -176,6 +261,30 @@ impl EngineState {
             live_sync: LiveSyncTracker::default(),
             live_scene_events_tx: broadcast::channel(128).0,
         }
+    }
+
+    /// Captures a rollback snapshot of all mutable CAD/FEA/physics/requirements project state.
+    pub fn capture_snapshot(&self) -> EngineSnapshot {
+        EngineSnapshot {
+            length_unit: self.length_unit,
+            parts: self.parts.clone(),
+            materials: self.materials.clone(),
+            physics_world: self.physics_world.clone(),
+            fea: self.fea.clone(),
+            last_simulation: self.last_simulation.clone(),
+            requirements: self.requirements.clone(),
+        }
+    }
+
+    /// Restores a previously captured [`EngineSnapshot`] atomically.
+    pub fn restore_snapshot(&mut self, snapshot: EngineSnapshot) {
+        self.length_unit = snapshot.length_unit;
+        self.parts = snapshot.parts;
+        self.materials = snapshot.materials;
+        self.physics_world = snapshot.physics_world;
+        self.fea = snapshot.fea;
+        self.last_simulation = snapshot.last_simulation;
+        self.requirements = snapshot.requirements;
     }
 
     /// Resolves the effective `LengthUnit` for a tool invocation: uses optional `"length_unit"` override

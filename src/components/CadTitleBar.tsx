@@ -1,7 +1,6 @@
 import React from 'react';
 import {
   Cpu,
-  FolderOpen,
   HelpCircle,
   Box,
   Activity,
@@ -10,6 +9,8 @@ import {
   PanelLeft,
   PanelRight,
   Radio,
+  ChevronDown,
+  Brush,
 } from 'lucide-react';
 import { EngineeringWorkbench, QualityPreset } from '../types/cad';
 import { ENGINEERING_WORKBENCHES } from '../cad/workbenches';
@@ -41,26 +42,59 @@ interface CadTitleBarProps {
   onToggleLiveSync?: () => void;
 }
 
-const PRESET_SCENES = [
-  { id: 'v8_piston', label: '0. Поршень ДВС V8 (Камера сгорания, 3 кольца)' },
-  { id: 'spur_gear', label: '1. Шестерня Z=20, m=2.0 (Шпонка DIN 6885)' },
-  { id: 'hex_nut_m10', label: '2. Гайка М10 (DIN 934 / Резьба ISO 68-1)' },
-  { id: 'twist_drill', label: '3. Спиральное сверло Ø10мм (2 канавки)' },
-  { id: 'wheel_rim', label: '4. Литой автодиск 18" (5 спиц)' },
-  { id: 'coil_spring', label: '5. Винтовая пружина (R=17.5, r=2.5, P=12)' },
-  { id: 'lightbulb_e27', label: '6. Лампа E27 A60 (Вращение + Цоколь)' },
-  { id: 'gear_transmission', label: '7. Сборка: Редуктор Z1=20 / Z2=40' },
-  { id: 'bracket_fea', label: '8. Прочность: Консольная балка (МКЭ)' },
-  { id: 'crank_mechanism', label: '9. Кинематика: Кривошипно-шатунный механизм' },
-  { id: 'ai_unopt_bushing', label: '10. ИИ-цепочка: Втулка (5 оп. → Revolve)' },
-  { id: 'ai_unopt_flange_plate', label: '11. ИИ-цепочка: Плита (8 оп. → De Morgan)' },
-  { id: 'ai_unopt_hex_nut', label: '12. ИИ-цепочка: Гайка М10 (Kernel Pushdown)' },
-  { id: 'qa_hex_chamfer', label: '13. QA Эталон: Шестигранная призма с фаской' },
-  { id: 'qa_revolve_180', label: '14. QA Эталон: Тело вращения 180° (BUG-003)' },
-  { id: 'qa_csg_two_holes', label: '15. QA Эталон: Блок с 2 отверстиями (g=2)' },
-  { id: 'gears_clash_destruction', label: '16. Разрушение: Встречное столкновение шестерён' },
-  { id: 'gear_overload_burst', label: '17. Разрушение: Разрыв редуктора (Перегрузка)' },
+const PRESET_GROUPS: {
+  group: string;
+  items: { id: string; label: string }[];
+}[] = [
+  {
+    group: 'Детали и примитивы',
+    items: [
+      { id: 'v8_piston', label: 'Поршень ДВС V8' },
+      { id: 'spur_gear', label: 'Шестерня Z=20, m=2.0' },
+      { id: 'hex_nut_m10', label: 'Гайка М10 DIN 934' },
+      { id: 'twist_drill', label: 'Спиральное сверло Ø10 мм' },
+      { id: 'wheel_rim', label: 'Литой автодиск 18"' },
+      { id: 'coil_spring', label: 'Винтовая пружина' },
+      { id: 'lightbulb_e27', label: 'Лампа E27 A60' },
+    ],
+  },
+  {
+    group: 'Сборки, прочность и разрушение',
+    items: [
+      { id: 'gear_transmission', label: 'Редуктор Z1=20 / Z2=40' },
+      { id: 'bracket_fea', label: 'Консольная балка (МКЭ)' },
+      { id: 'crank_mechanism', label: 'Кривошипно-шатунный механизм' },
+      { id: 'gears_clash_destruction', label: 'Столкновение шестерён' },
+      { id: 'gear_overload_burst', label: 'Перегрузка редуктора' },
+    ],
+  },
+  {
+    group: 'Скульптинг (Z-Sculpt)',
+    items: [
+      { id: 'sculpt_clay_sphere', label: 'Шар глины DynaMesh (Polysphere)' },
+      { id: 'sculpt_bust_blank', label: 'Скульптурный бюст (Z-Bust)' },
+    ],
+  },
+  {
+    group: 'Оптимизация DAG и эталоны QA',
+    items: [
+      { id: 'ai_unopt_bushing', label: 'Втулка ИИ (5 → 1 оп.)' },
+      { id: 'ai_unopt_flange_plate', label: 'Плита ИИ (8 → 3 оп.)' },
+      { id: 'ai_unopt_hex_nut', label: 'Гайка М10 ИИ (5 → 1 оп.)' },
+      { id: 'qa_hex_chamfer', label: 'Призма с фаской (QA)' },
+      { id: 'qa_revolve_180', label: 'Тело вращения 180° (QA)' },
+      { id: 'qa_csg_two_holes', label: 'Блок с 2 отверстиями (QA)' },
+    ],
+  },
 ];
+
+const WORKBENCH_SHORT_LABELS: Record<EngineeringWorkbench, string> = {
+  modeling: 'Моделирование',
+  sculpting: 'Скульптинг',
+  fea: 'Прочность',
+  simulation: 'Симуляция',
+  optimizer: 'Оптимизатор',
+};
 
 export const CadTitleBar: React.FC<CadTitleBarProps> = ({
   activeWorkbench,
@@ -83,6 +117,8 @@ export const CadTitleBar: React.FC<CadTitleBarProps> = ({
     switch (id) {
       case 'modeling':
         return <Box className="w-3.5 h-3.5 shrink-0" />;
+      case 'sculpting':
+        return <Brush className="w-3.5 h-3.5 shrink-0" />;
       case 'fea':
         return <Activity className="w-3.5 h-3.5 shrink-0" />;
       case 'simulation':
@@ -95,71 +131,58 @@ export const CadTitleBar: React.FC<CadTitleBarProps> = ({
   const isViewingLive = activePreset === MCP_LIVE_PRESET_ID;
   const liveLabel = !liveSyncEnabled
     ? livePartsCount > 0
-      ? `MCP Агент (${livePartsCount})`
-      : 'Live MCP: Пауза'
+      ? `MCP (${livePartsCount})`
+      : 'MCP пауза'
     : livePartsCount > 0
-      ? `Live MCP · ${livePartsCount} дет.`
-      : liveSyncConnected
-        ? 'Live MCP'
-        : 'Live MCP...';
-
-  const liveButtonClass = !liveSyncEnabled
-    ? livePartsCount > 0
-      ? 'bg-[#f59e0b]/15 hover:bg-[#f59e0b]/25 text-[#fbbf24] border-[#f59e0b]/50'
-      : 'bg-[#181c26] hover:bg-[#222836] text-[#94a3b8] border-[#2d3545]'
-    : livePartsCount > 0 || isViewingLive
-      ? 'bg-[#10b981]/15 hover:bg-[#10b981]/25 text-[#34d399] border-[#10b981]/50'
-      : 'bg-[#0ea5e9]/15 hover:bg-[#0ea5e9]/25 text-[#38bdf8] border-[#38bdf8]/40';
+      ? `MCP · ${livePartsCount}`
+      : 'MCP';
 
   const liveTooltip = !liveSyncEnabled
     ? livePartsCount > 0
-      ? `Live MCP синхронизация на паузе. Нажмите, чтобы переключиться на живую сцену агента (${livePartsCount} дет.)`
-      : 'Live MCP синхронизация на паузе. Нажмите, чтобы включить автообновление от агента'
+      ? `Live MCP на паузе. Нажмите, чтобы открыть сцену агента (${livePartsCount} дет.)`
+      : 'Live MCP на паузе. Нажмите, чтобы включить синхронизацию с агентом'
     : livePartsCount > 0
-      ? `Подключено к агенту MCP (${livePartsCount} дет.${liveLastToolName ? `, последняя команда: ${liveLastToolName}` : ''}). Нажмите для паузы`
-      : 'Ожидание команд от MCP-агента (Antigravity / Claude Desktop). При создании модели сцена обновится автоматически';
+      ? `Подключено к MCP-агенту (${livePartsCount} дет.${liveLastToolName ? `, последняя команда: ${liveLastToolName}` : ''}). Нажмите для паузы`
+      : 'Ожидание команд от MCP-агента. Модели будут появляться автоматически';
 
   return (
-    <header className="h-11 bg-[#11141c] border-b border-[#252b38] px-2.5 flex items-center justify-between gap-2 select-none shrink-0 overflow-hidden">
-      {/* Zone 1: Brand & Scene Model Selector */}
-      <div className="flex items-center gap-2 min-w-0">
-        <div className="flex items-center gap-1.5 shrink-0">
-          <div className="w-6 h-6 rounded bg-[#38bdf8]/15 border border-[#38bdf8]/40 flex items-center justify-center text-[#38bdf8]">
-            <Box className="w-3.5 h-3.5" />
+    <header className="h-12 bg-[#0f1013] border-b border-white/[0.07] px-3.5 flex items-center justify-between gap-4 select-none shrink-0 z-30">
+      {/* Zone 1: Brand + Scene Selector + Compact Live MCP Toggle */}
+      <div className="flex items-center gap-2.5 min-w-0 shrink">
+        <div className="flex items-center gap-2 shrink-0">
+          <div className="w-7 h-7 rounded-lg bg-white/[0.06] border border-white/[0.08] flex items-center justify-center text-[#38bdf8]">
+            <Box className="w-4 h-4" />
           </div>
-          <span className="font-semibold text-xs tracking-wide text-[#f1f5f9] whitespace-nowrap">
-            MCP-CAD Студия
+          <span className="font-semibold text-[13px] tracking-tight text-zinc-100 whitespace-nowrap">
+            MCP-CAD
           </span>
         </div>
 
-        <div className="h-4 w-[1px] bg-[#252b38] shrink-0" />
+        <div className="h-4 w-px bg-white/[0.08] shrink-0" />
 
-        <div className="flex items-center gap-1.5 min-w-0">
-          <FolderOpen className="w-3.5 h-3.5 text-[#38bdf8] shrink-0" />
+        <div className="relative flex items-center min-w-0">
           <select
             aria-label="Выбор инженерной сцены"
             value={activePreset}
             onChange={(e) => onSelectPreset(e.target.value)}
-            className="bg-[#181c26] text-[#f1f5f9] text-xs font-medium px-2 py-1 rounded border border-[#2d3545] hover:border-[#38bdf8]/60 focus:outline-none focus:border-[#38bdf8] transition-colors cursor-pointer max-w-[190px] xl:max-w-[210px] truncate"
+            className="appearance-none bg-white/[0.04] hover:bg-white/[0.07] text-zinc-100 text-xs font-medium pl-2.5 pr-7 py-1.5 rounded-lg border border-white/[0.08] focus:outline-none focus:border-[#38bdf8]/60 transition-colors cursor-pointer max-w-[190px] xl:max-w-[220px] truncate"
           >
-            <option
-              value={MCP_LIVE_PRESET_ID}
-              className="bg-[#181c26] text-[#34d399] font-semibold"
-            >
+            <option value={MCP_LIVE_PRESET_ID}>
               {livePartsCount > 0
-                ? `⚡ Live-сцена агента (MCP · ${livePartsCount} дет.)`
-                : '⚡ Live-сцена агента (MCP)'}
+                ? `Live-сцена MCP (${livePartsCount} дет.)`
+                : 'Live-сцена MCP'}
             </option>
-            {PRESET_SCENES.map((s) => (
-              <option
-                key={s.id}
-                value={s.id}
-                className="bg-[#181c26] text-[#f1f5f9]"
-              >
-                {s.label}
-              </option>
+            {PRESET_GROUPS.map((g) => (
+              <optgroup key={g.group} label={g.group}>
+                {g.items.map((s) => (
+                  <option key={s.id} value={s.id}>
+                    {s.label}
+                  </option>
+                ))}
+              </optgroup>
             ))}
           </select>
+          <ChevronDown className="w-3.5 h-3.5 text-zinc-400 pointer-events-none absolute right-2" />
         </div>
 
         {onToggleLiveSync && (
@@ -169,83 +192,77 @@ export const CadTitleBar: React.FC<CadTitleBarProps> = ({
             aria-pressed={liveSyncEnabled}
             aria-label="Переключить Live MCP синхронизацию с агентом"
             title={liveTooltip}
-            className={`flex items-center gap-1.5 px-2 py-1 rounded text-xs font-medium border transition-colors cursor-pointer whitespace-nowrap shrink-0 ${liveButtonClass}`}
+            className={`flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg text-xs font-medium border transition-colors cursor-pointer whitespace-nowrap shrink-0 ${
+              !liveSyncEnabled
+                ? 'bg-transparent border-white/[0.08] text-zinc-400 hover:text-zinc-200 hover:bg-white/[0.04]'
+                : livePartsCount > 0 || isViewingLive
+                  ? 'bg-emerald-500/12 border-emerald-500/30 text-emerald-300 hover:bg-emerald-500/20'
+                  : liveSyncConnected
+                    ? 'bg-[#38bdf8]/10 border-[#38bdf8]/25 text-[#7dd3fc] hover:bg-[#38bdf8]/15'
+                    : 'bg-white/[0.04] border-white/[0.08] text-zinc-300 hover:bg-white/[0.07]'
+            }`}
           >
-            <Radio
-              className={`w-3.5 h-3.5 shrink-0 ${
-                liveSyncEnabled && liveSyncConnected ? 'animate-pulse' : ''
-              }`}
-            />
+            <Radio className="w-3.5 h-3.5 shrink-0" />
             <span>{liveLabel}</span>
           </button>
         )}
       </div>
 
-      {/* Zone 2: Logical Engineering Workbenches (Разделы функционала) */}
+      {/* Zone 2: Unified Neutral Segmented Workbench Switcher */}
       <nav
         aria-label="Инженерные разделы"
-        className="flex items-center gap-0.5 bg-[#0b0d13] p-1 rounded-lg border border-[#232936] shrink-0"
+        className="flex items-center gap-0.5 bg-white/[0.03] p-1 rounded-xl border border-white/[0.07] shrink-0"
       >
         {ENGINEERING_WORKBENCHES.map((wb) => {
           const isActive = activeWorkbench === wb.id;
-          const activeStyles =
-            wb.id === 'modeling'
-              ? 'bg-[#38bdf8] text-[#0c111d] font-semibold shadow-sm'
-              : wb.id === 'fea'
-                ? 'bg-[#ef4444] text-white font-semibold shadow-sm'
-                : wb.id === 'simulation'
-                  ? 'bg-[#10b981] text-[#0c111d] font-semibold shadow-sm'
-                  : 'bg-[#f59e0b] text-[#0c111d] font-semibold shadow-sm';
-
           return (
             <button
               key={wb.id}
+              type="button"
               onClick={() => onSelectWorkbench(wb.id)}
               title={wb.subtitle}
-              className={`flex items-center gap-1.5 px-2.5 py-1 rounded-md text-xs transition-colors cursor-pointer whitespace-nowrap shrink-0 ${
+              className={`flex items-center gap-1.5 px-3 py-1 rounded-lg text-xs font-medium transition-colors cursor-pointer whitespace-nowrap shrink-0 ${
                 isActive
-                  ? activeStyles
-                  : 'text-[#94a3b8] hover:text-[#f1f5f9] hover:bg-[#161b26]'
+                  ? 'bg-white/[0.11] text-white shadow-[inset_0_1px_0_rgba(255,255,255,0.08)]'
+                  : 'text-zinc-400 hover:text-zinc-100 hover:bg-white/[0.04]'
               }`}
             >
-              {getWorkbenchIcon(wb.id)}
-              <span>{wb.label}</span>
+              <span className={isActive ? 'text-[#38bdf8]' : 'text-zinc-500'}>
+                {getWorkbenchIcon(wb.id)}
+              </span>
+              <span>{WORKBENCH_SHORT_LABELS[wb.id]}</span>
             </button>
           );
         })}
       </nav>
 
-      {/* Zone 3: Workspace Panel Toggles & Return to Simple WGPU Preview */}
-      <div className="flex items-center gap-1.5 shrink-0">
-        <div className="hidden xl:flex items-center gap-1 bg-[#161a24] p-0.5 rounded border border-[#262c3a]">
+      {/* Zone 3: Panel Toggles, Help & Clean Preview Switch */}
+      <div className="flex items-center gap-2 shrink-0">
+        <div className="hidden lg:flex items-center gap-0.5 bg-white/[0.03] p-0.5 rounded-lg border border-white/[0.07]">
           <button
+            type="button"
             onClick={onToggleLeftPanel}
-            title={
-              showLeftPanel
-                ? 'Скрыть левую панель'
-                : 'Показать левую панель'
-            }
+            title={showLeftPanel ? 'Скрыть левую панель' : 'Показать левую панель'}
             aria-label="Переключить левую панель"
-            className={`p-1 rounded text-xs transition-colors cursor-pointer ${
+            aria-pressed={showLeftPanel}
+            className={`p-1.5 rounded-md transition-colors cursor-pointer ${
               showLeftPanel
-                ? 'bg-[#252d3d] text-[#38bdf8]'
-                : 'text-[#64748b] hover:text-[#cbd5e1]'
+                ? 'bg-white/[0.09] text-zinc-100'
+                : 'text-zinc-500 hover:text-zinc-200'
             }`}
           >
             <PanelLeft className="w-3.5 h-3.5" />
           </button>
           <button
+            type="button"
             onClick={onToggleRightPanel}
-            title={
-              showRightPanel
-                ? 'Скрыть правую панель инспектора'
-                : 'Показать правую панель инспектора'
-            }
+            title={showRightPanel ? 'Скрыть инспектор' : 'Показать инспектор'}
             aria-label="Переключить правую панель"
-            className={`p-1 rounded text-xs transition-colors cursor-pointer ${
+            aria-pressed={showRightPanel}
+            className={`p-1.5 rounded-md transition-colors cursor-pointer ${
               showRightPanel
-                ? 'bg-[#252d3d] text-[#38bdf8]'
-                : 'text-[#64748b] hover:text-[#cbd5e1]'
+                ? 'bg-white/[0.09] text-zinc-100'
+                : 'text-zinc-500 hover:text-zinc-200'
             }`}
           >
             <PanelRight className="w-3.5 h-3.5" />
@@ -254,22 +271,24 @@ export const CadTitleBar: React.FC<CadTitleBarProps> = ({
 
         {onOpenHelp && (
           <button
+            type="button"
             onClick={onOpenHelp}
-            title="Справка по управлению и горячим клавишам (F1)"
-            className="flex items-center gap-1 px-2.5 py-1 rounded text-xs font-medium bg-[#181c26] hover:bg-[#222836] text-[#cbd5e1] border border-[#2d3545] transition-colors cursor-pointer whitespace-nowrap shrink-0"
+            aria-label="Справка по управлению и горячим клавишам"
+            title="Справка и горячие клавиши (F1)"
+            className="p-1.5 rounded-lg bg-white/[0.03] hover:bg-white/[0.08] text-zinc-400 hover:text-zinc-100 border border-white/[0.07] transition-colors cursor-pointer shrink-0"
           >
-            <HelpCircle className="w-3.5 h-3.5 text-[#38bdf8]" />
-            <span className="hidden md:inline">Справка</span>
+            <HelpCircle className="w-4 h-4" />
           </button>
         )}
 
         <button
+          type="button"
           onClick={onSwitchToPreviewWindow}
-          title="Вернуться в минималистичное окно 3D предпросмотра (Клавиша Tab)"
-          className="flex items-center gap-1.5 px-3 py-1 rounded text-xs font-semibold bg-[#1e293b] hover:bg-[#334155] text-[#38bdf8] border border-[#38bdf8]/40 transition-colors cursor-pointer whitespace-nowrap shrink-0"
+          title="Переключиться в чистый режим 3D просмотра (Tab)"
+          className="flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-medium bg-white/[0.07] hover:bg-white/[0.12] text-zinc-100 border border-white/[0.09] transition-colors cursor-pointer whitespace-nowrap shrink-0"
         >
-          <Monitor className="w-3.5 h-3.5" />
-          <span>3D Просмотр</span>
+          <Monitor className="w-3.5 h-3.5 text-[#38bdf8]" />
+          <span>Просмотр</span>
         </button>
       </div>
     </header>

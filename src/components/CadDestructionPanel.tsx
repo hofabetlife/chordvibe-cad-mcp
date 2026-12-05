@@ -16,11 +16,8 @@ import {
   X,
 } from 'lucide-react';
 import type {
-  DeformationScalePreset,
-  DestructionCache,
   DestructionFieldMode,
   DestructionScenarioMode,
-  DestructionSimConfig,
   DestructionTimelineEvent,
   SimulationSolverBackend,
 } from '../types/cad';
@@ -30,41 +27,31 @@ import {
   buildEnergyBalanceSeries,
   DEFORMATION_SCALE_PRESETS,
 } from '../cad/field_colormaps';
-import {
-  formatDurationMsRu,
-  type LiveFemSolveStatus,
-} from '../cad/coupled_sim_stream';
+import { formatDurationMsRu } from '../cad/coupled_sim_stream';
+import type {
+  DestructionBakeState,
+  DestructionVisualState,
+  DestructionActions,
+  RustBridgeBundle,
+} from '../types/ui_contracts';
 
-interface CadDestructionPanelProps {
-  config: DestructionSimConfig;
-  cache: DestructionCache | null;
-  currentFrame: number;
-  isBaking: boolean;
-  bakeProgressPct: number;
-  bakeStageLabel: string;
-  liveSolveStatus?: LiveFemSolveStatus | null;
-  isCacheStale: boolean;
-  fieldMode: DestructionFieldMode;
-  deformScale: DeformationScalePreset;
-  nativeRustConnected?: boolean;
-  rustEndpointUrl?: string;
-  rustDiagnosticMessage?: string;
-  isProbingRust?: boolean;
-  rustAccuracyLevel?: RustAccuracyLevel;
-  nativeBakeError?: string | null;
-  canCancelBake?: boolean;
-  onChangeFieldMode: (mode: DestructionFieldMode) => void;
-  onChangeDeformScale: (scale: DeformationScalePreset) => void;
-  onChangeConfig: (next: DestructionSimConfig) => void;
-  onSelectScenario: (mode: DestructionScenarioMode) => void;
-  onBakeCache: () => void;
-  onClearCache: () => void;
-  onSeekFrame: (frame: number) => void;
-  onExportCacheJson: () => void;
-  onChangeRustAccuracyLevel?: (level: RustAccuracyLevel) => void;
-  onConnectRustServer?: (endpointUrl: string) => void;
-  onCancelBake?: () => void;
-  onDismissNativeBakeError?: () => void;
+export interface CadDestructionPanelProps {
+  bake: DestructionBakeState;
+  visual: Pick<DestructionVisualState, 'fieldMode' | 'deformScale'>;
+  rustBridge?: RustBridgeBundle;
+  actions: Pick<
+    DestructionActions,
+    | 'onChangeFieldMode'
+    | 'onChangeDeformScale'
+    | 'onChangeConfig'
+    | 'onSelectScenario'
+    | 'onBakeCache'
+    | 'onClearCache'
+    | 'onSeekFrame'
+    | 'onExportCacheJson'
+    | 'onCancelBake'
+    | 'onDismissNativeBakeError'
+  >;
 }
 
 const SCENARIO_OPTIONS: {
@@ -79,7 +66,7 @@ const SCENARIO_OPTIONS: {
   },
   {
     id: 'torque_overload',
-    title: 'Перегрузка редуктора (Разрыв)',
+    title: 'Перегрузка редуктора',
     subtitle: 'Вращение в зацеплении с критическим моментом > σy',
   },
   {
@@ -97,22 +84,22 @@ const FIELD_MODE_OPTIONS: {
   {
     id: 'shaded',
     short: 'Shaded',
-    label: 'Shaded (Реальная деформация)',
+    label: 'Реальная деформация',
   },
   {
     id: 'von_mises',
     short: 'σ_vM',
-    label: 'Напряжения Von Mises (σ_vM, МПа)',
+    label: 'Напряжения Von Mises (МПа)',
   },
   {
     id: 'plastic_strain',
     short: 'ε_p',
-    label: 'Пластическая деформация (ε_p, %)',
+    label: 'Пластическая деформация (%)',
   },
   {
     id: 'damage',
     short: 'D',
-    label: 'Повреждаемость (D, 0..1)',
+    label: 'Повреждаемость (0..1)',
   },
 ];
 
@@ -124,32 +111,32 @@ function eventBadgeMeta(type: DestructionTimelineEvent['type']): {
     case 'contact':
       return {
         tag: 'Контакт',
-        colorClass: 'bg-[#0c2435] text-[#38bdf8] border-[#38bdf8]/40',
+        colorClass: 'bg-sky-500/15 text-sky-300',
       };
     case 'yield_onset':
       return {
         tag: 'Текучесть',
-        colorClass: 'bg-[#2c240a] text-[#facc15] border-[#eab308]/50',
+        colorClass: 'bg-amber-500/15 text-amber-300',
       };
     case 'tooth_shear':
       return {
         tag: 'Скол',
-        colorClass: 'bg-[#2d180c] text-[#fb923c] border-[#f97316]/50',
+        colorClass: 'bg-orange-500/15 text-orange-300',
       };
     case 'fragment_detachment':
       return {
         tag: 'Фрагмент',
-        colorClass: 'bg-[#2c1914] text-[#fdba74] border-[#fb923c]/50',
+        colorClass: 'bg-orange-400/15 text-orange-200',
       };
     case 'body_fracture':
       return {
         tag: 'Раскол',
-        colorClass: 'bg-[#2e1015] text-[#f87171] border-[#ef4444]/50',
+        colorClass: 'bg-rose-500/15 text-rose-300',
       };
     case 'floor_bounce':
       return {
         tag: 'Стенд',
-        colorClass: 'bg-[#12262b] text-[#67e8f9] border-[#22d3ee]/40',
+        colorClass: 'bg-cyan-500/15 text-cyan-300',
       };
   }
 }
@@ -159,42 +146,49 @@ const RUST_ACCURACY_OPTIONS: {
   label: string;
   hint: string;
 }[] = [
-  { id: 'standard', label: 'Standard', hint: 'TET4 + быстрый контакт' },
-  { id: 'high', label: 'High', hint: 'Сглаженная сетка (Snap)' },
-  { id: 'ultra', label: 'Ultra', hint: 'Квадратичные TET10 (точнее)' },
+  { id: 'standard', label: 'Станд.', hint: 'TET4 + быстрый контакт' },
+  { id: 'high', label: 'Высок.', hint: 'Сглаженная сетка (Snap)' },
+  { id: 'ultra', label: 'Ультра', hint: 'Квадратичные TET10 (точнее)' },
 ];
 
 export const CadDestructionPanel: React.FC<CadDestructionPanelProps> = ({
-  config,
-  cache,
-  currentFrame,
-  isBaking,
-  bakeProgressPct,
-  bakeStageLabel,
-  liveSolveStatus = null,
-  isCacheStale,
-  fieldMode,
-  deformScale,
-  nativeRustConnected = false,
-  rustEndpointUrl = '',
-  rustDiagnosticMessage,
-  isProbingRust = false,
-  rustAccuracyLevel = 'standard',
-  nativeBakeError = null,
-  canCancelBake = false,
-  onChangeFieldMode,
-  onChangeDeformScale,
-  onChangeConfig,
-  onSelectScenario,
-  onBakeCache,
-  onClearCache,
-  onSeekFrame,
-  onExportCacheJson,
-  onChangeRustAccuracyLevel,
-  onConnectRustServer,
-  onCancelBake,
-  onDismissNativeBakeError,
+  bake,
+  visual,
+  rustBridge,
+  actions,
 }) => {
+  const {
+    config,
+    cache,
+    currentFrame,
+    isBaking,
+    bakeProgressPct,
+    bakeStageLabel,
+    liveSolveStatus = null,
+    isCacheStale,
+    nativeBakeError = null,
+    canCancelBake = false,
+  } = bake;
+  const { fieldMode, deformScale } = visual;
+  const nativeRustConnected = rustBridge?.connected ?? false;
+  const rustEndpointUrl = rustBridge?.endpointUrl ?? '';
+  const rustDiagnosticMessage = rustBridge?.diagnosticMessage;
+  const isProbingRust = rustBridge?.isProbing ?? false;
+  const rustAccuracyLevel = rustBridge?.accuracyLevel ?? 'standard';
+  const onChangeRustAccuracyLevel = rustBridge?.onChangeAccuracyLevel;
+  const onConnectRustServer = rustBridge?.onConnectServer;
+  const {
+    onChangeFieldMode,
+    onChangeDeformScale,
+    onChangeConfig,
+    onSelectScenario,
+    onBakeCache,
+    onClearCache,
+    onSeekFrame,
+    onExportCacheJson,
+    onCancelBake,
+    onDismissNativeBakeError,
+  } = actions;
   const [endpointDraft, setEndpointDraft] = useState<string>(rustEndpointUrl);
 
   useEffect(() => {
@@ -210,7 +204,7 @@ export const CadDestructionPanel: React.FC<CadDestructionPanelProps> = ({
     (nativeRustConnected ? 'rust_fem_f64' : 'web_local_preview');
   const activeSolverLabel =
     cache?.solverLabel ??
-    (nativeRustConnected ? 'Rust FEM f64' : 'Web Local Preview');
+    (nativeRustConnected ? 'Rust FEM f64' : 'Web Preview');
 
   const isHeadOnClash =
     Math.sign(config.motorRpmLeft) !== 0 &&
@@ -239,44 +233,36 @@ export const CadDestructionPanel: React.FC<CadDestructionPanelProps> = ({
       : 0;
 
   return (
-    <div className="space-y-3">
-      {/* 0. Explicit Solver Backend Indicator & Rust Server Bridge */}
-      <div className="bg-[#181c24] border border-[#282e3d] rounded p-2.5 space-y-2">
+    <div className="space-y-4">
+      {/* 0. Solver Backend & Rust Server Bridge */}
+      <section className="space-y-2.5">
         <div className="flex items-center justify-between gap-2">
           <div className="flex items-center gap-1.5 min-w-0">
             <Cpu
               className={`w-3.5 h-3.5 shrink-0 ${
                 activeSolverBackend === 'rust_fem_f64'
-                  ? 'text-[#10b981]'
-                  : 'text-[#f59e0b]'
+                  ? 'text-emerald-400'
+                  : 'text-amber-400'
               }`}
             />
-            <div className="min-w-0">
-              <div className="text-[10px] font-mono uppercase tracking-wider text-[#64748b]">
-                Решатель симуляции
-              </div>
-              <div className="text-[11px] font-mono text-[#e2e8f0] truncate">
-                {activeSolverBackend === 'rust_fem_f64'
-                  ? 'HHT-α FEM (f64, нативный сервер)'
-                  : 'Локальный TS-превью решатель'}
-              </div>
-            </div>
+            <span className="text-xs font-medium text-zinc-200 truncate">
+              Решатель FEM
+            </span>
           </div>
           <span
             data-testid="solver-backend-badge"
-            className={`px-2 py-0.5 rounded text-[10px] font-mono font-semibold border shrink-0 ${
+            className={`text-[11px] font-mono font-medium shrink-0 ${
               activeSolverBackend === 'rust_fem_f64'
-                ? 'bg-[#052e1e] border-[#10b981]/60 text-[#34d399]'
-                : 'bg-[#2a1d12] border-[#f59e0b]/60 text-[#fbbf24]'
+                ? 'text-emerald-400'
+                : 'text-amber-400'
             }`}
           >
             {activeSolverLabel}
           </span>
         </div>
 
-        {/* Rust mcp-cad-server Endpoint Connection Bar */}
         {onConnectRustServer && (
-          <div className="pt-1.5 border-t border-[#242936] space-y-1.5">
+          <div className="space-y-1.5">
             <div className="flex items-center gap-1.5">
               <input
                 type="text"
@@ -290,22 +276,22 @@ export const CadDestructionPanel: React.FC<CadDestructionPanelProps> = ({
                     onConnectRustServer(endpointDraft);
                   }
                 }}
-                className="flex-1 min-w-0 bg-[#11141b] border border-[#2d3545] focus:border-[#38bdf8] focus:outline-none rounded px-2 py-1 text-[10px] font-mono text-[#e2e8f0] placeholder:text-[#64748b]"
+                className="flex-1 min-w-0 bg-[#181b21] border border-white/[0.08] focus:border-[#38bdf8] focus:outline-none rounded-lg px-2.5 py-1.5 text-[11px] font-mono text-zinc-200 placeholder:text-zinc-600"
               />
               <button
                 type="button"
                 data-testid="rust-connect-btn"
                 disabled={isProbingRust}
                 onClick={() => onConnectRustServer(endpointDraft)}
-                className="px-2 py-1 rounded bg-[#12151c] hover:bg-[#1f2636] border border-[#2d3545] text-[10px] font-mono text-[#38bdf8] flex items-center gap-1 shrink-0 cursor-pointer disabled:opacity-60"
+                className="px-2.5 py-1.5 rounded-lg bg-white/[0.05] hover:bg-white/[0.09] border border-white/[0.08] text-[11px] font-medium text-zinc-200 flex items-center gap-1 shrink-0 cursor-pointer disabled:opacity-60 transition-colors"
               >
-                <Plug className="w-3 h-3" />
+                <Plug className="w-3 h-3 text-[#38bdf8]" />
                 <span>
                   {isProbingRust
-                    ? 'Проверка...'
+                    ? '...'
                     : nativeRustConnected
                       ? 'Обновить'
-                      : 'Подключить'}
+                      : 'Связать'}
                 </span>
               </button>
             </div>
@@ -313,8 +299,8 @@ export const CadDestructionPanel: React.FC<CadDestructionPanelProps> = ({
             {rustDiagnosticMessage && (
               <div
                 data-testid="rust-diagnostic-msg"
-                className={`text-[10px] font-mono leading-snug ${
-                  nativeRustConnected ? 'text-[#34d399]' : 'text-[#94a3b8]'
+                className={`text-[11px] leading-snug ${
+                  nativeRustConnected ? 'text-emerald-400' : 'text-zinc-500'
                 }`}
               >
                 {rustDiagnosticMessage}
@@ -323,11 +309,10 @@ export const CadDestructionPanel: React.FC<CadDestructionPanelProps> = ({
           </div>
         )}
 
-        {/* Rust HHT-α Accuracy Preset */}
         {onChangeRustAccuracyLevel && (
-          <div className="pt-1.5 border-t border-[#242936] flex items-center justify-between gap-2 text-[10px]">
-            <span className="text-[#94a3b8] shrink-0">Точность FEM:</span>
-            <div className="flex items-center gap-1 bg-[#11141b] p-0.5 rounded border border-[#262d3d]">
+          <div className="flex items-center justify-between gap-2 text-xs pt-1">
+            <span className="text-zinc-400 shrink-0">Точность</span>
+            <div className="flex items-center gap-0.5 bg-white/[0.03] p-0.5 rounded-lg border border-white/[0.06]">
               {RUST_ACCURACY_OPTIONS.map((opt) => (
                 <button
                   key={opt.id}
@@ -335,10 +320,10 @@ export const CadDestructionPanel: React.FC<CadDestructionPanelProps> = ({
                   title={opt.hint}
                   data-testid={`rust-accuracy-${opt.id}`}
                   onClick={() => onChangeRustAccuracyLevel(opt.id)}
-                  className={`px-1.5 py-0.5 rounded text-[10px] font-mono cursor-pointer transition-colors ${
+                  className={`px-2 py-1 rounded-md text-[11px] font-medium cursor-pointer transition-colors ${
                     rustAccuracyLevel === opt.id
-                      ? 'bg-[#10b981] text-[#0c0e12] font-semibold'
-                      : 'text-[#94a3b8] hover:text-[#f1f5f9]'
+                      ? 'bg-white/[0.12] text-white'
+                      : 'text-zinc-400 hover:text-zinc-200'
                   }`}
                 >
                   {opt.label}
@@ -347,21 +332,21 @@ export const CadDestructionPanel: React.FC<CadDestructionPanelProps> = ({
             </div>
           </div>
         )}
-      </div>
+      </section>
 
       {/* Native Rust Bake Error / Fallback Banner */}
       {nativeBakeError && (
         <div
           data-testid="native-bake-error-banner"
-          className="bg-[#2a1715] border border-[#ef4444]/60 rounded p-2.5 text-[10px] font-mono text-[#fca5a5] flex items-start justify-between gap-2"
+          className="bg-rose-500/10 border border-rose-500/30 rounded-lg p-2.5 text-[11px] text-rose-200 flex items-start justify-between gap-2"
         >
-          <div className="flex items-start gap-1.5 min-w-0">
-            <AlertTriangle className="w-3.5 h-3.5 text-[#f87171] shrink-0 mt-0.5" />
+          <div className="flex items-start gap-2 min-w-0">
+            <AlertTriangle className="w-3.5 h-3.5 text-rose-400 shrink-0 mt-0.5" />
             <div className="leading-snug break-words">
-              <span className="text-[#f87171] font-semibold block">
-                Сбой Rust FEM (переход на Web Preview):
+              <span className="text-rose-300 font-medium block">
+                Переход на локальный расчёт:
               </span>
-              <span>{nativeBakeError}</span>
+              <span className="text-rose-200/80">{nativeBakeError}</span>
             </div>
           </div>
           {onDismissNativeBakeError && (
@@ -369,7 +354,7 @@ export const CadDestructionPanel: React.FC<CadDestructionPanelProps> = ({
               type="button"
               aria-label="Скрыть предупреждение"
               onClick={onDismissNativeBakeError}
-              className="text-[#fca5a5] hover:text-white shrink-0 cursor-pointer"
+              className="text-rose-300 hover:text-white shrink-0 cursor-pointer"
             >
               <X className="w-3.5 h-3.5" />
             </button>
@@ -378,15 +363,13 @@ export const CadDestructionPanel: React.FC<CadDestructionPanelProps> = ({
       )}
 
       {/* 1. Scenario Mode Selection */}
-      <div className="bg-[#181c24] border border-[#282e3d] rounded p-3 space-y-2">
-        <div className="flex items-center justify-between border-b border-[#242936] pb-1.5">
-          <span className="text-xs font-semibold text-[#f1f5f9] flex items-center gap-1.5">
-            <Flame className="w-3.5 h-3.5 text-[#f97316]" />
-            <span>Сценарий разрушения</span>
+      <section className="pt-3 border-t border-white/[0.06] space-y-2">
+        <div className="flex items-center justify-between">
+          <span className="text-xs font-medium text-zinc-200 flex items-center gap-1.5">
+            <Flame className="w-3.5 h-3.5 text-orange-400" />
+            <span>Сценарий</span>
           </span>
-          <span className="text-[10px] font-mono text-[#94a3b8]">
-            FEM / 480 Гц
-          </span>
+          <span className="text-[11px] font-mono text-zinc-500">480 Гц</span>
         </div>
 
         <div className="space-y-1.5">
@@ -397,35 +380,34 @@ export const CadDestructionPanel: React.FC<CadDestructionPanelProps> = ({
                 key={sc.id}
                 type="button"
                 onClick={() => onSelectScenario(sc.id)}
-                className={`w-full text-left px-2.5 py-2 rounded border transition-colors cursor-pointer ${
+                className={`w-full text-left px-3 py-2 rounded-lg border transition-colors cursor-pointer ${
                   active
-                    ? 'bg-[#231915] border-[#f97316]/70 text-[#f8fafc]'
-                    : 'bg-[#12151c] border-[#232938] text-[#cbd5e1] hover:bg-[#1a1f2b]'
+                    ? 'bg-orange-500/10 border-orange-500/40 text-zinc-100'
+                    : 'bg-white/[0.02] border-white/[0.06] text-zinc-300 hover:bg-white/[0.05]'
                 }`}
               >
-                <div className="text-xs font-semibold">{sc.title}</div>
-                <div className="text-[10px] text-[#94a3b8] mt-0.5 leading-snug">
+                <div className="text-xs font-medium">{sc.title}</div>
+                <div className="text-[11px] text-zinc-500 mt-0.5 leading-snug">
                   {sc.subtitle}
                 </div>
               </button>
             );
           })}
         </div>
-      </div>
+      </section>
 
-      {/* 2. Field Colormap & Deformation Scale Controls */}
-      <div className="bg-[#181c24] border border-[#282e3d] rounded p-3 space-y-2.5 text-[11px]">
-        <div className="flex items-center justify-between border-b border-[#242936] pb-1.5">
-          <span className="text-xs font-semibold text-[#f1f5f9] flex items-center gap-1.5">
+      {/* 2. Field Colormap & Deformation Scale */}
+      <section className="pt-3 border-t border-white/[0.06] space-y-2.5 text-xs">
+        <div className="flex items-center justify-between">
+          <span className="font-medium text-zinc-200 flex items-center gap-1.5">
             <Layers className="w-3.5 h-3.5 text-[#38bdf8]" />
-            <span>Визуализация полей и масштаба</span>
+            <span>Поле визуализации</span>
           </span>
-          <span className="text-[10px] font-mono text-[#38bdf8] tabular-nums">
+          <span className="text-[11px] font-mono text-[#38bdf8] tabular-nums">
             {deformScale}×
           </span>
         </div>
 
-        {/* Field Mode Radio List */}
         <div className="space-y-1">
           {FIELD_MODE_OPTIONS.map((opt) => {
             const active = fieldMode === opt.id;
@@ -435,16 +417,16 @@ export const CadDestructionPanel: React.FC<CadDestructionPanelProps> = ({
                 type="button"
                 data-testid={`field-mode-${opt.id}`}
                 onClick={() => onChangeFieldMode(opt.id)}
-                className={`w-full text-left px-2.5 py-1.5 rounded border text-[11px] flex items-center justify-between transition-colors cursor-pointer ${
+                className={`w-full text-left px-2.5 py-1.5 rounded-lg border text-[11px] flex items-center justify-between transition-colors cursor-pointer ${
                   active
-                    ? 'bg-[#231915] border-[#f97316]/70 text-[#f8fafc] font-semibold'
-                    : 'bg-[#12151c] border-[#232938] text-[#cbd5e1] hover:bg-[#1a1f2b]'
+                    ? 'bg-orange-500/10 border-orange-500/40 text-zinc-100 font-medium'
+                    : 'bg-white/[0.02] border-white/[0.06] text-zinc-300 hover:bg-white/[0.05]'
                 }`}
               >
                 <span className="truncate">{opt.label}</span>
                 <span
                   className={`font-mono text-[10px] shrink-0 ml-2 ${
-                    active ? 'text-[#f97316]' : 'text-[#64748b]'
+                    active ? 'text-orange-400' : 'text-zinc-500'
                   }`}
                 >
                   {opt.short}
@@ -454,45 +436,41 @@ export const CadDestructionPanel: React.FC<CadDestructionPanelProps> = ({
           })}
         </div>
 
-        {/* Deformation Scale Switcher: 1x / 5x / 20x */}
-        <div className="flex items-center justify-between pt-1 border-t border-[#242936]">
-          <span className="text-[#94a3b8]">Масштаб деформаций:</span>
-          <div className="flex items-center gap-1 bg-[#11141b] p-0.5 rounded border border-[#262d3d]">
+        <div className="flex items-center justify-between pt-1">
+          <span className="text-zinc-400">Масштаб u(t)</span>
+          <div className="flex items-center gap-0.5 bg-white/[0.03] p-0.5 rounded-lg border border-white/[0.06]">
             {DEFORMATION_SCALE_PRESETS.map((sc) => (
               <button
                 key={sc}
                 type="button"
                 data-testid={`deform-scale-${sc}`}
                 onClick={() => onChangeDeformScale(sc)}
-                className={`px-2 py-0.5 rounded text-[10px] font-mono tabular-nums cursor-pointer ${
+                className={`px-2 py-0.5 rounded-md text-[11px] font-mono tabular-nums cursor-pointer transition-colors ${
                   deformScale === sc
-                    ? 'bg-[#38bdf8] text-[#0c0e12] font-semibold'
-                    : 'text-[#94a3b8] hover:text-[#f1f5f9]'
+                    ? 'bg-white/[0.12] text-white font-semibold'
+                    : 'text-zinc-400 hover:text-zinc-200'
                 }`}
               >
-                {sc}×{sc === 1 ? ' (1:1)' : ''}
+                {sc}×
               </button>
             ))}
           </div>
         </div>
-      </div>
+      </section>
 
-      {/* 3. Solver & Fracture Parameters */}
-      <div className="bg-[#181c24] border border-[#282e3d] rounded p-3 space-y-2.5 text-[11px]">
-        <div className="flex items-center justify-between border-b border-[#242936] pb-1.5">
-          <span className="text-xs font-semibold text-[#f1f5f9]">
-            Параметры предрасчёта (Кэш)
-          </span>
-          <span className="text-[10px] font-mono text-[#f97316] tabular-nums">
+      {/* 3. Solver Parameters & Bake Action */}
+      <section className="pt-3 border-t border-white/[0.06] space-y-3 text-xs">
+        <div className="flex items-center justify-between">
+          <span className="font-medium text-zinc-200">Параметры расчёта</span>
+          <span className="text-[11px] font-mono text-zinc-500 tabular-nums">
             {Math.round(config.durationSec * config.fps)} кадр.
           </span>
         </div>
 
-        {/* Dual Gear Drive RPMs */}
         {config.scenarioMode !== 'impact_crush' && (
-          <div className="space-y-1.5 pb-1.5 border-b border-[#242936]">
+          <div className="space-y-2">
             <div className="flex items-center justify-between">
-              <span className="text-[#94a3b8]">Приводы шестерён (RPM):</span>
+              <span className="text-zinc-400">Приводы (об/мин)</span>
               <button
                 type="button"
                 onClick={() =>
@@ -501,8 +479,8 @@ export const CadDestructionPanel: React.FC<CadDestructionPanelProps> = ({
                     motorRpmRight: -config.motorRpmRight || -120,
                   })
                 }
-                title="Инвертировать направление вращения правой шестерни"
-                className="flex items-center gap-1 px-1.5 py-0.5 rounded bg-[#12151c] hover:bg-[#1f2636] border border-[#2d3545] text-[10px] font-mono text-[#38bdf8] cursor-pointer"
+                title="Инвертировать направление правой шестерни"
+                className="flex items-center gap-1 px-2 py-0.5 rounded-md bg-white/[0.04] hover:bg-white/[0.08] text-[11px] text-[#38bdf8] cursor-pointer transition-colors"
               >
                 <ArrowLeftRight className="w-3 h-3" />
                 <span>Инверт. ω₂</span>
@@ -510,8 +488,8 @@ export const CadDestructionPanel: React.FC<CadDestructionPanelProps> = ({
             </div>
             <div className="grid grid-cols-2 gap-2 font-mono tabular-nums">
               <div>
-                <label className="text-[10px] text-[#64748b] block mb-0.5">
-                  Левая ω₁ (RPM)
+                <label className="text-[10px] font-sans text-zinc-500 block mb-0.5">
+                  Левая ω₁
                 </label>
                 <input
                   type="number"
@@ -523,12 +501,12 @@ export const CadDestructionPanel: React.FC<CadDestructionPanelProps> = ({
                       motorRpmLeft: Number(e.target.value) || 0,
                     })
                   }
-                  className="w-full bg-[#11141b] border border-[#2d3545] rounded px-2 py-1 text-[#f1f5f9]"
+                  className="w-full bg-[#181b21] border border-white/[0.08] focus:border-[#38bdf8] focus:outline-none rounded-lg px-2 py-1 text-zinc-100"
                 />
               </div>
               <div>
-                <label className="text-[10px] text-[#64748b] block mb-0.5">
-                  Правая ω₂ (RPM)
+                <label className="text-[10px] font-sans text-zinc-500 block mb-0.5">
+                  Правая ω₂
                 </label>
                 <input
                   type="number"
@@ -540,22 +518,16 @@ export const CadDestructionPanel: React.FC<CadDestructionPanelProps> = ({
                       motorRpmRight: Number(e.target.value) || 0,
                     })
                   }
-                  className="w-full bg-[#11141b] border border-[#2d3545] rounded px-2 py-1 text-[#f1f5f9]"
+                  className="w-full bg-[#181b21] border border-white/[0.08] focus:border-[#38bdf8] focus:outline-none rounded-lg px-2 py-1 text-zinc-100"
                 />
               </div>
             </div>
-            <div className="text-[10px] font-mono text-[#94a3b8]">
-              Режим зубьев:{' '}
-              <span
-                className={
-                  isHeadOnClash
-                    ? 'text-[#f97316] font-semibold'
-                    : 'text-[#38bdf8]'
-                }
-              >
+            <div className="text-[11px] text-zinc-500">
+              Режим:{' '}
+              <span className={isHeadOnClash ? 'text-orange-400' : 'text-[#38bdf8]'}>
                 {isHeadOnClash
                   ? 'Встречный удар (зуб в зуб)'
-                  : 'Разнонаправленное зацепление (перегрузка)'}
+                  : 'Перегрузка в зацеплении'}
               </span>
             </div>
           </div>
@@ -563,11 +535,11 @@ export const CadDestructionPanel: React.FC<CadDestructionPanelProps> = ({
 
         {/* Impact Torque */}
         <div className="space-y-1">
-          <div className="flex justify-between font-mono tabular-nums">
-            <label htmlFor="destr-torque" className="text-[#94a3b8] font-sans">
-              Крутящий момент / Удар:
+          <div className="flex justify-between tabular-nums">
+            <label htmlFor="destr-torque" className="text-zinc-400">
+              Момент / Удар
             </label>
-            <span className="text-[#f97316] font-semibold">
+            <span className="font-mono text-orange-400 font-medium">
               {config.impactTorqueNm} Н·м
             </span>
           </div>
@@ -584,20 +556,17 @@ export const CadDestructionPanel: React.FC<CadDestructionPanelProps> = ({
                 impactTorqueNm: Number(e.target.value),
               })
             }
-            className="w-full accent-[#f97316] h-1 bg-[#11141b] rounded cursor-pointer"
+            className="w-full accent-orange-500 h-1 bg-white/[0.08] rounded cursor-pointer"
           />
         </div>
 
-        {/* Material Brittleness */}
+        {/* Brittleness */}
         <div className="space-y-1">
-          <div className="flex justify-between font-mono tabular-nums">
-            <label
-              htmlFor="destr-brittleness"
-              className="text-[#94a3b8] font-sans"
-            >
-              Хрупкость (порог скола):
+          <div className="flex justify-between tabular-nums">
+            <label htmlFor="destr-brittleness" className="text-zinc-400">
+              Хрупкость материала
             </label>
-            <span className="text-[#e2e8f0]">
+            <span className="font-mono text-zinc-200">
               {Math.round(config.brittleness * 100)}%
             </span>
           </div>
@@ -614,16 +583,16 @@ export const CadDestructionPanel: React.FC<CadDestructionPanelProps> = ({
                 brittleness: Number(e.target.value) / 100,
               })
             }
-            className="w-full accent-[#f97316] h-1 bg-[#11141b] rounded cursor-pointer"
+            className="w-full accent-orange-500 h-1 bg-white/[0.08] rounded cursor-pointer"
           />
         </div>
 
         {/* Shard Count & Duration */}
-        <div className="grid grid-cols-2 gap-2 pt-0.5 font-mono tabular-nums">
+        <div className="grid grid-cols-2 gap-2">
           <div>
             <label
               htmlFor="destr-shards"
-              className="text-[10px] text-[#94a3b8] font-sans block mb-0.5"
+              className="text-[11px] text-zinc-500 block mb-1"
             >
               Осколков / деталь
             </label>
@@ -636,7 +605,7 @@ export const CadDestructionPanel: React.FC<CadDestructionPanelProps> = ({
                   shardCountPerPart: Number(e.target.value),
                 })
               }
-              className="w-full bg-[#11141b] border border-[#2d3545] rounded px-2 py-1 text-xs text-[#f1f5f9] cursor-pointer"
+              className="w-full bg-[#181b21] border border-white/[0.08] rounded-lg px-2 py-1 text-xs text-zinc-100 cursor-pointer"
             >
               <option value={14}>14 (быстро)</option>
               <option value={24}>24 (стандарт)</option>
@@ -647,9 +616,9 @@ export const CadDestructionPanel: React.FC<CadDestructionPanelProps> = ({
           <div>
             <label
               htmlFor="destr-duration"
-              className="text-[10px] text-[#94a3b8] font-sans block mb-0.5"
+              className="text-[11px] text-zinc-500 block mb-1"
             >
-              Длительность кэша
+              Длительность
             </label>
             <select
               id="destr-duration"
@@ -660,7 +629,7 @@ export const CadDestructionPanel: React.FC<CadDestructionPanelProps> = ({
                   durationSec: Number(e.target.value),
                 })
               }
-              className="w-full bg-[#11141b] border border-[#2d3545] rounded px-2 py-1 text-xs text-[#f1f5f9] cursor-pointer"
+              className="w-full bg-[#181b21] border border-white/[0.08] rounded-lg px-2 py-1 text-xs text-zinc-100 cursor-pointer"
             >
               <option value={1.5}>1.5 с (90 кадр.)</option>
               <option value={2.5}>2.5 с (150 кадр.)</option>
@@ -670,16 +639,16 @@ export const CadDestructionPanel: React.FC<CadDestructionPanelProps> = ({
         </div>
 
         {/* Gravity Switch */}
-        <div className="flex items-center justify-between pt-1">
-          <span className="text-[#94a3b8]">Гравитация:</span>
-          <div className="flex items-center gap-1 bg-[#11141b] p-0.5 rounded border border-[#262d3d]">
+        <div className="flex items-center justify-between">
+          <span className="text-zinc-400">Гравитация</span>
+          <div className="flex items-center gap-0.5 bg-white/[0.03] p-0.5 rounded-lg border border-white/[0.06]">
             <button
               type="button"
               onClick={() => onChangeConfig({ ...config, gravityY: -9.81 })}
-              className={`px-2 py-0.5 rounded text-[10px] font-mono cursor-pointer ${
+              className={`px-2 py-0.5 rounded-md text-[11px] font-mono cursor-pointer transition-colors ${
                 config.gravityY < -1
-                  ? 'bg-[#38bdf8] text-[#0c0e12] font-semibold'
-                  : 'text-[#94a3b8] hover:text-[#f1f5f9]'
+                  ? 'bg-white/[0.12] text-white font-semibold'
+                  : 'text-zinc-400 hover:text-zinc-200'
               }`}
             >
               9.81 м/с²
@@ -687,47 +656,47 @@ export const CadDestructionPanel: React.FC<CadDestructionPanelProps> = ({
             <button
               type="button"
               onClick={() => onChangeConfig({ ...config, gravityY: 0 })}
-              className={`px-2 py-0.5 rounded text-[10px] font-mono cursor-pointer ${
+              className={`px-2 py-0.5 rounded-md text-[11px] font-mono cursor-pointer transition-colors ${
                 Math.abs(config.gravityY) < 0.1
-                  ? 'bg-[#38bdf8] text-[#0c0e12] font-semibold'
-                  : 'text-[#94a3b8] hover:text-[#f1f5f9]'
+                  ? 'bg-white/[0.12] text-white font-semibold'
+                  : 'text-zinc-400 hover:text-zinc-200'
               }`}
             >
-              0 G (Космос)
+              0 G
             </button>
           </div>
         </div>
 
         {/* Primary Bake CTA */}
-        <div className="pt-1.5 space-y-1.5">
+        <div className="pt-1 space-y-2">
           <button
             type="button"
             data-testid="bake-destruction-btn"
             disabled={isBaking}
             onClick={onBakeCache}
-            className={`w-full py-2 rounded font-semibold text-xs flex items-center justify-center gap-1.5 transition-colors cursor-pointer disabled:opacity-60 ${
+            className={`w-full py-2 rounded-lg font-semibold text-xs flex items-center justify-center gap-1.5 transition-colors cursor-pointer disabled:opacity-60 ${
               isCacheStale && cache
-                ? 'bg-[#f59e0b] hover:bg-[#d97706] text-[#0c0e12]'
-                : 'bg-[#f97316] hover:bg-[#ea580c] text-[#0c0e12]'
+                ? 'bg-amber-400 hover:bg-amber-300 text-[#0b0d12]'
+                : 'bg-orange-500 hover:bg-orange-400 text-[#0b0d12]'
             }`}
           >
             <Zap className="w-3.5 h-3.5" />
             <span>
               {isBaking
-                ? `Расчёт кэша (${bakeProgressPct}%)...`
+                ? `Расчёт (${bakeProgressPct}%)...`
                 : cache
                   ? isCacheStale
-                    ? 'Перезапечь кэш (изменено)'
-                    : 'Перезапечь кэш симуляции'
-                  : 'Запечь кэш симуляции'}
+                    ? 'Перезапечь (изменено)'
+                    : 'Перезапечь симуляцию'
+                  : 'Запечь симуляцию'}
             </span>
           </button>
 
           {(isBaking || liveSolveStatus?.active) && (
-            <div className="space-y-1.5 bg-[#12151c] border border-[#253147] rounded p-2">
-              <div className="w-full h-1.5 rounded bg-[#0c0f15] overflow-hidden">
+            <div className="space-y-1.5 bg-white/[0.03] border border-white/[0.07] rounded-lg p-2.5">
+              <div className="w-full h-1.5 rounded-full bg-white/[0.07] overflow-hidden">
                 <div
-                  className="h-full bg-[#38bdf8] transition-all duration-150"
+                  className="h-full bg-[#38bdf8] rounded-full transition-all duration-150"
                   style={{
                     width: `${
                       liveSolveStatus?.active
@@ -738,26 +707,27 @@ export const CadDestructionPanel: React.FC<CadDestructionPanelProps> = ({
                 />
               </div>
               <div className="flex items-center justify-between gap-2">
-                <div className="text-[10px] font-mono text-[#e2e8f0] truncate">
+                <div className="text-[11px] font-mono text-zinc-200 truncate">
                   {liveSolveStatus?.stageLabel || bakeStageLabel}
                 </div>
-                {(canCancelBake || liveSolveStatus?.cancellable) && onCancelBake && (
-                  <button
-                    type="button"
-                    data-testid="cancel-bake-btn"
-                    onClick={onCancelBake}
-                    className="px-2 py-0.5 rounded bg-[#2a1418] hover:bg-[#3f1a20] border border-[#ef4444]/60 text-[10px] font-mono text-[#fca5a5] flex items-center gap-1 shrink-0 cursor-pointer"
-                  >
-                    <Square className="w-2.5 h-2.5 fill-current" />
-                    <span>Отмена</span>
-                  </button>
-                )}
+                {(canCancelBake || liveSolveStatus?.cancellable) &&
+                  onCancelBake && (
+                    <button
+                      type="button"
+                      data-testid="cancel-bake-btn"
+                      onClick={onCancelBake}
+                      className="px-2 py-0.5 rounded-md bg-rose-500/15 hover:bg-rose-500/25 text-rose-300 text-[11px] flex items-center gap-1 shrink-0 cursor-pointer"
+                    >
+                      <Square className="w-2.5 h-2.5 fill-current" />
+                      <span>Отмена</span>
+                    </button>
+                  )}
               </div>
               {liveSolveStatus && (
-                <div className="grid grid-cols-2 gap-1 text-[10px] font-mono tabular-nums text-[#94a3b8]">
+                <div className="grid grid-cols-2 gap-1 text-[10px] font-mono tabular-nums text-zinc-400">
                   <span>
-                    Кадр:{' '}
-                    <strong className="text-[#f97316]">
+                    Кадр{' '}
+                    <strong className="text-orange-400">
                       {liveSolveStatus.framesCached}
                     </strong>
                     {liveSolveStatus.frameCount > 0
@@ -765,15 +735,15 @@ export const CadDestructionPanel: React.FC<CadDestructionPanelProps> = ({
                       : ''}
                   </span>
                   <span className="text-right">
-                    t={liveSolveStatus.currentTimeSec.toFixed(3)}с · σ=
-                    <strong className="text-[#fb923c]">
+                    σ=
+                    <strong className="text-orange-300">
                       {liveSolveStatus.maxVonMisesMPa.toFixed(0)}
-                    </strong>
+                    </strong>{' '}
                     МПа
                   </span>
-                  <span>Прошло: {formatDurationMsRu(liveSolveStatus.elapsedMs)}</span>
+                  <span>{formatDurationMsRu(liveSolveStatus.elapsedMs)}</span>
                   <span className="text-right text-[#38bdf8]">
-                    Осталось: {formatDurationMsRu(liveSolveStatus.estimatedRemainingMs)}
+                    ~{formatDurationMsRu(liveSolveStatus.estimatedRemainingMs)}
                   </span>
                 </div>
               )}
@@ -785,124 +755,121 @@ export const CadDestructionPanel: React.FC<CadDestructionPanelProps> = ({
               <button
                 type="button"
                 onClick={onExportCacheJson}
-                className="py-1.5 px-2 rounded bg-[#12151c] hover:bg-[#1e2433] border border-[#2a3142] text-[10px] font-mono text-[#cbd5e1] flex items-center justify-center gap-1 cursor-pointer"
+                className="py-1.5 px-2 rounded-lg bg-white/[0.04] hover:bg-white/[0.08] border border-white/[0.07] text-[11px] text-zinc-300 flex items-center justify-center gap-1.5 cursor-pointer transition-colors"
               >
                 <Download className="w-3 h-3 text-[#38bdf8]" />
-                <span>Экспорт JSON</span>
+                <span>JSON</span>
               </button>
               <button
                 type="button"
                 onClick={onClearCache}
-                className="py-1.5 px-2 rounded bg-[#12151c] hover:bg-[#1e2433] border border-[#2a3142] text-[10px] font-mono text-[#94a3b8] hover:text-[#f87171] flex items-center justify-center gap-1 cursor-pointer"
+                className="py-1.5 px-2 rounded-lg bg-white/[0.04] hover:bg-rose-500/15 border border-white/[0.07] text-[11px] text-zinc-400 hover:text-rose-300 flex items-center justify-center gap-1.5 cursor-pointer transition-colors"
               >
                 <RotateCcw className="w-3 h-3" />
-                <span>Очистить кэш</span>
+                <span>Очистить</span>
               </button>
             </div>
           )}
         </div>
-      </div>
+      </section>
 
-      {/* 4. Live Cached Frame Telemetry & Energy Balance Chart */}
+      {/* 4. Cached Frame Metrics, Energy Chart & Event Log */}
       {cache && frameData ? (
         <>
-          <div className="bg-[#181c24] border border-[#282e3d] rounded p-3 space-y-2.5 text-[11px] font-mono tabular-nums">
-            <div className="flex items-center justify-between border-b border-[#242936] pb-1.5">
-              <span className="font-sans text-xs font-semibold text-[#f1f5f9] flex items-center gap-1.5">
-                <Activity className="w-3.5 h-3.5 text-[#f97316]" />
-                <span>Телеметрия кадра #{frameData.frameIndex}</span>
+          <section className="pt-3 border-t border-white/[0.06] space-y-2.5 text-xs tabular-nums">
+            <div className="flex items-center justify-between">
+              <span className="font-medium text-zinc-200 flex items-center gap-1.5">
+                <Activity className="w-3.5 h-3.5 text-orange-400" />
+                <span>Кадр #{frameData.frameIndex}</span>
               </span>
-              <span className="text-[10px] text-[#38bdf8]">
+              <span className="text-[11px] font-mono text-[#38bdf8]">
                 {frameData.timeSec.toFixed(2)} с
               </span>
             </div>
 
-            {/* Stress vs Yield bar */}
             <div className="space-y-1">
-              <div className="flex justify-between text-[10px]">
-                <span className="text-[#94a3b8] font-sans">
-                  Напряжение σ_vM / σ_y:
-                </span>
+              <div className="flex justify-between text-[11px] font-mono">
+                <span className="text-zinc-400 font-sans">σ_vM / σ_y</span>
                 <span
                   className={
                     frameData.metrics.peakStressMPa >=
                     frameData.metrics.yieldLimitMPa
-                      ? 'text-[#ef4444] font-semibold'
-                      : 'text-[#f1f5f9]'
+                      ? 'text-rose-400 font-semibold'
+                      : 'text-zinc-100'
                   }
                 >
                   {frameData.metrics.peakStressMPa.toFixed(0)} /{' '}
                   {frameData.metrics.yieldLimitMPa.toFixed(0)} МПа
                 </span>
               </div>
-              <div className="w-full h-2 bg-[#11141b] rounded overflow-hidden">
+              <div className="w-full h-1.5 bg-white/[0.06] rounded-full overflow-hidden">
                 <div
-                  className={`h-full transition-all duration-75 ${
+                  className={`h-full rounded-full transition-all duration-75 ${
                     stressPct >= 95
-                      ? 'bg-[#ef4444]'
+                      ? 'bg-rose-500'
                       : stressPct >= 65
-                        ? 'bg-[#f97316]'
-                        : 'bg-[#10b981]'
+                        ? 'bg-orange-400'
+                        : 'bg-emerald-400'
                   }`}
                   style={{ width: `${stressPct}%` }}
                 />
               </div>
             </div>
 
-            <div className="grid grid-cols-2 gap-1.5 text-[10px]">
-              <div className="bg-[#12151c] p-2 rounded border border-[#222734]">
-                <span className="text-[#64748b] font-sans block">
-                  Прогиб зуба u_max
+            <div className="grid grid-cols-2 gap-2 text-[11px] font-mono">
+              <div className="bg-white/[0.025] px-2.5 py-2 rounded-lg">
+                <span className="text-zinc-500 font-sans block text-[10px]">
+                  Прогиб u_max
                 </span>
-                <span className="text-[#38bdf8] font-semibold text-xs">
+                <span className="text-[#38bdf8] font-semibold">
                   {frameData.metrics.maxDisplacementMm.toFixed(3)} мм
                 </span>
               </div>
-              <div className="bg-[#12151c] p-2 rounded border border-[#222734]">
-                <span className="text-[#64748b] font-sans block">
-                  Пластич. деформ. ε_p
+              <div className="bg-white/[0.025] px-2.5 py-2 rounded-lg">
+                <span className="text-zinc-500 font-sans block text-[10px]">
+                  Пластичность ε_p
                 </span>
-                <span className="text-[#e879f9] font-semibold text-xs">
+                <span className="text-fuchsia-400 font-semibold">
                   {frameData.metrics.maxPlasticStrainPct.toFixed(2)} %
                 </span>
               </div>
-              <div className="bg-[#12151c] p-2 rounded border border-[#222734]">
-                <span className="text-[#64748b] font-sans block">
+              <div className="bg-white/[0.025] px-2.5 py-2 rounded-lg">
+                <span className="text-zinc-500 font-sans block text-[10px]">
                   Повреждаемость D
                 </span>
-                <span className="text-[#f87171] font-semibold text-xs">
+                <span className="text-rose-400 font-semibold">
                   {frameData.metrics.maxDamage.toFixed(3)}
                 </span>
               </div>
-              <div className="bg-[#12151c] p-2 rounded border border-[#222734]">
-                <span className="text-[#64748b] font-sans block">
-                  Фрагментов / Кэш
+              <div className="bg-white/[0.025] px-2.5 py-2 rounded-lg">
+                <span className="text-zinc-500 font-sans block text-[10px]">
+                  Фрагменты
                 </span>
-                <span className="text-[#f97316] font-semibold text-xs">
+                <span className="text-orange-400 font-semibold">
                   {frameData.metrics.activeShardsCount}/
                   {frameData.metrics.totalShardsCount} ·{' '}
                   {formatCacheBytes(cache.cacheBytes)}
                 </span>
               </div>
             </div>
-          </div>
+          </section>
 
-          {/* 5. Multi-Series Energy Balance Chart (E_k, E_e, E_p, E_f) */}
+          {/* 5. Energy Balance Chart */}
           {energySeries && (
-            <div
+            <section
               data-testid="energy-balance-chart"
-              className="bg-[#181c24] border border-[#282e3d] rounded p-3 space-y-2 text-[10px] font-mono tabular-nums"
+              className="pt-3 border-t border-white/[0.06] space-y-2 text-[11px] font-mono tabular-nums"
             >
-              <div className="flex items-center justify-between border-b border-[#242936] pb-1">
-                <span className="font-sans text-xs font-semibold text-[#f1f5f9]">
-                  Баланс энергий (E_k, E_e, E_p, E_f)
+              <div className="flex items-center justify-between">
+                <span className="font-sans text-xs font-medium text-zinc-200">
+                  Баланс энергий
                 </span>
-                <span className="text-[#94a3b8]">
+                <span className="text-zinc-500">
                   max {energySeries.maxEnergyJ.toFixed(2)} Дж
                 </span>
               </div>
 
-              <div className="relative h-14 rounded bg-[#0c0f15] border border-[#232938] overflow-hidden">
+              <div className="relative h-14 rounded-lg bg-[#0f1013] border border-white/[0.06] overflow-hidden">
                 <svg
                   viewBox="0 0 100 48"
                   preserveAspectRatio="none"
@@ -914,7 +881,7 @@ export const CadDestructionPanel: React.FC<CadDestructionPanelProps> = ({
                     y1="24"
                     x2="100"
                     y2="24"
-                    stroke="#1e2433"
+                    stroke="rgba(255,255,255,0.06)"
                     strokeWidth="0.6"
                   />
                   {energySeries.kineticPoints && (
@@ -966,53 +933,52 @@ export const CadDestructionPanel: React.FC<CadDestructionPanelProps> = ({
                 </svg>
               </div>
 
-              <div className="grid grid-cols-2 gap-1.5">
-                <div className="flex items-center justify-between bg-[#12151c] px-2 py-1 rounded border border-[#222734]">
-                  <span className="text-[#38bdf8]">E_k кинет.</span>
-                  <span className="text-[#e2e8f0]">
+              <div className="grid grid-cols-2 gap-1.5 text-[10px]">
+                <div className="flex items-center justify-between bg-white/[0.025] px-2 py-1 rounded-md">
+                  <span className="text-[#38bdf8]">E_k</span>
+                  <span className="text-zinc-200">
                     {frameData.metrics.kineticEnergyJ.toFixed(3)} Дж
                   </span>
                 </div>
-                <div className="flex items-center justify-between bg-[#12151c] px-2 py-1 rounded border border-[#222734]">
-                  <span className="text-[#10b981]">E_e упруг.</span>
-                  <span className="text-[#e2e8f0]">
+                <div className="flex items-center justify-between bg-white/[0.025] px-2 py-1 rounded-md">
+                  <span className="text-emerald-400">E_e</span>
+                  <span className="text-zinc-200">
                     {frameData.metrics.elasticEnergyJ.toFixed(3)} Дж
                   </span>
                 </div>
-                <div className="flex items-center justify-between bg-[#12151c] px-2 py-1 rounded border border-[#222734]">
-                  <span className="text-[#f59e0b]">E_p пласт.</span>
-                  <span className="text-[#e2e8f0]">
+                <div className="flex items-center justify-between bg-white/[0.025] px-2 py-1 rounded-md">
+                  <span className="text-amber-400">E_p</span>
+                  <span className="text-zinc-200">
                     {frameData.metrics.plasticEnergyJ.toFixed(3)} Дж
                   </span>
                 </div>
-                <div className="flex items-center justify-between bg-[#12151c] px-2 py-1 rounded border border-[#222734]">
-                  <span className="text-[#f43f5e]">E_f разруш.</span>
-                  <span className="text-[#e2e8f0]">
+                <div className="flex items-center justify-between bg-white/[0.025] px-2 py-1 rounded-md">
+                  <span className="text-rose-400">E_f</span>
+                  <span className="text-zinc-200">
                     {frameData.metrics.fractureEnergyJ.toFixed(3)} Дж
                   </span>
                 </div>
               </div>
-            </div>
+            </section>
           )}
 
-          {/* 6. Clickable Physical Event Log */}
-          <div
+          {/* 6. Event Log */}
+          <section
             data-testid="destruction-event-log"
-            className="bg-[#181c24] border border-[#282e3d] rounded p-3 space-y-2"
+            className="pt-3 border-t border-white/[0.06] space-y-2"
           >
-            <div className="flex items-center justify-between text-[10px] font-mono uppercase tracking-wider text-[#64748b]">
-              <span className="flex items-center gap-1">
-                <Clock className="w-3 h-3 text-[#f97316]" />
-                <span>Журнал событий ({cache.events.length})</span>
+            <div className="flex items-center justify-between text-xs text-zinc-300">
+              <span className="flex items-center gap-1.5 font-medium">
+                <Clock className="w-3.5 h-3.5 text-orange-400" />
+                <span>События ({cache.events.length})</span>
               </span>
-              <span className="text-[#94a3b8]">Клик → кадр</span>
             </div>
 
             {cache.events.length === 0 ? (
-              <div className="text-xs text-[#94a3b8] flex items-center gap-1.5">
-                <AlertTriangle className="w-3.5 h-3.5 text-[#f59e0b]" />
+              <div className="text-xs text-zinc-500 flex items-center gap-1.5">
+                <AlertTriangle className="w-3.5 h-3.5 text-amber-400 shrink-0" />
                 <span>
-                  Детали выдержали нагрузку в упругой области. Увеличьте момент или хрупкость.
+                  Детали выдержали нагрузку. Увеличьте момент или хрупкость.
                 </span>
               </div>
             ) : (
@@ -1025,38 +991,38 @@ export const CadDestructionPanel: React.FC<CadDestructionPanelProps> = ({
                       key={`${ev.type}_${ev.frameIndex}_${idx}`}
                       type="button"
                       onClick={() => onSeekFrame(ev.frameIndex)}
-                      className={`w-full text-left px-2 py-1.5 rounded border text-[11px] flex items-center justify-between gap-2 transition-colors cursor-pointer ${
+                      className={`w-full text-left px-2.5 py-1.5 rounded-lg border text-[11px] flex items-center justify-between gap-2 transition-colors cursor-pointer ${
                         isCurrent
-                          ? 'bg-[#2a1d17] border-[#f97316]/70 text-[#f8fafc]'
-                          : 'bg-[#12151c] border-[#222734] text-[#cbd5e1] hover:bg-[#1b202c]'
+                          ? 'bg-orange-500/10 border-orange-500/40 text-zinc-100'
+                          : 'bg-white/[0.02] border-transparent text-zinc-300 hover:bg-white/[0.05]'
                       }`}
                     >
                       <div className="flex items-center gap-1.5 min-w-0">
                         <span
-                          className={`px-1 py-0.5 rounded border text-[9px] font-mono shrink-0 ${meta.colorClass}`}
+                          className={`px-1.5 py-0.5 rounded text-[10px] font-medium shrink-0 ${meta.colorClass}`}
                         >
                           {meta.tag}
                         </span>
                         <span className="truncate">{ev.label}</span>
                       </div>
-                      <span className="font-mono text-[10px] text-[#f97316] tabular-nums shrink-0">
-                        #{ev.frameIndex} ({ev.timeSec.toFixed(2)}с)
+                      <span className="font-mono text-[10px] text-orange-400 tabular-nums shrink-0">
+                        #{ev.frameIndex}
                       </span>
                     </button>
                   );
                 })}
               </div>
             )}
-          </div>
+          </section>
         </>
       ) : (
-        <div className="bg-[#181c24] border border-[#242936] rounded p-3 text-xs text-[#94a3b8] space-y-1.5">
-          <div className="flex items-center gap-1.5 text-[#e2e8f0] font-semibold">
-            <Database className="w-3.5 h-3.5 text-[#f97316]" />
-            <span>Кэш симуляции пуст</span>
+        <div className="pt-3 border-t border-white/[0.06] text-xs text-zinc-500 space-y-1">
+          <div className="flex items-center gap-1.5 text-zinc-300 font-medium">
+            <Database className="w-3.5 h-3.5 text-orange-400" />
+            <span>Кэш не рассчитан</span>
           </div>
           <p className="leading-relaxed">
-            Настройте приводы, момент удара и хрупкость, затем нажмите «Запечь кэш симуляции». После предрасчёта доступны поля σ_vM, ε_p, D, масштаб деформаций 1×/5×/20×, график энергий и журнал событий.
+            Задайте параметры и нажмите «Запечь симуляцию» для расчёта полей σ_vM, ε_p, D и локального разрушения.
           </p>
         </div>
       )}

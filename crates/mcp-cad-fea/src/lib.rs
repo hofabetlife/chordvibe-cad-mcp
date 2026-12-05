@@ -35,7 +35,7 @@ pub use contact::{
     solve_deformable_contact, AnalyticalRigidSurface, ContactBody, ContactDiscretization,
     ContactPairSpec, ContactPatchSummary, ContactPointResult, ContactSolverOptions,
     ContactStepReport, ContactStepSpec, DeformableContactReport, DeformedSurfaceMesh,
-    HubCouplingResult, SurfaceContactProjection,
+    HubCouplingResult, SelfContactSearchParams, SurfaceContactProjection,
 };
 pub use conforming_mesh::{
     closest_point_on_segment_3d, closest_point_on_triangle_3d, evaluate_mesh_metrics,
@@ -63,7 +63,7 @@ pub use dynamics::{
     DynamicBodyFrame, DynamicBodySpec, DynamicContactForce, DynamicEnergyBalance,
     DynamicFrameSnapshot, DynamicHhtReport, DynamicHubCoupling, DynamicHubReaction,
     DynamicPrismaticDrive, DynamicProgressUpdate, DynamicRevoluteDrive, DynamicTimelineEvent,
-    HhtOptions, MassMatrixKind, TimeForceCurve,
+    HhtOptions, InitialContactOverlapMode, MassMatrixKind, TimeForceCurve,
 };
 pub use elasticity::{
     bulk_modulus, elasticity_matrix_from_material, isotropic_elasticity_matrix, radial_return_j2,

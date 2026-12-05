@@ -11,6 +11,11 @@ use crate::primitives::{
     create_helix_with_settings, create_polygon_prism, create_revolve, create_sphere,
     create_spur_gear_with_settings, create_wheel_rim_with_settings, cut_hole_with_settings,
 };
+use crate::sculpt::{
+    apply_sculpt_stroke_to_mesh, create_sculpt_bust_blank, create_sculpt_clay_sphere,
+    subdivide_mesh_watertight, SculptBrushConfig, SculptBrushType, SculptDyntopoConfig,
+    SculptDyntopoMode, SculptFalloffType, SculptStrokePoint, SculptSymmetryConfig,
+};
 use crate::tessellation::TessellationSettings;
 use crate::topology::TriangleMesh;
 
@@ -197,6 +202,67 @@ pub enum FeatureOp {
     ImportedMesh {
         mesh: TriangleMesh,
     },
+    /// Add an isotropic subdivided icosphere clay blank for sculpting.
+    AddSculptClaySphere {
+        radius: f64,
+        #[serde(default = "default_sculpt_subdivisions")]
+        subdivisions: usize,
+        #[serde(default)]
+        position: Option<[f64; 3]>,
+        #[serde(default)]
+        rotation_deg: Option<[f64; 3]>,
+    },
+    /// Add an organic Z-Bust clay blank for sculpting.
+    AddSculptBustBlank {
+        scale: f64,
+        #[serde(default = "default_sculpt_subdivisions")]
+        subdivisions: usize,
+        #[serde(default)]
+        position: Option<[f64; 3]>,
+        #[serde(default)]
+        rotation_deg: Option<[f64; 3]>,
+    },
+    /// Watertight 1-to-4 subdivision with optional Taubin smoothing.
+    SubdivideMesh {
+        #[serde(default = "default_subdivide_iterations")]
+        iterations: usize,
+        #[serde(default)]
+        smooth_factor: f64,
+    },
+    /// Apply a parametric organic sculpting brush stroke with optional Dyntopo remeshing.
+    SculptStroke {
+        brush: SculptBrushType,
+        radius: f64,
+        #[serde(default = "default_sculpt_strength")]
+        strength: f64,
+        #[serde(default)]
+        invert: bool,
+        #[serde(default)]
+        falloff: SculptFalloffType,
+        #[serde(default = "default_true")]
+        symmetry_x: bool,
+        #[serde(default)]
+        symmetry_y: bool,
+        #[serde(default)]
+        symmetry_z: bool,
+        #[serde(default = "default_radial_count")]
+        radial_count: usize,
+        #[serde(default = "default_true")]
+        auto_subdivide: bool,
+        #[serde(default = "default_true")]
+        dyntopo_enabled: bool,
+        #[serde(default)]
+        dyntopo_mode: SculptDyntopoMode,
+        #[serde(default = "default_dyntopo_detail_ratio")]
+        dyntopo_detail_ratio: f64,
+        #[serde(default = "default_dyntopo_constant_detail_m")]
+        dyntopo_constant_detail_m: f64,
+        #[serde(default = "default_dyntopo_split_factor")]
+        dyntopo_split_factor: f64,
+        #[serde(default = "default_dyntopo_collapse_factor")]
+        dyntopo_collapse_factor: f64,
+        points: Vec<SculptStrokePoint>,
+    },
     /// Apply spatial translation, rotation (RPY degrees), and scale factors.
     Transform {
         #[serde(default)]
@@ -206,6 +272,42 @@ pub enum FeatureOp {
         #[serde(default = "default_scale")]
         scale: [f64; 3],
     },
+}
+
+fn default_sculpt_subdivisions() -> usize {
+    4
+}
+
+fn default_subdivide_iterations() -> usize {
+    1
+}
+
+fn default_sculpt_strength() -> f64 {
+    0.5
+}
+
+fn default_true() -> bool {
+    true
+}
+
+fn default_radial_count() -> usize {
+    1
+}
+
+fn default_dyntopo_detail_ratio() -> f64 {
+    0.22
+}
+
+fn default_dyntopo_constant_detail_m() -> f64 {
+    0.0018
+}
+
+fn default_dyntopo_split_factor() -> f64 {
+    1.48
+}
+
+fn default_dyntopo_collapse_factor() -> f64 {
+    0.48
 }
 
 fn default_revolve_angle() -> f64 {
@@ -510,6 +612,10 @@ impl FeatureTree {
             FeatureOp::BooleanUnionMesh { .. } => "Boolean Union Mesh".to_string(),
             FeatureOp::BooleanIntersectionMesh { .. } => "Boolean Intersection Mesh".to_string(),
             FeatureOp::ImportedMesh { .. } => "Imported Mesh".to_string(),
+            FeatureOp::AddSculptClaySphere { .. } => "Sculpt Clay Sphere".to_string(),
+            FeatureOp::AddSculptBustBlank { .. } => "Sculpt Bust Blank".to_string(),
+            FeatureOp::SubdivideMesh { .. } => "Subdivide Mesh".to_string(),
+            FeatureOp::SculptStroke { .. } => "Sculpt Stroke".to_string(),
             FeatureOp::Transform { .. } => "Transform".to_string(),
         };
         let node_name = name.unwrap_or(default_name);
@@ -1111,6 +1217,103 @@ impl FeatureTree {
                         Some(m) => Some(csg_union(&m, &imported)),
                         None => Some(imported),
                     };
+                }
+                FeatureOp::AddSculptClaySphere {
+                    radius,
+                    subdivisions,
+                    position,
+                    rotation_deg,
+                } => {
+                    if !radius.is_finite() || *radius <= 0.0 {
+                        return Err(CadError::InvalidParameter(format!(
+                            "Sculpt clay sphere radius must be positive, got: {radius}"
+                        )));
+                    }
+                    let mut clay_mesh = create_sculpt_clay_sphere(*radius, *subdivisions);
+                    apply_pos_rot(&mut clay_mesh, position, rotation_deg);
+                    tag_node_faces(&mut clay_mesh, node, node_idx);
+                    current_mesh = match current_mesh {
+                        Some(m) => Some(csg_union(&m, &clay_mesh)),
+                        None => Some(clay_mesh),
+                    };
+                }
+                FeatureOp::AddSculptBustBlank {
+                    scale,
+                    subdivisions,
+                    position,
+                    rotation_deg,
+                } => {
+                    if !scale.is_finite() || *scale <= 0.0 {
+                        return Err(CadError::InvalidParameter(format!(
+                            "Sculpt bust blank scale must be positive, got: {scale}"
+                        )));
+                    }
+                    let mut bust_mesh = create_sculpt_bust_blank(*scale, *subdivisions);
+                    apply_pos_rot(&mut bust_mesh, position, rotation_deg);
+                    tag_node_faces(&mut bust_mesh, node, node_idx);
+                    current_mesh = match current_mesh {
+                        Some(m) => Some(csg_union(&m, &bust_mesh)),
+                        None => Some(bust_mesh),
+                    };
+                }
+                FeatureOp::SubdivideMesh {
+                    iterations,
+                    smooth_factor,
+                } => {
+                    let mesh = current_mesh.ok_or_else(|| {
+                        CadError::EvaluationError("Cannot subdivide an empty solid".into())
+                    })?;
+                    let mut out_mesh = subdivide_mesh_watertight(&mesh, *iterations, *smooth_factor)?;
+                    tag_node_faces(&mut out_mesh, node, node_idx);
+                    current_mesh = Some(out_mesh);
+                }
+                FeatureOp::SculptStroke {
+                    brush,
+                    radius,
+                    strength,
+                    invert,
+                    falloff,
+                    symmetry_x,
+                    symmetry_y,
+                    symmetry_z,
+                    radial_count,
+                    auto_subdivide,
+                    dyntopo_enabled,
+                    dyntopo_mode,
+                    dyntopo_detail_ratio,
+                    dyntopo_constant_detail_m,
+                    dyntopo_split_factor,
+                    dyntopo_collapse_factor,
+                    points,
+                } => {
+                    let mesh = current_mesh.ok_or_else(|| {
+                        CadError::EvaluationError("Cannot sculpt an empty solid".into())
+                    })?;
+                    let cfg = SculptBrushConfig {
+                        brush: *brush,
+                        radius_m: *radius,
+                        strength: *strength,
+                        invert: *invert,
+                        falloff: *falloff,
+                        symmetry: SculptSymmetryConfig {
+                            x: *symmetry_x,
+                            y: *symmetry_y,
+                            z: *symmetry_z,
+                            radial_count: *radial_count,
+                        },
+                        auto_subdivide: *auto_subdivide,
+                        dyntopo: SculptDyntopoConfig {
+                            enabled: *dyntopo_enabled,
+                            mode: *dyntopo_mode,
+                            detail_ratio: *dyntopo_detail_ratio,
+                            constant_detail_m: *dyntopo_constant_detail_m,
+                            split_factor: *dyntopo_split_factor,
+                            collapse_factor: *dyntopo_collapse_factor,
+                        },
+                    };
+                    let (mut out_mesh, _) = apply_sculpt_stroke_to_mesh(&mesh, points, &cfg)?;
+                    tag_node_faces(&mut out_mesh, node, node_idx);
+                    current_mesh = Some(out_mesh);
                 }
                 FeatureOp::Transform { translation, rotation_deg, scale } => {
                     let mut mesh = current_mesh.ok_or_else(|| {

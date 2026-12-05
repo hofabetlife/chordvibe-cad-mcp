@@ -1,6 +1,5 @@
 //! Geometry export tools (STL).
 
-use std::path::Path;
 use serde_json::{json, Value};
 
 use mcp_cad_core::export_stl::{write_stl_ascii_file, write_stl_binary_file};
@@ -37,7 +36,8 @@ pub fn export_stl(args: &Value, state: &EngineState) -> Result<Value, ServerErro
         ));
     }
 
-    let path = Path::new(filepath);
+    let resolved_path = crate::path_safety::resolve_workspace_path(filepath, "filepath")?;
+    let path = resolved_path.as_path();
     if let Some(parent) = path.parent() {
         if !parent.as_os_str().is_empty() {
             std::fs::create_dir_all(parent)?;

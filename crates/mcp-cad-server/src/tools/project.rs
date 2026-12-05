@@ -5,7 +5,6 @@
 //! Boundary surface meshes are re-evaluated from the DAG on load to keep files compact.
 
 use std::collections::HashMap;
-use std::path::Path;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
@@ -201,7 +200,8 @@ pub fn save_project(args: &Value, state: &mut EngineState) -> Result<Value, Serv
 
     let json_str = serde_json::to_string_pretty(&project_file)?;
 
-    let target_path = Path::new(path_str);
+    let resolved_path = crate::path_safety::resolve_workspace_path(path_str, "path")?;
+    let target_path = resolved_path.as_path();
     if let Some(parent) = target_path.parent() {
         if !parent.as_os_str().is_empty() {
             std::fs::create_dir_all(parent)?;
@@ -236,7 +236,8 @@ pub fn load_project(args: &Value, state: &mut EngineState) -> Result<Value, Serv
         return Err(ServerError::InvalidArgument("Project path cannot be empty".to_string()));
     }
 
-    let target_path = Path::new(path_str);
+    let resolved_path = crate::path_safety::resolve_workspace_path(path_str, "path")?;
+    let target_path = resolved_path.as_path();
     let content = std::fs::read_to_string(target_path)?;
     let project_file: ProjectFile = serde_json::from_str(&content)?;
 
@@ -354,10 +355,7 @@ pub fn load_project(args: &Value, state: &mut EngineState) -> Result<Value, Serv
     state.materials = new_materials;
     state.parts = new_parts;
     state.physics_world = new_physics_world;
-    state.last_fea_reports.clear();
-    state.last_fea_meshes.clear();
-    state.last_fea_revisions.clear();
-    state.fea_case_reports.clear();
+    state.fea.clear();
     state.last_simulation = None;
     state.requirements = project_file.requirements.unwrap_or_default();
 

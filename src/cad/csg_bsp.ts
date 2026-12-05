@@ -1,5 +1,5 @@
 import { MeshGeometryData } from '../types/cad';
-import { computeMeshMetrics } from './primitives';
+import { computeMeshMetrics } from './mesh_metrics';
 
 const EPSILON = 1e-7;
 
@@ -380,8 +380,12 @@ export function csgUnionMesh(
   meshB: MeshGeometryData,
   density: number = 7850
 ): MeshGeometryData {
-  if (meshA.indices.length === 0) return meshB;
-  if (meshB.indices.length === 0) return meshA;
+  if (meshA.indices.length === 0) {
+    return computeMeshMetrics(meshB.vertices, meshB.normals, meshB.indices, density);
+  }
+  if (meshB.indices.length === 0) {
+    return computeMeshMetrics(meshA.vertices, meshA.normals, meshA.indices, density);
+  }
 
   const a = CsgBspNode.fromMesh(meshA);
   const b = CsgBspNode.fromMesh(meshB);
@@ -404,8 +408,9 @@ export function csgDifferenceMesh(
   meshB: MeshGeometryData,
   density: number = 7850
 ): MeshGeometryData {
-  if (meshA.indices.length === 0) return meshA;
-  if (meshB.indices.length === 0) return meshA;
+  if (meshA.indices.length === 0 || meshB.indices.length === 0) {
+    return computeMeshMetrics(meshA.vertices, meshA.normals, meshA.indices, density);
+  }
 
   const a = CsgBspNode.fromMesh(meshA);
   const b = CsgBspNode.fromMesh(meshB);

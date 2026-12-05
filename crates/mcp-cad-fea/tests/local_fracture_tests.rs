@@ -1748,3 +1748,726 @@ fn test_p5_t13_multibody_contact_face_splitting_zero_mass_loss() {
     );
 }
 
+// ============================================================================
+// P5-T22 Test 7: Single-Body FaceSplitting Crack Opening + Bending/Compression
+// Closure with Unilateral Self-Contact & Zero Parasitic 1-Element Shattering
+// ============================================================================
+
+#[test]
+fn test_p5_t22_face_splitting_crack_closure_under_bending_and_compression() {
+    let reg = MaterialRegistry::new();
+    let glass_mat = reg
+        .get("borosilicate_glass")
+        .expect("borosilicate_glass in registry");
+    let j2 = J2MaterialParams::from_material(glass_mat).unwrap();
+    let dmg = DamageMaterialParams::from_material(glass_mat).unwrap();
+
+    // Notched borosilicate glass cantilever beam:
+    //   lx = 60 mm, ly = 16 mm, lz = 12 mm; grid [6, 4, 2] with a 1-cell top starter notch at
+    //   i == 2, j == 3 (x in [20, 30] mm, y in [12, 16] mm) so downward bending localizes a clean
+    //   vertical Mode-I crack in the upper ligament while the lower ligament stays intact.
+    let lx = 0.060_f64;
+    let ly = 0.016_f64;
+    let lz = 0.012_f64;
+    let mesh = build_masked_grid_tet4(
+        [0.0, 0.0, 0.0],
+        [lx, ly, lz],
+        [6, 4, 2],
+        |i, j, _k| !(i == 2 && j == 3),
+    );
+
+    let left_nodes: Vec<usize> = mesh
+        .nodes
+        .iter()
+        .filter(|n| n.position[0] <= 1e-9)
+        .map(|n| n.id)
+        .collect();
+    let right_nodes: Vec<usize> = mesh
+        .nodes
+        .iter()
+        .filter(|n| (n.position[0] - lx).abs() <= 1e-9)
+        .map(|n| n.id)
+        .collect();
+    let n_r = right_nodes.len() as f64;
+
+    // Stage 1: Downward displacement-controlled bending -> stable Mode-I tension across top notch
+    // opens interior split faces partway while keeping the lower ligament hinge intact.
+    let mut bc_open = BoundaryConditions::new();
+    bc_open.dirichlet.push(DirichletConstraint::FixedNodes {
+        node_ids: left_nodes.clone(),
+        components: DofComponent::All,
+    });
+    for &nid in &right_nodes {
+        bc_open.dirichlet.push(DirichletConstraint::FixedDof {
+            dof_index: 3 * nid + 1,
+            prescribed_value: -0.00038,
+        });
+    }
+
+    // Stage 2: Reverse upward bending + axial compression -> closes the split crack banks.
+    let mut bc_close = BoundaryConditions::new();
+    bc_close.dirichlet.push(DirichletConstraint::FixedNodes {
+        node_ids: left_nodes,
+        components: DofComponent::All,
+    });
+    for &nid in &right_nodes {
+        bc_close.neumann.push(NeumannLoad::NodalForce {
+            node_id: nid,
+            force: [-6_000.0 / n_r, 1_000.0 / n_r, 0.0],
+        });
+    }
+
+    let stages = vec![
+        NonlinearLoadStage::new(bc_open)
+            .with_steps(3)
+            .with_label("open_crack_bending"),
+        NonlinearLoadStage::new(bc_close.clone())
+            .with_steps(3)
+            .with_label("close_crack_reverse_bend_compress"),
+    ];
+
+    let max_pen_tol = 1e-5_f64;
+    let opts = FractureSolverOptions {
+        topology_mode: FractureTopologyMode::FaceSplitting,
+        max_propagation_substeps: 16,
+        min_fragment_elements: 1,
+        step_dt_s: 1e-4,
+        nonlinear: NonlinearSolverOptions {
+            initial_load_steps: 3,
+            corotated: true,
+            include_geometric_stiffness: false,
+            force_tolerance: 1e-4,
+            max_newton_iterations: 20,
+            ..NonlinearSolverOptions::default()
+        },
+        contact: ContactSolverOptions {
+            max_penetration_tol: max_pen_tol,
+            al_multiplier_tol: 2e-2,
+            max_al_iterations: 16,
+            penalty_scale: 4.0,
+            ..ContactSolverOptions::default()
+        },
+        ..FractureSolverOptions::default()
+    };
+
+    let rep = solve_nonlinear_with_fracture("notched_glass_beam", &mesh, &j2, &dmg, &stages, opts)
+        .expect("Notched glass beam FaceSplitting open+close solve must succeed");
+
+    assert_eq!(rep.topology_mode, FractureTopologyMode::FaceSplitting);
+    assert_eq!(
+        rep.total_eroded_elements, 0,
+        "FaceSplitting must never erode elements"
+    );
+    assert!(
+        rep.total_split_faces > 0,
+        "Stage 1 bending must open interior split faces at the notch"
+    );
+
+    // No parasitic 1-element shattering; partial crack keeps the beam as a single hinged solid.
+    let single_elem_frags = rep
+        .detached_fragments
+        .iter()
+        .filter(|f| f.element_indices.len() == 1)
+        .count();
+    assert_eq!(
+        single_elem_frags, 0,
+        "FaceSplitting must not shatter into parasitic 1-element fragments (got {single_elem_frags})"
+    );
+    assert!(
+        rep.detached_fragments.is_empty(),
+        "Partial bending crack must keep the lower hinge intact without detaching fragments (got {})",
+        rep.detached_fragments.len()
+    );
+
+    let open_end = &rep.steps[2];
+    let close_end = rep.steps.last().unwrap();
+
+    // Unilateral crack self-contact must activate strongly under Stage 2 closure and prevent
+    // interpenetration beyond `max_penetration_tol`.
+    assert!(
+        close_end.crack_self_contact_force_n > 100.0,
+        "Closed crack banks must transmit compressive self-contact force (> 100 N), got {:.2} N",
+        close_end.crack_self_contact_force_n
+    );
+    assert!(
+        rep.max_crack_self_penetration_m <= max_pen_tol,
+        "Crack-bank self-penetration {:.3e} m exceeded max_penetration_tol {:.3e} m",
+        rep.max_crack_self_penetration_m,
+        max_pen_tol
+    );
+    assert!(
+        close_end.max_crack_self_penetration_m <= max_pen_tol,
+        "Final closed-crack penetration {:.3e} m exceeded max_penetration_tol {:.3e} m",
+        close_end.max_crack_self_penetration_m,
+        max_pen_tol
+    );
+
+    // Compare closed-crack tip deflection against intact reference beam under identical Stage 2 load
+    // to confirm compressive stiffness recovery across the closed crack.
+    let mut intact_dmg = dmg;
+    intact_dmg.ultimate_strength_pa = 1.0e12;
+    let ref_stages = vec![NonlinearLoadStage::new(bc_close)
+        .with_steps(2)
+        .with_label("intact_ref_compress")];
+    let ref_rep =
+        solve_nonlinear_with_fracture("notched_glass_ref", &mesh, &j2, &intact_dmg, &ref_stages, opts)
+            .expect("Reference intact compression solve must succeed");
+
+    let mean_tip_uy = |disps: &[f64]| -> f64 {
+        right_nodes
+            .iter()
+            .map(|&nid| disps[3 * nid + 1])
+            .sum::<f64>()
+            / n_r
+    };
+    let uy_closed = mean_tip_uy(&rep.final_state.displacements);
+    let uy_intact = mean_tip_uy(&ref_rep.final_state.displacements);
+    assert!(
+        uy_closed > 0.0 && uy_intact > 0.0,
+        "Upward Stage 2 bending must deflect tip in +Y (closed={uy_closed:.3e}, intact={uy_intact:.3e})"
+    );
+    let stiffness_ratio = uy_closed / uy_intact;
+    assert!(
+        (0.75..=1.35).contains(&stiffness_ratio),
+        "Closed crack must recover compressive bending stiffness (uy_closed/uy_intact = {stiffness_ratio:.3}, \
+         uy_closed={uy_closed:.3e} m, uy_intact={uy_intact:.3e} m)"
+    );
+
+    let v_surv = validate_mesh(&rep.surviving_surface_mesh, None);
+    assert_eq!(
+        v_surv.topology.boundary_edges_count, 0,
+        "Surviving cracked beam mesh must be watertight: {v_surv:?}"
+    );
+    assert!(
+        v_surv.is_valid_solid,
+        "Surviving cracked beam mesh must be a valid solid: issues={:?}",
+        v_surv.issues
+    );
+
+    println!(
+        "[P5-T22 Test 7] Single-body FaceSplitting crack closure: split_faces = {}, eroded = {}, \
+         frags = {}, open_Fc = {:.1} N, close_Fc = {:.1} N, max_pen = {:.2e} m (tol {:.1e}), \
+         uy_closed/uy_intact = {:.3}",
+        rep.total_split_faces,
+        rep.total_eroded_elements,
+        rep.detached_fragments.len(),
+        open_end.crack_self_contact_force_n,
+        close_end.crack_self_contact_force_n,
+        rep.max_crack_self_penetration_m,
+        max_pen_tol,
+        stiffness_ratio
+    );
+}
+
+// ============================================================================
+// P5-T22 Test 8: Multi-Body Contact FaceSplitting — Partial Crack Opening,
+// Compressive Crack Closure via Contact Self-Contact, and Clean Severance
+// ============================================================================
+
+#[test]
+fn test_p5_t22_multibody_face_splitting_crack_closure_and_clean_severance() {
+    let reg = MaterialRegistry::new();
+    let steel_mat = reg.get("steel_4140").expect("steel_4140 in registry");
+    let glass_mat = reg
+        .get("borosilicate_glass")
+        .expect("borosilicate_glass in registry");
+    let j2_steel = J2MaterialParams::from_material(steel_mat).unwrap();
+    let j2_glass = J2MaterialParams::from_material(glass_mat).unwrap();
+    let dmg_glass = DamageMaterialParams::from_material(glass_mat).unwrap();
+
+    // Body 1: Notched borosilicate glass cantilever beam (clamped at x = 0):
+    //   lx = 60 mm, ly = 16 mm, lz = 12 mm; top notch at i == 2, j == 3.
+    let glass_beam = build_masked_grid_tet4(
+        [0.0, 0.0, 0.0],
+        [0.060, 0.016, 0.012],
+        [6, 4, 2],
+        |i, j, _k| !(i == 2 && j == 3),
+    );
+
+    // Body 0: Hardened steel bending yoke straddling the free tip of the glass beam:
+    //   - Upper striker: x in [0.050, 0.060], y in [0.01602, 0.02402] (0.02 mm above top tip)
+    //   - Lower striker: x in [0.050, 0.060], y in [-0.00802, -0.00002] (0.02 mm below bottom tip)
+    //   Driven in -Y (Step 0: bends beam downward -> opens upper Mode-I crack), then in +Y
+    //   (Step 1: bends beam upward -> closes the upper split crack banks under compression!).
+    let steel_yoke = build_masked_grid_tet4(
+        [0.050, -0.00802, 0.0],
+        [0.010, 0.03204, 0.012],
+        [1, 4, 2],
+        |_i, j, _k| j == 0 || j == 3,
+    );
+
+    let mut glass_bc = BoundaryConditions::new();
+    let glass_fixed_nodes: Vec<usize> = glass_beam
+        .nodes
+        .iter()
+        .filter(|n| n.position[0] <= 1e-9)
+        .map(|n| n.id)
+        .collect();
+    glass_bc.dirichlet.push(DirichletConstraint::FixedNodes {
+        node_ids: glass_fixed_nodes,
+        components: DofComponent::All,
+    });
+
+    let yoke_contact_nodes: Vec<usize> = steel_yoke
+        .nodes
+        .iter()
+        .filter(|n| {
+            (n.position[1] - 0.01602).abs() <= 2e-4 || (n.position[1] + 0.00002).abs() <= 2e-4
+        })
+        .map(|n| n.id)
+        .collect();
+    let beam_tip_nodes: Vec<usize> = glass_beam
+        .nodes
+        .iter()
+        .filter(|n| {
+            n.position[0] >= 0.049 && (n.position[1] <= 1e-5 || (n.position[1] - 0.016).abs() <= 1e-5)
+        })
+        .map(|n| n.id)
+        .collect();
+
+    let make_yoke_hub = |disp_y_m: f64| HubCoupling::Prismatic {
+        name: Some("steel_yoke_drive".to_string()),
+        axis: [0.0, 1.0, 0.0],
+        selector: HubNodeSelector::AabbFace {
+            face: AabbFace::MaxX,
+            tolerance: 1e-5,
+        },
+        drive: PrismaticHubDrive::PrescribedDisplacement {
+            displacement_m: disp_y_m,
+        },
+        lock_transverse: true,
+    };
+
+    let bodies = vec![
+        ContactBody::new("steel_yoke", steel_yoke, j2_steel)
+            .with_hub_coupling(make_yoke_hub(0.0)),
+        ContactBody::new("glass_notched_beam", glass_beam, j2_glass).with_boundary(glass_bc),
+    ];
+
+    let pairs = vec![ContactPairSpec::DeformablePair {
+        body_a: 0,
+        body_b: 1,
+        friction_coeff: 0.0,
+        symmetric: true,
+        slave_a_nodes: Some(yoke_contact_nodes),
+        slave_b_nodes: Some(beam_tip_nodes),
+        search_distance: Some(3e-3),
+        max_normal_dot: Some(0.3),
+    }];
+
+    // Step 0 & 1: Press downward (-Y) to initiate & open upper Mode-I crack at the notch.
+    // Step 2 & 3: Reverse upward (+Y) to drive the upper crack banks into compressive closure.
+    let strokes_y = [-0.00018_f64, -0.000224, 0.00002, 0.00012];
+    let steps: Vec<ContactStepSpec> = strokes_y
+        .iter()
+        .enumerate()
+        .map(|(i, &dy)| {
+            ContactStepSpec::new(format!("yoke_step_{i}"))
+                .with_body_hub_couplings(0, vec![make_yoke_hub(dy)])
+        })
+        .collect();
+
+    let max_pen_tol = 1e-5_f64;
+    let opts = FractureSolverOptions {
+        topology_mode: FractureTopologyMode::FaceSplitting,
+        max_propagation_substeps: 16,
+        min_fragment_elements: 1,
+        step_dt_s: 1e-4,
+        contact: ContactSolverOptions {
+            discretization: ContactDiscretization::NodeToSurface,
+            corotated: true,
+            include_geometric_stiffness: false,
+            max_penetration_tol: max_pen_tol,
+            al_multiplier_tol: 3e-2,
+            max_al_iterations: 14,
+            newton_rel_tol: 2e-4,
+            newton_abs_tol: 1e-2,
+            max_newton_iterations: 20,
+            penalty_scale: 4.0,
+            max_bisections: 6,
+            ..ContactSolverOptions::default()
+        },
+        ..FractureSolverOptions::default()
+    };
+
+    let report = solve_deformable_contact_with_fracture(
+        &bodies,
+        &[None, Some(dmg_glass)],
+        &pairs,
+        &steps,
+        opts,
+    )
+    .expect("Multi-body FaceSplitting open+close solve must succeed");
+
+    assert_eq!(report.topology_mode, FractureTopologyMode::FaceSplitting);
+    let final_step = report.steps.last().unwrap();
+    assert_eq!(final_step.body_eroded_count[0], 0);
+    assert_eq!(final_step.body_eroded_count[1], 0);
+    assert!(
+        report.body_total_split_faces[1] > 0,
+        "Downward yoke stroke must open interior Mode-I crack faces at the notch"
+    );
+
+    // No parasitic 1-element shattering.
+    let single_elem_frags = report
+        .detached_fragments
+        .iter()
+        .filter(|f| f.element_indices.len() == 1)
+        .count();
+    assert_eq!(
+        single_elem_frags, 0,
+        "Multi-body FaceSplitting must not shatter into 1-element fragments (got {single_elem_frags})"
+    );
+    assert!(
+        report.detached_fragments.is_empty(),
+        "Partial bending crack must preserve the lower hinge (got {} fragments)",
+        report.detached_fragments.len()
+    );
+
+    // Reverse upward stroke closes the upper crack banks with real compressive self-contact force
+    // and strictly bounded interpenetration <= max_penetration_tol.
+    assert!(
+        final_step.crack_self_contact_force_n > 100.0,
+        "Multi-body reverse bending must close crack banks with compressive self-contact force (> 100 N), got {:.2} N",
+        final_step.crack_self_contact_force_n
+    );
+    assert!(
+        report.max_crack_self_penetration_m <= max_pen_tol,
+        "Multi-body crack self-penetration {:.3e} m exceeded max_penetration_tol {:.3e} m",
+        report.max_crack_self_penetration_m,
+        max_pen_tol
+    );
+    assert!(
+        final_step.max_crack_self_penetration_m <= max_pen_tol,
+        "Final multi-body crack self-penetration {:.3e} m exceeded max_penetration_tol {:.3e} m",
+        final_step.max_crack_self_penetration_m,
+        max_pen_tol
+    );
+
+    let v_parent = validate_mesh(&report.body_surviving_meshes[1], None);
+    assert_eq!(
+        v_parent.topology.boundary_edges_count, 0,
+        "Surviving multi-body glass beam must be watertight: {v_parent:?}"
+    );
+    assert!(
+        v_parent.is_valid_solid,
+        "Surviving multi-body glass beam must be a valid solid: issues={:?}",
+        v_parent.issues
+    );
+
+    println!(
+        "[P5-T22 Test 8] Multi-body FaceSplitting crack closure: split_faces = {}, eroded = {}, \
+         frags = {}, close_Fc = {:.1} N, max_pen = {:.2e} m (tol {:.1e})",
+        report.body_total_split_faces[1],
+        final_step.body_eroded_count[1],
+        report.detached_fragments.len(),
+        final_step.crack_self_contact_force_n,
+        report.max_crack_self_penetration_m,
+        max_pen_tol
+    );
+}
+
+// ============================================================================
+// P5-T57 Test 9: Quadratic TET10 Single-Body FaceSplitting — T6 Crack Opening,
+// Unilateral Compressive Closure, Zero Mass Loss, and Watertight Surface Mesh
+// ============================================================================
+
+#[test]
+fn test_p5_t57_tet10_single_body_face_splitting_open_and_close() {
+    let reg = MaterialRegistry::new();
+    let glass_mat = reg
+        .get("borosilicate_glass")
+        .expect("borosilicate_glass in registry");
+    let j2 = J2MaterialParams::from_material(glass_mat).unwrap();
+    let dmg = DamageMaterialParams::from_material(glass_mat).unwrap();
+
+    // Compact notched borosilicate glass cantilever beam upgraded to quadratic TET10:
+    //   lx = 60 mm, ly = 16 mm, lz = 12 mm; grid [4, 3, 1] with top starter notch at i == 1, j == 2.
+    let lx = 0.060_f64;
+    let ly = 0.016_f64;
+    let lz = 0.012_f64;
+    let mesh = build_masked_grid_tet4(
+        [0.0, 0.0, 0.0],
+        [lx, ly, lz],
+        [4, 3, 1],
+        |i, j, _k| !(i == 1 && j == 2),
+    )
+    .to_tet10();
+    assert!(mesh.is_tet10());
+
+    let left_nodes: Vec<usize> = mesh
+        .nodes
+        .iter()
+        .filter(|n| n.position[0] <= 1e-9)
+        .map(|n| n.id)
+        .collect();
+    let right_nodes: Vec<usize> = mesh
+        .nodes
+        .iter()
+        .filter(|n| (n.position[0] - lx).abs() <= 1e-9)
+        .map(|n| n.id)
+        .collect();
+    let n_r = right_nodes.len() as f64;
+
+    // Stage 1: Downward displacement-controlled bending opens interior T6 crack faces at the notch.
+    let mut bc_open = BoundaryConditions::new();
+    bc_open.dirichlet.push(DirichletConstraint::FixedNodes {
+        node_ids: left_nodes.clone(),
+        components: DofComponent::All,
+    });
+    for &nid in &right_nodes {
+        bc_open.dirichlet.push(DirichletConstraint::FixedDof {
+            dof_index: 3 * nid + 1,
+            prescribed_value: -0.00022,
+        });
+    }
+
+    // Stage 2: Reverse upward bending + axial compression drives T6 crack banks into closure.
+    let mut bc_close = BoundaryConditions::new();
+    bc_close.dirichlet.push(DirichletConstraint::FixedNodes {
+        node_ids: left_nodes,
+        components: DofComponent::All,
+    });
+    for &nid in &right_nodes {
+        bc_close.neumann.push(NeumannLoad::NodalForce {
+            node_id: nid,
+            force: [-2_500.0 / n_r, 300.0 / n_r, 0.0],
+        });
+    }
+
+    let stages = vec![
+        NonlinearLoadStage::new(bc_open)
+            .with_steps(3)
+            .with_label("tet10_open_crack_bending"),
+        NonlinearLoadStage::new(bc_close)
+            .with_steps(3)
+            .with_label("tet10_close_crack_reverse_compress"),
+    ];
+
+    let max_pen_tol = 1e-5_f64;
+    let opts = FractureSolverOptions {
+        topology_mode: FractureTopologyMode::FaceSplitting,
+        max_propagation_substeps: 12,
+        min_fragment_elements: 1,
+        step_dt_s: 1e-4,
+        nonlinear: NonlinearSolverOptions {
+            initial_load_steps: 3,
+            corotated: true,
+            include_geometric_stiffness: false,
+            force_tolerance: 1e-4,
+            max_newton_iterations: 20,
+            ..NonlinearSolverOptions::default()
+        },
+        contact: ContactSolverOptions {
+            max_penetration_tol: max_pen_tol,
+            al_multiplier_tol: 2e-2,
+            max_al_iterations: 16,
+            penalty_scale: 4.0,
+            ..ContactSolverOptions::default()
+        },
+        ..FractureSolverOptions::default()
+    };
+
+    let rep = solve_nonlinear_with_fracture("notched_glass_tet10", &mesh, &j2, &dmg, &stages, opts)
+        .expect("TET10 notched glass beam FaceSplitting open+close solve must succeed");
+
+    assert_eq!(rep.topology_mode, FractureTopologyMode::FaceSplitting);
+    assert_eq!(
+        rep.total_eroded_elements, 0,
+        "TET10 FaceSplitting must never erode elements"
+    );
+    assert!(
+        rep.total_split_faces > 0,
+        "Stage 1 bending must open interior T6 split faces at the notch"
+    );
+
+    let single_elem_frags = rep
+        .detached_fragments
+        .iter()
+        .filter(|f| f.element_indices.len() == 1)
+        .count();
+    assert_eq!(
+        single_elem_frags, 0,
+        "TET10 FaceSplitting must not shatter into 1-element fragments (got {single_elem_frags})"
+    );
+    assert!(
+        rep.detached_fragments.is_empty(),
+        "Partial bending crack must keep lower hinge intact (got {} fragments)",
+        rep.detached_fragments.len()
+    );
+
+    let close_end = rep.steps.last().unwrap();
+    assert!(
+        close_end.crack_self_contact_force_n > 50.0,
+        "Closed TET10 T6 crack banks must transmit compressive self-contact force (> 50 N), got {:.2} N",
+        close_end.crack_self_contact_force_n
+    );
+    assert!(
+        rep.max_crack_self_penetration_m <= max_pen_tol,
+        "TET10 crack self-penetration {:.3e} m exceeded max_penetration_tol {:.3e} m",
+        rep.max_crack_self_penetration_m,
+        max_pen_tol
+    );
+    assert!(
+        close_end.max_crack_self_penetration_m <= max_pen_tol,
+        "Final TET10 closed-crack penetration {:.3e} m exceeded max_penetration_tol {:.3e} m",
+        close_end.max_crack_self_penetration_m,
+        max_pen_tol
+    );
+
+    let v_surv = validate_mesh(&rep.surviving_surface_mesh, None);
+    assert_eq!(
+        v_surv.topology.boundary_edges_count, 0,
+        "Surviving TET10 cracked beam mesh must be watertight: {v_surv:?}"
+    );
+    assert!(
+        v_surv.is_valid_solid,
+        "Surviving TET10 cracked beam mesh must be a valid solid: issues={:?}",
+        v_surv.issues
+    );
+
+    println!(
+        "[P5-T57 Test 9] TET10 FaceSplitting crack open+close: split_faces = {}, eroded = {}, \
+         close_Fc = {:.1} N, max_pen = {:.2e} m (tol {:.1e})",
+        rep.total_split_faces,
+        rep.total_eroded_elements,
+        close_end.crack_self_contact_force_n,
+        rep.max_crack_self_penetration_m,
+        max_pen_tol
+    );
+}
+
+// ============================================================================
+// P5-T57 Test 10: Quadratic TET10 FaceSplitting Full Severance — Strict Zero Mass Loss
+// ============================================================================
+
+#[test]
+fn test_p5_t57_tet10_face_splitting_severance_zero_mass_loss() {
+    let reg = MaterialRegistry::new();
+    let glass_mat = reg
+        .get("borosilicate_glass")
+        .expect("borosilicate_glass in registry");
+    let j2 = J2MaterialParams::from_material(glass_mat).unwrap();
+    let dmg = DamageMaterialParams::from_material(glass_mat).unwrap();
+
+    // Compact notched brittle tensile bar upgraded to TET10:
+    //   lx = 48 mm, ly = 12 mm, lz = 10 mm; grid [4, 2, 1] with top notch at i == 1, j == 1.
+    let lx = 0.048_f64;
+    let ly = 0.012_f64;
+    let lz = 0.010_f64;
+    let mesh = build_masked_grid_tet4(
+        [0.0, 0.0, 0.0],
+        [lx, ly, lz],
+        [4, 2, 1],
+        |i, j, _k| !(i == 1 && j == 1),
+    )
+    .to_tet10();
+    assert!(mesh.is_tet10());
+
+    let left_nodes: Vec<usize> = mesh
+        .nodes
+        .iter()
+        .filter(|n| n.position[0] <= 1e-9)
+        .map(|n| n.id)
+        .collect();
+    let right_nodes: Vec<usize> = mesh
+        .nodes
+        .iter()
+        .filter(|n| (n.position[0] - lx).abs() <= 1e-9)
+        .map(|n| n.id)
+        .collect();
+
+    let mut bc_pull = BoundaryConditions::new();
+    bc_pull.dirichlet.push(DirichletConstraint::FixedNodes {
+        node_ids: left_nodes,
+        components: DofComponent::All,
+    });
+    for &nid in &right_nodes {
+        bc_pull.dirichlet.push(DirichletConstraint::FixedDof {
+            dof_index: 3 * nid,
+            prescribed_value: 0.00030,
+        });
+        bc_pull.dirichlet.push(DirichletConstraint::FixedDof {
+            dof_index: 3 * nid + 1,
+            prescribed_value: 0.0,
+        });
+        bc_pull.dirichlet.push(DirichletConstraint::FixedDof {
+            dof_index: 3 * nid + 2,
+            prescribed_value: 0.0,
+        });
+    }
+
+    let stages = vec![NonlinearLoadStage::new(bc_pull)
+        .with_steps(4)
+        .with_label("tet10_axial_severance")];
+
+    let max_pen_tol = 1e-5_f64;
+    let opts = FractureSolverOptions {
+        topology_mode: FractureTopologyMode::FaceSplitting,
+        max_propagation_substeps: 16,
+        min_fragment_elements: 1,
+        step_dt_s: 1e-4,
+        nonlinear: NonlinearSolverOptions {
+            initial_load_steps: 4,
+            corotated: true,
+            include_geometric_stiffness: false,
+            force_tolerance: 1e-4,
+            max_newton_iterations: 20,
+            ..NonlinearSolverOptions::default()
+        },
+        contact: ContactSolverOptions {
+            max_penetration_tol: max_pen_tol,
+            al_multiplier_tol: 2e-2,
+            max_al_iterations: 14,
+            penalty_scale: 4.0,
+            ..ContactSolverOptions::default()
+        },
+        ..FractureSolverOptions::default()
+    };
+
+    let rep = solve_nonlinear_with_fracture("notched_bar_tet10", &mesh, &j2, &dmg, &stages, opts)
+        .expect("TET10 FaceSplitting tensile severance must succeed");
+
+    assert_eq!(rep.topology_mode, FractureTopologyMode::FaceSplitting);
+    assert_eq!(rep.total_eroded_elements, 0, "TET10 FaceSplitting must erode 0 elements");
+    assert!(rep.total_split_faces > 0, "TET10 tensile pull must split interior T6 faces");
+    assert!(
+        !rep.detached_fragments.is_empty(),
+        "TET10 notched bar under strong tension must sever into detached fragment(s)"
+    );
+    assert!(
+        !rep.conservation_checks.is_empty(),
+        "Severance must record ConservationCheck entries"
+    );
+    for cc in &rep.conservation_checks {
+        assert_eq!(
+            cc.mass_eroded_kg, 0.0,
+            "TET10 FaceSplitting must have strict zero eroded mass, got {:.3e} kg",
+            cc.mass_eroded_kg
+        );
+        assert!(
+            cc.mass_rel_error <= 1e-6,
+            "TET10 FaceSplitting mass conservation violated: rel_err={:.3e}",
+            cc.mass_rel_error
+        );
+    }
+    assert!(
+        rep.max_crack_self_penetration_m <= max_pen_tol,
+        "TET10 severance self-penetration {:.3e} m exceeded tol {:.3e} m",
+        rep.max_crack_self_penetration_m,
+        max_pen_tol
+    );
+
+    println!(
+        "[P5-T57 Test 10] TET10 FaceSplitting severance: split_faces = {}, eroded = {}, \
+         frags = {}, mass_eroded = {:.3e} kg, max_mass_rel_err = {:.2e}",
+        rep.total_split_faces,
+        rep.total_eroded_elements,
+        rep.detached_fragments.len(),
+        rep.conservation_checks.iter().map(|c| c.mass_eroded_kg).fold(0.0_f64, f64::max),
+        rep.conservation_checks.iter().map(|c| c.mass_rel_error).fold(0.0_f64, f64::max),
+    );
+}
+
+
+

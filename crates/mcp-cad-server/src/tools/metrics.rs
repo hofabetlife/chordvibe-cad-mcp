@@ -21,12 +21,12 @@ pub fn get_simulation_metrics_json(args: &Value, state: &EngineState) -> Result<
         .map(|p| super::cad::part_summary_in_unit(p, unit))
         .collect();
 
-    let mut sorted_fea: Vec<_> = state.last_fea_reports.values().collect();
+    let mut sorted_fea: Vec<_> = state.fea.reports.values().collect();
     sorted_fea.sort_by(|a, b| a.part_id.cmp(&b.part_id));
     let fea_summaries: Vec<_> = sorted_fea
         .into_iter()
         .map(|r| {
-            let fea_rev = state.last_fea_revisions.get(&r.part_id).copied().unwrap_or(0);
+            let fea_rev = state.fea.revisions.get(&r.part_id).copied().unwrap_or(0);
             let part_rev = state.parts.get(&r.part_id).map(|p| p.revision).unwrap_or(0);
             let stale = fea_rev != part_rev;
             let freshness = if stale { "STALE" } else { "FRESH" };
@@ -164,8 +164,7 @@ pub fn get_scene_summary(args: &Value, state: &EngineState) -> Result<Value, Ser
                 )
             };
 
-        let (last_fea_json, fea_text) = if let Some(rep) = state.last_fea_reports.get(&part.id) {
-            let fea_rev = state.last_fea_revisions.get(&part.id).copied().unwrap_or(0);
+        let (last_fea_json, fea_text) = if let Some((rep, fea_rev)) = state.fea.report_with_revision(&part.id) {
             let stale = fea_rev != part.revision;
             let verdict_str = rep.verdict.as_str();
             let freshness = if stale { "STALE" } else { "FRESH" };

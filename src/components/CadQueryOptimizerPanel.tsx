@@ -2,11 +2,9 @@ import React, { useMemo, useState } from 'react';
 import {
   Cpu,
   Zap,
-  CheckCircle2,
   ArrowRight,
   GitMerge,
   Layers,
-  Sparkles,
   Terminal,
   ShieldCheck,
 } from 'lucide-react';
@@ -16,6 +14,7 @@ import {
   AiUnoptimizedScenario,
   optimizeCadFeatureTree,
 } from '../cad/query_optimizer';
+import { pluralizeRu } from '../cad/ui_formatters';
 
 interface CadQueryOptimizerPanelProps {
   selectedPart: CadPart | undefined;
@@ -47,9 +46,9 @@ export const CadQueryOptimizerPanel: React.FC<CadQueryOptimizerPanelProps> = ({
 
   if (!selectedPart || !report) {
     return (
-      <div className="p-3 text-xs text-[#94a3b8]">
-        Выберите деталь для анализа плана выполнения DAG.
-      </div>
+      <p className="text-xs text-zinc-500">
+        Выберите деталь для анализа плана выполнения дерева операций.
+      </p>
     );
   }
 
@@ -62,164 +61,144 @@ export const CadQueryOptimizerPanel: React.FC<CadQueryOptimizerPanelProps> = ({
     report.originalNodeCount === report.optimalNodeCount;
 
   return (
-    <div className="space-y-3 text-xs">
-      {/* Header & SQL CBO Concept Banner */}
-      <div className="bg-[#181c24] border border-[#282e3d] rounded p-2.5 space-y-2">
+    <div className="space-y-4 text-xs">
+      {/* Summary & Cost Comparison */}
+      <section className="space-y-3">
         <div className="flex items-center justify-between">
-          <div className="flex items-center gap-1.5 font-semibold text-[#f1f5f9]">
+          <div className="flex items-center gap-1.5 font-medium text-zinc-100">
             <Cpu className="w-3.5 h-3.5 text-[#38bdf8]" />
-            <span>CAD Query Optimizer (CBO)</span>
+            <span>Оптимизатор дерева (CBO)</span>
           </div>
-          <span className="text-[10px] font-mono text-[#38bdf8]">
-            EXPLAIN ANALYZE
-          </span>
-        </div>
-        <p className="text-[11px] text-[#94a3b8] leading-snug">
-          Строит альтернативные планы вычисления Solid DAG (свертка матриц, AABB
-          отсечение, закон Де Моргана для CSG, понижение 3D CSG до 2D Revolve) и
-          выбирает самый дешевый план без потери топологии.
-        </p>
-
-        {/* Preset Switcher for Unoptimized AI Scenarios */}
-        <div className="pt-1.5 border-t border-[#242936] space-y-1.5">
-          <span className="text-[10px] font-mono uppercase tracking-wider text-[#64748b] block">
-            Тестовые цепочки ИИ (Неоптимальные DAG):
-          </span>
-          <div className="space-y-1">
-            {AI_UNOPTIMIZED_SCENARIOS.map((scen) => (
-              <button
-                key={scen.id}
-                onClick={() => {
-                  onLoadUnoptimizedScenario(scen);
-                  setInspectedPlanId('');
-                }}
-                className="w-full text-left px-2 py-1.5 rounded bg-[#11141b] hover:bg-[#1b212d] border border-[#262d3d] transition-colors cursor-pointer flex items-center justify-between gap-2"
-              >
-                <div className="min-w-0">
-                  <div className="text-[11px] font-medium text-[#e2e8f0] truncate">
-                    {scen.title.split(' (')[0]}
-                  </div>
-                  <div className="text-[10px] font-mono text-[#64748b] truncate">
-                    {scen.dag.length} ops · {scen.shortTag}
-                  </div>
-                </div>
-                <span className="text-[10px] font-mono text-[#38bdf8] shrink-0">
-                  Загрузить →
-                </span>
-              </button>
-            ))}
-          </div>
-        </div>
-      </div>
-
-      {/* Cost & Speedup Telemetry Comparison */}
-      <div className="bg-[#181c24] border border-[#282e3d] rounded p-2.5 space-y-2.5">
-        <div className="flex items-center justify-between border-b border-[#242936] pb-1.5">
-          <span className="text-[10px] font-mono uppercase tracking-wider text-[#64748b]">
-            Оценка стоимости (Cost Model)
-          </span>
           <span
-            className={`text-[10px] font-mono font-semibold ${
-              isAlreadyOptimal ? 'text-[#10b981]' : 'text-[#f59e0b]'
+            className={`text-[11px] font-mono font-medium ${
+              isAlreadyOptimal ? 'text-emerald-400' : 'text-amber-400'
             }`}
           >
-            {isAlreadyOptimal
-              ? 'OPTIMAL PLAN ACTIVE'
-              : `ЭКОНОМИЯ -${report.costReductionPct}%`}
+            {isAlreadyOptimal ? 'Оптимально' : `−${report.costReductionPct}%`}
           </span>
         </div>
 
-        <div className="grid grid-cols-3 gap-1.5 text-center font-mono">
-          <div className="bg-[#12151c] p-2 rounded border border-[#222734]">
-            <span className="text-[9px] text-[#64748b] block">Cost (План)</span>
+        <div className="grid grid-cols-3 gap-2 text-center font-mono tabular-nums">
+          <div className="bg-white/[0.025] px-2 py-2 rounded-lg">
+            <span className="text-[10px] font-sans text-zinc-500 block">
+              Стоимость
+            </span>
             <div className="text-[11px] font-semibold flex items-center justify-center gap-1 mt-0.5">
-              <span className="text-[#94a3b8] line-through">
+              <span className="text-zinc-500 line-through">
                 {report.originalCost}
               </span>
               <ArrowRight className="w-2.5 h-2.5 text-[#38bdf8]" />
-              <span className="text-[#10b981]">{report.optimalCost}</span>
+              <span className="text-emerald-400">{report.optimalCost}</span>
             </div>
           </div>
 
-          <div className="bg-[#12151c] p-2 rounded border border-[#222734]">
-            <span className="text-[9px] text-[#64748b] block">Узлы DAG</span>
+          <div className="bg-white/[0.025] px-2 py-2 rounded-lg">
+            <span className="text-[10px] font-sans text-zinc-500 block">
+              Операции
+            </span>
             <div className="text-[11px] font-semibold flex items-center justify-center gap-1 mt-0.5">
-              <span className="text-[#94a3b8]">{report.originalNodeCount}</span>
+              <span className="text-zinc-400">{report.originalNodeCount}</span>
               <ArrowRight className="w-2.5 h-2.5 text-[#38bdf8]" />
               <span className="text-[#38bdf8]">{report.optimalNodeCount}</span>
             </div>
           </div>
 
-          <div className="bg-[#12151c] p-2 rounded border border-[#222734]">
-            <span className="text-[9px] text-[#64748b] block">Sliver Risk</span>
+          <div className="bg-white/[0.025] px-2 py-2 rounded-lg">
+            <span className="text-[10px] font-sans text-zinc-500 block">
+              Риск сетки
+            </span>
             <div className="text-[11px] font-semibold flex items-center justify-center gap-1 mt-0.5">
-              <span className="text-[#f87171]">
+              <span className="text-rose-400">
                 {report.candidatePlans[0].costBreakdown.sliverRiskScore}%
               </span>
               <ArrowRight className="w-2.5 h-2.5 text-[#38bdf8]" />
-              <span className="text-[#10b981]">
+              <span className="text-emerald-400">
                 {report.bestPlan.costBreakdown.sliverRiskScore}%
               </span>
             </div>
           </div>
         </div>
 
-        {/* Geometric & Topological Equivalence Invariant Proof */}
-        <div className="bg-[#12151c] border border-[#222734] rounded p-2 space-y-1 text-[10px] font-mono">
-          <div className="flex items-center justify-between text-[#cbd5e1]">
-            <span className="flex items-center gap-1">
-              <ShieldCheck className="w-3.5 h-3.5 text-[#10b981]" />
-              <span>Инварианты топологии:</span>
+        {/* Equivalence Proof */}
+        <div className="bg-white/[0.025] rounded-lg p-2.5 space-y-1 text-[11px] font-mono tabular-nums">
+          <div className="flex items-center justify-between text-zinc-200">
+            <span className="flex items-center gap-1.5 font-sans">
+              <ShieldCheck className="w-3.5 h-3.5 text-emerald-400" />
+              <span>Топология</span>
             </span>
-            <span className="text-[#10b981] font-semibold">
+            <span className="text-emerald-400 font-medium">
               {report.invariantCheck.equivalenceVerified
-                ? 'ЭКВИВАЛЕНТНО (PASS)'
-                : 'CHECK DELTA'}
+                ? 'Сохранена'
+                : 'Проверить Δ'}
             </span>
           </div>
-          <div className="flex justify-between text-[#94a3b8]">
-            <span>Объем V (см³):</span>
-            <span className="text-[#e2e8f0]">
+          <div className="flex justify-between text-zinc-400">
+            <span className="font-sans">Объём</span>
+            <span className="text-zinc-200">
               {(report.invariantCheck.volumeBeforeM3 * 1e6).toFixed(2)} →{' '}
-              {(report.invariantCheck.volumeAfterM3 * 1e6).toFixed(2)} (Δ{' '}
-              {report.invariantCheck.volumeDeltaPct}%)
-            </span>
-          </div>
-          <div className="flex justify-between text-[#94a3b8]">
-            <span>Euler Genus (g):</span>
-            <span className="text-[#10b981]">
-              g = {report.invariantCheck.genusBefore} → g ={' '}
-              {report.invariantCheck.genusAfter} (Watertight)
+              {(report.invariantCheck.volumeAfterM3 * 1e6).toFixed(2)} см³
             </span>
           </div>
         </div>
 
-        {/* Apply Optimal Plan CTA */}
         <button
+          type="button"
           onClick={() =>
             onApplyOptimizedDag(selectedPart.id, report.bestPlan.dag)
           }
           disabled={isAlreadyOptimal}
-          className={`w-full py-2 rounded font-semibold text-xs flex items-center justify-center gap-1.5 transition-colors cursor-pointer ${
+          className={`w-full py-2 rounded-lg font-semibold text-xs flex items-center justify-center gap-1.5 transition-colors ${
             isAlreadyOptimal
-              ? 'bg-[#1e2533] text-[#64748b] border border-[#283042] cursor-default'
-              : 'bg-[#10b981] hover:bg-[#059669] text-[#0c0e12]'
+              ? 'bg-white/[0.04] text-zinc-500 border border-white/[0.06] cursor-default'
+              : 'bg-emerald-500 hover:bg-emerald-400 text-[#0b0d12] cursor-pointer'
           }`}
         >
           <Zap className="w-3.5 h-3.5 fill-current" />
           <span>
             {isAlreadyOptimal
-              ? 'Дерево DAG уже оптимизировано'
-              : `Применить лучший план (${report.originalNodeCount} → ${report.optimalNodeCount} оп., ×${report.speedupFactor} быстрее)`}
+              ? 'Дерево уже оптимизировано'
+              : `Применить план (${report.originalNodeCount} → ${report.optimalNodeCount}, ×${report.speedupFactor})`}
           </span>
         </button>
-      </div>
+      </section>
 
-      {/* Candidate Plans Selector (SQL Optimizer Alternatives) */}
-      <div className="space-y-1.5">
-        <div className="flex items-center justify-between text-[10px] font-mono uppercase tracking-wider text-[#64748b]">
+      {/* Preset Unoptimized Scenarios */}
+      <section className="pt-3 border-t border-white/[0.06] space-y-2">
+        <span className="text-xs font-medium text-zinc-300 block">
+          Тестовые неоптимальные цепочки
+        </span>
+        <div className="space-y-1.5">
+          {AI_UNOPTIMIZED_SCENARIOS.map((scen) => (
+            <button
+              key={scen.id}
+              type="button"
+              onClick={() => {
+                onLoadUnoptimizedScenario(scen);
+                setInspectedPlanId('');
+              }}
+              className="w-full text-left px-2.5 py-2 rounded-lg bg-white/[0.025] hover:bg-white/[0.06] border border-white/[0.06] transition-colors cursor-pointer flex items-center justify-between gap-2"
+            >
+              <div className="min-w-0">
+                <div className="text-xs font-medium text-zinc-200 truncate">
+                  {scen.title.split(' (')[0]}
+                </div>
+                <div className="text-[11px] font-mono text-zinc-500 truncate">
+                  {scen.dag.length} опер. · {scen.shortTag}
+                </div>
+              </div>
+              <span className="text-[11px] text-[#38bdf8] shrink-0">
+                Открыть
+              </span>
+            </button>
+          ))}
+        </div>
+      </section>
+
+      {/* Candidate Plans */}
+      <section className="pt-3 border-t border-white/[0.06] space-y-2">
+        <div className="flex items-center justify-between text-xs font-medium text-zinc-300">
           <span>Альтернативные планы ({report.candidatePlans.length})</span>
-          <Layers className="w-3 h-3 text-[#38bdf8]" />
+          <Layers className="w-3.5 h-3.5 text-zinc-500" />
         </div>
 
         <div className="space-y-1.5">
@@ -239,102 +218,93 @@ export const CadQueryOptimizerPanel: React.FC<CadQueryOptimizerPanelProps> = ({
             return (
               <button
                 key={plan.planId}
+                type="button"
                 onClick={() => setInspectedPlanId(plan.planId)}
-                className={`w-full text-left p-2 rounded border transition-colors cursor-pointer space-y-1.5 ${
+                className={`w-full text-left p-2.5 rounded-lg border transition-colors cursor-pointer space-y-1.5 ${
                   isInspected
-                    ? 'bg-[#1a2130] border-[#38bdf8]'
-                    : 'bg-[#181c24] border-[#262b36] hover:bg-[#1b202b]'
+                    ? 'bg-white/[0.06] border-[#38bdf8]/50'
+                    : 'bg-white/[0.02] border-white/[0.06] hover:bg-white/[0.04]'
                 }`}
               >
                 <div className="flex items-center justify-between gap-1">
-                  <span className="font-semibold text-[11px] text-[#f1f5f9] truncate">
+                  <span className="font-medium text-xs text-zinc-100 truncate">
                     {plan.strategyName}
                   </span>
                   <span
-                    className={`text-[10px] font-mono shrink-0 ${
+                    className={`text-[11px] font-mono shrink-0 ${
                       plan.isSelectedBest
-                        ? 'text-[#10b981] font-semibold'
-                        : 'text-[#94a3b8]'
+                        ? 'text-emerald-400 font-semibold'
+                        : 'text-zinc-400'
                     }`}
                   >
-                    {plan.isSelectedBest ? '★ BEST ' : ''}Cost:{' '}
                     {plan.costBreakdown.totalCostScore}
                   </span>
                 </div>
 
-                <div className="text-[10px] font-mono text-[#94a3b8] truncate">
-                  SQL: {plan.sqlEquivalent}
-                </div>
-
-                {/* Relative Cost Progress Bar */}
-                <div className="w-full h-1.5 bg-[#0f1218] rounded overflow-hidden">
+                <div className="w-full h-1 bg-white/[0.06] rounded-full overflow-hidden">
                   <div
-                    className={`h-full transition-all ${
-                      plan.isSelectedBest ? 'bg-[#10b981]' : 'bg-[#f59e0b]'
+                    className={`h-full rounded-full ${
+                      plan.isSelectedBest ? 'bg-emerald-400' : 'bg-amber-400'
                     }`}
                     style={{ width: `${costRatio}%` }}
                   />
                 </div>
 
-                <div className="flex items-center justify-between text-[10px] font-mono text-[#64748b]">
-                  <span>{plan.dag.length} узлов DAG</span>
-                  <span>·</span>
+                <div className="flex items-center justify-between text-[10px] font-mono text-zinc-500">
+                  <span>
+                    {plan.dag.length}{' '}
+                    {pluralizeRu(plan.dag.length, 'узел', 'узла', 'узлов')}
+                  </span>
                   <span>~{plan.costBreakdown.estimatedTimeMs} мс</span>
-                  <span>·</span>
-                  <span>BSP глубина: {plan.costBreakdown.bspSplitDepth}</span>
+                  <span>BSP {plan.costBreakdown.bspSplitDepth}</span>
                 </div>
               </button>
             );
           })}
         </div>
-      </div>
+      </section>
 
       {/* Applied Algebraic Rewrite Rules */}
       {activePlan.appliedRules.length > 0 && (
-        <div className="space-y-1.5">
-          <div className="flex items-center justify-between text-[10px] font-mono uppercase tracking-wider text-[#64748b]">
-            <span>
-              Примененные правила ({activePlan.appliedRules.length})
-            </span>
-            <GitMerge className="w-3 h-3 text-[#10b981]" />
+        <section className="pt-3 border-t border-white/[0.06] space-y-2">
+          <div className="flex items-center justify-between text-xs font-medium text-zinc-300">
+            <span>Правила ({activePlan.appliedRules.length})</span>
+            <GitMerge className="w-3.5 h-3.5 text-emerald-400" />
           </div>
 
           <div className="space-y-1.5">
             {activePlan.appliedRules.map((rule, idx) => (
               <div
                 key={`${rule.ruleId}_${idx}`}
-                className="bg-[#181c24] border border-[#282e3d] rounded p-2 space-y-1"
+                className="bg-white/[0.025] rounded-lg p-2.5 space-y-1"
               >
                 <div className="flex items-center justify-between gap-1">
-                  <span className="text-[11px] font-semibold text-[#38bdf8]">
+                  <span className="text-[11px] font-medium text-[#38bdf8]">
                     {rule.title}
                   </span>
-                  <span className="text-[10px] font-mono text-[#10b981] shrink-0">
-                    -{rule.costSaved} cost
+                  <span className="text-[10px] font-mono text-emerald-400 shrink-0">
+                    −{rule.costSaved}
                   </span>
                 </div>
-                <div className="text-[10px] font-mono text-[#f59e0b]">
-                  Аналог SQL: {rule.sqlAnalogy}
-                </div>
-                <p className="text-[10px] text-[#94a3b8] leading-snug">
+                <p className="text-[11px] text-zinc-400 leading-snug">
                   {rule.description}
                 </p>
               </div>
             ))}
           </div>
-        </div>
+        </section>
       )}
 
-      {/* PostgreSQL-Style EXPLAIN (ANALYZE, COSTS) Execution Plan Tree */}
-      <div className="space-y-1.5">
-        <div className="flex items-center justify-between text-[10px] font-mono uppercase tracking-wider text-[#64748b]">
-          <span>EXPLAIN (ANALYZE, COSTS) Tree</span>
-          <Terminal className="w-3 h-3 text-[#f59e0b]" />
+      {/* Execution Plan Tree */}
+      <section className="pt-3 border-t border-white/[0.06] space-y-1.5">
+        <div className="flex items-center justify-between text-xs font-medium text-zinc-300">
+          <span>Дерево выполнения</span>
+          <Terminal className="w-3.5 h-3.5 text-zinc-500" />
         </div>
-        <pre className="bg-[#0f1218] border border-[#242936] rounded p-2 text-[9.5px] font-mono text-[#cbd5e1] overflow-x-auto leading-relaxed">
+        <pre className="bg-[#0f1013] border border-white/[0.07] rounded-lg p-2.5 text-[10px] font-mono text-zinc-300 overflow-x-auto leading-relaxed">
           {activePlan.explainTree.join('\n')}
         </pre>
-      </div>
+      </section>
     </div>
   );
 };

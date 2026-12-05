@@ -80,6 +80,16 @@ pub struct LiveMaterialInfo {
     pub yield_strength_mpa: f64,
     pub density_kg_m3: f64,
     pub failure_mode: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ultimate_strength_pa: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hardening_modulus_pa: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fracture_strain: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fracture_energy_j_m2: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub friction_coeff: Option<f64>,
 }
 
 /// Serialized CAD part entry inside `scene.json`.
@@ -301,6 +311,8 @@ pub fn should_publish_for_tool(tool_name: &str) -> bool {
             | "boolean_union"
             | "boolean_intersection"
             | "transform_part"
+            | "sculpt_stroke"
+            | "subdivide_mesh"
             | "tessellate_part"
             | "import_stl"
             | "optimize_feature_tree"
@@ -652,6 +664,85 @@ fn serialize_live_dag_node(node: &FeatureNode) -> LiveDagNode {
             "stl_import",
             json!({ "triangles": mesh.indices.len() }),
         ),
+        FeatureOp::AddSculptClaySphere {
+            radius,
+            subdivisions,
+            position,
+            rotation_deg,
+        } => (
+            "sculpt_clay_sphere",
+            json!({
+                "radius": radius,
+                "subdivisions": subdivisions,
+                "position": position,
+                "rotation_deg": rotation_deg,
+            }),
+        ),
+        FeatureOp::AddSculptBustBlank {
+            scale,
+            subdivisions,
+            position,
+            rotation_deg,
+        } => (
+            "sculpt_bust_blank",
+            json!({
+                "scale": scale,
+                "subdivisions": subdivisions,
+                "position": position,
+                "rotation_deg": rotation_deg,
+            }),
+        ),
+        FeatureOp::SubdivideMesh {
+            iterations,
+            smooth_factor,
+        } => (
+            "subdivide_mesh",
+            json!({
+                "iterations": iterations,
+                "smooth_factor": smooth_factor,
+            }),
+        ),
+        FeatureOp::SculptStroke {
+            brush,
+            radius,
+            strength,
+            invert,
+            falloff,
+            symmetry_x,
+            symmetry_y,
+            symmetry_z,
+            radial_count,
+            auto_subdivide,
+            dyntopo_enabled,
+            dyntopo_mode,
+            dyntopo_detail_ratio,
+            dyntopo_constant_detail_m,
+            dyntopo_split_factor,
+            dyntopo_collapse_factor,
+            points,
+        } => (
+            "sculpt_stroke",
+            json!({
+                "brush": brush,
+                "radius": radius,
+                "radius_mm": radius * 1000.0,
+                "strength": strength,
+                "invert": invert,
+                "falloff": falloff,
+                "symmetry_x": symmetry_x,
+                "symmetry_y": symmetry_y,
+                "symmetry_z": symmetry_z,
+                "radial_count": radial_count,
+                "auto_subdivide": auto_subdivide,
+                "dyntopo_enabled": dyntopo_enabled,
+                "dyntopo_mode": dyntopo_mode,
+                "dyntopo_detail_ratio": dyntopo_detail_ratio,
+                "dyntopo_constant_mm": dyntopo_constant_detail_m * 1000.0,
+                "dyntopo_split_factor": dyntopo_split_factor,
+                "dyntopo_collapse_factor": dyntopo_collapse_factor,
+                "points_count": points.len(),
+            }),
+        ),
         FeatureOp::Transform {
             translation,
             rotation_deg,
@@ -744,8 +835,7 @@ pub fn build_live_snapshot(state: &EngineState, source: &str) -> LiveSceneSnapsh
             let safe_id = sanitize_part_id(&p.id);
             let aabb = p.bounding_box();
             let has_mesh = !p.mesh.indices.is_empty();
-            let fea = state.last_fea_reports.get(&p.id).map(|rep| {
-                let fea_rev = state.last_fea_revisions.get(&p.id).copied().unwrap_or(0);
+            let fea = state.fea.report_with_revision(&p.id).map(|(rep, fea_rev)| {
                 LivePartFeaSummary {
                     max_von_mises_mpa: rep.max_stress_von_mises_pa / 1.0e6,
                     yield_strength_mpa: rep.yield_strength_pa / 1.0e6,
@@ -772,6 +862,11 @@ pub fn build_live_snapshot(state: &EngineState, source: &str) -> LiveSceneSnapsh
                     yield_strength_mpa: p.material.yield_strength_mpa,
                     density_kg_m3: p.material.density_kg_m3,
                     failure_mode: p.material.failure_mode.as_str().to_string(),
+                    ultimate_strength_pa: Some(p.material.ultimate_strength_pa),
+                    hardening_modulus_pa: Some(p.material.hardening_modulus_pa),
+                    fracture_strain: Some(p.material.fracture_strain),
+                    fracture_energy_j_m2: Some(p.material.fracture_energy_j_m2),
+                    friction_coeff: Some(p.material.friction_coeff),
                 },
                 triangle_count: p.mesh.indices.len(),
                 vertex_count: p.mesh.vertices.len(),
@@ -1295,5 +1390,106 @@ mod tests {
 
         std::env::remove_var("MCP_CAD_LIVE_DIR");
         let _ = fs::remove_dir_all(&temp_dir);
+    }
+
+    #[test]
+    fn test_p5_t38_live_material_info_phase5_fields_and_legacy_compat() {
+        use mcp_cad_core::{FailureMode, Material};
+
+        let renderer = OffscreenRenderer::shared().expect("renderer");
+        let mut state = EngineState::with_renderer(renderer);
+
+        let custom_ductile = Material::new(
+            "inconel_718_custom",
+            200.0,
+            0.29,
+            1035.0,
+            8190.0,
+            "Custom Inconel 718",
+        )
+        .with_nonlinear_properties(
+            1375.0e6,
+            3.45e9,
+            0.19,
+            52_000.0,
+            0.17,
+            FailureMode::Ductile,
+        );
+        custom_ductile.validate().expect("valid ductile alloy");
+
+        let custom_brittle = Material::new(
+            "sic_ceramic_custom",
+            410.0,
+            0.14,
+            350.0,
+            3100.0,
+            "Silicon Carbide Ceramic",
+        )
+        .with_nonlinear_properties(
+            380.0e6,
+            0.0,
+            0.0012,
+            42.5,
+            0.0,
+            FailureMode::Brittle,
+        );
+        custom_brittle.validate().expect("valid brittle ceramic");
+
+        let p1 = Part::new("part_ductile", "Turbine Blade", custom_ductile);
+        let p2 = Part::new("part_brittle", "Ceramic Insert", custom_brittle);
+        state.parts.insert(p1.id.clone(), p1);
+        state.parts.insert(p2.id.clone(), p2);
+
+        let snapshot = build_live_snapshot(&state, "stdio");
+        let json_str = serde_json::to_string(&snapshot).expect("serialize snapshot");
+        let parsed: LiveSceneSnapshot =
+            serde_json::from_str(&json_str).expect("deserialize snapshot");
+
+        assert_eq!(parsed.parts.len(), 2);
+
+        // Parts are deterministically sorted by id: part_brittle, part_ductile
+        let brittle_mat = &parsed.parts[0].material;
+        assert_eq!(brittle_mat.name, "sic_ceramic_custom");
+        assert_eq!(brittle_mat.failure_mode, "brittle");
+        assert_eq!(brittle_mat.ultimate_strength_pa, Some(380.0e6));
+        assert_eq!(brittle_mat.hardening_modulus_pa, Some(0.0));
+        assert_eq!(brittle_mat.fracture_strain, Some(0.0012));
+        assert_eq!(brittle_mat.fracture_energy_j_m2, Some(42.5));
+        assert_eq!(brittle_mat.friction_coeff, Some(0.0));
+
+        let ductile_mat = &parsed.parts[1].material;
+        assert_eq!(ductile_mat.name, "inconel_718_custom");
+        assert_eq!(ductile_mat.failure_mode, "ductile");
+        assert_eq!(ductile_mat.ultimate_strength_pa, Some(1375.0e6));
+        assert_eq!(ductile_mat.hardening_modulus_pa, Some(3.45e9));
+        assert_eq!(ductile_mat.fracture_strain, Some(0.19));
+        assert_eq!(ductile_mat.fracture_energy_j_m2, Some(52_000.0));
+        assert_eq!(ductile_mat.friction_coeff, Some(0.17));
+
+        // Backward compatibility: legacy 6-field LiveMaterialInfo JSON without Phase 5 fields
+        let legacy_json = r#"{
+            "name": "legacy_alloy",
+            "youngs_modulus_gpa": 190.0,
+            "poissons_ratio": 0.30,
+            "yield_strength_mpa": 400.0,
+            "density_kg_m3": 7900.0,
+            "failure_mode": "ductile"
+        }"#;
+        let legacy: LiveMaterialInfo =
+            serde_json::from_str(legacy_json).expect("legacy 6-field LiveMaterialInfo");
+        assert_eq!(legacy.name, "legacy_alloy");
+        assert_eq!(legacy.ultimate_strength_pa, None);
+        assert_eq!(legacy.hardening_modulus_pa, None);
+        assert_eq!(legacy.fracture_strain, None);
+        assert_eq!(legacy.fracture_energy_j_m2, None);
+        assert_eq!(legacy.friction_coeff, None);
+
+        // Serializing a legacy struct omits None optional fields
+        let reserialized = serde_json::to_string(&legacy).expect("reserialize legacy");
+        assert!(!reserialized.contains("ultimate_strength_pa"));
+        assert!(!reserialized.contains("hardening_modulus_pa"));
+        assert!(!reserialized.contains("fracture_strain"));
+        assert!(!reserialized.contains("fracture_energy_j_m2"));
+        assert!(!reserialized.contains("friction_coeff"));
     }
 }

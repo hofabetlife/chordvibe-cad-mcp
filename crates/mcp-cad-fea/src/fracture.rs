@@ -30,8 +30,11 @@ use crate::boundary::{
     BoundaryConditions, DirichletConstraint, HubCoupling, HubNodeSelector, ResolvedBoundary,
 };
 use crate::contact::{
-    solve_spd_with_fallback, ContactBody, ContactPairSpec, ContactSolverOptions, ContactStepReport,
-    ContactStepSpec, MaskedContactSession,
+    build_crack_self_contact_stencils_for_body, evaluate_crack_self_contact_for_body,
+    measure_crack_self_penetration_for_body, solve_spd_with_fallback,
+    update_crack_self_contact_multipliers, ContactBody, ContactPairSpec, ContactSolverOptions,
+    ContactStepReport, ContactStepSpec, CrackFacePair, CrackSelfContactStencil,
+    MaskedContactSession,
 };
 use crate::damage::{
     effective_stiffness_factor, evaluate_element_damage, DamageMaterialParams, ElementDamageState,
@@ -239,6 +242,12 @@ pub struct FractureStepReport {
     pub total_fracture_energy_j: f64,
     /// Number of fragments detached during this step.
     pub newly_detached_fragments: usize,
+    /// Maximum unilateral crack-bank self-contact interpenetration in this step (m).
+    #[serde(default)]
+    pub max_crack_self_penetration_m: f64,
+    /// Total compressive normal contact force across closed internal crack banks at step end (N).
+    #[serde(default)]
+    pub crack_self_contact_force_n: f64,
 }
 
 /// Complete report of a single-body local fracture FEA simulation (`P5-T5`).
@@ -274,6 +283,9 @@ pub struct FractureReport {
     pub total_split_faces: usize,
     /// Total Bažant crack-band fracture energy dissipated (Joules).
     pub total_fracture_energy_j: f64,
+    /// Peak unilateral crack-bank self-contact interpenetration across all steps (m).
+    #[serde(default)]
+    pub max_crack_self_penetration_m: f64,
     /// Wall-clock computation time in milliseconds.
     pub elapsed_ms: f64,
 }
@@ -298,6 +310,12 @@ pub struct FractureContactStepReport {
     pub body_fracture_energy_j: Vec<f64>,
     /// Number of fragments detached across all bodies during this step.
     pub newly_detached_fragments: usize,
+    /// Maximum unilateral crack-bank self-contact interpenetration across all bodies in this step (m).
+    #[serde(default)]
+    pub max_crack_self_penetration_m: f64,
+    /// Total compressive normal contact force across closed internal crack banks at step end (N).
+    #[serde(default)]
+    pub crack_self_contact_force_n: f64,
 }
 
 /// Complete report of a multi-body deformable contact simulation with local fracture (`P5-T5`).
@@ -328,6 +346,9 @@ pub struct FractureContactReport {
     pub detached_fragments: Vec<DetachedFragment>,
     /// Exact conservation audits for every detachment event.
     pub conservation_checks: Vec<ConservationCheck>,
+    /// Peak unilateral crack-bank self-contact interpenetration across all steps and bodies (m).
+    #[serde(default)]
+    pub max_crack_self_penetration_m: f64,
     /// Wall-clock computation time in milliseconds.
     pub elapsed_ms: f64,
 }
@@ -656,13 +677,57 @@ pub fn extract_component_surface_mesh(
     let mut pos_counts: Vec<usize> = Vec::new();
     let mut nid_to_local: HashMap<usize, u32> = HashMap::new();
 
+    let mut any_inverted_deformed_tet = false;
+    for &e_idx in elem_indices {
+        let [g0, g1, g2, g3] = element_corners(mesh, e_idx);
+        let r0 = Vector3::from(mesh.nodes[g0].position);
+        let r1 = Vector3::from(mesh.nodes[g1].position);
+        let r2 = Vector3::from(mesh.nodes[g2].position);
+        let r3 = Vector3::from(mesh.nodes[g3].position);
+        let det_ref = (r1 - r0).dot(&(r2 - r0).cross(&(r3 - r0)));
+        let p0 = Vector3::from(deformed_positions[g0]);
+        let p1 = Vector3::from(deformed_positions[g1]);
+        let p2 = Vector3::from(deformed_positions[g2]);
+        let p3 = Vector3::from(deformed_positions[g3]);
+        let det_def = (p1 - p0).dot(&(p2 - p0).cross(&(p3 - p0)));
+        if det_ref.abs() > 1e-30 && det_def / det_ref <= 1e-3 {
+            any_inverted_deformed_tet = true;
+            break;
+        }
+    }
+
+    let mut mean_disp = [0.0_f64; 3];
+    if any_inverted_deformed_tet {
+        let mut cnt = 0usize;
+        for &e_idx in elem_indices {
+            for nid in element_corners(mesh, e_idx) {
+                let r = mesh.nodes[nid].position;
+                let p = deformed_positions[nid];
+                mean_disp[0] += p[0] - r[0];
+                mean_disp[1] += p[1] - r[1];
+                mean_disp[2] += p[2] - r[2];
+                cnt += 1;
+            }
+        }
+        if cnt > 0 {
+            let inv = 1.0 / (cnt as f64);
+            mean_disp[0] *= inv;
+            mean_disp[1] *= inv;
+            mean_disp[2] *= inv;
+        }
+    }
+
     for &e_idx in elem_indices {
         for nid in element_corners(mesh, e_idx) {
             if nid_to_local.contains_key(&nid) {
                 continue;
             }
             let r = mesh.nodes[nid].position;
-            let p = deformed_positions[nid];
+            let p = if any_inverted_deformed_tet {
+                [r[0] + mean_disp[0], r[1] + mean_disp[1], r[2] + mean_disp[2]]
+            } else {
+                deformed_positions[nid]
+            };
             let rq = [
                 (r[0] * ref_weld_scale).round() as i64,
                 (r[1] * ref_weld_scale).round() as i64,
@@ -1125,14 +1190,113 @@ pub fn partition_fractured_body(
 // Face-Splitting Topology Helper (Zero-Mass-Loss Crack Face Separation)
 // ============================================================================
 
-/// Identifies interior faces adjacent to newly failed elements that align with their Mode-I
-/// principal crack normal $\mathbf{n}_1$, adds them to `split_faces`, and duplicates shared
-/// free nodes whose local incident element fan separates across the crack.
+/// Constructs an oriented [`CrackFacePair`] recording local vertex slots of a newly split
+/// interior face shared by `e1` and `e2` prior to node duplication.
+fn build_crack_face_pair(
+    body_idx: usize,
+    mesh: &TetrahedralMesh,
+    e1: usize,
+    e2: usize,
+    shared_face: [usize; 3],
+) -> Option<CrackFacePair> {
+    let (elem_a, elem_b) = sorted_elem_pair(e1, e2);
+    let na = element_corners(mesh, elem_a);
+    let nb = element_corners(mesh, elem_b);
+
+    // Locate opposite vertex of `elem_a` to orient `face_a` strictly outward from `elem_a`.
+    let opp_a = na.iter().copied().find(|n| !shared_face.contains(n))?;
+    let mut f = shared_face;
+    let p0 = Vector3::from(mesh.nodes[f[0]].position);
+    let p1 = Vector3::from(mesh.nodes[f[1]].position);
+    let p2 = Vector3::from(mesh.nodes[f[2]].position);
+    let popp = Vector3::from(mesh.nodes[opp_a].position);
+    if (p1 - p0).cross(&(p2 - p0)).dot(&(popp - p0)) > 0.0 {
+        f.swap(1, 2);
+    }
+
+    let find_slot = |arr: [usize; 4], nid: usize| -> Option<u8> {
+        arr.iter().position(|&v| v == nid).map(|idx| idx as u8)
+    };
+    let face_a_local = [
+        find_slot(na, f[0])?,
+        find_slot(na, f[1])?,
+        find_slot(na, f[2])?,
+    ];
+    let face_b_local = [
+        find_slot(nb, f[0])?,
+        find_slot(nb, f[1])?,
+        find_slot(nb, f[2])?,
+    ];
+
+    Some(CrackFacePair {
+        body_idx,
+        elem_a,
+        face_a_local,
+        elem_b,
+        face_b_local,
+    })
+}
+
+/// Computes element-wise stiffness scales for `FaceSplitting` mode (`P5-T22`, `P5-T57`).
+///
+/// Elements that already border an active **physically open** split face (at least one duplicated
+/// node across the crack — corner or `TET10` mid-edge) retain full bulk continuum stiffness (`1.0`)
+/// so each bank behaves as real solid material—allowing free elastic rebound in tension and
+/// preventing element collapse or Jacobian inversion during compressive crack closure. Pre-split
+/// damaged elements continue using Kachanov $(1 - D_{\text{eff}})$ softening to drive crack-tip
+/// load redistribution.
+pub(crate) fn compute_face_splitting_stiffness_scales(
+    mesh: &TetrahedralMesh,
+    active_elements: &[bool],
+    damage_states: &[ElementDamageState],
+    crack_pairs: &[CrackFacePair],
+    body_idx: usize,
+    min_residual_stiffness: f64,
+) -> Vec<f64> {
+    let mut has_open_split_face = vec![false; damage_states.len()];
+    for pair in crack_pairs {
+        if pair.body_idx != body_idx {
+            continue;
+        }
+        if active_elements.get(pair.elem_a).copied().unwrap_or(false)
+            && active_elements.get(pair.elem_b).copied().unwrap_or(false)
+            && pair.has_duplicated_node(mesh)
+        {
+            has_open_split_face[pair.elem_a] = true;
+            has_open_split_face[pair.elem_b] = true;
+        }
+    }
+
+    damage_states
+        .iter()
+        .enumerate()
+        .map(|(e_idx, ds)| {
+            if has_open_split_face[e_idx] {
+                1.0
+            } else {
+                effective_stiffness_factor(ds.damage, min_residual_stiffness)
+            }
+        })
+        .collect()
+}
+
+/// Performs one `FaceSplitting` topology update: splits interior faces of `failed_elements`
+/// best aligned with each element's principal tensile crack normal $\mathbf{n}_1$ without
+/// deleting any elements (zero mass loss), records newly created opposing [`CrackFacePair`]s
+/// for unilateral self-contact (`P5-T22`, `P5-T57`), and duplicates free nodes (all 3 corners
+/// for `TET4`, and all 6 `T6` corner + mid-edge nodes for `TET10`) whose local incident element
+/// fan separates across the crack.
+///
+/// To prevent cascade splitting of orthogonal/unaligned faces and parasitic 1-element shattering
+/// on repeated propagation passes (`prop_iter > 0`), the unaligned fallback is permitted ONLY on
+/// primary failure when an element has no existing split faces, and elements are prevented from
+/// splitting opposing sides of the crack normal simultaneously.
 ///
 /// Returns `(newly_split_faces, duplicated_nodes)` where each entry in `duplicated_nodes`
 /// is `(original_node_id, new_node_id)`.
 #[allow(clippy::too_many_arguments)]
-fn apply_face_splitting_step_with_map(
+pub(crate) fn apply_face_splitting_step_with_map(
+    body_idx: usize,
     mesh: &mut TetrahedralMesh,
     u_cur: &mut Vec<f64>,
     u_prev: &mut Vec<f64>,
@@ -1141,22 +1305,23 @@ fn apply_face_splitting_step_with_map(
     damage_states: &[ElementDamageState],
     failed_elements: &[usize],
     split_faces: &mut HashSet<(usize, usize)>,
+    crack_pairs: &mut Vec<CrackFacePair>,
     anchored_nodes: &HashSet<usize>,
     min_normal_alignment: f64,
 ) -> (usize, Vec<(usize, usize)>) {
-    if failed_elements.is_empty() || mesh.is_tet10() {
-        // FaceSplitting operates on linear tetrahedral corner connectivity; TET10 uses ElementErosion.
+    if failed_elements.is_empty() {
         return (0, Vec::new());
     }
 
-    let n_elems = mesh.elements.len();
-    // Build interior face map: face_key -> (e1, e2, [a, b, c])
+    let is_tet10 = mesh.is_tet10();
+    let n_elems = mesh_element_count(mesh);
+    // Build interior face map: face_key (sorted corner triple) -> owners
     let mut face_to_elems: HashMap<[usize; 3], Vec<usize>> = HashMap::with_capacity(n_elems * 2);
     for (e_idx, &is_act) in active_elements.iter().enumerate().take(n_elems) {
         if !is_act {
             continue;
         }
-        let [n0, n1, n2, n3] = mesh.elements[e_idx].node_indices;
+        let [n0, n1, n2, n3] = element_corners(mesh, e_idx);
         for fk in [
             sorted_face_key(n0, n1, n2),
             sorted_face_key(n0, n1, n3),
@@ -1167,11 +1332,75 @@ fn apply_face_splitting_step_with_map(
         }
     }
 
-    let mut newly_split = 0usize;
-    let mut touched_nodes: HashSet<usize> = HashSet::new();
+    // Track unsplit active interior neighbor counts (for fallback 1-element guard), split counts,
+    // and outward split normals per element so stepped macro-cracks complete cleanly without
+    // opposing planar cuts or multi-face rubble shattering.
+    let mut unsplit_deg: Vec<usize> = vec![0; n_elems];
+    for owners in face_to_elems.values() {
+        if owners.len() == 2 {
+            let ea = owners[0];
+            let eb = owners[1];
+            if !split_faces.contains(&sorted_elem_pair(ea, eb)) {
+                unsplit_deg[ea] += 1;
+                unsplit_deg[eb] += 1;
+            }
+        }
+    }
+
+    let mut elem_has_split: HashSet<usize> = HashSet::with_capacity(split_faces.len() * 2);
+    let mut elem_split_count: HashMap<usize, usize> = HashMap::with_capacity(split_faces.len() * 2);
+    for &(ea, eb) in split_faces.iter() {
+        elem_has_split.insert(ea);
+        elem_has_split.insert(eb);
+        *elem_split_count.entry(ea).or_insert(0) += 1;
+        *elem_split_count.entry(eb).or_insert(0) += 1;
+    }
+
+    let mut elem_split_normals: HashMap<usize, Vec<Vector3<f64>>> = HashMap::new();
+    let dir_of_elem = |e: usize| -> Vector3<f64> {
+        if let Some(ds) = damage_states.get(e) {
+            let v = Vector3::from(ds.crack_normal);
+            if v.norm() > 1e-12 {
+                return v.normalize();
+            }
+        }
+        Vector3::x()
+    };
+    for pair in crack_pairs.iter() {
+        if pair.body_idx != body_idx {
+            continue;
+        }
+        if let Some(na) = pair.face_a_outward_normal(mesh, deformed_positions) {
+            elem_split_normals.entry(pair.elem_a).or_default().push(na);
+        }
+        if let Some(nb) = pair.face_b_outward_normal(mesh, deformed_positions) {
+            elem_split_normals.entry(pair.elem_b).or_default().push(nb);
+        }
+    }
+
+    let conflicts_with_existing =
+        |elem: usize, n_cand: Vector3<f64>, ref_dir: Vector3<f64>, map: &HashMap<usize, Vec<Vector3<f64>>>| -> bool {
+            let Some(existing) = map.get(&elem) else {
+                return false;
+            };
+            let cand_side = n_cand.dot(&ref_dir);
+            existing.iter().any(|n_prev| {
+                let prev_side = n_prev.dot(&ref_dir);
+                prev_side * cand_side < -0.15
+            })
+        };
+
+    const MAX_SPLITS_PER_ELEM: usize = 2;
+
+    type ElemCand = (f64, Vector3<f64>, usize, [usize; 3]);
+    let mut prepared: Vec<(f64, usize, Vector3<f64>, Vec<ElemCand>)> =
+        Vec::with_capacity(failed_elements.len());
 
     for &e_idx in failed_elements {
         if !active_elements.get(e_idx).copied().unwrap_or(false) {
+            continue;
+        }
+        if elem_split_count.get(&e_idx).copied().unwrap_or(0) >= MAX_SPLITS_PER_ELEM {
             continue;
         }
         let n1_vec = Vector3::from(damage_states[e_idx].crack_normal);
@@ -1181,11 +1410,16 @@ fn apply_face_splitting_step_with_map(
             Vector3::x()
         };
 
-        let [v0, v1, v2, v3] = mesh.elements[e_idx].node_indices;
-        let elem_faces = [[v0, v1, v2], [v0, v1, v3], [v0, v2, v3], [v1, v2, v3]];
+        let [v0, v1, v2, v3] = element_corners(mesh, e_idx);
+        let elem_faces = [
+            ([v0, v1, v2], v3),
+            ([v0, v1, v3], v2),
+            ([v0, v2, v3], v1),
+            ([v1, v2, v3], v0),
+        ];
 
-        let mut candidates: Vec<(f64, usize, [usize; 3])> = Vec::new();
-        for f in elem_faces {
+        let mut candidates: Vec<ElemCand> = Vec::new();
+        for (f, opp) in elem_faces {
             let fk = sorted_face_key(f[0], f[1], f[2]);
             if let Some(owners) = face_to_elems.get(&fk) {
                 if owners.len() == 2 {
@@ -1197,32 +1431,121 @@ fn apply_face_splitting_step_with_map(
                     let pa = Vector3::from(deformed_positions[f[0]]);
                     let pb = Vector3::from(deformed_positions[f[1]]);
                     let pc = Vector3::from(deformed_positions[f[2]]);
-                    let fn_raw = (pb - pa).cross(&(pc - pa));
-                    let align = if fn_raw.norm() > 1e-24 {
-                        fn_raw.normalize().dot(&n1_unit).abs()
+                    let popp = Vector3::from(deformed_positions[opp]);
+                    let mut fn_raw = (pb - pa).cross(&(pc - pa));
+                    let fn_len = fn_raw.norm();
+                    let (n_out, align) = if fn_len > 1e-24 {
+                        if fn_raw.dot(&(popp - pa)) > 0.0 {
+                            fn_raw = -fn_raw;
+                        }
+                        let unit = fn_raw / fn_len;
+                        (unit, unit.dot(&n1_unit).abs())
                     } else {
-                        0.0
+                        (Vector3::zeros(), 0.0)
                     };
-                    candidates.push((align, nb, f));
+                    candidates.push((align, n_out, nb, f));
                 }
             }
         }
         candidates.sort_by(|a, b| b.0.total_cmp(&a.0));
+        let best_align = candidates.first().map(|c| c.0).unwrap_or(0.0);
+        prepared.push((best_align, e_idx, n1_unit, candidates));
+    }
+    prepared.sort_by(|a, b| b.0.total_cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
 
+    let mut newly_split = 0usize;
+    let mut touched_nodes: HashSet<usize> = HashSet::new();
+
+    for (_best_al, e_idx, n1_unit, candidates) in prepared {
+        if elem_split_count.get(&e_idx).copied().unwrap_or(0) >= MAX_SPLITS_PER_ELEM {
+            continue;
+        }
+        let already_has_split = elem_has_split.contains(&e_idx);
         let mut split_any_for_e = false;
-        for &(align, nb, f) in &candidates {
-            if align >= min_normal_alignment && split_faces.insert(sorted_elem_pair(e_idx, nb)) {
+
+        for &(align, n_out, nb, f) in &candidates {
+            if align < min_normal_alignment {
+                continue;
+            }
+            if split_faces.contains(&sorted_elem_pair(e_idx, nb)) {
+                continue;
+            }
+            if elem_split_count.get(&e_idx).copied().unwrap_or(0) >= MAX_SPLITS_PER_ELEM {
+                break;
+            }
+            if elem_split_count.get(&nb).copied().unwrap_or(0) >= MAX_SPLITS_PER_ELEM {
+                continue;
+            }
+            let nb_ref = dir_of_elem(nb);
+            if conflicts_with_existing(e_idx, n_out, n1_unit, &elem_split_normals)
+                || conflicts_with_existing(nb, -n_out, nb_ref, &elem_split_normals)
+            {
+                continue;
+            }
+            if split_faces.insert(sorted_elem_pair(e_idx, nb)) {
+                if let Some(cp) = build_crack_face_pair(body_idx, mesh, e_idx, nb, f) {
+                    if is_tet10 {
+                        touched_nodes.extend(cp.face_a_nodes_t6(mesh));
+                        touched_nodes.extend(cp.face_b_nodes_matched_t6(mesh));
+                    } else {
+                        touched_nodes.extend(f);
+                    }
+                    crack_pairs.push(cp);
+                } else {
+                    touched_nodes.extend(f);
+                }
+                unsplit_deg[e_idx] = unsplit_deg[e_idx].saturating_sub(1);
+                unsplit_deg[nb] = unsplit_deg[nb].saturating_sub(1);
+                elem_has_split.insert(e_idx);
+                elem_has_split.insert(nb);
+                *elem_split_count.entry(e_idx).or_insert(0) += 1;
+                *elem_split_count.entry(nb).or_insert(0) += 1;
+                elem_split_normals.entry(e_idx).or_default().push(n_out);
+                elem_split_normals.entry(nb).or_default().push(-n_out);
                 newly_split += 1;
                 split_any_for_e = true;
-                touched_nodes.extend(f);
             }
         }
-        // Fallback: if no face met the alignment threshold, split the best-aligned unsplit face
-        if !split_any_for_e {
-            if let Some(&(_, nb, f)) = candidates.first() {
-                if split_faces.insert(sorted_elem_pair(e_idx, nb)) {
+
+        // Primary-failure fallback ONLY: if an element has no split faces yet and no interior
+        // face met `min_normal_alignment`, split its single best-aligned non-orthogonal face
+        // without isolating a 1-element fragment.
+        if !split_any_for_e && !already_has_split {
+            for &(best_align, n_out, nb, f) in &candidates {
+                if best_align <= 1e-3 {
+                    break;
+                }
+                if unsplit_deg[e_idx] <= 1 || unsplit_deg[nb] <= 1 {
+                    continue;
+                }
+                if elem_split_count.get(&nb).copied().unwrap_or(0) >= MAX_SPLITS_PER_ELEM {
+                    continue;
+                }
+                let nb_ref = dir_of_elem(nb);
+                if !conflicts_with_existing(nb, -n_out, nb_ref, &elem_split_normals)
+                    && split_faces.insert(sorted_elem_pair(e_idx, nb))
+                {
+                    if let Some(cp) = build_crack_face_pair(body_idx, mesh, e_idx, nb, f) {
+                        if is_tet10 {
+                            touched_nodes.extend(cp.face_a_nodes_t6(mesh));
+                            touched_nodes.extend(cp.face_b_nodes_matched_t6(mesh));
+                        } else {
+                            touched_nodes.extend(f);
+                        }
+                        crack_pairs.push(cp);
+                    } else {
+                        touched_nodes.extend(f);
+                    }
+                    unsplit_deg[e_idx] = unsplit_deg[e_idx].saturating_sub(1);
+                    unsplit_deg[nb] = unsplit_deg[nb].saturating_sub(1);
+                    elem_has_split.insert(e_idx);
+                    elem_has_split.insert(nb);
+                    *elem_split_count.entry(e_idx).or_insert(0) += 1;
+                    *elem_split_count.entry(nb).or_insert(0) += 1;
+                    elem_split_normals.entry(e_idx).or_default().push(n_out);
+                    elem_split_normals.entry(nb).or_default().push(-n_out);
                     newly_split += 1;
-                    touched_nodes.extend(f);
+                    break;
                 }
             }
         }
@@ -1232,15 +1555,24 @@ fn apply_face_splitting_step_with_map(
         return (0, Vec::new());
     }
 
-    // Duplicate free nodes whose local active element fan splits into >= 2 unsplit-face sectors
+    // Duplicate free nodes (corners + TET10 mid-edge nodes) whose local active element fan
+    // splits into >= 2 unsplit-face sectors.
     let mut node_to_elems: HashMap<usize, Vec<usize>> = HashMap::new();
     for (e_idx, &is_act) in active_elements.iter().enumerate().take(n_elems) {
         if !is_act {
             continue;
         }
-        for &nid in &mesh.elements[e_idx].node_indices {
-            if touched_nodes.contains(&nid) {
-                node_to_elems.entry(nid).or_default().push(e_idx);
+        if is_tet10 {
+            for &nid in &mesh.tet10_elements[e_idx] {
+                if touched_nodes.contains(&nid) {
+                    node_to_elems.entry(nid).or_default().push(e_idx);
+                }
+            }
+        } else {
+            for &nid in &mesh.elements[e_idx].node_indices {
+                if touched_nodes.contains(&nid) {
+                    node_to_elems.entry(nid).or_default().push(e_idx);
+                }
             }
         }
     }
@@ -1322,9 +1654,24 @@ fn apply_face_splitting_step_with_map(
             duplicated_nodes.push((nid, new_nid));
 
             for e_idx in sector {
-                for slot in &mut mesh.elements[e_idx].node_indices {
-                    if *slot == nid {
-                        *slot = new_nid;
+                if is_tet10 {
+                    for slot in &mut mesh.tet10_elements[e_idx] {
+                        if *slot == nid {
+                            *slot = new_nid;
+                        }
+                    }
+                    if let Some(elem) = mesh.elements.get_mut(e_idx) {
+                        for slot in &mut elem.node_indices {
+                            if *slot == nid {
+                                *slot = new_nid;
+                            }
+                        }
+                    }
+                } else {
+                    for slot in &mut mesh.elements[e_idx].node_indices {
+                        if *slot == nid {
+                            *slot = new_nid;
+                        }
                     }
                 }
             }
@@ -1338,6 +1685,7 @@ fn apply_face_splitting_step_with_map(
 /// [`apply_face_splitting_step_with_map`]).
 #[allow(clippy::too_many_arguments)]
 fn apply_face_splitting_step(
+    body_idx: usize,
     mesh: &mut TetrahedralMesh,
     u_cur: &mut Vec<f64>,
     u_prev: &mut Vec<f64>,
@@ -1346,10 +1694,12 @@ fn apply_face_splitting_step(
     damage_states: &[ElementDamageState],
     failed_elements: &[usize],
     split_faces: &mut HashSet<(usize, usize)>,
+    crack_pairs: &mut Vec<CrackFacePair>,
     anchored_nodes: &HashSet<usize>,
     min_normal_alignment: f64,
 ) -> usize {
     apply_face_splitting_step_with_map(
+        body_idx,
         mesh,
         u_cur,
         u_prev,
@@ -1358,6 +1708,7 @@ fn apply_face_splitting_step(
         damage_states,
         failed_elements,
         split_faces,
+        crack_pairs,
         anchored_nodes,
         min_normal_alignment,
     )
@@ -1491,7 +1842,10 @@ impl SingleBodyElems {
 }
 
 /// Solves a single equilibrium increment of a single-body Co-Rotated $J_2$ mesh with active
-/// element masking and Kachanov $(1 - D_{\text{eff}})$ stiffness scaling.
+/// element masking, Kachanov $(1 - D_{\text{eff}})$ stiffness scaling, and unilateral
+/// Augmented Lagrangian self-contact between opposing `FaceSplitting` crack banks (`P5-T22`).
+///
+/// Returns `(max_crack_self_penetration_m, total_crack_self_contact_force_n)`.
 #[allow(clippy::too_many_arguments)]
 fn solve_single_body_masked_equilibrium(
     mesh: &TetrahedralMesh,
@@ -1500,10 +1854,14 @@ fn solve_single_body_masked_equilibrium(
     target_fixed: &HashMap<usize, f64>,
     target_forces: &[[f64; 3]],
     state: &mut NonlinearState,
+    u_step_start: &[f64],
     active_elements: &[bool],
     stiffness_scale: &[f64],
+    crack_pairs: &[CrackFacePair],
+    crack_stencils: &mut [CrackSelfContactStencil],
     opts: NonlinearSolverOptions,
-) -> Result<(), FeaError> {
+    contact_opts: ContactSolverOptions,
+) -> Result<(f64, f64), FeaError> {
     let n_nodes = mesh.node_count();
     let n_dofs = n_nodes * 3;
     if state.displacements.len() < n_dofs {
@@ -1563,16 +1921,31 @@ fn solve_single_body_masked_equilibrium(
         }
     }
 
+    let has_crack_contact = !crack_stencils.is_empty();
+    for st in crack_stencils.iter_mut() {
+        st.eps_n = st.initial_eps_n;
+        st.eps_t = st.initial_eps_t;
+    }
+
     type SingleBodyEvalResult = (
         Vec<f64>,
         Option<CsrMatrix>,
         Vec<GaussPointState>,
         Vec<[[f64; 3]; 3]>,
         f64,
+        Vec<crate::contact::EvaluatedCrackSelfContact>,
     );
 
-    let evaluate = |u: &[f64], assemble_k: bool| -> SingleBodyEvalResult {
+    let evaluate = |u: &[f64],
+                    stencils_now: &[CrackSelfContactStencil],
+                    assemble_k: bool|
+     -> SingleBodyEvalResult {
         let mut f_int = vec![0.0; n_dofs];
+        let mut f_contact = if stencils_now.is_empty() {
+            Vec::new()
+        } else {
+            vec![0.0; n_dofs]
+        };
         let mut row_entries: Vec<Vec<(usize, f64)>> = if assemble_k {
             vec![Vec::with_capacity(48); n_free]
         } else {
@@ -1713,6 +2086,80 @@ fn solve_single_body_masked_equilibrium(
             }
         }
 
+        // Unilateral crack-face self-contact forces & symmetric PSD tangent stiffness (P5-T22)
+        let crack_pts = if !stencils_now.is_empty() {
+            let def_pos: Vec<[f64; 3]> = mesh
+                .nodes
+                .iter()
+                .enumerate()
+                .map(|(nid, node)| {
+                    let d0 = 3 * nid;
+                    [
+                        node.position[0] + u[d0],
+                        node.position[1] + u[d0 + 1],
+                        node.position[2] + u[d0 + 2],
+                    ]
+                })
+                .collect();
+            let pts = evaluate_crack_self_contact_for_body(
+                0,
+                stencils_now,
+                crack_pairs,
+                mesh,
+                &def_pos,
+                u,
+                u_step_start,
+                Some(active_elements),
+            );
+            for cp in &pts {
+                if !cp.active {
+                    continue;
+                }
+                let st = &stencils_now[cp.stencil_idx];
+                let f_c = (cp.normal * cp.t_n + cp.t_t) * cp.area;
+                for &(nid, w_node) in &cp.dof_weights {
+                    if w_node.abs() <= 1e-14 {
+                        continue;
+                    }
+                    let d0 = 3 * nid;
+                    f_contact[d0] += w_node * f_c.x;
+                    f_contact[d0 + 1] += w_node * f_c.y;
+                    f_contact[d0 + 2] += w_node * f_c.z;
+                }
+                if assemble_k {
+                    let k_n = (cp.normal * cp.normal.transpose()) * (cp.area * st.eps_n);
+                    let k_loc = k_n + cp.k_t_mat * cp.area;
+                    for &(na, wa) in &cp.dof_weights {
+                        if wa.abs() <= 1e-14 {
+                            continue;
+                        }
+                        for ca in 0..3 {
+                            let Some(ra) = global_to_free[3 * na + ca] else {
+                                continue;
+                            };
+                            let row = &mut row_entries[ra];
+                            for &(nb_id, wb) in &cp.dof_weights {
+                                if wb.abs() <= 1e-14 {
+                                    continue;
+                                }
+                                for cb in 0..3 {
+                                    let val = wa * wb * k_loc[(ca, cb)];
+                                    if val.abs() > 1e-25 {
+                                        if let Some(rb) = global_to_free[3 * nb_id + cb] {
+                                            row.push((rb, val));
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            pts
+        } else {
+            Vec::new()
+        };
+
         let mut res = vec![0.0; n_free];
         let mut int_norm_sq = 0.0_f64;
         for (nid, f_ext_node) in ext_forces.iter().enumerate().take(n_nodes) {
@@ -1720,7 +2167,12 @@ fn solve_single_body_masked_equilibrium(
                 let d = 3 * nid + c;
                 int_norm_sq += f_int[d] * f_int[d];
                 if let Some(fi) = global_to_free[d] {
-                    res[fi] = f_ext_c - f_int[d];
+                    let fc = if f_contact.is_empty() {
+                        0.0
+                    } else {
+                        f_contact[d]
+                    };
+                    res[fi] = f_ext_c + fc - f_int[d];
                 }
             }
         }
@@ -1729,15 +2181,40 @@ fn solve_single_body_masked_equilibrium(
         } else {
             None
         };
-        (res, k_mat, new_gp, new_rots, int_norm_sq.sqrt())
+        (res, k_mat, new_gp, new_rots, int_norm_sq.sqrt(), crack_pts)
     };
 
     if n_free == 0 {
-        let (_, _, new_gp, new_rots, _) = evaluate(&u_cur, false);
+        let (_, _, new_gp, new_rots, _, crack_pts) = evaluate(&u_cur, crack_stencils, false);
         state.displacements = u_cur;
         state.gauss_states = new_gp;
         state.gauss_rotations = new_rots;
-        return Ok(());
+        let def_pos: Vec<[f64; 3]> = mesh
+            .nodes
+            .iter()
+            .enumerate()
+            .map(|(nid, node)| {
+                let d0 = 3 * nid;
+                [
+                    node.position[0] + state.displacements[d0],
+                    node.position[1] + state.displacements[d0 + 1],
+                    node.position[2] + state.displacements[d0 + 2],
+                ]
+            })
+            .collect();
+        let pen = measure_crack_self_penetration_for_body(
+            0,
+            crack_pairs,
+            mesh,
+            &def_pos,
+            Some(active_elements),
+        );
+        let force_n: f64 = crack_pts
+            .iter()
+            .filter(|cp| cp.active && cp.t_n > 0.0)
+            .map(|cp| cp.t_n * cp.area)
+            .sum();
+        return Ok((pen, force_n));
     }
 
     let ext_norm = ext_forces
@@ -1751,56 +2228,158 @@ fn solve_single_body_masked_equilibrium(
         max_iterations: opts.linear_solver.max_iterations.max(4000),
     };
 
-    for _iter in 0..opts.max_newton_iterations.max(1) {
-        let (res, k_opt, new_gp, new_rots, int_norm) = evaluate(&u_cur, true);
-        let res_norm = res.iter().map(|v| v * v).sum::<f64>().sqrt();
-        let scale = ext_norm.max(int_norm).max(1.0);
-        let tol = (opts.force_tolerance * scale).max(1e-8);
+    let max_al_iters = if has_crack_contact {
+        contact_opts.max_al_iterations.max(1)
+    } else {
+        1
+    };
+    let mut prev_al_pen = f64::INFINITY;
+    let mut prev_rel_lam_change = f64::INFINITY;
+    let mut last_pen = 0.0_f64;
+    let mut last_crack_force = 0.0_f64;
 
-        if res_norm <= tol {
-            state.displacements = u_cur;
-            state.gauss_states = new_gp;
-            state.gauss_rotations = new_rots;
-            return Ok(());
-        }
+    for al_iter in 0..max_al_iters {
+        let mut newton_converged = false;
 
-        let k_free = k_opt.as_ref().expect("tangent assembled");
-        let du_free = solve_spd_with_fallback(k_free, &res, lin_opts)?;
+        for _iter in 0..opts.max_newton_iterations.max(1) {
+            let (res, k_opt, new_gp, new_rots, int_norm, _) =
+                evaluate(&u_cur, crack_stencils, true);
+            let res_norm = res.iter().map(|v| v * v).sum::<f64>().sqrt();
+            let scale = ext_norm.max(int_norm).max(1.0);
+            let tol = (opts.force_tolerance * scale).max(1e-8);
 
-        // Backtracking line search
-        let u_base = u_cur.clone();
-        let mut best_alpha = 1.0_f64;
-        let mut best_res = f64::INFINITY;
-        let mut accepted = false;
-        for &alpha in &[1.0_f64, 0.5, 0.25, 0.125, 0.05] {
-            u_cur.copy_from_slice(&u_base);
-            for (fi, &gd) in free_to_global.iter().enumerate() {
-                u_cur[gd] += alpha * du_free[fi];
-            }
-            let (tr_res, _, _, _, _) = evaluate(&u_cur, false);
-            let tr_norm = tr_res.iter().map(|v| v * v).sum::<f64>().sqrt();
-            if tr_norm < best_res {
-                best_res = tr_norm;
-                best_alpha = alpha;
-            }
-            if tr_norm <= (1.0 - 1e-4 * alpha) * res_norm || tr_norm <= tol {
-                accepted = true;
+            if res_norm <= tol {
+                newton_converged = true;
+                if !has_crack_contact {
+                    state.displacements = u_cur;
+                    state.gauss_states = new_gp;
+                    state.gauss_rotations = new_rots;
+                    return Ok((0.0, 0.0));
+                }
                 break;
             }
-        }
-        if !accepted {
-            u_cur.copy_from_slice(&u_base);
-            for (fi, &gd) in free_to_global.iter().enumerate() {
-                u_cur[gd] += best_alpha * du_free[fi];
+
+            let k_free = k_opt.as_ref().expect("tangent assembled");
+            let du_free = solve_spd_with_fallback(k_free, &res, lin_opts)?;
+
+            // Backtracking line search (include fine steps so inactive->active crack-contact
+            // transitions can engage penalty stiffness smoothly without penalty overshoot).
+            let u_base = u_cur.clone();
+            let mut best_alpha = 1.0_f64;
+            let mut best_res = f64::INFINITY;
+            let mut accepted = false;
+            let alphas: &[f64] = if has_crack_contact {
+                &[1.0, 0.5, 0.25, 0.125, 0.05, 0.01, 2e-3, 4e-4]
+            } else {
+                &[1.0, 0.5, 0.25, 0.125, 0.05]
+            };
+            for &alpha in alphas {
+                u_cur.copy_from_slice(&u_base);
+                for (fi, &gd) in free_to_global.iter().enumerate() {
+                    u_cur[gd] += alpha * du_free[fi];
+                }
+                let (tr_res, _, _, _, _, _) = evaluate(&u_cur, crack_stencils, false);
+                let tr_norm = tr_res.iter().map(|v| v * v).sum::<f64>().sqrt();
+                if tr_norm < best_res {
+                    best_res = tr_norm;
+                    best_alpha = alpha;
+                }
+                if tr_norm <= (1.0 - 1e-4 * alpha) * res_norm || tr_norm <= tol {
+                    accepted = true;
+                    break;
+                }
+            }
+            if !accepted {
+                let chosen_alpha = if has_crack_contact && best_res > 2.0 * res_norm {
+                    1e-4
+                } else {
+                    best_alpha
+                };
+                u_cur.copy_from_slice(&u_base);
+                for (fi, &gd) in free_to_global.iter().enumerate() {
+                    u_cur[gd] += chosen_alpha * du_free[fi];
+                }
             }
         }
+
+        if !has_crack_contact {
+            break;
+        }
+
+        let (_, _, _, _, _, eval_crack_pts) = evaluate(&u_cur, crack_stencils, false);
+        let def_pos: Vec<[f64; 3]> = mesh
+            .nodes
+            .iter()
+            .enumerate()
+            .map(|(nid, node)| {
+                let d0 = 3 * nid;
+                [
+                    node.position[0] + u_cur[d0],
+                    node.position[1] + u_cur[d0 + 1],
+                    node.position[2] + u_cur[d0 + 2],
+                ]
+            })
+            .collect();
+        let worst_pen = measure_crack_self_penetration_for_body(
+            0,
+            crack_pairs,
+            mesh,
+            &def_pos,
+            Some(active_elements),
+        );
+        last_pen = worst_pen;
+        last_crack_force = eval_crack_pts
+            .iter()
+            .filter(|cp| cp.active && cp.t_n > 0.0)
+            .map(|cp| cp.t_n * cp.area)
+            .sum();
+
+        let (lam_diff_sq, lam_norm_sq, any_active) =
+            update_crack_self_contact_multipliers(crack_stencils, &eval_crack_pts);
+        let rel_lam_change = if lam_norm_sq > 1e-12 {
+            (lam_diff_sq / lam_norm_sq).sqrt()
+        } else {
+            lam_diff_sq.sqrt()
+        };
+
+        let pen_ok = worst_pen <= contact_opts.max_penetration_tol;
+        let lam_ok = !any_active || rel_lam_change <= contact_opts.al_multiplier_tol;
+        if newton_converged && pen_ok && lam_ok && (al_iter >= 1 || !any_active) {
+            break;
+        }
+
+        let pen_stalled =
+            worst_pen > contact_opts.max_penetration_tol && worst_pen > 0.4 * prev_al_pen;
+        let lam_stalled = any_active
+            && newton_converged
+            && al_iter >= 2
+            && rel_lam_change > contact_opts.al_multiplier_tol
+            && rel_lam_change > 0.65 * prev_rel_lam_change;
+        if pen_stalled || lam_stalled {
+            let mult = if pen_stalled { 3.0 } else { 2.0 };
+            for st in crack_stencils.iter_mut() {
+                let cap_n = st.initial_eps_n * contact_opts.max_penalty_escalation;
+                let cap_t = st.initial_eps_t * contact_opts.max_penalty_escalation;
+                st.eps_n = (st.eps_n * mult).min(cap_n);
+                st.eps_t = (st.eps_t * mult).min(cap_t);
+            }
+        }
+        prev_al_pen = worst_pen;
+        prev_rel_lam_change = rel_lam_change;
     }
 
-    let (_, _, new_gp, new_rots, _) = evaluate(&u_cur, false);
+    let (_, _, new_gp, new_rots, _, final_crack_pts) = evaluate(&u_cur, crack_stencils, false);
+    if has_crack_contact {
+        last_crack_force = final_crack_pts
+            .iter()
+            .filter(|cp| cp.active && cp.t_n > 0.0)
+            .map(|cp| cp.t_n * cp.area)
+            .sum();
+    }
     state.displacements = u_cur;
     state.gauss_states = new_gp;
     state.gauss_rotations = new_rots;
-    Ok(())
+    Ok((last_pen, last_crack_force))
 }
 
 // ============================================================================
@@ -1837,6 +2416,8 @@ pub fn solve_nonlinear_with_fracture(
         .collect();
     let mut active_elements = vec![true; n_elems];
     let mut split_faces: HashSet<(usize, usize)> = HashSet::new();
+    let mut crack_pairs: Vec<CrackFacePair> = Vec::new();
+    let mut crack_stencils: Vec<CrackSelfContactStencil> = Vec::new();
     let mut prev_elem_ep = vec![0.0_f64; n_elems];
 
     let mut state = NonlinearState::initial(work_mesh.node_count(), elems.gp_count());
@@ -1874,6 +2455,7 @@ pub fn solve_nonlinear_with_fracture(
     let mut total_fracture_energy_j = 0.0_f64;
     let mut total_eroded = 0usize;
     let mut total_split_faces = 0usize;
+    let mut max_crack_self_pen_overall = 0.0_f64;
     let mut global_step_idx = 0usize;
 
     let mut prev_fixed: HashMap<usize, f64> = HashMap::new();
@@ -1913,34 +2495,44 @@ pub fn solve_nonlinear_with_fracture(
 
             let mut prop_substeps = 0usize;
             let mut step_detached_count = 0usize;
+            let mut step_crack_pen = 0.0_f64;
+            let mut step_crack_force = 0.0_f64;
 
             for prop_iter in 0..options.max_propagation_substeps.max(1) {
                 prop_substeps = prop_iter + 1;
 
-                let stiffness_scale: Vec<f64> = damage_states
-                    .iter()
-                    .map(|ds| match options.topology_mode {
-                        FractureTopologyMode::ElementErosion => {
-                            ds.stiffness_scale(damage_params.min_residual_stiffness)
-                        }
-                        FractureTopologyMode::FaceSplitting => effective_stiffness_factor(
-                            ds.damage,
-                            damage_params.min_residual_stiffness,
-                        ),
-                    })
-                    .collect();
+                let stiffness_scale: Vec<f64> = match options.topology_mode {
+                    FractureTopologyMode::ElementErosion => damage_states
+                        .iter()
+                        .map(|ds| ds.stiffness_scale(damage_params.min_residual_stiffness))
+                        .collect(),
+                    FractureTopologyMode::FaceSplitting => compute_face_splitting_stiffness_scales(
+                        &work_mesh,
+                        &active_elements,
+                        &damage_states,
+                        &crack_pairs,
+                        0,
+                        damage_params.min_residual_stiffness,
+                    ),
+                };
 
-                solve_single_body_masked_equilibrium(
+                let (c_pen, c_force) = solve_single_body_masked_equilibrium(
                     &work_mesh,
                     &elems,
                     j2_params,
                     &step_fixed,
                     &step_forces,
                     &mut state,
+                    &prev_u,
                     &active_elements,
                     &stiffness_scale,
+                    &crack_pairs,
+                    &mut crack_stencils,
                     options.nonlinear,
+                    options.contact,
                 )?;
+                step_crack_pen = c_pen;
+                step_crack_force = c_force;
 
                 // Update deformed positions and nodal velocities
                 deformed_positions.resize(work_mesh.node_count(), [0.0; 3]);
@@ -2013,7 +2605,9 @@ pub fn solve_nonlinear_with_fracture(
                     }
                     FractureTopologyMode::FaceSplitting => {
                         // In FaceSplitting mode, also allow already-damaged elements (D >= 1)
-                        // whose crack plane hasn't finished severing to split their next face.
+                        // to finish splitting any remaining aligned faces on the same crack side;
+                        // unaligned fallback splitting is strictly suppressed for already-split
+                        // elements inside `apply_face_splitting_step_with_map` (P5-T22).
                         let mut split_candidates = newly_failed.clone();
                         if split_candidates.is_empty() && prop_iter > 0 {
                             for (e_idx, &is_act) in active_elements.iter().enumerate() {
@@ -2025,11 +2619,11 @@ pub fn solve_nonlinear_with_fracture(
                         // Keep elements active (zero eroded mass!)
                         for &e_idx in &newly_failed {
                             damage_states[e_idx].eroded = true;
-                            // Soften element stiffness only along split, keeping mass 100% intact
                         }
                         if !split_candidates.is_empty() {
                             let old_node_count = work_mesh.node_count();
                             newly_split_count = apply_face_splitting_step(
+                                0,
                                 &mut work_mesh,
                                 &mut state.displacements,
                                 &mut prev_u,
@@ -2038,6 +2632,7 @@ pub fn solve_nonlinear_with_fracture(
                                 &damage_states,
                                 &split_candidates,
                                 &mut split_faces,
+                                &mut crack_pairs,
                                 &anchored_nodes,
                                 options.face_split_normal_alignment,
                             );
@@ -2088,6 +2683,18 @@ pub fn solve_nonlinear_with_fracture(
 
                 if !newly_eroded_elems.is_empty() || newly_split_count > 0 || !new_frags.is_empty()
                 {
+                    if options.topology_mode == FractureTopologyMode::FaceSplitting {
+                        crack_stencils = build_crack_self_contact_stencils_for_body(
+                            0,
+                            &work_mesh,
+                            j2_params,
+                            &crack_pairs,
+                            Some(&active_elements),
+                            &crack_stencils,
+                            options.contact,
+                            0.0,
+                        );
+                    }
                     let frag_ids: Vec<String> =
                         new_frags.iter().map(|f| f.fragment_id.clone()).collect();
                     step_detached_count += new_frags.len();
@@ -2112,6 +2719,8 @@ pub fn solve_nonlinear_with_fracture(
                     break;
                 }
             }
+
+            max_crack_self_pen_overall = max_crack_self_pen_overall.max(step_crack_pen);
 
             // Compute step telemetry over active elements
             let mut max_vm = 0.0_f64;
@@ -2143,6 +2752,8 @@ pub fn solve_nonlinear_with_fracture(
                 active_element_count: active_cnt,
                 total_fracture_energy_j,
                 newly_detached_fragments: step_detached_count,
+                max_crack_self_penetration_m: step_crack_pen,
+                crack_self_contact_force_n: step_crack_force,
             });
             global_step_idx += 1;
         }
@@ -2194,6 +2805,7 @@ pub fn solve_nonlinear_with_fracture(
         total_eroded_elements: total_eroded,
         total_split_faces,
         total_fracture_energy_j,
+        max_crack_self_penetration_m: max_crack_self_pen_overall,
         elapsed_ms: start_time.elapsed().as_secs_f64() * 1000.0,
     })
 }
@@ -2379,7 +2991,9 @@ pub fn solve_deformable_contact_with_fracture(
     let mut body_split_faces: Vec<HashSet<(usize, usize)>> = (0..nb)
         .map(|_| HashSet::new())
         .collect();
+    let mut all_crack_pairs: Vec<CrackFacePair> = Vec::new();
     let mut body_fracture_energy = vec![0.0_f64; nb];
+    let mut max_crack_self_pen_overall = 0.0_f64;
 
     let mut step_reports = Vec::with_capacity(work_steps.len());
     let mut events = Vec::new();
@@ -2417,15 +3031,22 @@ pub fn solve_deformable_contact_with_fracture(
                     let min_k = body_damage_params[b]
                         .map(|p| p.min_residual_stiffness)
                         .unwrap_or(1e-3);
-                    body_damage[b]
-                        .iter()
-                        .map(|ds| match options.topology_mode {
-                            FractureTopologyMode::ElementErosion => ds.stiffness_scale(min_k),
-                            FractureTopologyMode::FaceSplitting => {
-                                effective_stiffness_factor(ds.damage, min_k)
-                            }
-                        })
-                        .collect()
+                    match options.topology_mode {
+                        FractureTopologyMode::ElementErosion => body_damage[b]
+                            .iter()
+                            .map(|ds| ds.stiffness_scale(min_k))
+                            .collect(),
+                        FractureTopologyMode::FaceSplitting => {
+                            compute_face_splitting_stiffness_scales(
+                                &work_bodies[b].mesh,
+                                &body_active[b],
+                                &body_damage[b],
+                                &all_crack_pairs,
+                                b,
+                                min_k,
+                            )
+                        }
+                    }
                 })
                 .collect();
 
@@ -2516,6 +3137,7 @@ pub fn solve_deformable_contact_with_fracture(
                                 let (u_cur_b, def_pos_b) =
                                     session.body_displacements_and_positions_mut(b);
                                 apply_face_splitting_step_with_map(
+                                    b,
                                     &mut work_bodies[b].mesh,
                                     u_cur_b,
                                     &mut prev_step_u[b],
@@ -2524,6 +3146,7 @@ pub fn solve_deformable_contact_with_fracture(
                                     &body_damage[b],
                                     &split_candidates,
                                     &mut body_split_faces[b],
+                                    &mut all_crack_pairs,
                                     &anchored_per_body[b],
                                     options.face_split_normal_alignment,
                                 )
@@ -2603,6 +3226,7 @@ pub fn solve_deformable_contact_with_fracture(
                     options.contact,
                     &body_active,
                     &rebuild_body_elements,
+                    &all_crack_pairs,
                 )?;
                 continue;
             }
@@ -2610,6 +3234,10 @@ pub fn solve_deformable_contact_with_fracture(
                 break;
             }
         }
+
+        let step_crack_pen = session.last_crack_self_penetration_m();
+        let step_crack_force = session.last_crack_self_contact_force_n();
+        max_crack_self_pen_overall = max_crack_self_pen_overall.max(step_crack_pen);
 
         let body_max_damage: Vec<f64> = (0..nb)
             .map(|b| {
@@ -2632,6 +3260,8 @@ pub fn solve_deformable_contact_with_fracture(
             body_active_count,
             body_fracture_energy_j: body_fracture_energy.clone(),
             newly_detached_fragments: step_detached_count,
+            max_crack_self_penetration_m: step_crack_pen,
+            crack_self_contact_force_n: step_crack_force,
         });
     }
 
@@ -2689,6 +3319,7 @@ pub fn solve_deformable_contact_with_fracture(
         body_deformed_positions,
         detached_fragments,
         conservation_checks,
+        max_crack_self_penetration_m: max_crack_self_pen_overall,
         elapsed_ms: start_time.elapsed().as_secs_f64() * 1000.0,
     })
 }
@@ -2925,4 +3556,583 @@ mod tests {
         assert_eq!(v_split.topology.boundary_edges_count, 0);
         assert!(v_split.is_valid_solid);
     }
+
+    #[test]
+    fn test_p5_t22_no_repeated_unaligned_fallback_splitting() {
+        // 4x2x2 structured box; fail one column of elements with crack normal n1 = +X
+        let mut mesh = build_structured_box_tet4(0.04, 0.02, 0.02, 4, 2, 2);
+        let n_elems = mesh.elements.len();
+        let active = vec![true; n_elems];
+        let mut u_cur = vec![0.0_f64; mesh.node_count() * 3];
+        let mut u_prev = vec![0.0_f64; mesh.node_count() * 3];
+        let mut def_pos: Vec<[f64; 3]> = mesh.nodes.iter().map(|n| n.position).collect();
+        let mut damage_states: Vec<ElementDamageState> =
+            (0..n_elems).map(|_| ElementDamageState::intact(1e-6)).collect();
+
+        // Mark elements in x in [0.01, 0.02] as failed with Mode-I crack normal = [1, 0, 0]
+        let mut failed = Vec::new();
+        for (e_idx, elem) in mesh.elements.iter().enumerate() {
+            let cx: f64 = elem
+                .node_indices
+                .iter()
+                .map(|&nid| def_pos[nid][0])
+                .sum::<f64>()
+                / 4.0;
+            if cx > 0.01 && cx < 0.02 {
+                damage_states[e_idx].damage = 1.0;
+                damage_states[e_idx].eroded = true;
+                damage_states[e_idx].crack_normal = [1.0, 0.0, 0.0];
+                failed.push(e_idx);
+            }
+        }
+        let anchored: HashSet<usize> = mesh
+            .nodes
+            .iter()
+            .filter(|n| n.position[0] <= 1e-9)
+            .map(|n| n.id)
+            .collect();
+        let mut split_faces = HashSet::new();
+        let mut crack_pairs = Vec::new();
+
+        // Pass 0 (primary failure): splits crack-aligned faces
+        let (split_0, _) = apply_face_splitting_step_with_map(
+            0,
+            &mut mesh,
+            &mut u_cur,
+            &mut u_prev,
+            &mut def_pos,
+            &active,
+            &damage_states,
+            &failed,
+            &mut split_faces,
+            &mut crack_pairs,
+            &anchored,
+            0.35,
+        );
+        assert!(split_0 > 0, "Primary pass must split aligned crack faces");
+        assert_eq!(crack_pairs.len(), split_0);
+
+        // Verify every split face has |n_face · x| >= 0.35 (no orthogonal y/z faces split!)
+        for cp in &crack_pairs {
+            let n_a = cp
+                .face_a_outward_normal(&mesh, &def_pos)
+                .expect("valid face normal");
+            assert!(
+                n_a.x.abs() >= 0.35,
+                "Split face normal {:?} is unaligned with crack normal [1,0,0]",
+                n_a
+            );
+        }
+
+        // Passes 1..4 (simulating prop_iter > 0 re-passing the same failed elements):
+        // Must NOT cascade-split orthogonal or opposite-side faces!
+        for iter in 1..=4 {
+            let (split_k, _) = apply_face_splitting_step_with_map(
+                0,
+                &mut mesh,
+                &mut u_cur,
+                &mut u_prev,
+                &mut def_pos,
+                &active,
+                &damage_states,
+                &failed,
+                &mut split_faces,
+                &mut crack_pairs,
+                &anchored,
+                0.35,
+            );
+            assert_eq!(
+                split_k, 0,
+                "Repeated pass {iter} must not cascade-split unaligned or opposite-side faces (got {split_k})"
+            );
+        }
+    }
+
+    #[test]
+    fn test_p5_t22_unilateral_crack_self_contact_zero_tension_and_compression_balance() {
+        use crate::tetra_mesh::TetElement;
+
+        // Two tetrahedra sharing the face x = 0, already split across x = 0:
+        //   elem 0 on x < 0: nodes [0:(0,0,0), 1:(0,1,0), 2:(0,0,1), 3:(-1,0,0)]
+        //   elem 1 on x > 0: nodes [4:(0,0,0), 5:(0,1,0), 6:(0,0,1), 7:(+1,0,0)]
+        let nodes = vec![
+            TetNode::new(0, [0.0, 0.0, 0.0]),
+            TetNode::new(1, [0.0, 0.01, 0.0]),
+            TetNode::new(2, [0.0, 0.0, 0.01]),
+            TetNode::new(3, [-0.01, 0.0, 0.0]),
+            TetNode::new(4, [0.0, 0.0, 0.0]),
+            TetNode::new(5, [0.0, 0.01, 0.0]),
+            TetNode::new(6, [0.0, 0.0, 0.01]),
+            TetNode::new(7, [0.01, 0.0, 0.0]),
+        ];
+        let elements = vec![
+            TetElement::new(0, [0, 1, 2, 3]),
+            TetElement::new(1, [4, 5, 6, 7]),
+        ];
+        let mesh = TetrahedralMesh::new(nodes, elements);
+        let pair = CrackFacePair {
+            body_idx: 0,
+            elem_a: 0,
+            face_a_local: [0, 1, 2],
+            elem_b: 1,
+            face_b_local: [0, 1, 2],
+        };
+        assert!(pair.has_duplicated_node(&mesh));
+
+        let reg = mcp_cad_core::material::MaterialRegistry::new();
+        let mat = J2MaterialParams::from_material(reg.get("steel_4140").unwrap()).unwrap();
+        let stencils = build_crack_self_contact_stencils_for_body(
+            0,
+            &mesh,
+            &mat,
+            &[pair],
+            Some(&[true, true]),
+            &[],
+            ContactSolverOptions::default(),
+            0.0,
+        );
+        assert_eq!(stencils.len(), 6, "3 split corners x 2 symmetric passes = 6 stencils");
+
+        let u0 = vec![0.0; mesh.node_count() * 3];
+
+        // 1. Open crack (tension): elem 0 shifts -1e-4 m in X, elem 1 shifts +1e-4 m in X => gap = +2e-4 > 0
+        let mut u_open = u0.clone();
+        for nid in 0..4 {
+            u_open[3 * nid] = -1e-4;
+        }
+        for nid in 4..8 {
+            u_open[3 * nid] = 1e-4;
+        }
+        let pos_open: Vec<[f64; 3]> = mesh
+            .nodes
+            .iter()
+            .enumerate()
+            .map(|(i, n)| [n.position[0] + u_open[3 * i], n.position[1], n.position[2]])
+            .collect();
+        let eval_open = evaluate_crack_self_contact_for_body(
+            0,
+            &stencils,
+            &[pair],
+            &mesh,
+            &pos_open,
+            &u_open,
+            &u0,
+            Some(&[true, true]),
+        );
+        assert!(
+            eval_open.iter().all(|cp| !cp.active && cp.t_n == 0.0),
+            "Open crack must generate ZERO tensile contact traction"
+        );
+        assert_eq!(
+            measure_crack_self_penetration_for_body(0, &[pair], &mesh, &pos_open, Some(&[true, true])),
+            0.0
+        );
+
+        // 2. Interpenetrating crack (compression): elem 0 shifts +5e-5 m, elem 1 shifts -5e-5 m => gap = -1e-4
+        let mut u_comp = u0.clone();
+        for nid in 0..4 {
+            u_comp[3 * nid] = 5e-5;
+        }
+        for nid in 4..8 {
+            u_comp[3 * nid] = -5e-5;
+        }
+        let pos_comp: Vec<[f64; 3]> = mesh
+            .nodes
+            .iter()
+            .enumerate()
+            .map(|(i, n)| [n.position[0] + u_comp[3 * i], n.position[1], n.position[2]])
+            .collect();
+        let pen = measure_crack_self_penetration_for_body(
+            0,
+            &[pair],
+            &mesh,
+            &pos_comp,
+            Some(&[true, true]),
+        );
+        assert!((pen - 1e-4).abs() < 1e-12, "Expected exact penetration 1e-4 m, got {pen:.3e}");
+
+        let eval_comp = evaluate_crack_self_contact_for_body(
+            0,
+            &stencils,
+            &[pair],
+            &mesh,
+            &pos_comp,
+            &u_comp,
+            &u0,
+            Some(&[true, true]),
+        );
+        assert_eq!(eval_comp.len(), 6);
+        let mut f_left_x = 0.0_f64;
+        let mut f_right_x = 0.0_f64;
+        for cp in &eval_comp {
+            assert!(cp.active && cp.t_n > 0.0);
+            let fx = cp.normal.x * cp.t_n * cp.area;
+            for &(nid, w) in &cp.dof_weights {
+                if nid < 4 {
+                    f_left_x += w * fx;
+                } else {
+                    f_right_x += w * fx;
+                }
+            }
+        }
+        // Left bank (elem 0) must be pushed in -X; right bank (elem 1) pushed in +X; Newton's 3rd law!
+        assert!(f_left_x < -1.0, "Left bank must receive -X repulsive force, got {f_left_x}");
+        assert!(f_right_x > 1.0, "Right bank must receive +X repulsive force, got {f_right_x}");
+        assert!(
+            (f_left_x + f_right_x).abs() < 1e-9 * f_right_x.abs(),
+            "Crack self-contact must satisfy Newton's 3rd law: f_left={f_left_x}, f_right={f_right_x}"
+        );
+    }
+
+    #[test]
+    fn test_p5_t57_tet10_face_splitting_mid_edge_duplication_and_conformity() {
+        let tet4 = TetrahedralMesh::from_box([0.0, 0.0, 0.0], [0.04, 0.02, 0.02], 4, 2, 2)
+            .expect("4x2x2 box mesh");
+        let n_corner_nodes = tet4.node_count();
+        let mut mesh = tet4.to_tet10();
+        assert!(mesh.is_tet10());
+        let n_elems = mesh.element_count();
+        let n_nodes_init = mesh.node_count();
+        assert!(n_nodes_init > n_corner_nodes);
+
+        let active = vec![true; n_elems];
+        let mut deformed: Vec<[f64; 3]> = mesh.nodes.iter().map(|n| n.position).collect();
+        let mut u_cur = vec![0.0; n_nodes_init * 3];
+        let mut u_prev = vec![0.0; n_nodes_init * 3];
+        let mut anchored = HashSet::new();
+        for n in &mesh.nodes {
+            if n.position[0] <= 1e-9 {
+                anchored.insert(n.id);
+            }
+        }
+
+        // Fail all elements whose centroid lies in the middle column x in [0.015, 0.025]
+        let mut failed_elems = Vec::new();
+        let mut damage_states = vec![ElementDamageState::default(); n_elems];
+        for (e, ds) in damage_states.iter_mut().enumerate().take(n_elems) {
+            let cs = element_corners(&mesh, e);
+            let cx = cs.iter().map(|&nid| mesh.nodes[nid].position[0]).sum::<f64>() * 0.25;
+            if (0.015..=0.025).contains(&cx) {
+                failed_elems.push(e);
+                ds.damage = 1.0;
+                ds.crack_normal = [1.0, 0.0, 0.0];
+            }
+        }
+        assert!(!failed_elems.is_empty());
+
+        let mut split_faces: HashSet<(usize, usize)> = HashSet::new();
+        let mut crack_pairs: Vec<CrackFacePair> = Vec::new();
+        let (newly_split, dup_map) = apply_face_splitting_step_with_map(
+            0,
+            &mut mesh,
+            &mut u_prev,
+            &mut u_cur,
+            &mut deformed,
+            &active,
+            &damage_states,
+            &failed_elems,
+            &mut split_faces,
+            &mut crack_pairs,
+            &anchored,
+            0.35,
+        );
+
+        assert!(newly_split > 0, "TET10 FaceSplitting must split interior faces");
+        assert_eq!(crack_pairs.len(), split_faces.len());
+        assert_eq!(deformed.len(), mesh.node_count());
+        assert_eq!(u_cur.len(), mesh.node_count() * 3);
+        assert_eq!(u_prev.len(), mesh.node_count() * 3);
+
+        let dup_corners = dup_map.iter().filter(|&&(orig, _)| orig < n_corner_nodes).count();
+        let dup_midedges = dup_map.iter().filter(|&&(orig, _)| orig >= n_corner_nodes).count();
+        assert!(
+            dup_corners > 0,
+            "Expected corner node duplication on TET10 split faces, got {dup_corners}"
+        );
+        assert!(
+            dup_midedges > 0,
+            "Expected mid-edge node duplication on TET10 split faces, got {dup_midedges}"
+        );
+
+        // Consistency between mesh.tet10_elements[e][0..4] and mesh.elements[e].node_indices
+        for e in 0..n_elems {
+            assert_eq!(
+                mesh.tet10_elements[e][..4],
+                mesh.elements[e].node_indices,
+                "TET10 corners must stay synchronized with elements[{e}].node_indices"
+            );
+        }
+
+        // Conformity check: every unsplit interior face shared by two tets must share ALL 6 T6 nodes
+        let mut face_owners: HashMap<[usize; 3], Vec<(usize, [u8; 3])>> = HashMap::new();
+        let local_faces: [[u8; 3]; 4] = [[0, 1, 2], [0, 1, 3], [0, 2, 3], [1, 2, 3]];
+        for e in 0..n_elems {
+            let ten = mesh.tet10_elements[e];
+            for lf in local_faces {
+                let mut key = [ten[lf[0] as usize], ten[lf[1] as usize], ten[lf[2] as usize]];
+                key.sort_unstable();
+                face_owners.entry(key).or_default().push((e, lf));
+            }
+        }
+        let mut checked_unsplit_t6 = 0usize;
+        for owners in face_owners.values() {
+            if owners.len() == 2 {
+                let (ea, lfa) = owners[0];
+                let (eb, lfb) = owners[1];
+                if split_faces.contains(&sorted_elem_pair(ea, eb)) {
+                    continue;
+                }
+                let ta = mesh.tet10_elements[ea];
+                let tb = mesh.tet10_elements[eb];
+                let mut nodes_a = [
+                    ta[lfa[0] as usize],
+                    ta[lfa[1] as usize],
+                    ta[lfa[2] as usize],
+                    ta[crate::contact::tet10_mid_edge_slot(lfa[0], lfa[1]) as usize],
+                    ta[crate::contact::tet10_mid_edge_slot(lfa[1], lfa[2]) as usize],
+                    ta[crate::contact::tet10_mid_edge_slot(lfa[2], lfa[0]) as usize],
+                ];
+                let mut nodes_b = [
+                    tb[lfb[0] as usize],
+                    tb[lfb[1] as usize],
+                    tb[lfb[2] as usize],
+                    tb[crate::contact::tet10_mid_edge_slot(lfb[0], lfb[1]) as usize],
+                    tb[crate::contact::tet10_mid_edge_slot(lfb[1], lfb[2]) as usize],
+                    tb[crate::contact::tet10_mid_edge_slot(lfb[2], lfb[0]) as usize],
+                ];
+                nodes_a.sort_unstable();
+                nodes_b.sort_unstable();
+                assert_eq!(
+                    nodes_a, nodes_b,
+                    "Unsplit T6 face between elems ({ea}, {eb}) must remain fully conforming"
+                );
+                checked_unsplit_t6 += 1;
+            }
+        }
+        assert!(checked_unsplit_t6 > 0);
+
+        // At least one split CrackFacePair must have duplicated mid-edge nodes between bank A & bank B
+        let pairs_with_dup_midedge = crack_pairs
+            .iter()
+            .filter(|cp| {
+                let fa = cp.face_a_nodes_t6(&mesh);
+                let fb = cp.face_b_nodes_matched_t6(&mesh);
+                (3..6).any(|k| fa[k] != fb[k])
+            })
+            .count();
+        assert!(
+            pairs_with_dup_midedge > 0,
+            "Split T6 CrackFacePairs must carry duplicated mid-edge nodes across crack banks"
+        );
+
+        // Idempotence: repeated passes must not split additional faces
+        for _ in 0..3 {
+            let (extra, extra_dups) = apply_face_splitting_step_with_map(
+                0,
+                &mut mesh,
+                &mut u_prev,
+                &mut u_cur,
+                &mut deformed,
+                &active,
+                &damage_states,
+                &failed_elems,
+                &mut split_faces,
+                &mut crack_pairs,
+                &anchored,
+                0.35,
+            );
+            assert_eq!(extra, 0, "Repeated TET10 FaceSplitting pass must be idempotent");
+            assert!(extra_dups.is_empty());
+        }
+    }
+
+    #[test]
+    fn test_p5_t57_tet10_unilateral_t6_crack_self_contact_zero_tension_and_compression_balance() {
+        // Two split TET10 tetrahedra sharing initial plane x = 0 (bank A: x <= 0, bank B: x >= 0).
+        let nodes = vec![
+            TetNode::new(0, [0.0, 0.0, 0.0]),
+            TetNode::new(1, [0.0, 0.01, 0.0]),
+            TetNode::new(2, [0.0, 0.0, 0.01]),
+            TetNode::new(3, [-0.01, 0.0, 0.0]),
+            TetNode::new(4, [0.0, 0.0, 0.0]),
+            TetNode::new(5, [0.0, 0.01, 0.0]),
+            TetNode::new(6, [0.0, 0.0, 0.01]),
+            TetNode::new(7, [0.01, 0.0, 0.0]),
+        ];
+        let elements = vec![
+            crate::tetra_mesh::TetElement::new(0, [0, 1, 2, 3]),
+            crate::tetra_mesh::TetElement::new(1, [4, 5, 6, 7]),
+        ];
+        let mesh = TetrahedralMesh::new(nodes, elements).to_tet10();
+        assert!(mesh.is_tet10());
+        assert_eq!(mesh.node_count(), 20);
+
+        let left_nodes: HashSet<usize> = mesh.tet10_elements[0].iter().copied().collect();
+        let right_nodes: HashSet<usize> = mesh.tet10_elements[1].iter().copied().collect();
+        assert!(left_nodes.is_disjoint(&right_nodes));
+
+        let pair = CrackFacePair {
+            body_idx: 0,
+            elem_a: 0,
+            face_a_local: [0, 1, 2],
+            elem_b: 1,
+            face_b_local: [0, 1, 2],
+        };
+        assert!(pair.has_duplicated_node(&mesh));
+
+        let reg = mcp_cad_core::material::MaterialRegistry::new();
+        let mat = J2MaterialParams::from_material(reg.get("steel_4140").unwrap()).unwrap();
+        let stencils = build_crack_self_contact_stencils_for_body(
+            0,
+            &mesh,
+            &mat,
+            &[pair],
+            Some(&[true, true]),
+            &[],
+            ContactSolverOptions::default(),
+            0.0,
+        );
+        assert_eq!(
+            stencils.len(),
+            12,
+            "6 split T6 nodes x 2 symmetric passes = 12 stencils"
+        );
+        let total_area_frac: f64 = stencils.iter().map(|s| s.area_fraction).sum();
+        assert!(
+            (total_area_frac - 1.0).abs() < 1e-12,
+            "T6 symmetric tributary area fractions must sum to 1.0 (got {total_area_frac})"
+        );
+
+        let u0 = vec![0.0; mesh.node_count() * 3];
+
+        // 1. Open crack (tension): bank A -> -1e-4, bank B -> +1e-4 => gap = +2e-4 > 0
+        let mut u_open = u0.clone();
+        for &nid in &left_nodes {
+            u_open[3 * nid] = -1e-4;
+        }
+        for &nid in &right_nodes {
+            u_open[3 * nid] = 1e-4;
+        }
+        let pos_open: Vec<[f64; 3]> = mesh
+            .nodes
+            .iter()
+            .enumerate()
+            .map(|(i, n)| [n.position[0] + u_open[3 * i], n.position[1], n.position[2]])
+            .collect();
+        let eval_open = evaluate_crack_self_contact_for_body(
+            0,
+            &stencils,
+            &[pair],
+            &mesh,
+            &pos_open,
+            &u_open,
+            &u0,
+            Some(&[true, true]),
+        );
+        assert!(
+            eval_open.iter().all(|cp| !cp.active && cp.t_n == 0.0),
+            "Open T6 crack must generate ZERO tensile contact traction"
+        );
+        assert_eq!(
+            measure_crack_self_penetration_for_body(0, &[pair], &mesh, &pos_open, Some(&[true, true])),
+            0.0
+        );
+
+        // 2. Uniform compressive interpenetration: bank A -> +5e-5, bank B -> -5e-5 => gap = -1e-4
+        let mut u_comp = u0.clone();
+        for &nid in &left_nodes {
+            u_comp[3 * nid] = 5e-5;
+        }
+        for &nid in &right_nodes {
+            u_comp[3 * nid] = -5e-5;
+        }
+        let pos_comp: Vec<[f64; 3]> = mesh
+            .nodes
+            .iter()
+            .enumerate()
+            .map(|(i, n)| [n.position[0] + u_comp[3 * i], n.position[1], n.position[2]])
+            .collect();
+        let pen = measure_crack_self_penetration_for_body(
+            0,
+            &[pair],
+            &mesh,
+            &pos_comp,
+            Some(&[true, true]),
+        );
+        assert!((pen - 1e-4).abs() < 1e-12, "Expected exact T6 penetration 1e-4 m, got {pen:.3e}");
+
+        let eval_comp = evaluate_crack_self_contact_for_body(
+            0,
+            &stencils,
+            &[pair],
+            &mesh,
+            &pos_comp,
+            &u_comp,
+            &u0,
+            Some(&[true, true]),
+        );
+        assert_eq!(eval_comp.len(), 12);
+        let mut f_left_x = 0.0_f64;
+        let mut f_right_x = 0.0_f64;
+        for cp in &eval_comp {
+            assert!(cp.active && cp.t_n > 0.0);
+            let fx = cp.normal.x * cp.t_n * cp.area;
+            for &(nid, w) in &cp.dof_weights {
+                if left_nodes.contains(&nid) {
+                    f_left_x += w * fx;
+                } else {
+                    f_right_x += w * fx;
+                }
+            }
+        }
+        assert!(f_left_x < -1.0, "Left T6 bank must receive -X repulsive force, got {f_left_x}");
+        assert!(f_right_x > 1.0, "Right T6 bank must receive +X repulsive force, got {f_right_x}");
+        assert!(
+            (f_left_x + f_right_x).abs() < 1e-9 * f_right_x.abs(),
+            "T6 crack self-contact must satisfy Newton's 3rd law: f_left={f_left_x}, f_right={f_right_x}"
+        );
+
+        // 3. Pure quadratic mid-edge bulge: corners remain at x = 0, while T6 mid-edge nodes bulge
+        //    +6e-5 m (bank A) and -6e-5 m (bank B) => exact mid-edge gap = -1.2e-4 m.
+        let fa_t6 = pair.face_a_nodes_t6(&mesh);
+        let fb_t6 = pair.face_b_nodes_matched_t6(&mesh);
+        let mut u_mid = u0.clone();
+        for k in 3..6 {
+            u_mid[3 * fa_t6[k]] = 6e-5;
+            u_mid[3 * fb_t6[k]] = -6e-5;
+        }
+        let pos_mid: Vec<[f64; 3]> = mesh
+            .nodes
+            .iter()
+            .enumerate()
+            .map(|(i, n)| [n.position[0] + u_mid[3 * i], n.position[1], n.position[2]])
+            .collect();
+        let pen_mid = measure_crack_self_penetration_for_body(
+            0,
+            &[pair],
+            &mesh,
+            &pos_mid,
+            Some(&[true, true]),
+        );
+        assert!(
+            (pen_mid - 1.2e-4).abs() < 1e-12,
+            "T6 penetration check must detect mid-edge bulge 1.2e-4 m, got {pen_mid:.3e}"
+        );
+        let eval_mid = evaluate_crack_self_contact_for_body(
+            0,
+            &stencils,
+            &[pair],
+            &mesh,
+            &pos_mid,
+            &u_mid,
+            &u0,
+            Some(&[true, true]),
+        );
+        let active_mid_count = eval_mid.iter().filter(|cp| cp.active && cp.t_n > 0.0).count();
+        assert_eq!(
+            active_mid_count, 6,
+            "All 6 symmetric T6 mid-edge stencils must activate under mid-edge bulge"
+        );
+    }
 }
+

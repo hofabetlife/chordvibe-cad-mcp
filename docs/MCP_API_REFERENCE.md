@@ -8,12 +8,13 @@
 ## Оглавление
 
 1. [Общие положения](#общие-положения)
+   - [Контракт единиц измерения (`[DECISION-UNITS-1]`)](#контракт-единиц-измерения-decision-units-1)
    - [Ошибки (Контракт ошибок MCP и JSON-RPC)](#ошибки)
 2. [Группа 1: Управление деталями и материалами](#группа-1-управление-деталями-и-материалами)
    - [1. `create_part`](#1-create_part)
    - [2. `list_parts`](#2-list_parts)
    - [3. `delete_part`](#3-delete_part)
-3. [Группа 2: Параметрическое DAG-моделирование и тесселяция](#группа-2-параметрическое-dag-моделирование-и-тесселяция)
+3. [Группа 2: Параметрическое DAG-моделирование](#группа-2-параметрическое-dag-моделирование)
    - [4. `add_feature_primitive`](#4-add_feature_primitive)
    - [5. `cut_hole`](#5-cut_hole)
    - [6. `modify_feature`](#6-modify_feature)
@@ -28,7 +29,7 @@
 5. [Группа 4: Конечно-элементный анализ прочности (FEA)](#группа-4-конечно-элементный-анализ-прочности-fea)
    - [14. `run_fea_analysis`](#14-run_fea_analysis)
    - [15. `get_fea_heatmap_image`](#15-get_fea_heatmap_image)
-6. [Группа 5: Визуализация, экспорт и импорт](#группа-5-визуализация-экспорт-и-импорт)
+6. [Группа 5: Визуализация, превью, экспорт и импорт](#группа-5-визуализация-превью-экспорт-и-импорт)
    - [16. `capture_viewport`](#16-capture_viewport)
    - [17. `open_preview_window`](#17-open_preview_window)
    - [18. `import_stl`](#18-import_stl)
@@ -264,9 +265,10 @@
 #### Входные параметры
 | Параметр | Тип | Обязательный | Описание |
 |---|---|---|---|
-| `name` | `string` | Да | Человекочитаемое имя детали (например, `"mounting_bracket"`). Идентификаторы `"ground"` и `"world"` (в любом регистре) зарезервированы под статический якорь сцены/физики и запрещены к использованию (возвращают `INVALID_ARGUMENT`) |
-| `material` | `string` | Да | Идентификатор материала из базы пресетов |
-| `is_fixed` | `boolean` | Нет | Закрепить деталь неподвижно в мировом пространстве (статическое тело с бесконечной массой для физических расчетов и кинематики, например станина или корпус редуктора). По умолчанию `false` |
+| `name` | `string` | Да | Человекочитаемое непустое имя детали (например, `"mounting_bracket"`). Пустые и состоящие только из пробелов строки отклоняются с кодом `INVALID_ARGUMENT` (`param: "name"`) |
+| `material` | `string` | Да | Идентификатор материала из базы пресетов или канонический алиас (см. список ниже) |
+| `part_id` | `string` | Нет | Пользовательский непустой идентификатор детали (алиас `id`; по умолчанию генерируется автоматически в формате `part-<uuid>`). Пустые/пробельные строки, нестроковые значения и зарезервированные идентификаторы `"ground"` / `"world"` (в любом регистре) отклоняются с кодом `INVALID_ARGUMENT` (`param: "part_id"`); дубликат существующего ID возвращает `PART_ALREADY_EXISTS` |
+| `is_fixed` | `boolean` | Нет | Закрепить деталь неподвижно в мировом пространстве (статическое тело с бесконечной массой для физических расчетов и кинематики, например станина или корпус редуктора). По умолчанию `false`; небулевы ненулевые значения отклоняются с `INVALID_ARGUMENT` (`param: "is_fixed"`) |
 
 **Доступные пресеты материалов (10 пресетов и поддерживаемые канонические алиасы)**:
 - `aluminum_6061_t6` (алиасы: `alu_6061`, `Al6061-T6`, `Al-6061-T6`, `aluminum_6061`): Авиационный алюминиевый сплав ($E=68.9$ GPa, $\sigma_y=276$ MPa, $\rho=2700$ kg/m³).
@@ -289,8 +291,10 @@
   "params": {
     "name": "create_part",
     "arguments": {
+      "part_id": "cantilever_beam_1",
       "name": "cantilever_beam",
-      "material": "steel_structural_aisi1020"
+      "material": "steel_structural_aisi1020",
+      "is_fixed": false
     }
   }
 }
@@ -305,7 +309,7 @@
     "content": [
       {
         "type": "text",
-        "text": "{\n  \"part_id\": \"part-a1b2c3d4e5f64789\"\n}"
+        "text": "{\n  \"part_id\": \"cantilever_beam_1\",\n  \"is_fixed\": false,\n  \"revision\": 0,\n  \"length_unit\": \"mm\",\n  \"units\": {\n    \"length\": \"mm\",\n    \"area\": \"mm^2\",\n    \"volume\": \"mm^3\",\n    \"mass\": \"kg\",\n    \"force\": \"N\",\n    \"stress\": \"MPa\"\n  }\n}"
       }
     ]
   }
@@ -705,7 +709,7 @@
 | `anchor_b` | `[number, number, number]` | Нет | Точка крепления `[x, y, z]` в локальной СК детали B в активной `length_unit` (`"mm"` по умолчанию, или `"m"`). По умолчанию `[0, 0, 0]` |
 | `axis` | `[number, number, number]` | Нет | Безразмерный ненулевой направляющий вектор оси `[x, y, z]` ($\lVert v \rVert \ge 10^{-7}$): по умолчанию `[0, 0, 1]` для `"revolute"` и `"gear"` (как фолбэк для `axis_a`/`axis_b`), `[1, 0, 0]` для `"prismatic"` |
 | `limits` | `[number, number]` | Нет | Пределы движения `[min, max]` (`min <= max`): для `"revolute"` — в градусах (`deg`) по умолчанию (либо в радианах `rad` при `limits_unit: "rad"`); для `"prismatic"` — в активной `length_unit` (`"mm"` по умолчанию, или `"m"`) |
-| `limits_unit` | `string` | Нет | Единица измерения `limits` для вращательного шарнира (`"revolute"`): `"deg"` (по умолчанию) или `"rad"` |
+| `limits_unit` | `string` | Нет | Единица измерения `limits` для вращательного шарнира (`"revolute"`): `"deg"` (по умолчанию) или `"rad"` (регистронезависимо; иные или нестроковые значения отклоняются с `INVALID_ARGUMENT`, `param: "limits_unit"`) |
 | `ratio` | `number` | Нет | Безразмерное передаточное отношение для `joint_type: "gear"` в кинематической связи $\omega_B \cdot \hat{\mathbf{z}}_B = -\text{ratio}\,(\omega_A \cdot \hat{\mathbf{z}}_A)$. Конечное ненулевое число ($\lvert\text{ratio}\rvert \ge 10^{-9}$). Положительное значение задаёт встречное вращение (внешнее зацепление), отрицательное — сонаправленное (внутреннее зацепление). По умолчанию `1.0`, если не заданы `teeth_a`/`teeth_b` |
 | `teeth_a` | `number` | Нет | Число зубьев ведущей шестерни $z_A$ (альтернатива `ratio`, строго положительное число $> 0$); вместе с `teeth_b` вычисляет `ratio = teeth_a / teeth_b` ($\omega_B = -(z_A / z_B)\,\omega_A$) |
 | `teeth_b` | `number` | Нет | Число зубьев ведомой шестерни $z_B$ (альтернатива `ratio`, строго положительное число $> 0$); вместе с `teeth_a` вычисляет `ratio = teeth_a / teeth_b` |
@@ -1145,12 +1149,12 @@
 #### Входные параметры
 | Параметр | Тип | Обязательный | Описание |
 |---|---|---|---|
-| `filepath` | `string` | Да (или `file_path`) | Путь к STL-файлу на диске |
-| `file_path` | `string` | Нет | Алиас параметра `filepath` |
-| `part_id` | `string` | Нет | Пользовательский уникальный идентификатор детали (по умолчанию `part-<UUID>`). Запрещены зарезервированные имена `ground` и `world`. При дублировании возвращается ошибка `PART_ALREADY_EXISTS`. |
-| `name` | `string` | Нет | Пользовательское имя детали (по умолчанию имя файла) |
-| `material` | `string` | Нет | Идентификатор материала из реестра (по умолчанию `steel_structural_aisi1020`) |
-| `is_fixed` | `boolean` | Нет | Закреплена ли деталь в пространстве симуляции физики (`true` — статический `TriMesh`, `false` — динамический `ConvexHull`; по умолчанию `false`). Деталь автоматически регистрируется в `physics_world`. |
+| `filepath` | `string` | Да (или `file_path`) | Непустой путь к STL-файлу на диске (пустые/пробельные и нестроковые значения отклоняются с `INVALID_ARGUMENT` до файлового I/O) |
+| `file_path` | `string` | Нет | Алиас параметра `filepath` (подчиняется тем же строгим проверкам непустой строки) |
+| `part_id` | `string` | Нет | Пользовательский уникальный непустой идентификатор детали (алиас `id`, по умолчанию `part-<UUID>`). Пустые/пробельные/нестроковые значения и зарезервированные имена `ground`/`world` отклоняются с `INVALID_ARGUMENT`, а дублирование — с `PART_ALREADY_EXISTS` **до** чтения STL-файла. |
+| `name` | `string` | Нет | Пользовательское непустое имя детали (по умолчанию имя файла; пустые/пробельные и нестроковые значения отклоняются с `INVALID_ARGUMENT` до файлового I/O) |
+| `material` | `string` | Нет | Непустой идентификатор материала из реестра (по умолчанию `steel_structural_aisi1020`; нестроковые/пустые значения отклоняются с `INVALID_ARGUMENT`, неизвестный материал — с `UNKNOWN_MATERIAL` до чтения STL-файла) |
+| `is_fixed` | `boolean` | Нет | Закреплена ли деталь в пространстве симуляции физики (`true` — статический `TriMesh`, `false` — динамический `ConvexHull`; по умолчанию `false`; небулевы ненулевые значения отклоняются с `INVALID_ARGUMENT` до чтения STL-файла). Деталь автоматически регистрируется в `physics_world`. |
 | `length_unit` | `string` | Нет | Переопределение единицы длины в ответе (`"mm"` или `"m"`) |
 
 #### Пример запроса
@@ -1485,14 +1489,15 @@
 | `name` | `string` | Нет | Человекочитаемое наименование материала (если `name != id`, дополнительно регистрирует синоним в реестре) |
 | `ultimate_strength_pa` | `number` | Нет | Предел прочности на растяжение $\sigma_u$ в паскалях (`Pa`, должен удовлетворять $\sigma_u \ge \sigma_y > 0$). При одновременной передаче с `ultimate_strength_mpa` имеет приоритет `ultimate_strength_pa`. По умолчанию: $1.25\,\sigma_y$ для `"ductile"`, $\sigma_y$ для `"brittle"` |
 | `ultimate_strength_mpa` | `number` | Нет | Предел прочности на растяжение $\sigma_u$ в мегапаскалях (`MPa`, конвертируется в `Pa` умножением на $10^6$; $\sigma_u \ge \sigma_y > 0$). Используется, если не задан `ultimate_strength_pa` |
-| `hardening_modulus_pa` | `number` | Нет | Модуль изотропного линейного упрочнения $H$ в паскалях (`Pa`, $H \ge 0$). По умолчанию: $0.01\,E$ для `"ductile"`, `0.0` для `"brittle"` |
+| `hardening_modulus_pa` | `number` | Нет | Модуль изотропного линейного упрочнения $H$ в паскалях (`Pa`, $H \ge 0$). При одновременной передаче с `hardening_modulus_gpa` имеет приоритет `hardening_modulus_pa`. По умолчанию: $0.01\,E$ для `"ductile"`, `0.0` для `"brittle"` |
+| `hardening_modulus_gpa` | `number` | Нет | Модуль изотропного линейного упрочнения $H$ в гигапаскалях (`GPa`, конвертируется в `Pa` умножением на $10^9$; $H \ge 0$). Используется, если не задан `hardening_modulus_pa` |
 | `fracture_strain` | `number` | Нет | Критическая эквивалентная пластическая деформация разрушения $\varepsilon_f$ (безразмерная, $\varepsilon_f > 0$). По умолчанию: `0.15` для `"ductile"`, `0.002` для `"brittle"` |
 | `fracture_energy_j_m2` | `number` | Нет | Удельная энергия разрушения $G_f$ в джоулях на квадратный метр (`J/m²`, $G_f > 0$). По умолчанию: `15000.0` для `"ductile"`, `50.0` для `"brittle"` |
 | `friction_coeff` | `number` | Нет | Коэффициент сухого трения скольжения Кулона $\mu$ (безразмерный, $\mu \ge 0$). По умолчанию: `0.25` для `"ductile"`, `0.20` для `"brittle"` |
 | `failure_mode` | `"ductile" \| "brittle"` | Нет | Конститутивный режим разрушения: `"ductile"` (вязкий $J_2$/Райс–Трейси, по умолчанию) или `"brittle"` (хрупкий критерий Ренкина $\sigma_1 \ge \sigma_u$). Выбор `"brittle"` также переключает физические значения по умолчанию для неуказанных полей Фазы 5 |
 
-> **Физические инварианты валидации (`INVALID_ARGUMENT`):**  
-> При регистрации проверяются все конститутивные ограничения: $E > 0$, $0 < \nu < 0.5$, $\rho > 0$, $\sigma_u \ge \sigma_y > 0$, $H \ge 0$, $\varepsilon_f > 0$, $G_f > 0$, $\mu \ge 0$, `failure_mode ∈ {"ductile", "brittle"}`. Все числовые значения должны быть конечными (`f64::is_finite`).
+> **Физические инварианты и строгая валидация типов (`INVALID_ARGUMENT`):**  
+> При регистрации проверяются все конститутивные ограничения: $E > 0$, $0 < \nu < 0.5$, $\rho > 0$, $\sigma_u \ge \sigma_y > 0$, $H \ge 0$, $\varepsilon_f > 0$, $G_f > 0$, $\mu \ge 0$, `failure_mode ∈ {"ductile", "brittle"}`. Все числовые значения должны быть конечными (`f64::is_finite`). Явно переданные ненулевые (`!is_null()`) опциональные поля (`name`, `failure_mode` и все параметры Фазы 5) строго проверяются на соответствие JSON-типу (непустая строка для `name`, строка для `failure_mode`, конечные числа для числовых полей); `null` трактуется как пропуск параметра со значением по умолчанию.
 
 #### Пример запроса
 ```json
@@ -1529,7 +1534,7 @@
     "content": [
       {
         "type": "text",
-        "text": "{\n  \"status\": \"material_registered\",\n  \"material_id\": \"carbon_fiber_t700\",\n  \"properties\": {\n    \"name\": \"Carbon Fiber High Modulus T700\",\n    \"young_modulus_gpa\": 230.0,\n    \"young_modulus_pa\": 230000000000.0,\n    \"poisson_ratio\": 0.3,\n    \"yield_strength_mpa\": 1600.0,\n    \"yield_strength_pa\": 1600000000.0,\n    \"ultimate_strength_pa\": 2200000000.0,\n    \"ultimate_strength_mpa\": 2200.0,\n    \"hardening_modulus_pa\": 2500000000.0,\n    \"fracture_strain\": 0.018,\n    \"fracture_energy_j_m2\": 12000.0,\n    \"friction_coeff\": 0.22,\n    \"failure_mode\": \"brittle\",\n    \"density_kg_m3\": 1750.0\n  },\n  \"units\": {\n    \"length\": \"mm\",\n    \"area\": \"mm²\",\n    \"volume\": \"mm³\",\n    \"volume_si\": \"m³\",\n    \"mass\": \"kg\",\n    \"density\": \"kg/m³\",\n    \"force\": \"N\",\n    \"torque\": \"N·m\",\n    \"stress\": \"MPa\",\n    \"stress_output\": \"MPa\",\n    \"young_modulus\": \"GPa\",\n    \"displacement\": \"mm\",\n    \"displacement_output\": \"mm\",\n    \"angle\": \"deg\",\n    \"angular_velocity\": \"rad/s\",\n    \"linear_velocity\": \"m/s\",\n    \"time\": \"s\"\n  }\n}"
+        "text": "{\n  \"status\": \"material_registered\",\n  \"material_id\": \"carbon_fiber_t700\",\n  \"properties\": {\n    \"name\": \"Carbon Fiber High Modulus T700\",\n    \"young_modulus_gpa\": 230.0,\n    \"young_modulus_pa\": 230000000000.0,\n    \"poisson_ratio\": 0.3,\n    \"yield_strength_mpa\": 1600.0,\n    \"yield_strength_pa\": 1600000000.0,\n    \"ultimate_strength_pa\": 2200000000.0,\n    \"ultimate_strength_mpa\": 2200.0,\n    \"hardening_modulus_pa\": 2500000000.0,\n    \"hardening_modulus_gpa\": 2.5,\n    \"fracture_strain\": 0.018,\n    \"fracture_energy_j_m2\": 12000.0,\n    \"friction_coeff\": 0.22,\n    \"failure_mode\": \"brittle\",\n    \"density_kg_m3\": 1750.0\n  },\n  \"units\": {\n    \"length\": \"mm\",\n    \"area\": \"mm²\",\n    \"volume\": \"mm³\",\n    \"volume_si\": \"m³\",\n    \"mass\": \"kg\",\n    \"density\": \"kg/m³\",\n    \"force\": \"N\",\n    \"torque\": \"N·m\",\n    \"stress\": \"MPa\",\n    \"stress_output\": \"MPa\",\n    \"young_modulus\": \"GPa\",\n    \"displacement\": \"mm\",\n    \"displacement_output\": \"mm\",\n    \"angle\": \"deg\",\n    \"angular_velocity\": \"rad/s\",\n    \"linear_velocity\": \"m/s\",\n    \"time\": \"s\"\n  }\n}"
       }
     ]
   }
@@ -2025,17 +2030,19 @@
 | `module` | `number` | **Да\*** | Модуль зацепления $m$ в активном `length_unit` (`mm` или `m`) |
 | `teeth` | `integer` | **Да\*** | Число зубьев $z$ ($\ge 3$) |
 | `face_width` | `number` | **Да\*** | Ширина зубчатого венца $b$ в активном `length_unit` (`mm` или `m`) |
-| `torque` | `number` | **Да\*\*** | Передаваемый крутящий момент $T$ в Н·м |
-| `power_watts` / `power_kw` | `number` | **Да\*\*** | Передаваемая мощность в Вт или кВт (альтернатива `torque` при указанном `speed_rpm`) |
+| `torque` | `number` | **Да\*\*** | Передаваемый крутящий момент $T$ в Н·м (`> 0`; неположительные значения отклоняются с `INVALID_ARGUMENT`) |
+| `power_watts` / `power_kw` | `number` | **Да\*\*** | Передаваемая мощность в Вт или кВт (`> 0`; альтернатива `torque` при указанном `speed_rpm != 0`) |
 | `speed_rpm` | `number` | Нет | Частота вращения в об/мин (для расчёта скорости $V$ и коэффициента Барта $K_v$) |
-| `pressure_angle_deg` | `number` | Нет | Угол зацепления в градусах (по умолчанию `20.0`) |
-| `material` | `string` | Нет | Идентификатор или алиас материала шестерни (по умолчанию `"steel_structural_aisi1020"`) |
-| `allowable_bending_stress_mpa` | `number` | Нет | Допускаемое напряжение изгиба в МПа (переопределяет предел текучести) |
-| `yield_strength_mpa` | `number` | Нет | Предел текучести материала в МПа |
-| `manufacturing_method` | `"commercial_cut" \| "precision_ground" \| "static"` | Нет | Метод обработки для коэффициента Барта (по умолчанию `"commercial_cut"` при вращении) |
-| `mating_teeth` | `integer` | Нет | Число зубьев парного колеса $z_2$ (по умолчанию равно $z$) |
+| `pressure_angle_deg` | `number` | Нет | Угол зацепления в градусах в интервале `(0.0, 90.0)` (по умолчанию `20.0`) |
+| `material` | `string` | Нет | Идентификатор или алиас материала шестерни из реестра (по умолчанию `"steel_structural_aisi1020"`; для незарегистрированного пользовательского идентификатора требуется полный набор ручных переопределений `yield_strength_mpa`/`allowable_bending_stress_mpa`, `youngs_modulus_gpa` и `poissons_ratio`, иначе возвращается `UNKNOWN_MATERIAL`) |
+| `allowable_bending_stress_mpa` | `number` | Нет | Допускаемое напряжение изгиба в МПа (`> 0`; переопределяет предел текучести) |
+| `yield_strength_mpa` | `number` | Нет | Предел текучести материала в МПа (`> 0`) |
+| `youngs_modulus_gpa` | `number` | Нет | Модуль Юнга материала $E$ в ГПа (`GPa`, `> 0`; алиас `young_modulus_gpa`; переопределяет значение из реестра и обязателен вместе с `poissons_ratio` и `yield_strength_mpa`/`allowable_bending_stress_mpa` при незарегистрированном `material`) |
+| `poissons_ratio` | `number` | Нет | Коэффициент Пуассона материала $\nu$ (безразмерный, `dimensionless`, в интервале `(-1.0, 0.5)`; алиас `poisson_ratio`; переопределяет значение из реестра и обязателен вместе с `youngs_modulus_gpa` и `yield_strength_mpa`/`allowable_bending_stress_mpa` при незарегистрированном `material`) |
+| `manufacturing_method` | `"commercial_cut" \| "precision_ground" \| "static"` | Нет | Метод обработки для коэффициента Барта (по умолчанию `"commercial_cut"` при вращении; неизвестные значения отклоняются с `INVALID_ARGUMENT`) |
+| `mating_teeth` | `integer` | Нет | Число зубьев парного колеса $z_2$ (целое $\ge 3$; по умолчанию равно $z$) |
 | `mating_material` | `string` | Нет | Материал парного колеса (по умолчанию совпадает с ведущей шестерней) |
-| `allowable_contact_stress_mpa` | `number` | Нет | Допускаемое контактное напряжение в МПа |
+| `allowable_contact_stress_mpa` | `number` | Нет | Допускаемое контактное напряжение в МПа (`> 0`) |
 | `length_unit` | `"mm" \| "m"` | Нет | Опциональное локальное переопределение единиц длины |
 
 *\* Если передан `part_id` детали с операцией `spur_gear`, геометрические параметры берутся из DAG по умолчанию.*  
@@ -2082,7 +2089,7 @@
   "warnings": [],
   "assumptions": [
     "Lewis bending formulation assumes full transmitted tangential load Wt is applied at the tip of a single tooth without load sharing.",
-    "Barth dynamic velocity factor Kv assumes commercially cut/milled spur gears in SI units: Kv = (6.1 + V) / 6.1.",
+    "Barth dynamic velocity factor Kv assumes quasi-static/low-speed loading: Kv = 1.0.",
     "Hertz contact stress assumes external spur gears in pitch point contact with cylindrical profile curvature r_i = 0.5 * d_i * sin(alpha).",
     "ISO/AGMA nominal factors are assumed (rim thickness KB = 1.0, load distribution Km = 1.0, stress concentration Kf = 1.0)."
   ],
@@ -2318,21 +2325,51 @@
 
 Запускает, опрашивает статус или отменяет серверное предзапекание сопряжённой неявной динамической симуляции **`HHT-α`** (`f64`, безусловно устойчивый интегратор без ограничения шага по условию Куранта CFL, многопоточная `rayon`-сборка, разреженный решатель `RCM LDL^T` / `IC(0)-PCG` / `SSOR-PCG`, $J_2$-пластичность, деформируемый контакт с трением Кулона, локальное разрушение и синхронизация отделившихся фрагментов в `PhysicsWorld`) с потоковой передачей прогресса по SSE (`/api/coupled-sim/events` и `/sse`) и покадровым кэшированием результатов на сервере (`P5-T6`).
 
+> **Правила вызова для ИИ-агентов:**
+> 1. **Сразу много кадров за один вызов:** Задавайте полную физическую длительность процесса `duration_s` и шаг `dt_ms` (или `output_fps` / `max_frames`), чтобы сервер рассчитал всю серию кадров (например, 15–50+ кадров) за один запуск. Никогда не запускайте симуляцию по 1 кадру в цикле.
+> 2. **Режим точности `"standard"` по умолчанию:** Для многотельных контактных задач и зубчатых передач всегда начинайте с `"accuracy_level": "standard"`. В режимах `"high"` и `"ultra"` (`TET10`) даже первый шаг Ньютона–Рафсона с контактом может занимать 30–90+ секунд.
+> 3. **Нулевой кадр ($t=0$) и ожидание завершения:** При старте расчёта сервер сразу записывает начальное состояние `frame_index = 0` ($t=0$), поэтому во время решения 1-го шага отображается `frames_cached: 1, step_count: 0` — это нормальный процесс решения, не отменяйте задачу. И `action: "bake"`, и `action: "status"` по умолчанию ждут до `wait_timeout_ms` (`30000` мс по умолчанию, максимум `120000` мс) **полного завершения всей симуляции** (`state == "completed"`), а не возвращают управление после каждого нового кадра (если явно не передан `"wait_for_new_frame": true`).
+
 #### Входные параметры
 | Параметр | Тип | Обязательный | Описание |
 |---|---|:---:|---|
-| `action` | `"bake" \| "status" \| "cancel"` | Нет | Режим работы: `"bake"` (по умолчанию), `"status"` или `"cancel"` |
-| `job_id` | `string` | Нет | Идентификатор задачи для `action="status"` / `"cancel"` (по умолчанию последняя задача) |
-| `accuracy_level` | `"standard" \| "high" \| "ultra"` | Нет | Профиль точности (`standard`: `TET4` coarse, `high`: boundary-snapped medium, `ultra`: криволинейная `TET10` High) |
-| `part_ids` | `string[]` | Нет | Список ID деталей для расчёта (по умолчанию все непустые детали сцены) |
-| `duration_s` | `number` | Нет | Длительность физического расчёта в секундах (по умолчанию `0.02`) |
-| `dt_ms`, `dt_min_ms`, `dt_max_ms` | `number` | Нет | Начальный, минимальный и максимальный адаптивный шаг $\Delta t$ в миллисекундах (не ограничен CFL) |
-| `hht_alpha` | `number` | Нет | Параметр численного демпфирования $\alpha \in [-0.3, 0.0]$ (по умолчанию `-0.05`; `0.0` — консервативный Newmark) |
-| `mass_matrix` | `"consistent" \| "lumped"` | Нет | Тип матрицы масс (согласованная или строго положительная диагональная / HRZ для `TET10`) |
-| `linear_solver` | `"auto" \| "ldlt" \| "ic_pcg" \| "ssor_pcg" \| "jacobi_pcg"` | Нет | Разреженный линейный решатель |
-| `fixed_faces`, `loads`, `initial_velocities`, `gravity`, `force_curve` | `array \| object` | Нет | Граничные условия, силы (Н), начальные скорости (м/с), гравитация ($\text{м/с}^2$) и временной профиль нагрузки |
-| `use_physics_joints` | `boolean` | Нет | `true` (по умолчанию) — автоматически извлекает активные шарниры и моторы (`Revolute`, `Prismatic`, `Fixed`, `Gear`) из `PhysicsWorld` в динамические ступицы `HHT-α` (`P5-T14`) |
-| `async_mode` | `boolean` | Нет | `true` — запуск в фоновом потоке с немедленным возвратом `job_id` и SSE-стримингом; `false` (по умолчанию) — синхронное ожидание завершения |
+| `action` | `"bake" \| "status" \| "cancel"` | Нет | Режим работы: `"bake"` (по умолчанию — запуск нового многокадрового предрасчёта `HHT-α`), `"status"` (ожидание завершения до `wait_timeout_ms` или моментальный снимок при `wait_timeout_ms: 0`), `"cancel"` (остановка активной задачи) |
+| `job_id` | `string` | Нет | Идентификатор задачи предрасчёта для `action: "status"` или `"cancel"` (по умолчанию последняя задача) |
+| `wait_timeout_ms` | `integer` | Нет | Ограниченное окно ожидания завершения симуляции в миллисекундах (`ms`, по умолчанию `30000` мс, максимум `120000` мс) для `action: "bake"` (когда `async_mode` не указан) и `action: "status"` (передайте `0` в `status` для неблокирующего снимка) |
+| `wait_for_new_frame` | `boolean` | Нет | Для `action: "status"`: при `false` (по умолчанию) ждёт полного завершения расчёта или истечения `wait_timeout_ms`; при `true` возвращает управление сразу после кэширования хотя бы одного нового кадра |
+| `accuracy_level` | `"standard" \| "high" \| "ultra"` | Нет | Профиль точности (по умолчанию `"standard"`): `"standard"` (`TET4`, `coarse`, `AccuracyMode::Fast` — рекомендуется по умолчанию для контактных сборок), `"high"` (`medium`, `AccuracyMode::Standard`, boundary-snapped), `"ultra"` (криволинейный `TET10`, `coarse`, `AccuracyMode::High`) |
+| `part_ids` | `string[]` | Нет | Список ID деталей для включения в сопряжённую симуляцию (по умолчанию все непустые детали сцены в алфавитном порядке; при явной передаче массив должен быть непустым) |
+| `duration_s` | `number` | Нет | Полная физическая длительность симуляции в секундах (`s`, конечное число в `(0, 600]`, по умолчанию `0.02` с) |
+| `dt_ms` | `number` | Нет | Начальный адаптивный шаг времени `HHT-α` в миллисекундах (`ms`, `> 0`, не ограничен CFL; по умолчанию `clamp(duration_s / 20, 0.1, 2.0)` мс для `"standard"` и `clamp(duration_s / 30, 0.05, 1.5)` мс для `"high"` / `"ultra"`) |
+| `dt_min_ms` | `number` | Нет | Минимальный предел адаптивной бисекции шага времени в миллисекундах (`ms`, `> 0`; по умолчанию `0.001` мс для `"standard"`, `0.0005` мс для `"high"`, `0.0001` мс для `"ultra"`; автоматически ограничивается сверху значением `dt_ms`) |
+| `dt_max_ms` | `number` | Нет | Максимальный предел адаптивного шага времени в миллисекундах (`ms`, `> 0`; по умолчанию `clamp(duration_s / 5, dt_ms, 10.0)` мс для `"standard"` и `clamp(duration_s / 8, dt_ms, 5.0)` мс для `"high"` / `"ultra"`; автоматически повышается до `dt_ms`, если меньше `dt_ms`) |
+| `output_fps` | `number` | Нет | Целевая частота сохранения кадров в кэше таймлайна в кадрах в секунду (`Hz` / `1/s`, `> 0`; задаёт интервал `1 / output_fps` с; если не указано, сохраняется каждый принятый шаг до `max_frames`) |
+| `max_frames` | `integer` | Нет | Максимальное число кэшируемых кадров таймлайна на сервере (целое число в `1..5000`; по умолчанию `300` для `"standard"`, `600` для `"high"`, `1200` для `"ultra"`) |
+| `hht_alpha` | `number` | Нет | Безразмерный параметр численного демпфирования Hilber–Hughes–Taylor $\alpha \in [-0.3, 0.0]$ (по умолчанию `-0.05`; `0.0` — консервативный метод Ньюмарка без алгоритмического демпфирования) |
+| `mass_matrix` | `"consistent" \| "lumped"` | Нет | Формулировка матрицы масс: `"consistent"` (по умолчанию — согласованная полная матрица $\mathbf{M}$) или `"lumped"` (строго положительная диагональная / HRZ-диагонализация для `TET10`) |
+| `linear_solver` | `"auto" \| "ldlt" \| "ic_pcg" \| "ssor_pcg" \| "jacobi_pcg"` | Нет | Разреженный линейный решатель (по умолчанию `"auto"` — прямой `RCM LDL^T` для малых/средних систем и `IC(0)-PCG` для крупных; поддерживаются также алиасы `"sparse_direct"`/`"direct"` и `"ic0_pcg"`) |
+| `mesh_density` | `"coarse" \| "medium" \| "fine"` | Нет | Опциональное переопределение плотности тетраэдральной сетки (по умолчанию определяется профилем `accuracy_level`: `"coarse"` для `"standard"` и `"ultra"`, `"medium"` для `"high"`) |
+| `enable_plasticity` | `boolean` | Нет | Включение $J_2$-упруго-пластического возврата фон Мизеса (`Radial Return Mapping`, по умолчанию `true`) |
+| `enable_fracture` | `boolean` | Нет | Включение локальной континуальной повреждаемости $D \in [0, 1]$, эрозии элементов и выделения отделившихся 3D-фрагментов (по умолчанию `true`) |
+| `enable_contact` | `boolean` | Нет | Включение попарного деформируемого контакта и самоконтакта с сухим трением Кулона (по умолчанию `true`) |
+| `use_physics_joints` | `boolean` | Нет | Автоматическое извлечение активных шарниров и моторов (`Revolute`, `Prismatic`, `Fixed`, `Gear`) из `PhysicsWorld` в динамические RBE2-ступицы `HHT-α` (по умолчанию `true`, `P5-T14`) |
+| `corotated` | `boolean` | Нет | Включение сопроводительной Co-Rotated FEM кинематики конечных поворотов $\mathbf{F} = \mathbf{R}\mathbf{U}$ (по умолчанию `true`) |
+| `contact_friction` | `number` | Нет | Безразмерный коэффициент сухого трения Кулона $\mu \ge 0$ для деформируемых контактных пар (по умолчанию `0.2`) |
+| `initial_overlap_mode` | `"offset" \| "ramp_in" \| "strict"` | Нет | Политика обработки начального геометрического перекрытия контактных поверхностей ($g_0 < 0$) в $t = 0$ (`P5-T23`, `P5-T58`): `"offset"` (по умолчанию — подавление нефизического ударного импульса в $t = 0$ через монотонно убывающее смещение начального зазора $\Delta g_0$), `"ramp_in"` (плавное разрешение начального натяга/перекрытия по $C^2$-косинусному закону за время `initial_overlap_ramp_ms` для посадок с натягом) или `"strict"` (строгое вычисление штрафа в $t = 0$ без коррекции зазора; во всех режимах при обнаружении перекрытия записывается событие `"initial_contact_overlap"`) |
+| `initial_overlap_ramp_ms` | `number` | Нет | Длительность плавного ввода начального перекрытия контакта в миллисекундах (`ms`, `> 0`) при `initial_overlap_mode: "ramp_in"` (по умолчанию $\max(2\,\Delta t_0, 0.1\,\text{duration\_s})$ в мс) |
+| `gravity` | `[number, number, number]` | Нет | Вектор однородного ускорения свободного падения `[gx, gy, gz]` в $\text{м/с}^2$ (`m/s^2`, по умолчанию `[0, 0, 0]`) |
+| `fixed_faces` | `array` | Нет | Список закреплённых граней AABB: строки `"min_x \| max_x \| min_y \| max_y \| min_z \| max_z"` (применяются к первой детали из `part_ids`) или объекты `{"part_id"?, "face", "tolerance"?}`, где опциональный положительный `tolerance` задаётся в активной `length_unit` (`"mm"` по умолчанию или `"m"`) |
+| `loads` | `array` | Нет | Список внешних поверхностных нагрузок: объекты `{"part_id"?, "face"?, "force": [fx, fy, fz], "tolerance"?}`, где `force` задаётся в ньютонах (`N`), опциональный положительный `tolerance` — в активной `length_unit` (`"mm"` по умолчанию или `"m"`), а `face` по умолчанию `"max_x"` |
+| `initial_velocities` | `object \| array` | Нет | Начальная однородная скорость по деталям в $\text{м/с}$ (`m/s`): объект `{"part_id": [vx, vy, vz]}` или массив `[{"part_id"?, "velocity": [vx, vy, vz]}]` |
+| `force_curve` | `object` | Нет | Временная модуляция внешних нагрузок: `{"type": "constant \| ramp \| pulse \| sine", "amplitude"?, "duration_s"?, "start_s"?, "end_s"?, "frequency_hz"?, "phase_rad"?}` (время в `s`, `frequency_hz` в `Hz`, `phase_rad` в `rad`, `amplitude` безразмерна; по умолчанию `{"type": "constant", "amplitude": 1.0}`) |
+| `async_mode` | `boolean` | Нет | Режим ожидания (алиас `async`): `true` — немедленный запуск в фоновом потоке с возвратом `status: "running"` и `job_id`; `false` — синхронное блокирующее ожидание до полного завершения; если опущен (по умолчанию) — сервер ждёт до `wait_timeout_ms` (`30000` мс по умолчанию, максимум `120000` мс) и при продолжении расчёта возвращает `status: "running"` с `job_id`, `progress_pct`, `frames_cached`, `estimated_remaining_ms` (ETA) и `next_step` |
+| `length_unit` | `"mm" \| "m"` | Нет | Локальное переопределение единицы длины для `fixed_faces[].tolerance` и `loads[].tolerance` данного вызова (по умолчанию активная `length_unit` сессии, стартово `"mm"`) |
+
+#### Выходные поля
+- **При завершении (`status: "completed"` или `"cancelled"`):** `job_id`, `simulation_id`, `accuracy_level`, `part_ids`, `duration_s`, `frame_count`, `total_steps`, `total_newton_iterations`, `total_bisections`, `min_dt_used_s`, `max_dt_used_s`, `cfl_critical_dt_s`, `cfl_ratio_max`, `initial_total_energy_j`, `final_total_energy_j`, `max_energy_drift_pct`, `peak_von_mises_mpa`, `peak_displacement_mm`, `peak_damage`, `detached_fragments_count`, `fragment_meshes_count`, `fragment_meshes_endpoint`, `events_count`, `events`, `applied_joint_couplings_count`, `applied_joint_couplings`, `applied_gear_couplings`, `cancelled`, `elapsed_ms`, `units`.
+- **При фоновом/ограниченном ожидании (`status: "running"`):** `job_id`, `simulation_id`, `accuracy_level`, `part_ids`, `duration_s`, `progress_pct`, `current_time_s`, `step_count`, `frame_count`, `frames_cached`, `latest_frame_index`, `current_dt_s`, `bisections`, `eroded_elements`, `detached_fragments`, `max_von_mises_mpa`, `elapsed_ms`, `estimated_remaining_ms`, `stage_label`, `applied_joint_couplings_count`, `applied_gear_couplings_count`, `sse_endpoint`, `message`, `next_step`, `units`.
+- **Для `action: "status"`:** `job` (структура `CoupledJobStatus`), `cached_simulations`, `next_step`, `units`.
+- **Для `action: "cancel"`:** `status: "cancel_requested"`, `job_id`, `units`.
 
 #### HTTP/SSE маршруты (в режиме `--mode sse`)
 - `POST /api/coupled-sim/bake` — запуск предрасчёта (`standard` / `high` / `ultra`, синхронно или `async_mode: true`)
@@ -2358,7 +2395,8 @@
       "dt_ms": 1.0,
       "hht_alpha": -0.05,
       "fixed_faces": [{ "part_id": "beam_1", "face": "min_x" }],
-      "loads": [{ "part_id": "beam_1", "face": "max_x", "force": [0.0, -500.0, 0.0] }]
+      "loads": [{ "part_id": "beam_1", "face": "max_x", "force": [0.0, -500.0, 0.0] }],
+      "wait_timeout_ms": 30000
     }
   }
 }
@@ -2368,18 +2406,18 @@
 
 ### 43. `query_simulation_frame`
 
-Возвращает компактный кэшированный кадр ранее запечённой сопряжённой динамической симуляции `HHT-α` по номеру кадра `frame_index` или ближайшему времени `time_s`: деформированные координаты узлов $\mathbf{x}(t) = \mathbf{X} + \mathbf{u}(t)$, внешнюю поверхностную треугольную сетку активных (неэродированных и неотделившихся) элементов МКЭ (`surface_positions_m`, `surface_reference_positions_m`, `surface_indices`, `surface_node_indices`), перемещения (мм), поля $\sigma_{vM}$ (МПа), $\bar{\varepsilon}_p$, повреждаемости $D$, список эродированных элементов, синхронизированные траектории и локальные треугольные сетки отделившихся фрагментов, контактные силы, реакции и кинематику динамических ступиц (`hub_reactions`) и баланс энергий ($E_k, E_e, E_p, E_f, W_{\text{ext}}$) (`P5-T6`, `P5-T14`, `P5-T15`).
+Возвращает компактный кэшированный кадр ранее запечённой или выполняющейся (`status: "running"`) сопряжённой динамической симуляции `HHT-α` по номеру кадра `frame_index` или ближайшему времени `time_s`: деформированные координаты узлов $\mathbf{x}(t) = \mathbf{X} + \mathbf{u}(t)$, внешнюю поверхностную треугольную сетку активных (неэродированных и неотделившихся) элементов МКЭ (`surface_positions_m`, `surface_reference_positions_m`, `surface_indices`, `surface_node_indices`), перемещения (мм), поля $\sigma_{vM}$ (МПа), $\bar{\varepsilon}_p$, повреждаемости $D$, список эродированных элементов, синхронизированные траектории и локальные треугольные сетки отделившихся фрагментов, контактные силы, реакции и кинематику динамических ступиц (`hub_reactions`) и баланс энергий ($E_k, E_e, E_p, E_f, W_{\text{ext}}$) (`P5-T6`, `P5-T14`, `P5-T15`).
 
 #### Входные параметры
 | Параметр | Тип | Обязательный | Описание |
 |---|---|:---:|---|
-| `simulation_id` | `string` | Нет | ID кэшированной симуляции (по умолчанию последняя запечённая) |
-| `frame_index` | `integer` | Нет | Индекс кадра (`0..total_frames-1`) |
-| `time_s` | `number` | Нет | Целевое время в секундах (выбирается ближайший кадр, если не задан `frame_index`) |
-| `part_id` | `string` | Нет | Фильтр для выдачи полей только одной детали |
-| `include_mesh_fields` | `boolean` | Нет | Включать ли поузловые массивы полей и активную поверхностную сетку (`surface_positions_m`, `surface_reference_positions_m`, `surface_indices`, `surface_node_indices`) (по умолчанию `true`) |
-| `include_fragment_meshes` | `boolean` | Нет | Включать ли локальную треугольную сетку `mesh` (`vertices_m`, `normals`, `indices`, `bounding_radius_m`) в каждый элемент `detached_fragments[]` (по умолчанию `true` при `include_mesh_fields=true`) (`P5-T15`) |
-| `length_unit` | `"mm" \| "m"` | Нет | Единица длины для выходных координат |
+| `simulation_id` | `string` | Нет | ID кэшированной или выполняющейся симуляции (по умолчанию последняя запущенная/запечённая симуляция) |
+| `frame_index` | `integer` | Нет | Индекс кадра (`0..total_frames - 1`, безразмерное целое; если не заданы ни `frame_index`, ни `time_s`, возвращается последний рассчитанный кадр) |
+| `time_s` | `number` | Нет | Целевая метка физического времени в секундах (`s`, `>= 0`); выбирает ближайший кэшированный кадр, если не задан `frame_index` |
+| `part_id` | `string` | Нет | Фильтр для выдачи массивов полей только для одной детали (возвращает `PART_NOT_FOUND`, если деталь не найдена в кадре) |
+| `include_mesh_fields` | `boolean` | Нет | Включать ли поузловые массивы полей (`deformed_positions`, `displacements_mm`, `nodal_von_mises_mpa`, `nodal_equiv_plastic_strain`, `nodal_damage`) и активную поверхностную сетку (`surface_positions_m`, `surface_reference_positions_m`, `surface_indices`, `surface_node_indices`); по умолчанию `true` |
+| `include_fragment_meshes` | `boolean` | Нет | Включать ли локальную треугольную сетку `mesh` (`vertices_m`, `normals`, `indices`, `bounding_radius_m`) в каждый элемент `detached_fragments[]` (по умолчанию наследует значение `include_mesh_fields`; передайте `false`, если сетки загружаются однократно через `GET /api/coupled-sim/fragments/:sim_id`) (`P5-T15`) |
+| `length_unit` | `"mm" \| "m"` | Нет | Локальное переопределение единицы длины для выходных координат `deformed_positions` и `detached_fragments[].position` (по умолчанию активная `length_unit` сессии; поля с суффиксом `_m` всегда в метрах, `displacements_mm` всегда в мм) |
 
 #### Пример запроса
 ```json
@@ -2397,5 +2435,6 @@
   }
 }
 ```
+
 
 

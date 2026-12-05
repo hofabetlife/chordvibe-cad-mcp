@@ -240,11 +240,26 @@ fn estimate_primitive_aabb(op: &FeatureOp) -> Option<BoundingBox> {
         }
         FeatureOp::AddSphere {
             radius, position, ..
+        }
+        | FeatureOp::AddSculptClaySphere {
+            radius, position, ..
         } => {
             let pos = position.unwrap_or([0.0, 0.0, 0.0]);
             Some(BoundingBox {
                 min: [pos[0] - *radius, pos[1] - *radius, pos[2] - *radius],
                 max: [pos[0] + *radius, pos[1] + *radius, pos[2] + *radius],
+            })
+        }
+        FeatureOp::AddSculptBustBlank {
+            scale, position, ..
+        } => {
+            let pos = position.unwrap_or([0.0, 0.0, 0.0]);
+            let rx = *scale * 0.92;
+            let ry = *scale * 1.18;
+            let rz = *scale * 1.08;
+            Some(BoundingBox {
+                min: [pos[0] - rx, pos[1] - ry, pos[2] - rz],
+                max: [pos[0] + rx, pos[1] + ry, pos[2] + rz],
             })
         }
         FeatureOp::AddCone {
@@ -766,6 +781,45 @@ pub fn estimate_dag_cost(
                     op_desc = format!("BspUnionJoin(imported_mesh, depth={bsp_depth})");
                 }
             }
+            FeatureOp::AddSculptClaySphere { subdivisions, .. }
+            | FeatureOp::AddSculptBustBlank { subdivisions, .. } => {
+                let s = (*subdivisions).clamp(1, 5) as u32;
+                let prim_tris = 20usize * 4usize.pow(s);
+                if current_tris == 0 {
+                    current_tris = prim_tris;
+                    node_cost_ms = 0.6 + (prim_tris as f64) * 0.0012;
+                    full_mesh_passes += 1;
+                    op_desc = format!("SculptClayBlank(subdiv={subdivisions}, tris={prim_tris})");
+                } else {
+                    bsp_depth += 1;
+                    full_mesh_passes += 2;
+                    node_cost_ms = 2.0
+                        + ((current_tris * prim_tris) as f64)
+                            * 0.00018
+                            * (1.0 + bsp_depth as f64 * 0.25);
+                    sliver_risk += 10.0 * (1.0 + bsp_depth as f64 * 0.35);
+                    current_tris = ((current_tris + prim_tris) as f64 * 1.2) as usize;
+                    op_desc = format!("BspUnionJoin(sculpt_blank, depth={bsp_depth})");
+                }
+            }
+            FeatureOp::SubdivideMesh { iterations, .. } => {
+                let iters = (*iterations).clamp(1, 3) as u32;
+                let mult = 4usize.pow(iters);
+                current_tris = (current_tris.max(20) * mult).min(120_000);
+                full_mesh_passes += 1;
+                node_cost_ms = 0.8 + (current_tris as f64) * 0.0018;
+                op_desc = format!("WatertightSubdivide(x{mult}, tris={current_tris})");
+            }
+            FeatureOp::SculptStroke { points, dyntopo_enabled, .. } => {
+                full_mesh_passes += 1;
+                let n_pts = points.len().max(1);
+                let extra_tris = if *dyntopo_enabled { n_pts * 24 } else { 0 };
+                current_tris = (current_tris + extra_tris).min(80_000);
+                node_cost_ms = 0.7 + (n_pts as f64) * if *dyntopo_enabled { 0.45 } else { 0.15 };
+                op_desc = format!(
+                    "SculptStroke(pts={n_pts}, dyntopo={dyntopo_enabled}, tris={current_tris})"
+                );
+            }
             FeatureOp::Transform { .. } => {
                 full_mesh_passes += 1;
                 node_cost_ms = 0.65 + (current_tris as f64) * 0.0015;
@@ -832,6 +886,10 @@ fn apply_rule_r2_aabb_dead_op_culling(
                 | FeatureOp::AddWheelRim { .. }
                 | FeatureOp::AddHelix { .. }
                 | FeatureOp::ImportedMesh { .. }
+                | FeatureOp::AddSculptClaySphere { .. }
+                | FeatureOp::AddSculptBustBlank { .. }
+                | FeatureOp::SubdivideMesh { .. }
+                | FeatureOp::SculptStroke { .. }
                 | FeatureOp::BooleanUnionMesh { .. }
                 | FeatureOp::Transform { .. } => {
                     base_aabb = None;
@@ -1014,7 +1072,9 @@ fn apply_rule_r1_transform_fusion(
                         | FeatureOp::AddSpurGear { position, .. }
                         | FeatureOp::AddRevolve { position, .. }
                         | FeatureOp::AddWheelRim { position, .. }
-                        | FeatureOp::AddHelix { position, .. } => {
+                        | FeatureOp::AddHelix { position, .. }
+                        | FeatureOp::AddSculptClaySphere { position, .. }
+                        | FeatureOp::AddSculptBustBlank { position, .. } => {
                             let p = position.unwrap_or([0.0, 0.0, 0.0]);
                             *position = Some([p[0] + t2[0], p[1] + t2[1], p[2] + t2[2]]);
                             true
@@ -1086,6 +1146,10 @@ fn apply_rule_r3_demorgan_csg_batch(
                 | FeatureOp::AddWheelRim { .. }
                 | FeatureOp::AddHelix { .. }
                 | FeatureOp::ImportedMesh { .. }
+                | FeatureOp::AddSculptClaySphere { .. }
+                | FeatureOp::AddSculptBustBlank { .. }
+                | FeatureOp::SubdivideMesh { .. }
+                | FeatureOp::SculptStroke { .. }
                 | FeatureOp::BooleanUnionMesh { .. }
                 | FeatureOp::BooleanIntersectionMesh { .. }
                 | FeatureOp::Transform { .. }
@@ -1147,6 +1211,10 @@ fn apply_rule_r3_demorgan_csg_batch(
                                 | FeatureOp::AddWheelRim { .. }
                                 | FeatureOp::AddHelix { .. }
                                 | FeatureOp::ImportedMesh { .. }
+                                | FeatureOp::AddSculptClaySphere { .. }
+                                | FeatureOp::AddSculptBustBlank { .. }
+                                | FeatureOp::SubdivideMesh { .. }
+                                | FeatureOp::SculptStroke { .. }
                                 | FeatureOp::BooleanUnionMesh { .. }
                                 | FeatureOp::BooleanIntersectionMesh { .. }
                                 | FeatureOp::Transform { .. }
@@ -1299,6 +1367,10 @@ fn apply_rule_r4_coaxial_revolve_reduction(
                 | FeatureOp::AddWheelRim { .. }
                 | FeatureOp::AddHelix { .. }
                 | FeatureOp::ImportedMesh { .. }
+                | FeatureOp::AddSculptClaySphere { .. }
+                | FeatureOp::AddSculptBustBlank { .. }
+                | FeatureOp::SubdivideMesh { .. }
+                | FeatureOp::SculptStroke { .. }
                 | FeatureOp::BooleanUnionMesh { .. }
                 | FeatureOp::BooleanIntersectionMesh { .. }
                 | FeatureOp::Transform { .. }
@@ -1470,6 +1542,10 @@ fn check_rule_r5_prism_thread_fusion(
                 | FeatureOp::AddWheelRim { .. }
                 | FeatureOp::AddHelix { .. }
                 | FeatureOp::ImportedMesh { .. }
+                | FeatureOp::AddSculptClaySphere { .. }
+                | FeatureOp::AddSculptBustBlank { .. }
+                | FeatureOp::SubdivideMesh { .. }
+                | FeatureOp::SculptStroke { .. }
                 | FeatureOp::BooleanUnionMesh { .. }
                 | FeatureOp::BooleanIntersectionMesh { .. }
                 | FeatureOp::Transform { .. }

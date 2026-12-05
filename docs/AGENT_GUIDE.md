@@ -55,7 +55,10 @@
    - Запускайте `run_fea_analysis` **только после `validate_mesh == "PASS"`**.
    - Задавайте закрепления (`fixed`) и нагрузки (`loads`) по именованным граням из `query_part_geometry` (например, `"cap_bottom"`, `"cap_top"`, `"left"`, `"right"`, `"hole_wall:*"`), а не по сырым координатам.
    - Любая модификация геометрии детали увеличивает счётчик `part.revision` и переводит прежний отчёт FEA в статус `STALE`. После правок геометрии обязательно перезапустите `run_fea_analysis`.
-7. **Как читать ошибки (`ErrorEnvelope`)**:
+7. **Симуляции (`run_physics_simulation`, `bake_coupled_simulation`) — всегда много кадров за один запуск и ожидание завершения**:
+   - **Никогда не запускайте симуляцию по 1 кадру/шагу в цикле.** Всегда задавайте полную длительность процесса (`duration_seconds` в `run_physics_simulation` или `duration_s` с `dt_ms` в `bake_coupled_simulation`), чтобы сервер рассчитал сразу всю серию кадров (15–60+ кадров).
+   - В `bake_coupled_simulation` по умолчанию всегда используйте `"accuracy_level": "standard"` (особенно при контакте деталей и зубчатых зацеплениях): режимы `"high"` и `"ultra"` (`TET10`) требуют 30–90+ секунд только на 1-й шаг Ньютона–Рафсона. При старте сервер сразу кэширует нулевой кадр $t=0$ (`frames_cached: 1, step_count: 0`) — это штатный расчёт 1-го шага, **не отменяйте задачу преждевременно**. Передавайте `"wait_timeout_ms": 30000` (до `120000` мс): и `action: "bake"`, и `action: "status"` ждут **полного завершения всего расчёта**, а не возвращают управление после каждого отдельного кадра.
+8. **Как читать ошибки (`ErrorEnvelope`)**:
    - Если в ответе `result.isError == true`, строка `result.content[0].text` содержит JSON:
      `{"error": {"code": "...", "message": "...", "param": "...", "hint": "...", "retryable": false, "details": {...}}}`.
    - Используйте `error.param` для локализации неверного аргумента, следуйте инструкции в `error.hint` и берите допустимые идентификаторы из `error.details` (`available_parts`, `available_faces`, `supported_primitives`).
@@ -67,7 +70,7 @@
 1. **Контекст и ТЗ**: `get_scene_summary` → `create_part` → `set_requirements` (`auto_check: true`).
 2. **Построить**: `add_feature_primitive` / `cut_hole` / `boolean_*` (или пакетно через `batch_cad_operations`).
 3. **Проверить геометрию**: `validate_mesh` (убедиться в `status == "PASS"`) → `query_part_geometry` (получить список именованных граней `faces` и проверить `warnings`).
-4. **Посчитать**: `run_fea_analysis` (граничные условия `fixed` и `loads` по именованным граням) и/или `create_joint` → `set_joint_motor` → `run_physics_simulation`.
+4. **Посчитать**: `run_fea_analysis` (граничные условия `fixed` и `loads` по именованным граням) и/или `create_joint` → `set_joint_motor` → `run_physics_simulation` (или `bake_coupled_simulation` с `"accuracy_level": "standard"`, `"wait_timeout_ms": 30000`).
 5. **Итерация**: вызвать `check_requirements`. Если есть `FAIL` (например, `min_safety_factor` или `mass_max`) либо `STALE`: изменить размеры через `modify_feature` → проверить `validate_mesh` → перезапустить `run_fea_analysis` → убедиться, что все требования в статусе `PASS` → сохранить проект через `save_project`.
 
 ---

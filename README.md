@@ -6,15 +6,15 @@
 [![Platform](https://img.shields.io/badge/platform-Windows%20x64%20%7C%20Linux-blue.svg?logo=windows&logoColor=white)](https://www.microsoft.com/windows)
 [![Dependencies](https://img.shields.io/badge/dependencies-Zero%20C%2B%2B%20%2F%20Pure%20Rust-brightgreen.svg)](Cargo.toml)
 [![Protocol](https://img.shields.io/badge/MCP-2024--11--05-blueviolet.svg)](https://modelcontextprotocol.io)
-[![Tests](https://img.shields.io/badge/tests-Rust%20348%2F348%20%7C%20TS%2053%2F53-brightgreen.svg)](TASKS.md)
+[![Tests](https://img.shields.io/badge/tests-Rust%20441%2F441%20%7C%20TS%20141%2F141-brightgreen.svg)](TASKS.md)
 [![License](https://img.shields.io/badge/license-MIT%20%2F%20Apache--2.0-blue.svg)](LICENSE)
 
 **Первая в мире автономная инженерная среда 3D CAD/CAE на чистом Rust под Windows, спроектированная под прямое управление ИИ-агентами по протоколу Model Context Protocol (MCP).**
 
 [Быстрый старт](#-быстрый-старт-quick-start) •
 [Подключение к ИИ](#-подключение-к-популярным-ии-клиентам) •
-[Инструменты MCP](#-сводная-таблица-инструментов-mcp-41-tools) •
-[AI-Native Возможности](#-ai-native-cad-experience) •
+[Инструменты MCP](#-сводная-таблица-инструментов-mcp-43-tools) •
+[AI-Native Возможности](#-ai-native-cad-experience-новые-горизонты-для-ии-агентов) •
 [Архитектура](#-архитектура-системы) •
 [Примеры промптов](#-готовые-промпты-для-ии-агентов)
 
@@ -323,8 +323,8 @@ graph TD
 > [!IMPORTANT]
 > **Требуемая версия Rust и фактическое состояние тестов:**
 > - Для сборки и тестирования используется **Rust `1.91`** (зафиксирован в [`rust-toolchain.toml`](rust-toolchain.toml) с компонентами `rustfmt`, `clippy`; зависимости в `Cargo.lock` требуют `rustc >= 1.89`, проверено на `rustc 1.91.1` и `rustc 1.97.1`).
-> - **Rust Workspace (`348/348 PASS`, `0 failed`)**: тесты всех 5 крейтов (`mcp-cad-core` `133/133`, `mcp-cad-fea` `21/21`, `mcp-cad-physics` `42/42`, `mcp-cad-viewer` `10/10`, `mcp-cad-server` `142/142`) проходят без ошибок в стандартном многопоточном режиме `cargo test --workspace --no-fail-fast` (`qa_wide_scan` изолирован во временный каталог).
-> - **TypeScript / Web Studio (`npm test`)**: **53/53 PASS** (`38` тестов в [`src/cad/cad_engine.test.ts`](src/cad/cad_engine.test.ts) + `15` тестов в [`src/cad/__tests__/analyze_mechanism.test.ts`](src/cad/__tests__/analyze_mechanism.test.ts)), `npm run lint` (`tsc --noEmit`) — **0 ошибок**, `npm run build` — **PASS**.
+> - **Rust Workspace (`441/441 PASS`, `0 failed`, актуально на `P5-T43`)**: тесты всех 5 крейтов (`mcp-cad-core` `137/137`, `mcp-cad-fea` `81/81`, `mcp-cad-physics` `47/47`, `mcp-cad-viewer` `14/14`, `mcp-cad-server` `162/162`: `--lib` `81`, `mcp_contract_tests` `65`, `qa_wide_scan` `13`, `gear_kinematic_test` `2`, `bench_suite` `1`) проходят без ошибок в многопоточном режиме `cargo test --workspace --no-fail-fast` (`qa_wide_scan` изолирован во временный каталог).
+> - **TypeScript / Web Studio (15 TS-сьютов)**: **164/164 PASS** (`npm test`: `src/cad/cad_engine.test.ts`, `src/cad/__tests__/*.test.ts`, `src/server/__tests__/*.test.ts`), `npm run lint` (`tsc --noEmit`) — **0 ошибок**, `npm run build` — **PASS**.
 > - **Clippy (`cargo clippy --workspace --all-targets -- -D warnings`)**: **0 ошибок, 0 предупреждений** во всех 5 крейтах workspace (строгий гейт в CI).
 > - Актуальный источник истины по статусу тестов, точным счётчикам и открытым задачам — [`TASKS.md`](TASKS.md) и [`PROJECT_CONTEXT.md`](PROJECT_CONTEXT.md) (раздел 7; исторические отчёты в каталоге `qa/` устарели).
 

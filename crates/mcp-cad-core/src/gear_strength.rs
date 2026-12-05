@@ -409,9 +409,40 @@ pub fn evaluate_gear_strength(params: &GearStrengthCalculationParams) -> GearStr
         }
     }
 
+    let kv_assumption = match params.manufacturing_method {
+        GearManufacturingMethod::Static => {
+            "Barth dynamic velocity factor Kv assumes quasi-static/low-speed loading: Kv = 1.0."
+                .to_string()
+        }
+        GearManufacturingMethod::CommercialCut => {
+            if params.speed_rpm.is_none() {
+                "Barth dynamic velocity factor Kv assumes quasi-static loading (speed_rpm omitted): Kv = 1.0 (commercial cut formula Kv = (6.1 + V) / 6.1 applies when speed_rpm > 0)."
+                    .to_string()
+            } else if v_m_s <= 1e-9 {
+                "Barth dynamic velocity factor Kv uses commercially cut/milled spur gears in SI units: Kv = (6.1 + V) / 6.1 = 1.0 (at V = 0 m/s)."
+                    .to_string()
+            } else {
+                "Barth dynamic velocity factor Kv assumes commercially cut/milled spur gears in SI units: Kv = (6.1 + V) / 6.1."
+                    .to_string()
+            }
+        }
+        GearManufacturingMethod::PrecisionGround => {
+            if params.speed_rpm.is_none() {
+                "Barth dynamic velocity factor Kv assumes quasi-static loading (speed_rpm omitted): Kv = 1.0 (precision ground formula Kv = (15.2 + V) / 15.2 applies when speed_rpm > 0)."
+                    .to_string()
+            } else if v_m_s <= 1e-9 {
+                "Barth dynamic velocity factor Kv uses precision hobbed/shaved/ground spur gears in SI units: Kv = (15.2 + V) / 15.2 = 1.0 (at V = 0 m/s)."
+                    .to_string()
+            } else {
+                "Barth dynamic velocity factor Kv assumes precision hobbed/shaved/ground spur gears in SI units: Kv = (15.2 + V) / 15.2."
+                    .to_string()
+            }
+        }
+    };
+
     let assumptions = vec![
         "Lewis bending formulation assumes full transmitted tangential load Wt is applied at the tip of a single tooth without load sharing.".to_string(),
-        "Barth dynamic velocity factor Kv assumes commercially cut/milled spur gears in SI units: Kv = (6.1 + V) / 6.1.".to_string(),
+        kv_assumption,
         "Hertz contact stress assumes external spur gears in pitch point contact with cylindrical profile curvature r_i = 0.5 * d_i * sin(alpha).".to_string(),
         "ISO/AGMA nominal factors are assumed (rim thickness KB = 1.0, load distribution Km = 1.0, stress concentration Kf = 1.0).".to_string(),
     ];
@@ -563,5 +594,80 @@ mod tests {
         let report = evaluate_gear_strength(&params);
         assert!(report.warnings.iter().any(|w| w.contains("UNDERCUT_SEVERE")));
         assert!(report.warnings.iter().any(|w| w.contains("FACE_WIDTH_TOO_NARROW")));
+    }
+
+    #[test]
+    fn test_p5_t63_dynamic_kv_assumptions_text() {
+        let base = GearStrengthCalculationParams {
+            module_m: 0.003,
+            teeth: 20,
+            face_width_m: 0.030,
+            pressure_angle_deg: 20.0,
+            torque_nm: 100.0,
+            speed_rpm: Some(1500.0),
+            manufacturing_method: GearManufacturingMethod::CommercialCut,
+            allowable_bending_stress_mpa: Some(250.0),
+            yield_strength_mpa: Some(250.0),
+            youngs_modulus_pa: 2.05e11,
+            poissons_ratio: 0.29,
+            mating_teeth: None,
+            mating_youngs_modulus_pa: None,
+            mating_poissons_ratio: None,
+            allowable_contact_stress_mpa: None,
+        };
+
+        let commercial = evaluate_gear_strength(&base);
+        let commercial_kv = commercial
+            .assumptions
+            .iter()
+            .find(|s| s.contains("Barth dynamic velocity factor Kv"))
+            .expect("missing Barth Kv assumption");
+        assert!(commercial_kv.contains("(6.1 + V) / 6.1"));
+        assert!(!commercial_kv.contains("15.2"));
+
+        let mut precision_params = base.clone();
+        precision_params.manufacturing_method = GearManufacturingMethod::PrecisionGround;
+        let precision = evaluate_gear_strength(&precision_params);
+        let precision_kv = precision
+            .assumptions
+            .iter()
+            .find(|s| s.contains("Barth dynamic velocity factor Kv"))
+            .expect("missing Barth Kv assumption");
+        assert!(precision_kv.contains("(15.2 + V) / 15.2"));
+        assert!(!precision_kv.contains("6.1"));
+
+        let mut static_params = base.clone();
+        static_params.manufacturing_method = GearManufacturingMethod::Static;
+        let static_rep = evaluate_gear_strength(&static_params);
+        let static_kv = static_rep
+            .assumptions
+            .iter()
+            .find(|s| s.contains("Barth dynamic velocity factor Kv"))
+            .expect("missing Barth Kv assumption");
+        assert!(static_kv.contains("Kv = 1.0"));
+        assert!(!static_kv.contains("6.1"));
+        assert!(!static_kv.contains("15.2"));
+
+        let mut omitted_speed_precision = precision_params.clone();
+        omitted_speed_precision.speed_rpm = None;
+        let omitted_rep = evaluate_gear_strength(&omitted_speed_precision);
+        let omitted_kv = omitted_rep
+            .assumptions
+            .iter()
+            .find(|s| s.contains("Barth dynamic velocity factor Kv"))
+            .expect("missing Barth Kv assumption");
+        assert!(omitted_kv.contains("speed_rpm omitted"));
+        assert!(omitted_kv.contains("Kv = 1.0"));
+        assert!(omitted_kv.contains("(15.2 + V) / 15.2"));
+
+        let mut zero_speed_commercial = base;
+        zero_speed_commercial.speed_rpm = Some(0.0);
+        let zero_rep = evaluate_gear_strength(&zero_speed_commercial);
+        let zero_kv = zero_rep
+            .assumptions
+            .iter()
+            .find(|s| s.contains("Barth dynamic velocity factor Kv"))
+            .expect("missing Barth Kv assumption");
+        assert!(zero_kv.contains("(6.1 + V) / 6.1 = 1.0"));
     }
 }

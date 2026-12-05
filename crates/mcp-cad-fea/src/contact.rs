@@ -434,6 +434,17 @@ pub struct SurfaceContactProjection {
     pub signed_gap: f64,
 }
 
+/// Search and geometric filter parameters for self-contact closest-point projection.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct SelfContactSearchParams {
+    /// Maximum Euclidean search distance in the current deformed configuration (m).
+    pub max_search_dist: f64,
+    /// Minimum reference-configuration material distance separating slave and master triangles (m).
+    pub min_ref_dist: f64,
+    /// Upper bound on `n_slave · n_master` to reject co-oriented triangles.
+    pub max_normal_dot: f64,
+}
+
 #[derive(Debug, Clone, Copy)]
 struct BvhNode {
     min: [f64; 3],
@@ -1081,6 +1092,186 @@ impl DeformedSurfaceMesh {
         // Smooth C1 traction normal across co-smooth curved patches (cylinder arcs, involute
         // gear flanks) while strictly excluding sharp 90-degree walls (plane-strain Z-faces,
         // box corners, gear flat side faces, tooth tips).
+        let nv0 = self.crease_filtered_vertex_normal(master_nodes[0], n_face);
+        let nv1 = self.crease_filtered_vertex_normal(master_nodes[1], n_face);
+        let nv2 = self.crease_filtered_vertex_normal(master_nodes[2], n_face);
+        let n_interp_raw = nv0 * bary[0] + nv1 * bary[1] + nv2 * bary[2];
+        let n_smooth = if n_interp_raw.norm() > 1e-12 {
+            n_interp_raw.normalize()
+        } else {
+            n_face
+        };
+
+        let diff = vp - Vector3::from(q_arr);
+        let dist = diff.norm();
+        let sign_dot = diff.dot(&n_pseudo);
+        let signed_gap = if dist <= 1e-15 {
+            0.0
+        } else if sign_dot < 0.0 {
+            -dist
+        } else {
+            dist
+        };
+
+        Some(SurfaceContactProjection {
+            tri_index: t_idx,
+            master_nodes,
+            barycentric: bary,
+            closest_point: q_arr,
+            normal: [n_smooth.x, n_smooth.y, n_smooth.z],
+            signed_gap,
+        })
+    }
+
+    /// Computes exact closest-point projection and signed gap of slave surface node `slave_nid`
+    /// (at current deformed position `p` and reference position `ref_p`) onto non-adjacent
+    /// triangles of the **same** deformed surface mesh (`self`) within `params.max_search_dist`.
+    ///
+    /// Rejects any candidate triangle that:
+    /// - Contains `slave_nid` as one of its vertices, or
+    /// - Lies within reference-configuration material distance `params.min_ref_dist` of `ref_p`
+    ///   (so neighboring triangles on the same coil turn are never mistaken for self-contact), or
+    /// - Has an outward normal aligned with `slave_outward_normal` (`n_slave · n_master > params.max_normal_dot`).
+    pub fn closest_point_signed_self_contact(
+        &self,
+        slave_nid: usize,
+        p: [f64; 3],
+        ref_p: [f64; 3],
+        ref_positions: &[crate::tetra_mesh::TetNode],
+        slave_outward_normal: Option<[f64; 3]>,
+        params: SelfContactSearchParams,
+    ) -> Option<SurfaceContactProjection> {
+        if self.bvh.nodes.is_empty() {
+            return None;
+        }
+        let SelfContactSearchParams {
+            max_search_dist,
+            min_ref_dist,
+            max_normal_dot,
+        } = params;
+        let vp = Vector3::from(p);
+        let vref = Vector3::from(ref_p);
+        let min_ref_sq = min_ref_dist * min_ref_dist;
+        let slave_n = slave_outward_normal.map(Vector3::from);
+
+        let mut best_dist_sq = max_search_dist * max_search_dist;
+        let mut best_align_dot = f64::INFINITY;
+        let mut best_hit: Option<(usize, [f64; 3], [f64; 3], ClosestFeature)> = None;
+
+        let mut stack = [0usize; 64];
+        let mut sp = 0usize;
+        if SurfaceBvh::aabb_dist_sq(p, self.bvh.nodes[0].min, self.bvh.nodes[0].max) <= best_dist_sq
+        {
+            stack[sp] = 0;
+            sp += 1;
+        }
+
+        while sp > 0 {
+            sp -= 1;
+            let node = self.bvh.nodes[stack[sp]];
+            if SurfaceBvh::aabb_dist_sq(p, node.min, node.max) > best_dist_sq + 1e-22 {
+                continue;
+            }
+            if node.count > 0 {
+                let start = node.left_or_start;
+                for &t_idx in &self.bvh.tri_order[start..start + node.count] {
+                    if self.tri_areas[t_idx] <= 1e-22 {
+                        continue;
+                    }
+                    let [i0, i1, i2] = self.triangles[t_idx];
+                    if i0 == slave_nid || i1 == slave_nid || i2 == slave_nid {
+                        continue;
+                    }
+                    // Reference-configuration separation guard: all 3 vertices and centroid of the
+                    // master triangle must be separated by at least min_ref_dist from slave_nid
+                    let r0 = Vector3::from(ref_positions[i0].position);
+                    let r1 = Vector3::from(ref_positions[i1].position);
+                    let r2 = Vector3::from(ref_positions[i2].position);
+                    if (r0 - vref).norm_squared() < min_ref_sq
+                        || (r1 - vref).norm_squared() < min_ref_sq
+                        || (r2 - vref).norm_squared() < min_ref_sq
+                    {
+                        continue;
+                    }
+                    let rc = (r0 + r1 + r2) * (1.0 / 3.0);
+                    if (rc - vref).norm_squared() < min_ref_sq {
+                        continue;
+                    }
+
+                    let align_dot = if let Some(sn) = slave_n {
+                        let mn = Vector3::from(self.tri_normals[t_idx]);
+                        let d = sn.dot(&mn);
+                        if d > max_normal_dot {
+                            continue;
+                        }
+                        d
+                    } else {
+                        0.0
+                    };
+                    let (q, bary, feature) = closest_point_on_triangle_with_feature(
+                        vp,
+                        Vector3::from(self.current_positions[i0]),
+                        Vector3::from(self.current_positions[i1]),
+                        Vector3::from(self.current_positions[i2]),
+                    );
+                    let d2 = (vp - q).norm_squared();
+                    let tie_tol = 1e-22 * (1.0 + best_dist_sq);
+                    let is_better = d2 + tie_tol < best_dist_sq
+                        || ((d2 - best_dist_sq).abs() <= tie_tol && align_dot < best_align_dot);
+                    if is_better {
+                        best_dist_sq = d2.min(best_dist_sq);
+                        best_align_dot = align_dot;
+                        best_hit = Some((t_idx, [q.x, q.y, q.z], bary, feature));
+                    }
+                }
+            } else {
+                let left = node.left_or_start;
+                let right = node.right_child;
+                let dl = SurfaceBvh::aabb_dist_sq(p, self.bvh.nodes[left].min, self.bvh.nodes[left].max);
+                let dr = SurfaceBvh::aabb_dist_sq(p, self.bvh.nodes[right].min, self.bvh.nodes[right].max);
+                if dl < dr {
+                    if dr <= best_dist_sq && sp < stack.len() {
+                        stack[sp] = right;
+                        sp += 1;
+                    }
+                    if dl <= best_dist_sq && sp < stack.len() {
+                        stack[sp] = left;
+                        sp += 1;
+                    }
+                } else {
+                    if dl <= best_dist_sq && sp < stack.len() {
+                        stack[sp] = left;
+                        sp += 1;
+                    }
+                    if dr <= best_dist_sq && sp < stack.len() {
+                        stack[sp] = right;
+                        sp += 1;
+                    }
+                }
+            }
+        }
+
+        let (t_idx, q_arr, bary, feature) = best_hit?;
+        let master_nodes = self.triangles[t_idx];
+        let n_face = Vector3::from(self.tri_normals[t_idx]);
+        let n_pseudo = match feature {
+            ClosestFeature::Interior => n_face,
+            ClosestFeature::Vertex(local_v) => {
+                Vector3::from(self.vertex_normals[master_nodes[local_v]])
+            }
+            ClosestFeature::Edge(la, lb) => {
+                let ga = master_nodes[la];
+                let gb = master_nodes[lb];
+                let key = if ga < gb { (ga, gb) } else { (gb, ga) };
+                Vector3::from(
+                    self.edge_normals
+                        .get(&key)
+                        .copied()
+                        .unwrap_or(self.tri_normals[t_idx]),
+                )
+            }
+        };
+
         let nv0 = self.crease_filtered_vertex_normal(master_nodes[0], n_face);
         let nv1 = self.crease_filtered_vertex_normal(master_nodes[1], n_face);
         let nv2 = self.crease_filtered_vertex_normal(master_nodes[2], n_face);
@@ -2171,6 +2362,1035 @@ fn evaluate_contact_points(
 }
 
 // ============================================================================
+// Unilateral Crack-Face Self-Contact for FaceSplitting (P5-T22, P5-T57)
+// ============================================================================
+
+/// Returns the local mid-edge node slot (`4..10`) of a `TET10` element for corner pair `(c0, c1)`.
+///
+/// Matches `crate::element::TET10_EDGE_PAIRS`:
+/// `4=(0,1), 5=(1,2), 6=(2,0), 7=(0,3), 8=(1,3), 9=(2,3)`.
+#[inline]
+pub(crate) fn tet10_mid_edge_slot(c0: u8, c1: u8) -> u8 {
+    let (a, b) = if c0 < c1 { (c0, c1) } else { (c1, c0) };
+    match (a, b) {
+        (0, 1) => 4,
+        (1, 2) => 5,
+        (0, 2) => 6,
+        (0, 3) => 7,
+        (1, 3) => 8,
+        (2, 3) => 9,
+        _ => unreachable!("invalid TET10 corner pair ({c0}, {c1})"),
+    }
+}
+
+/// Subdivides an outward-oriented 6-node quadratic triangle `[c0, c1, c2, m01, m12, m20]`
+/// into its 4 conforming outward-oriented sub-triangles:
+/// - `0`: `[c0, m01, m20]` (adjacent to corner `c0`)
+/// - `1`: `[m01, c1, m12]` (adjacent to corner `c1`)
+/// - `2`: `[m20, m12, c2]` (adjacent to corner `c2`)
+/// - `3`: `[m01, m12, m20]` (central sub-triangle containing all 3 mid-edge nodes)
+#[inline]
+fn t6_sub_triangles(t6: [usize; 6]) -> [[usize; 3]; 4] {
+    let [c0, c1, c2, m01, m12, m20] = t6;
+    [
+        [c0, m01, m20],
+        [m01, c1, m12],
+        [m20, m12, c2],
+        [m01, m12, m20],
+    ]
+}
+
+/// Opposing interior tetrahedral face pair separated by `FractureTopologyMode::FaceSplitting`
+/// on a single deformable body, used for unilateral crack-bank self-contact (`P5-T22`, `P5-T57`).
+///
+/// Stores local corner vertex slots `(0..4)` within `elem_a` and `elem_b` so node-ID updates
+/// performed by subsequent crack-front node duplication (including `TET10` mid-edge nodes
+/// derived via [`tet10_mid_edge_slot`]) are always resolved cleanly without stale node references.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct CrackFacePair {
+    /// Owning body index (`0` for single-body fracture solves).
+    pub body_idx: usize,
+    /// First element index (canonical: `elem_a < elem_b`).
+    pub elem_a: usize,
+    /// Local corner slots `[la0, la1, la2]` of `elem_a` oriented with outward normal toward `elem_b`.
+    pub face_a_local: [u8; 3],
+    /// Second element index.
+    pub elem_b: usize,
+    /// Matching local corner slots `[lb0, lb1, lb2]` of `elem_b` such that vertex `k` of `face_a`
+    /// and vertex `k` of `face_b` originated from the same shared node prior to duplication.
+    /// The outward-from-`elem_b` triangle winding is `[lb0, lb2, lb1]`.
+    pub face_b_local: [u8; 3],
+}
+
+impl CrackFacePair {
+    /// Returns the 3 corner node IDs of `elem_a`'s split face oriented outward from `elem_a`.
+    #[inline]
+    pub(crate) fn face_a_nodes(&self, mesh: &TetrahedralMesh) -> [usize; 3] {
+        if mesh.is_tet10() {
+            let na = mesh.tet10_elements[self.elem_a];
+            [
+                na[self.face_a_local[0] as usize],
+                na[self.face_a_local[1] as usize],
+                na[self.face_a_local[2] as usize],
+            ]
+        } else {
+            let na = mesh.elements[self.elem_a].node_indices;
+            [
+                na[self.face_a_local[0] as usize],
+                na[self.face_a_local[1] as usize],
+                na[self.face_a_local[2] as usize],
+            ]
+        }
+    }
+
+    /// Returns the 3 corner node IDs of `elem_b`'s split face in 1-to-1 correspondence with `face_a_nodes`.
+    #[inline]
+    pub(crate) fn face_b_nodes_matched(&self, mesh: &TetrahedralMesh) -> [usize; 3] {
+        if mesh.is_tet10() {
+            let nb = mesh.tet10_elements[self.elem_b];
+            [
+                nb[self.face_b_local[0] as usize],
+                nb[self.face_b_local[1] as usize],
+                nb[self.face_b_local[2] as usize],
+            ]
+        } else {
+            let nb = mesh.elements[self.elem_b].node_indices;
+            [
+                nb[self.face_b_local[0] as usize],
+                nb[self.face_b_local[1] as usize],
+                nb[self.face_b_local[2] as usize],
+            ]
+        }
+    }
+
+    /// Returns the 3 corner node IDs of `elem_b`'s split face oriented outward from `elem_b`.
+    #[inline]
+    pub(crate) fn face_b_nodes_outward(&self, mesh: &TetrahedralMesh) -> [usize; 3] {
+        let m = self.face_b_nodes_matched(mesh);
+        [m[0], m[2], m[1]]
+    }
+
+    /// Returns the 6 node IDs `[c0, c1, c2, m01, m12, m20]` of `elem_a`'s quadratic `T6` split
+    /// face oriented outward from `elem_a` (`TET10` meshes only).
+    #[inline]
+    pub(crate) fn face_a_nodes_t6(&self, mesh: &TetrahedralMesh) -> [usize; 6] {
+        let na = mesh.tet10_elements[self.elem_a];
+        let [l0, l1, l2] = self.face_a_local;
+        [
+            na[l0 as usize],
+            na[l1 as usize],
+            na[l2 as usize],
+            na[tet10_mid_edge_slot(l0, l1) as usize],
+            na[tet10_mid_edge_slot(l1, l2) as usize],
+            na[tet10_mid_edge_slot(l2, l0) as usize],
+        ]
+    }
+
+    /// Returns the 6 node IDs `[c0, c1, c2, m01, m12, m20]` of `elem_b`'s quadratic `T6` split
+    /// face in exact 1-to-1 correspondence with [`Self::face_a_nodes_t6`] (`TET10` meshes only).
+    #[inline]
+    pub(crate) fn face_b_nodes_matched_t6(&self, mesh: &TetrahedralMesh) -> [usize; 6] {
+        let nb = mesh.tet10_elements[self.elem_b];
+        let [l0, l1, l2] = self.face_b_local;
+        [
+            nb[l0 as usize],
+            nb[l1 as usize],
+            nb[l2 as usize],
+            nb[tet10_mid_edge_slot(l0, l1) as usize],
+            nb[tet10_mid_edge_slot(l1, l2) as usize],
+            nb[tet10_mid_edge_slot(l2, l0) as usize],
+        ]
+    }
+
+    /// Returns the 6 node IDs `[c0, c2, c1, m20, m12, m01]` of `elem_b`'s quadratic `T6` split
+    /// face oriented outward from `elem_b` (`TET10` meshes only).
+    #[inline]
+    pub(crate) fn face_b_nodes_outward_t6(&self, mesh: &TetrahedralMesh) -> [usize; 6] {
+        let m = self.face_b_nodes_matched_t6(mesh);
+        [m[0], m[2], m[1], m[5], m[4], m[3]]
+    }
+
+    /// Returns `true` if at least one corner or `TET10` mid-edge node of this split face has been
+    /// duplicated across the crack (physically separating `elem_a` and `elem_b`).
+    #[inline]
+    pub(crate) fn has_duplicated_node(&self, mesh: &TetrahedralMesh) -> bool {
+        if mesh.is_tet10() {
+            let fa = self.face_a_nodes_t6(mesh);
+            let fb = self.face_b_nodes_matched_t6(mesh);
+            fa.iter().zip(fb.iter()).any(|(a, b)| a != b)
+        } else {
+            let fa = self.face_a_nodes(mesh);
+            let fb = self.face_b_nodes_matched(mesh);
+            fa[0] != fb[0] || fa[1] != fb[1] || fa[2] != fb[2]
+        }
+    }
+
+    /// Computes the unit outward normal of `elem_a`'s face in `positions`.
+    #[inline]
+    pub(crate) fn face_a_outward_normal(
+        &self,
+        mesh: &TetrahedralMesh,
+        positions: &[[f64; 3]],
+    ) -> Option<Vector3<f64>> {
+        let [i0, i1, i2] = self.face_a_nodes(mesh);
+        let p0 = Vector3::from(positions[i0]);
+        let p1 = Vector3::from(positions[i1]);
+        let p2 = Vector3::from(positions[i2]);
+        let raw = (p1 - p0).cross(&(p2 - p0));
+        let len = raw.norm();
+        if len > 1e-22 {
+            Some(raw / len)
+        } else {
+            None
+        }
+    }
+
+    /// Computes the unit outward normal of `elem_b`'s face in `positions`.
+    #[inline]
+    pub(crate) fn face_b_outward_normal(
+        &self,
+        mesh: &TetrahedralMesh,
+        positions: &[[f64; 3]],
+    ) -> Option<Vector3<f64>> {
+        let [i0, i1, i2] = self.face_b_nodes_outward(mesh);
+        let p0 = Vector3::from(positions[i0]);
+        let p1 = Vector3::from(positions[i1]);
+        let p2 = Vector3::from(positions[i2]);
+        let raw = (p1 - p0).cross(&(p2 - p0));
+        let len = raw.norm();
+        if len > 1e-22 {
+            Some(raw / len)
+        } else {
+            None
+        }
+    }
+}
+
+/// Persistent Augmented Lagrangian unilateral contact stencil for one split node of an
+/// internal crack face pair (`side = 0`: `elem_a` node vs `elem_b` bank; `side = 1`: `elem_b`
+/// node vs `elem_a` bank; `corner_idx in 0..3` for `TET4`, `0..6` for `TET10` `T6` faces).
+#[derive(Debug, Clone)]
+pub(crate) struct CrackSelfContactStencil {
+    pub body_idx: usize,
+    pub elem_pair: (usize, usize),
+    pub side: u8,
+    pub corner_idx: u8,
+    pub slave_elem: usize,
+    pub slave_node: usize,
+    pub slave_face: [usize; 3],
+    pub master_elem: usize,
+    pub master_face: [usize; 3],
+    /// Parent face corners (`[c0, c1, c2]` oriented outward from `master_elem`) providing a single
+    /// smooth crease-free outward normal across all 4 conforming sub-triangles of a `TET10` `T6` face.
+    pub master_parent_face: [usize; 3],
+    /// Tributary area fraction of `slave_face` assigned to this symmetric two-pass stencil:
+    /// `1/6` for `TET4` corners; `1/24` for `TET10` corners (`0..3`); `1/8` for `TET10` mid-edge nodes (`3..6`).
+    pub area_fraction: f64,
+    pub lambda_n: f64,
+    pub lambda_t: Vector3<f64>,
+    pub friction_coeff: f64,
+    pub eps_n: f64,
+    pub eps_t: f64,
+    pub initial_eps_n: f64,
+    pub initial_eps_t: f64,
+    pub search_distance: f64,
+}
+
+/// Active evaluated crack-face self-contact constraint for Newton residual & tangent assembly.
+#[derive(Debug, Clone)]
+pub(crate) struct EvaluatedCrackSelfContact {
+    pub stencil_idx: usize,
+    pub body_idx: usize,
+    pub active: bool,
+    pub normal: Vector3<f64>,
+    pub signed_gap: f64,
+    pub area: f64,
+    pub t_n: f64,
+    pub t_t: Vector3<f64>,
+    pub delta_g_t: Vector3<f64>,
+    /// Compact fixed-size `(node_id, weight)` pairs: index 0 is slave `(+1.0)`, indices 1..4 are
+    /// master face (or `T6` sub-triangle) vertices `(-bary_k)`.
+    pub dof_weights: [(usize, f64); 4],
+    pub k_t_mat: Matrix3<f64>,
+}
+
+/// Precomputed deformed triangle geometry for active crack-bank faces on a single body.
+struct ActiveCrackFaceGeom {
+    elem: usize,
+    nodes: [usize; 3],
+    p0: Vector3<f64>,
+    p1: Vector3<f64>,
+    p2: Vector3<f64>,
+    normal: Vector3<f64>,
+    char_edge: f64,
+}
+
+fn push_active_crack_tri(
+    faces: &mut Vec<ActiveCrackFaceGeom>,
+    elem: usize,
+    nodes: [usize; 3],
+    positions: &[[f64; 3]],
+    normal_override: Option<Vector3<f64>>,
+) {
+    let p0 = Vector3::from(positions[nodes[0]]);
+    let p1 = Vector3::from(positions[nodes[1]]);
+    let p2 = Vector3::from(positions[nodes[2]]);
+    let normal = if let Some(n) = normal_override {
+        n
+    } else {
+        let raw = (p1 - p0).cross(&(p2 - p0));
+        let len = raw.norm();
+        if len <= 1e-22 {
+            return;
+        }
+        raw / len
+    };
+    let char_edge = (((p1 - p0).norm() + (p2 - p1).norm() + (p0 - p2).norm()) / 3.0).max(1e-6);
+    faces.push(ActiveCrackFaceGeom {
+        elem,
+        nodes,
+        p0,
+        p1,
+        p2,
+        normal,
+        char_edge,
+    });
+}
+
+fn collect_active_crack_face_geom(
+    body_idx: usize,
+    crack_pairs: &[CrackFacePair],
+    mesh: &TetrahedralMesh,
+    positions: &[[f64; 3]],
+    active_elements: Option<&[bool]>,
+) -> Vec<ActiveCrackFaceGeom> {
+    let is_tet10 = mesh.is_tet10();
+    let mut faces = Vec::with_capacity(crack_pairs.len() * if is_tet10 { 8 } else { 2 });
+    for pair in crack_pairs {
+        if pair.body_idx != body_idx {
+            continue;
+        }
+        if active_elements.is_some_and(|ae| {
+            !ae.get(pair.elem_a).copied().unwrap_or(false)
+                || !ae.get(pair.elem_b).copied().unwrap_or(false)
+        }) {
+            continue;
+        }
+        if is_tet10 {
+            let fa_t6 = pair.face_a_nodes_t6(mesh);
+            let fb_t6 = pair.face_b_nodes_outward_t6(mesh);
+            if let Some(na) = pair.face_a_outward_normal(mesh, positions) {
+                for tri in t6_sub_triangles(fa_t6) {
+                    push_active_crack_tri(&mut faces, pair.elem_a, tri, positions, Some(na));
+                }
+            }
+            if let Some(nb) = pair.face_b_outward_normal(mesh, positions) {
+                for tri in t6_sub_triangles(fb_t6) {
+                    push_active_crack_tri(&mut faces, pair.elem_b, tri, positions, Some(nb));
+                }
+            }
+        } else {
+            for (elem, nodes) in [
+                (pair.elem_a, pair.face_a_nodes(mesh)),
+                (pair.elem_b, pair.face_b_nodes_outward(mesh)),
+            ] {
+                push_active_crack_tri(&mut faces, elem, nodes, positions, None);
+            }
+        }
+    }
+    faces
+}
+
+/// Projects a crack-bank slave node `p_s` onto its direct mating master face (or the best matching
+/// opposing crack-bank triangle if tangential sliding carried it past the mating triangle edge).
+///
+/// Returns `Some((master_nodes, unit_normal, barycentric, signed_gap))` when the slave node lies
+/// within the opposing crack footprint and `search_distance`.
+type CrackProjectionHit = ([usize; 3], Vector3<f64>, [f64; 3], f64);
+
+#[allow(clippy::too_many_arguments)]
+fn project_crack_corner_onto_bank(
+    p_s: Vector3<f64>,
+    slave_node: usize,
+    slave_elem: usize,
+    direct_master_elem: usize,
+    direct_master_face: [usize; 3],
+    direct_master_parent_face: [usize; 3],
+    positions: &[[f64; 3]],
+    bank_faces: &[ActiveCrackFaceGeom],
+    search_distance: f64,
+) -> Option<CrackProjectionHit> {
+    let q0 = Vector3::from(positions[direct_master_face[0]]);
+    let q1 = Vector3::from(positions[direct_master_face[1]]);
+    let q2 = Vector3::from(positions[direct_master_face[2]]);
+    let pq0 = Vector3::from(positions[direct_master_parent_face[0]]);
+    let pq1 = Vector3::from(positions[direct_master_parent_face[1]]);
+    let pq2 = Vector3::from(positions[direct_master_parent_face[2]]);
+    let raw_n = (pq1 - pq0).cross(&(pq2 - pq0));
+    let raw_len = raw_n.norm();
+    if raw_len <= 1e-22 {
+        return None;
+    }
+    let n_direct = raw_n / raw_len;
+    let edge_direct = (((q1 - q0).norm() + (q2 - q1).norm() + (q0 - q2).norm()) / 3.0).max(1e-6);
+
+    let (q_dir, bary_dir, _) = closest_point_on_triangle_with_feature(p_s, q0, q1, q2);
+    let diff_dir = p_s - q_dir;
+    let dist_dir = diff_dir.norm();
+    let gap_dir = diff_dir.dot(&n_direct);
+    let tang_dir = (diff_dir - n_direct * gap_dir).norm();
+
+    let mut best_nodes = direct_master_face;
+    let mut best_normal = n_direct;
+    let mut best_bary = bary_dir;
+    let mut best_gap = gap_dir;
+    let mut best_tang = tang_dir;
+    let mut best_dist = dist_dir;
+    let mut best_edge = edge_direct;
+
+    // Fast path: point projects strictly inside its direct mating triangle.
+    // Otherwise allow seamless sliding across sibling sub-triangles of the same `T6` master face
+    // (same smooth parent normal, zero crease jump), and allow cross-element sliding onto nearly
+    // coplanar continuation faces (`dot > 0.85`) only when tangential offset is non-trivial so
+    // jagged 45° tetrahedral crack ridges never cause discontinuous normal chattering under AL.
+    if best_tang > 1e-12 {
+        let is_t6_subtri = direct_master_face != direct_master_parent_face;
+        let cross_elem_tang_thresh = (1e-4 * edge_direct).max(1e-8);
+        for cand in bank_faces {
+            if cand.elem == slave_elem
+                || cand.nodes[0] == slave_node
+                || cand.nodes[1] == slave_node
+                || cand.nodes[2] == slave_node
+            {
+                continue;
+            }
+            if !cand.nodes.iter().any(|n| direct_master_face.contains(n)) {
+                continue;
+            }
+            if is_t6_subtri {
+                let same_master_elem = cand.elem == direct_master_elem;
+                if !same_master_elem {
+                    if best_tang <= cross_elem_tang_thresh || cand.normal.dot(&n_direct) <= 0.85 {
+                        continue;
+                    }
+                } else if cand.normal.dot(&n_direct) <= 0.5 {
+                    continue;
+                }
+            } else if cand.normal.dot(&n_direct) <= 0.5 {
+                continue;
+            }
+            let (qc, bary_c, _) =
+                closest_point_on_triangle_with_feature(p_s, cand.p0, cand.p1, cand.p2);
+            let diff_c = p_s - qc;
+            let dist_c = diff_c.norm();
+            if dist_c > best_dist + 1e-12 {
+                continue;
+            }
+            let gap_c = diff_c.dot(&cand.normal);
+            if gap_c.abs() > search_distance {
+                continue;
+            }
+            let tang_c = (diff_c - cand.normal * gap_c).norm();
+            let better = dist_c + 1e-12 < best_dist
+                || ((dist_c - best_dist).abs() <= 1e-12 && tang_c + 1e-12 < best_tang);
+            if better {
+                best_nodes = cand.nodes;
+                best_normal = cand.normal;
+                best_bary = bary_c;
+                best_gap = gap_c;
+                best_tang = tang_c;
+                best_dist = dist_c;
+                best_edge = cand.char_edge;
+            }
+        }
+    }
+
+    let max_tang = (0.35 * best_edge).max(1e-6);
+    let max_back_pen = (2.0 * best_edge).max(search_distance);
+    if best_gap > search_distance || best_gap < -max_back_pen || best_tang > max_tang {
+        return None;
+    }
+
+    Some((best_nodes, best_normal, best_bary, best_gap))
+}
+
+/// Builds (or rebuilds with AL multiplier warm-start) unilateral crack-face self-contact stencils
+/// for a single body from its active `CrackFacePair` records (`P5-T22` for `TET4`, `P5-T57` for `TET10`).
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn build_crack_self_contact_stencils_for_body(
+    body_idx: usize,
+    mesh: &TetrahedralMesh,
+    material: &J2MaterialParams,
+    crack_pairs: &[CrackFacePair],
+    active_elements: Option<&[bool]>,
+    existing_stencils: &[CrackSelfContactStencil],
+    options: ContactSolverOptions,
+    friction_coeff: f64,
+) -> Vec<CrackSelfContactStencil> {
+    if crack_pairs.is_empty() {
+        return Vec::new();
+    }
+
+    type CrackStencilKey = (usize, (usize, usize), u8, u8);
+    let mut old_lambdas: HashMap<CrackStencilKey, (f64, Vector3<f64>)> =
+        HashMap::with_capacity(existing_stencils.len());
+    for st in existing_stencils {
+        if st.body_idx == body_idx && (st.lambda_n > 0.0 || st.lambda_t.norm() > 0.0) {
+            old_lambdas.insert(
+                (st.body_idx, st.elem_pair, st.side, st.corner_idx),
+                (st.lambda_n, st.lambda_t),
+            );
+        }
+    }
+
+    let is_tet10 = mesh.is_tet10();
+    let e_star = effective_modulus_pair(material, Some(material));
+    let mu = friction_coeff.max(0.0);
+    let mut stencils = Vec::with_capacity(crack_pairs.len() * if is_tet10 { 12 } else { 6 });
+
+    for pair in crack_pairs {
+        if pair.body_idx != body_idx {
+            continue;
+        }
+        if active_elements.is_some_and(|ae| {
+            !ae.get(pair.elem_a).copied().unwrap_or(false)
+                || !ae.get(pair.elem_b).copied().unwrap_or(false)
+        }) {
+            continue;
+        }
+
+        let fa = pair.face_a_nodes(mesh);
+        let fb_matched = pair.face_b_nodes_matched(mesh);
+        let fb_out = [fb_matched[0], fb_matched[2], fb_matched[1]];
+
+        let p0 = Vector3::from(mesh.nodes[fa[0]].position);
+        let p1 = Vector3::from(mesh.nodes[fa[1]].position);
+        let p2 = Vector3::from(mesh.nodes[fa[2]].position);
+        let h_face = (((p1 - p0).norm() + (p2 - p1).norm() + (p0 - p2).norm()) / 3.0).max(1e-6);
+        let h_eff = if is_tet10 { 0.5 * h_face } else { h_face };
+
+        let eps_n = (options.penalty_scale.max(0.5) * e_star / h_eff).max(1e6);
+        let eps_t = (eps_n * options.tangential_penalty_ratio.max(0.05)).max(1e5);
+        let search_distance = (4.0 * h_face).max(1e-3);
+        let elem_pair = (pair.elem_a, pair.elem_b);
+
+        if is_tet10 {
+            let fa_t6 = pair.face_a_nodes_t6(mesh);
+            let fb_matched_t6 = pair.face_b_nodes_matched_t6(mesh);
+            let fb_out_t6 = pair.face_b_nodes_outward_t6(mesh);
+            let fa_subs = t6_sub_triangles(fa_t6);
+            let fb_subs = t6_sub_triangles(fb_out_t6);
+            // Direct mating sub-triangle index on `fb_out_t6` for each matched node k in 0..6
+            // (`fb_out_t6` swaps corners 1 and 2 relative to `fa_t6`).
+            const FB_SUB_FOR_K: [usize; 6] = [0, 2, 1, 3, 3, 3];
+            // Direct mating sub-triangle index on `fa_t6` for each matched node k in 0..6.
+            const FA_SUB_FOR_K: [usize; 6] = [0, 1, 2, 3, 3, 3];
+
+            for k in 0..6 {
+                if fa_t6[k] == fb_matched_t6[k] {
+                    // Shared crack-tip node: zero relative displacement identically.
+                    continue;
+                }
+                // Conforming 4-sub-triangle P1 tributary area weights for symmetric two-pass:
+                // 3*(1/24) + 3*(1/8) = 1/2 per bank -> exact partition of unity across both banks.
+                let area_fraction = if k < 3 { 1.0 / 24.0 } else { 1.0 / 8.0 };
+
+                // Side 0: elem_a T6 node projecting onto elem_b T6 bank
+                let (ln0, lt0) = old_lambdas
+                    .get(&(body_idx, elem_pair, 0, k as u8))
+                    .copied()
+                    .unwrap_or((0.0, Vector3::zeros()));
+                stencils.push(CrackSelfContactStencil {
+                    body_idx,
+                    elem_pair,
+                    side: 0,
+                    corner_idx: k as u8,
+                    slave_elem: pair.elem_a,
+                    slave_node: fa_t6[k],
+                    slave_face: fa,
+                    master_elem: pair.elem_b,
+                    master_face: fb_subs[FB_SUB_FOR_K[k]],
+                    master_parent_face: fb_out,
+                    area_fraction,
+                    lambda_n: ln0,
+                    lambda_t: lt0,
+                    friction_coeff: mu,
+                    eps_n,
+                    eps_t,
+                    initial_eps_n: eps_n,
+                    initial_eps_t: eps_t,
+                    search_distance,
+                });
+
+                // Side 1: elem_b T6 node projecting onto elem_a T6 bank
+                let (ln1, lt1) = old_lambdas
+                    .get(&(body_idx, elem_pair, 1, k as u8))
+                    .copied()
+                    .unwrap_or((0.0, Vector3::zeros()));
+                stencils.push(CrackSelfContactStencil {
+                    body_idx,
+                    elem_pair,
+                    side: 1,
+                    corner_idx: k as u8,
+                    slave_elem: pair.elem_b,
+                    slave_node: fb_matched_t6[k],
+                    slave_face: fb_out,
+                    master_elem: pair.elem_a,
+                    master_face: fa_subs[FA_SUB_FOR_K[k]],
+                    master_parent_face: fa,
+                    area_fraction,
+                    lambda_n: ln1,
+                    lambda_t: lt1,
+                    friction_coeff: mu,
+                    eps_n,
+                    eps_t,
+                    initial_eps_n: eps_n,
+                    initial_eps_t: eps_t,
+                    search_distance,
+                });
+            }
+        } else {
+            for k in 0..3 {
+                if fa[k] == fb_matched[k] {
+                    // Shared crack-tip corner: zero relative displacement identically.
+                    continue;
+                }
+
+                // Side 0: elem_a corner projecting onto elem_b bank
+                let (ln0, lt0) = old_lambdas
+                    .get(&(body_idx, elem_pair, 0, k as u8))
+                    .copied()
+                    .unwrap_or((0.0, Vector3::zeros()));
+                stencils.push(CrackSelfContactStencil {
+                    body_idx,
+                    elem_pair,
+                    side: 0,
+                    corner_idx: k as u8,
+                    slave_elem: pair.elem_a,
+                    slave_node: fa[k],
+                    slave_face: fa,
+                    master_elem: pair.elem_b,
+                    master_face: fb_out,
+                    master_parent_face: fb_out,
+                    area_fraction: 1.0 / 6.0,
+                    lambda_n: ln0,
+                    lambda_t: lt0,
+                    friction_coeff: mu,
+                    eps_n,
+                    eps_t,
+                    initial_eps_n: eps_n,
+                    initial_eps_t: eps_t,
+                    search_distance,
+                });
+
+                // Side 1: elem_b corner projecting onto elem_a bank
+                let (ln1, lt1) = old_lambdas
+                    .get(&(body_idx, elem_pair, 1, k as u8))
+                    .copied()
+                    .unwrap_or((0.0, Vector3::zeros()));
+                stencils.push(CrackSelfContactStencil {
+                    body_idx,
+                    elem_pair,
+                    side: 1,
+                    corner_idx: k as u8,
+                    slave_elem: pair.elem_b,
+                    slave_node: fb_matched[k],
+                    slave_face: fb_out,
+                    master_elem: pair.elem_a,
+                    master_face: fa,
+                    master_parent_face: fa,
+                    area_fraction: 1.0 / 6.0,
+                    lambda_n: ln1,
+                    lambda_t: lt1,
+                    friction_coeff: mu,
+                    eps_n,
+                    eps_t,
+                    initial_eps_n: eps_n,
+                    initial_eps_t: eps_t,
+                    search_distance,
+                });
+            }
+        }
+    }
+
+    stencils
+}
+
+/// Evaluates unilateral (zero-tension) crack-face self-contact stencils for a single body.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn evaluate_crack_self_contact_for_body(
+    body_idx: usize,
+    stencils: &[CrackSelfContactStencil],
+    crack_pairs: &[CrackFacePair],
+    mesh: &TetrahedralMesh,
+    positions: &[[f64; 3]],
+    u_cur: &[f64],
+    u_step_start: &[f64],
+    active_elements: Option<&[bool]>,
+) -> Vec<EvaluatedCrackSelfContact> {
+    if stencils.is_empty() || crack_pairs.is_empty() {
+        return Vec::new();
+    }
+
+    let bank_faces =
+        collect_active_crack_face_geom(body_idx, crack_pairs, mesh, positions, active_elements);
+    if bank_faces.is_empty() {
+        return Vec::new();
+    }
+
+    let mut evaluated = Vec::new();
+    for (s_idx, st) in stencils.iter().enumerate() {
+        if st.body_idx != body_idx {
+            continue;
+        }
+        if active_elements.is_some_and(|ae| {
+            !ae.get(st.slave_elem).copied().unwrap_or(false)
+                || !ae.get(st.master_elem).copied().unwrap_or(false)
+        }) {
+            continue;
+        }
+        let p_s = Vector3::from(positions[st.slave_node]);
+        let Some((m_nodes, normal_vec, bary, gap)) = project_crack_corner_onto_bank(
+            p_s,
+            st.slave_node,
+            st.slave_elem,
+            st.master_elem,
+            st.master_face,
+            st.master_parent_face,
+            positions,
+            &bank_faces,
+            st.search_distance,
+        ) else {
+            continue;
+        };
+
+        // Symmetric two-pass tributary area: `area_fraction * A_face`
+        // (`1/6` for TET4 corners; `1/24` for TET10 corners; `1/8` for TET10 mid-edge nodes).
+        let sp0 = Vector3::from(positions[st.slave_face[0]]);
+        let sp1 = Vector3::from(positions[st.slave_face[1]]);
+        let sp2 = Vector3::from(positions[st.slave_face[2]]);
+        let face_area = 0.5 * (sp1 - sp0).cross(&(sp2 - sp0)).norm();
+        let area = face_area * st.area_fraction;
+        if area <= 1e-22 {
+            continue;
+        }
+
+        // Strictly unilateral (zero tension): never activate at gap >= 0 with lambda_n == 0 so
+        // freshly split faces open freely under tension.
+        let t_n_trial = st.lambda_n - st.eps_n * gap;
+        let is_active = t_n_trial > 0.0;
+        if !is_active && gap > 0.0 {
+            continue;
+        }
+        let t_n = if is_active { t_n_trial } else { 0.0 };
+
+        let sd0 = 3 * st.slave_node;
+        let du_s = Vector3::new(
+            u_cur[sd0] - u_step_start[sd0],
+            u_cur[sd0 + 1] - u_step_start[sd0 + 1],
+            u_cur[sd0 + 2] - u_step_start[sd0 + 2],
+        );
+        let mut du_m = Vector3::zeros();
+        for k in 0..3 {
+            let md0 = 3 * m_nodes[k];
+            du_m += Vector3::new(
+                u_cur[md0] - u_step_start[md0],
+                u_cur[md0 + 1] - u_step_start[md0 + 1],
+                u_cur[md0 + 2] - u_step_start[md0 + 2],
+            ) * bary[k];
+        }
+        let du_rel = du_s - du_m;
+        let delta_g_t = du_rel - normal_vec * du_rel.dot(&normal_vec);
+
+        let mut t_t = Vector3::zeros();
+        let mut k_t_mat = Matrix3::zeros();
+        if is_active && st.friction_coeff > 1e-12 {
+            let lam_t_proj = st.lambda_t - normal_vec * st.lambda_t.dot(&normal_vec);
+            let t_t_trial = lam_t_proj - delta_g_t * st.eps_t;
+            let tau_trial = t_t_trial.norm();
+            let tau_max = st.friction_coeff * t_n;
+            let p_tang = Matrix3::identity() - normal_vec * normal_vec.transpose();
+
+            if tau_trial <= tau_max {
+                t_t = t_t_trial;
+                k_t_mat = p_tang * st.eps_t;
+            } else if tau_trial > 1e-18 {
+                let d_hat = t_t_trial / tau_trial;
+                t_t = d_hat * tau_max;
+                let p_ortho = p_tang - d_hat * d_hat.transpose();
+                k_t_mat = p_ortho * (st.eps_t * (tau_max / tau_trial));
+            }
+        }
+
+        let dof_weights = [
+            (st.slave_node, 1.0),
+            (m_nodes[0], -bary[0]),
+            (m_nodes[1], -bary[1]),
+            (m_nodes[2], -bary[2]),
+        ];
+
+        evaluated.push(EvaluatedCrackSelfContact {
+            stencil_idx: s_idx,
+            body_idx,
+            active: is_active,
+            normal: normal_vec,
+            signed_gap: gap,
+            area,
+            t_n,
+            t_t,
+            delta_g_t,
+            dof_weights,
+            k_t_mat,
+        });
+    }
+
+    evaluated
+}
+
+/// Evaluates unilateral crack-face self-contact stencils across all bodies in a multi-body session.
+fn evaluate_crack_self_contact_points(
+    stencils: &[CrackSelfContactStencil],
+    crack_pairs: &[CrackFacePair],
+    bodies: &[ContactBody],
+    surfaces: &[DeformedSurfaceMesh],
+    u_bodies: &[Vec<f64>],
+    u_step_start: &[Vec<f64>],
+    active_elements: Option<&[Vec<bool>]>,
+) -> Vec<EvaluatedCrackSelfContact> {
+    if stencils.is_empty() || crack_pairs.is_empty() {
+        return Vec::new();
+    }
+    let mut all_eval = Vec::new();
+    for (b, body) in bodies.iter().enumerate() {
+        if !stencils.iter().any(|s| s.body_idx == b) {
+            continue;
+        }
+        let ae_b = active_elements.map(|ae| ae[b].as_slice());
+        let eval_b = evaluate_crack_self_contact_for_body(
+            b,
+            stencils,
+            crack_pairs,
+            &body.mesh,
+            &surfaces[b].current_positions,
+            &u_bodies[b],
+            &u_step_start[b],
+            ae_b,
+        );
+        all_eval.extend(eval_b);
+    }
+    all_eval
+}
+
+/// Measures the worst geometric interpenetration (`max(0, -gap)`) across all active split crack
+/// face pairs on a single body (`P5-T22` for `TET4`, `P5-T57` for `TET10`).
+pub(crate) fn measure_crack_self_penetration_for_body(
+    body_idx: usize,
+    crack_pairs: &[CrackFacePair],
+    mesh: &TetrahedralMesh,
+    positions: &[[f64; 3]],
+    active_elements: Option<&[bool]>,
+) -> f64 {
+    if crack_pairs.is_empty() {
+        return 0.0;
+    }
+    let bank_faces =
+        collect_active_crack_face_geom(body_idx, crack_pairs, mesh, positions, active_elements);
+    if bank_faces.is_empty() {
+        return 0.0;
+    }
+
+    let is_tet10 = mesh.is_tet10();
+    let mut worst_pen = 0.0_f64;
+    for pair in crack_pairs {
+        if pair.body_idx != body_idx {
+            continue;
+        }
+        if active_elements.is_some_and(|ae| {
+            !ae.get(pair.elem_a).copied().unwrap_or(false)
+                || !ae.get(pair.elem_b).copied().unwrap_or(false)
+        }) {
+            continue;
+        }
+
+        let fa = pair.face_a_nodes(mesh);
+        let fb_matched = pair.face_b_nodes_matched(mesh);
+        let fb_out = [fb_matched[0], fb_matched[2], fb_matched[1]];
+        let p0 = Vector3::from(positions[fa[0]]);
+        let p1 = Vector3::from(positions[fa[1]]);
+        let p2 = Vector3::from(positions[fa[2]]);
+        let h_face = (((p1 - p0).norm() + (p2 - p1).norm() + (p0 - p2).norm()) / 3.0).max(1e-6);
+        let search_dist = (4.0 * h_face).max(1e-3);
+
+        if is_tet10 {
+            let fa_t6 = pair.face_a_nodes_t6(mesh);
+            let fb_matched_t6 = pair.face_b_nodes_matched_t6(mesh);
+            let fb_out_t6 = pair.face_b_nodes_outward_t6(mesh);
+            let fa_subs = t6_sub_triangles(fa_t6);
+            let fb_subs = t6_sub_triangles(fb_out_t6);
+            const FB_SUB_FOR_K: [usize; 6] = [0, 2, 1, 3, 3, 3];
+            const FA_SUB_FOR_K: [usize; 6] = [0, 1, 2, 3, 3, 3];
+
+            for k in 0..6 {
+                if fa_t6[k] == fb_matched_t6[k] {
+                    continue;
+                }
+                if let Some((_, _, _, gap)) = project_crack_corner_onto_bank(
+                    Vector3::from(positions[fa_t6[k]]),
+                    fa_t6[k],
+                    pair.elem_a,
+                    pair.elem_b,
+                    fb_subs[FB_SUB_FOR_K[k]],
+                    fb_out,
+                    positions,
+                    &bank_faces,
+                    search_dist,
+                ) {
+                    if gap < 0.0 {
+                        worst_pen = worst_pen.max(-gap);
+                    }
+                }
+                if let Some((_, _, _, gap)) = project_crack_corner_onto_bank(
+                    Vector3::from(positions[fb_matched_t6[k]]),
+                    fb_matched_t6[k],
+                    pair.elem_b,
+                    pair.elem_a,
+                    fa_subs[FA_SUB_FOR_K[k]],
+                    fa,
+                    positions,
+                    &bank_faces,
+                    search_dist,
+                ) {
+                    if gap < 0.0 {
+                        worst_pen = worst_pen.max(-gap);
+                    }
+                }
+            }
+        } else {
+            for k in 0..3 {
+                if fa[k] == fb_matched[k] {
+                    continue;
+                }
+                if let Some((_, _, _, gap)) = project_crack_corner_onto_bank(
+                    Vector3::from(positions[fa[k]]),
+                    fa[k],
+                    pair.elem_a,
+                    pair.elem_b,
+                    fb_out,
+                    fb_out,
+                    positions,
+                    &bank_faces,
+                    search_dist,
+                ) {
+                    if gap < 0.0 {
+                        worst_pen = worst_pen.max(-gap);
+                    }
+                }
+                if let Some((_, _, _, gap)) = project_crack_corner_onto_bank(
+                    Vector3::from(positions[fb_matched[k]]),
+                    fb_matched[k],
+                    pair.elem_b,
+                    pair.elem_a,
+                    fa,
+                    fa,
+                    positions,
+                    &bank_faces,
+                    search_dist,
+                ) {
+                    if gap < 0.0 {
+                        worst_pen = worst_pen.max(-gap);
+                    }
+                }
+            }
+        }
+    }
+
+    worst_pen
+}
+
+/// Measures the worst crack-bank self-contact interpenetration across all bodies.
+fn measure_crack_self_penetration(
+    crack_pairs: &[CrackFacePair],
+    bodies: &[ContactBody],
+    surfaces: &[DeformedSurfaceMesh],
+    active_elements: Option<&[Vec<bool>]>,
+) -> f64 {
+    if crack_pairs.is_empty() {
+        return 0.0;
+    }
+    let mut worst = 0.0_f64;
+    for (b, body) in bodies.iter().enumerate() {
+        let ae_b = active_elements.map(|ae| ae[b].as_slice());
+        worst = worst.max(measure_crack_self_penetration_for_body(
+            b,
+            crack_pairs,
+            &body.mesh,
+            &surfaces[b].current_positions,
+            ae_b,
+        ));
+    }
+    worst
+}
+
+/// Applies one Uzawa Augmented Lagrangian multiplier update to `stencils` from `evaluated` points.
+///
+/// Returns `(lam_diff_sq, lam_norm_sq, any_active)`.
+pub(crate) fn update_crack_self_contact_multipliers(
+    stencils: &mut [CrackSelfContactStencil],
+    evaluated: &[EvaluatedCrackSelfContact],
+) -> (f64, f64, bool) {
+    let mut visited = vec![false; stencils.len()];
+    let mut lam_diff_sq = 0.0_f64;
+    let mut lam_norm_sq = 0.0_f64;
+    let mut any_active = false;
+
+    for cp in evaluated {
+        let st = &mut stencils[cp.stencil_idx];
+        visited[cp.stencil_idx] = true;
+
+        let old_ln = st.lambda_n;
+        let old_lt = st.lambda_t;
+
+        let new_ln = (old_ln - st.eps_n * cp.signed_gap).max(0.0);
+        let new_lt = if new_ln > 0.0 && st.friction_coeff > 1e-12 {
+            let lam_t_proj = old_lt - cp.normal * old_lt.dot(&cp.normal);
+            let trial = lam_t_proj - cp.delta_g_t * st.eps_t;
+            let tau_tr = trial.norm();
+            let tau_max = st.friction_coeff * new_ln;
+            if tau_tr <= tau_max {
+                trial
+            } else if tau_tr > 1e-18 {
+                trial * (tau_max / tau_tr)
+            } else {
+                Vector3::zeros()
+            }
+        } else {
+            Vector3::zeros()
+        };
+
+        if new_ln > 0.0 {
+            any_active = true;
+        }
+        let d_ln = new_ln - old_ln;
+        let d_lt = new_lt - old_lt;
+        lam_diff_sq += d_ln * d_ln + d_lt.norm_squared();
+        lam_norm_sq += new_ln * new_ln + new_lt.norm_squared();
+
+        st.lambda_n = new_ln;
+        st.lambda_t = new_lt;
+    }
+
+    for (s_idx, st) in stencils.iter_mut().enumerate() {
+        if !visited[s_idx] && (st.lambda_n > 0.0 || st.lambda_t.norm() > 0.0) {
+            lam_diff_sq += st.lambda_n * st.lambda_n + st.lambda_t.norm_squared();
+            st.lambda_n = 0.0;
+            st.lambda_t = Vector3::zeros();
+        }
+    }
+
+    (lam_diff_sq, lam_norm_sq, any_active)
+}
+
+// ============================================================================
 // Global Multi-Body Tangent + Residual Assembly
 // ============================================================================
 
@@ -2192,6 +3412,8 @@ fn evaluate_multibody_system(
     prev_gp_bodies: &[Vec<GaussPointState>],
     stencils: &[ContactSlaveStencil],
     contact_points: &[EvaluatedContactPoint],
+    crack_stencils: &[CrackSelfContactStencil],
+    crack_contact_points: &[EvaluatedCrackSelfContact],
     options: ContactSolverOptions,
     assemble_tangent: bool,
     active_elements: Option<&[Vec<bool>]>,
@@ -2511,6 +3733,65 @@ fn evaluate_multibody_system(
                             }
                             let db = 3 * nb_id + cb;
                             if let Some((rb, wb_red)) = dof_sys.reduced_slot(bb, db) {
+                                let prod = wa * (wb_node * wb_red) * val;
+                                if prod.abs() > 1e-25 {
+                                    row_vec.push((rb, prod));
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // 2b. Unilateral crack-face self-contact forces & symmetric PSD tangent stiffness (P5-T22)
+    for cp in crack_contact_points {
+        if !cp.active {
+            continue;
+        }
+        let st = &crack_stencils[cp.stencil_idx];
+        let b_idx = cp.body_idx;
+        let f_c = (cp.normal * cp.t_n + cp.t_t) * cp.area;
+        for &(nid, w_node) in &cp.dof_weights {
+            if w_node.abs() <= 1e-14 {
+                continue;
+            }
+            let d0 = 3 * nid;
+            f_contact_bodies[b_idx][d0] += w_node * f_c.x;
+            f_contact_bodies[b_idx][d0 + 1] += w_node * f_c.y;
+            f_contact_bodies[b_idx][d0 + 2] += w_node * f_c.z;
+        }
+
+        if assemble_tangent {
+            let k_n = (cp.normal * cp.normal.transpose()) * (cp.area * st.eps_n);
+            let k_loc = k_n + cp.k_t_mat * cp.area;
+
+            for &(na, wa_node) in &cp.dof_weights {
+                if wa_node.abs() <= 1e-14 {
+                    continue;
+                }
+                for ca in 0..3 {
+                    let da = 3 * na + ca;
+                    let Some((ra, wa_red)) = dof_sys.reduced_slot(b_idx, da) else {
+                        continue;
+                    };
+                    let wa = wa_node * wa_red;
+                    if wa.abs() <= 1e-22 {
+                        continue;
+                    }
+                    let row_vec = &mut row_entries[ra];
+                    for &(nb_id, wb_node) in &cp.dof_weights {
+                        if wb_node.abs() <= 1e-14 {
+                            continue;
+                        }
+                        for cb in 0..3 {
+                            let val = k_loc[(ca, cb)];
+                            if val.abs() <= 1e-25 {
+                                continue;
+                            }
+                            let db = 3 * nb_id + cb;
+                            if let Some((rb, wb_red)) = dof_sys.reduced_slot(b_idx, db) {
                                 let prod = wa * (wb_node * wb_red) * val;
                                 if prod.abs() > 1e-25 {
                                     row_vec.push((rb, prod));
@@ -3019,6 +4300,7 @@ fn has_step_increment(
 struct SessionSnapshot {
     body_states: Vec<NonlinearState>,
     stencil_state: Vec<(f64, Vector3<f64>, f64, f64)>,
+    crack_stencil_state: Vec<(f64, Vector3<f64>, f64, f64)>,
     prev_pilot_values: HashMap<(usize, usize), f64>,
     prev_prescribed_angles: HashMap<(usize, usize), f64>,
 }
@@ -3028,6 +4310,7 @@ struct SubstepEvalResult {
     u_cur: Vec<Vec<f64>>,
     final_eval: GlobalEval,
     contact_points: Vec<EvaluatedContactPoint>,
+    crack_contact_points: Vec<EvaluatedCrackSelfContact>,
     dof_sys: StepDofSystem,
     al_iters: usize,
     newton_iters: usize,
@@ -3050,8 +4333,9 @@ enum SubstepOutcome {
 }
 
 /// Persistent multi-body deformable contact session supporting dynamic element erosion,
-/// face-splitting mesh duplication, detached-fragment masking, Kachanov $(1 - D)$ element
-/// stiffness degradation (`P5-T5`), and adaptive step bisection with exact rollback (`P5-T13`).
+/// face-splitting mesh duplication, unilateral crack-bank self-contact (`P5-T22`),
+/// detached-fragment masking, Kachanov $(1 - D)$ element stiffness degradation (`P5-T5`),
+/// and adaptive step bisection with exact rollback (`P5-T13`).
 pub(crate) struct MaskedContactSession {
     body_elems: Vec<BodyElements>,
     surfaces: Vec<DeformedSurfaceMesh>,
@@ -3059,6 +4343,10 @@ pub(crate) struct MaskedContactSession {
     stencils: Vec<ContactSlaveStencil>,
     initial_eps_n: Vec<f64>,
     initial_eps_t: Vec<f64>,
+    crack_pairs: Vec<CrackFacePair>,
+    crack_stencils: Vec<CrackSelfContactStencil>,
+    last_crack_self_penetration_m: f64,
+    last_crack_self_contact_force_n: f64,
     char_length: f64,
     prev_pilot_values: HashMap<(usize, usize), f64>,
     prev_prescribed_angles: HashMap<(usize, usize), f64>,
@@ -3105,6 +4393,10 @@ impl MaskedContactSession {
             stencils,
             initial_eps_n,
             initial_eps_t,
+            crack_pairs: Vec::new(),
+            crack_stencils: Vec::new(),
+            last_crack_self_penetration_m: 0.0,
+            last_crack_self_contact_force_n: 0.0,
             char_length,
             prev_pilot_values: HashMap::new(),
             prev_prescribed_angles: HashMap::new(),
@@ -3119,6 +4411,14 @@ impl MaskedContactSession {
 
     pub(crate) fn surfaces(&self) -> &[DeformedSurfaceMesh] {
         &self.surfaces
+    }
+
+    pub(crate) fn last_crack_self_penetration_m(&self) -> f64 {
+        self.last_crack_self_penetration_m
+    }
+
+    pub(crate) fn last_crack_self_contact_force_n(&self) -> f64 {
+        self.last_crack_self_contact_force_n
     }
 
     /// Provides mutable access to a body's displacement vector and current deformed nodal
@@ -3157,6 +4457,11 @@ impl MaskedContactSession {
                 .iter()
                 .map(|s| (s.lambda_n, s.lambda_t, s.eps_n, s.eps_t))
                 .collect(),
+            crack_stencil_state: self
+                .crack_stencils
+                .iter()
+                .map(|s| (s.lambda_n, s.lambda_t, s.eps_n, s.eps_t))
+                .collect(),
             prev_pilot_values: self.prev_pilot_values.clone(),
             prev_prescribed_angles: self.prev_prescribed_angles.clone(),
         }
@@ -3170,6 +4475,16 @@ impl MaskedContactSession {
             st.eps_n = en;
             st.eps_t = et;
         }
+        for (st, (ln, lt, en, et)) in self
+            .crack_stencils
+            .iter_mut()
+            .zip(snapshot.crack_stencil_state)
+        {
+            st.lambda_n = ln;
+            st.lambda_t = lt;
+            st.eps_n = en;
+            st.eps_t = et;
+        }
         self.prev_pilot_values = snapshot.prev_pilot_values;
         self.prev_prescribed_angles = snapshot.prev_prescribed_angles;
         for (b, body) in bodies.iter().enumerate() {
@@ -3178,9 +4493,10 @@ impl MaskedContactSession {
         }
     }
 
-    /// Rebuilds the exposed exterior contact surfaces, slave contact stencils, and (when
-    /// `rebuild_body_elements[b]` is true, e.g. after `FaceSplitting` node duplication) element
-    /// connectivity models, warm-starting Augmented Lagrangian multipliers on surviving surface nodes.
+    /// Rebuilds the exposed exterior contact surfaces, slave contact stencils, unilateral crack
+    /// self-contact stencils (`P5-T22`), and (when `rebuild_body_elements[b]` is true, e.g. after
+    /// `FaceSplitting` node duplication) element connectivity models, warm-starting Augmented
+    /// Lagrangian multipliers on surviving surface and crack-bank nodes.
     pub(crate) fn rebuild_topology_from_masks(
         &mut self,
         bodies: &[ContactBody],
@@ -3188,6 +4504,7 @@ impl MaskedContactSession {
         options: ContactSolverOptions,
         active_elements: &[Vec<bool>],
         rebuild_body_elements: &[bool],
+        crack_pairs: &[CrackFacePair],
     ) -> Result<(), FeaError> {
         let mut old_lambdas: HashMap<(usize, usize, usize), (f64, Vector3<f64>)> =
             HashMap::with_capacity(self.stencils.len());
@@ -3235,6 +4552,24 @@ impl MaskedContactSession {
         self.initial_eps_n = new_stencils.iter().map(|s| s.eps_n).collect();
         self.initial_eps_t = new_stencils.iter().map(|s| s.eps_t).collect();
         self.stencils = new_stencils;
+
+        // Rebuild unilateral crack-face self-contact stencils with AL multiplier warm-start.
+        let mut new_crack_stencils = Vec::new();
+        for (b, body) in bodies.iter().enumerate() {
+            let st_b = build_crack_self_contact_stencils_for_body(
+                b,
+                &body.mesh,
+                &body.material,
+                crack_pairs,
+                Some(&active_elements[b]),
+                &self.crack_stencils,
+                options,
+                0.0,
+            );
+            new_crack_stencils.extend(st_b);
+        }
+        self.crack_pairs = crack_pairs.to_vec();
+        self.crack_stencils = new_crack_stencils;
         Ok(())
     }
 
@@ -3323,6 +4658,10 @@ impl MaskedContactSession {
             st.eps_n = self.initial_eps_n[idx];
             st.eps_t = self.initial_eps_t[idx];
         }
+        for st in &mut self.crack_stencils {
+            st.eps_n = st.initial_eps_n;
+            st.eps_t = st.initial_eps_t;
+        }
 
         let mut total_newton_iters = 0usize;
         let mut surface_updates = 0usize;
@@ -3347,13 +4686,14 @@ impl MaskedContactSession {
 
         let mut last_eval_opt: Option<GlobalEval> = None;
         let mut last_contact_points: Vec<EvaluatedContactPoint> = Vec::new();
+        let mut last_crack_contact_points: Vec<EvaluatedCrackSelfContact> = Vec::new();
         let pilot_set: HashSet<usize> = if cap_nodal_step {
             dof_sys.pilots.iter().map(|p| p.reduced_idx).collect()
         } else {
             HashSet::new()
         };
-        let line_search_alphas: &[f64] = if cap_nodal_step {
-            &[1.0_f64, 0.5, 0.25, 0.125, 0.05, 0.01, 0.002]
+        let line_search_alphas: &[f64] = if !self.crack_stencils.is_empty() {
+            &[1.0_f64, 0.5, 0.25, 0.125, 0.05, 0.01, 0.002, 4e-4]
         } else {
             &[1.0_f64, 0.5, 0.25, 0.125, 0.05]
         };
@@ -3378,6 +4718,15 @@ impl MaskedContactSession {
                     &u_step_start,
                     zero_gap_touch,
                 );
+                let crack_pts = evaluate_crack_self_contact_points(
+                    &self.crack_stencils,
+                    &self.crack_pairs,
+                    bodies,
+                    &self.surfaces,
+                    &u_cur,
+                    &u_step_start,
+                    active_elements,
+                );
 
                 let eval = evaluate_multibody_system(
                     bodies,
@@ -3387,6 +4736,8 @@ impl MaskedContactSession {
                     &prev_gp_bodies,
                     &self.stencils,
                     &contact_pts,
+                    &self.crack_stencils,
+                    &crack_pts,
                     options,
                     true,
                     active_elements,
@@ -3474,8 +4825,13 @@ impl MaskedContactSession {
 
                 let u_base = u_cur.clone();
                 let pilots_base: Vec<f64> = dof_sys.pilots.iter().map(|p| p.value).collect();
-                let mut best_alpha = if cap_nodal_step { 0.0_f64 } else { 1.0_f64 };
-                let mut best_res = if cap_nodal_step {
+                let has_crack_stencils = !self.crack_stencils.is_empty();
+                let mut best_alpha = if has_crack_stencils {
+                    0.0_f64
+                } else {
+                    1.0_f64
+                };
+                let mut best_res = if has_crack_stencils {
                     res_norm
                 } else {
                     f64::INFINITY
@@ -3494,6 +4850,15 @@ impl MaskedContactSession {
                         &u_step_start,
                         false,
                     );
+                    let trial_crack_pts = evaluate_crack_self_contact_points(
+                        &self.crack_stencils,
+                        &self.crack_pairs,
+                        bodies,
+                        &self.surfaces,
+                        &u_cur,
+                        &u_step_start,
+                        active_elements,
+                    );
                     let trial_eval = evaluate_multibody_system(
                         bodies,
                         &self.body_elems,
@@ -3502,6 +4867,8 @@ impl MaskedContactSession {
                         &prev_gp_bodies,
                         &self.stencils,
                         &trial_pts,
+                        &self.crack_stencils,
+                        &trial_crack_pts,
                         options,
                         false,
                         active_elements,
@@ -3563,6 +4930,15 @@ impl MaskedContactSession {
                 &u_step_start,
                 false,
             );
+            last_crack_contact_points = evaluate_crack_self_contact_points(
+                &self.crack_stencils,
+                &self.crack_pairs,
+                bodies,
+                &self.surfaces,
+                &u_cur,
+                &u_step_start,
+                active_elements,
+            );
             last_eval_opt = Some(evaluate_multibody_system(
                 bodies,
                 &self.body_elems,
@@ -3571,6 +4947,8 @@ impl MaskedContactSession {
                 &prev_gp_bodies,
                 &self.stencils,
                 &last_contact_points,
+                &self.crack_stencils,
+                &last_crack_contact_points,
                 options,
                 false,
                 active_elements,
@@ -3578,7 +4956,17 @@ impl MaskedContactSession {
             ));
 
             let pair_pens = measure_pair_penetrations(pairs, &self.surfaces);
-            let worst_pen = pair_pens.iter().copied().fold(0.0_f64, f64::max);
+            let worst_crack_pen = measure_crack_self_penetration(
+                &self.crack_pairs,
+                bodies,
+                &self.surfaces,
+                active_elements,
+            );
+            let worst_pen = pair_pens
+                .iter()
+                .copied()
+                .fold(0.0_f64, f64::max)
+                .max(worst_crack_pen);
 
             let mut active_set_visited = vec![false; self.stencils.len()];
             let mut lam_diff_sq = 0.0_f64;
@@ -3629,6 +5017,14 @@ impl MaskedContactSession {
                 }
             }
 
+            let (c_diff_sq, c_norm_sq, c_active) = update_crack_self_contact_multipliers(
+                &mut self.crack_stencils,
+                &last_crack_contact_points,
+            );
+            lam_diff_sq += c_diff_sq;
+            lam_norm_sq += c_norm_sq;
+            any_active = any_active || c_active;
+
             let rel_lam_change = if lam_norm_sq > 1e-12 {
                 (lam_diff_sq / lam_norm_sq).sqrt()
             } else {
@@ -3646,6 +5042,8 @@ impl MaskedContactSession {
             let pen_stalled =
                 worst_pen > options.max_penetration_tol && worst_pen > 0.4 * prev_al_pen;
             let lam_stalled = any_active
+                && newton_converged
+                && worst_pen > 0.1 * options.max_penetration_tol
                 && al_iter >= 2
                 && rel_lam_change > options.al_multiplier_tol
                 && rel_lam_change > 0.65 * prev_rel_lam_change;
@@ -3657,15 +5055,26 @@ impl MaskedContactSession {
                     st.eps_n = (st.eps_n * mult).min(cap_n);
                     st.eps_t = (st.eps_t * mult).min(cap_t);
                 }
+                for st in &mut self.crack_stencils {
+                    let cap_n = st.initial_eps_n * options.max_penalty_escalation;
+                    let cap_t = st.initial_eps_t * options.max_penalty_escalation;
+                    st.eps_n = (st.eps_n * mult).min(cap_n);
+                    st.eps_t = (st.eps_t * mult).min(cap_t);
+                }
             }
             prev_al_pen = worst_pen;
-            prev_rel_lam_change = rel_lam_change;
+            if newton_converged {
+                prev_rel_lam_change = rel_lam_change;
+            } else {
+                prev_rel_lam_change = f64::INFINITY;
+            }
         }
 
         let eval_res = SubstepEvalResult {
             u_cur,
             final_eval: last_eval_opt.expect("at least one evaluation executed"),
             contact_points: last_contact_points,
+            crack_contact_points: last_crack_contact_points,
             dof_sys,
             al_iters,
             newton_iters: total_newton_iters,
@@ -3822,6 +5231,11 @@ impl MaskedContactSession {
                                 .iter()
                                 .map(|&(ln, lt, en, et)| (ln * lam_scale, lt * lam_scale, en, et))
                                 .collect(),
+                            crack_stencil_state: base_snapshot
+                                .crack_stencil_state
+                                .iter()
+                                .map(|&(ln, lt, en, et)| (ln * lam_scale, lt * lam_scale, en, et))
+                                .collect(),
                             prev_pilot_values: base_snapshot.prev_pilot_values.clone(),
                             prev_prescribed_angles: base_snapshot.prev_prescribed_angles.clone(),
                         },
@@ -3890,7 +5304,11 @@ impl MaskedContactSession {
             let mut d_lambda = 1.0_f64;
             let min_dl = options.min_substep_fraction.clamp(1e-6, 0.5);
             type AlMultiplierSnapshot = Vec<(f64, Vector3<f64>, f64, f64)>;
-            let mut fallback_full_step: Option<(SubstepEvalResult, AlMultiplierSnapshot)> = None;
+            let mut fallback_full_step: Option<(
+                SubstepEvalResult,
+                AlMultiplierSnapshot,
+                AlMultiplierSnapshot,
+            )> = None;
             let mut prev_stalled_res: Option<f64> = None;
 
             while lambda_curr < 1.0 - 1e-12 {
@@ -3974,9 +5392,9 @@ impl MaskedContactSession {
                                 .any(|body_s| body_s.iter().any(|&k| k < 0.99))
                         });
                         let accept_soft_al = cap_nodal_step
-                            && is_final_target
                             && res.pen_ok
-                            && (res.newton_converged || has_softened_elements);
+                            && (res.newton_converged || has_softened_elements)
+                            && (is_final_target || bisections >= 1);
                         let fracture_bisection_stalled = cap_nodal_step
                             && lambda_curr <= 1e-12
                             && bisections >= 1
@@ -3987,31 +5405,52 @@ impl MaskedContactSession {
                         if accept_soft_al {
                             self.commit_substep(bodies, &sub_hubs, &res);
                             substeps_completed += 1;
-                            lambda_curr = 1.0;
+                            lambda_curr = lambda_next;
                             step_converged = false;
                             final_res_opt = Some(res);
+                            if lambda_curr < 1.0 - 1e-12 {
+                                d_lambda = d_lambda.min(1.0 - lambda_curr);
+                            }
                         } else if fracture_bisection_stalled {
-                            if let Some((fb_res, fb_stencils)) = fallback_full_step.take() {
-                                self.restore_snapshot(snapshot, bodies);
-                                for (st, (ln, lt, en, et)) in
-                                    self.stencils.iter_mut().zip(fb_stencils)
+                            let use_full_fallback = fallback_full_step
+                                .as_ref()
+                                .is_some_and(|(fb_res, _, _)| fb_res.pen_ok);
+                            if use_full_fallback {
+                                if let Some((fb_res, fb_stencils, fb_crack_stencils)) =
+                                    fallback_full_step.take()
                                 {
-                                    st.lambda_n = ln;
-                                    st.lambda_t = lt;
-                                    st.eps_n = en;
-                                    st.eps_t = et;
+                                    self.restore_snapshot(snapshot, bodies);
+                                    for (st, (ln, lt, en, et)) in
+                                        self.stencils.iter_mut().zip(fb_stencils)
+                                    {
+                                        st.lambda_n = ln;
+                                        st.lambda_t = lt;
+                                        st.eps_n = en;
+                                        st.eps_t = et;
+                                    }
+                                    for (st, (ln, lt, en, et)) in
+                                        self.crack_stencils.iter_mut().zip(fb_crack_stencils)
+                                    {
+                                        st.lambda_n = ln;
+                                        st.lambda_t = lt;
+                                        st.eps_n = en;
+                                        st.eps_t = et;
+                                    }
+                                    self.commit_substep(bodies, &target_hubs, &fb_res);
+                                    substeps_completed = 1;
+                                    lambda_curr = 1.0;
+                                    step_converged = false;
+                                    final_res_opt = Some(fb_res);
                                 }
-                                self.commit_substep(bodies, &target_hubs, &fb_res);
-                                substeps_completed = 1;
-                                lambda_curr = 1.0;
-                                step_converged = false;
-                                final_res_opt = Some(fb_res);
                             } else {
                                 self.commit_substep(bodies, &sub_hubs, &res);
                                 substeps_completed += 1;
-                                lambda_curr = 1.0;
+                                lambda_curr = lambda_next;
                                 step_converged = false;
                                 final_res_opt = Some(res);
+                                if lambda_curr < 1.0 - 1e-12 {
+                                    d_lambda = d_lambda.min(1.0 - lambda_curr);
+                                }
                             }
                         } else if can_bisect_more {
                             if lambda_curr <= 1e-12 {
@@ -4026,7 +5465,12 @@ impl MaskedContactSession {
                                     .iter()
                                     .map(|s| (s.lambda_n, s.lambda_t, s.eps_n, s.eps_t))
                                     .collect();
-                                fallback_full_step = Some((res, st_state));
+                                let crack_st_state = self
+                                    .crack_stencils
+                                    .iter()
+                                    .map(|s| (s.lambda_n, s.lambda_t, s.eps_n, s.eps_t))
+                                    .collect();
+                                fallback_full_step = Some((res, st_state, crack_st_state));
                             }
                             self.restore_snapshot(snapshot, bodies);
                             bisections += 1;
@@ -4044,12 +5488,22 @@ impl MaskedContactSession {
                             // target load as final best-effort attempt (no further bisection).
                             self.restore_snapshot(snapshot, bodies);
                             d_lambda = 1.0 - lambda_curr;
-                        } else if let Some((fb_res, fb_stencils)) = fallback_full_step.take() {
+                        } else if let Some((fb_res, fb_stencils, fb_crack_stencils)) =
+                            fallback_full_step.take()
+                        {
                             // Even smallest bisection did not satisfy tight AL tolerance: restore
                             // finite full-step state with `converged = false`.
                             self.restore_snapshot(snapshot, bodies);
                             for (st, (ln, lt, en, et)) in
                                 self.stencils.iter_mut().zip(fb_stencils)
+                            {
+                                st.lambda_n = ln;
+                                st.lambda_t = lt;
+                                st.eps_n = en;
+                                st.eps_t = et;
+                            }
+                            for (st, (ln, lt, en, et)) in
+                                self.crack_stencils.iter_mut().zip(fb_crack_stencils)
                             {
                                 st.lambda_n = ln;
                                 st.lambda_t = lt;
@@ -4086,9 +5540,19 @@ impl MaskedContactSession {
                         if can_bisect_more {
                             bisections += 1;
                             d_lambda *= 0.5;
-                        } else if let Some((fb_res, fb_stencils)) = fallback_full_step.take() {
+                        } else if let Some((fb_res, fb_stencils, fb_crack_stencils)) =
+                            fallback_full_step.take()
+                        {
                             for (st, (ln, lt, en, et)) in
                                 self.stencils.iter_mut().zip(fb_stencils)
+                            {
+                                st.lambda_n = ln;
+                                st.lambda_t = lt;
+                                st.eps_n = en;
+                                st.eps_t = et;
+                            }
+                            for (st, (ln, lt, en, et)) in
+                                self.crack_stencils.iter_mut().zip(fb_crack_stencils)
                             {
                                 st.lambda_n = ln;
                                 st.lambda_t = lt;
@@ -4122,7 +5586,24 @@ impl MaskedContactSession {
         let final_res_norm = final_substep.final_res_norm;
 
         let pair_pens = measure_pair_penetrations(pairs, &self.surfaces);
-        let worst_pen = pair_pens.iter().copied().fold(0.0_f64, f64::max);
+        let worst_crack_pen = measure_crack_self_penetration(
+            &self.crack_pairs,
+            bodies,
+            &self.surfaces,
+            active_elements,
+        );
+        self.last_crack_self_penetration_m = worst_crack_pen;
+        self.last_crack_self_contact_force_n = final_substep
+            .crack_contact_points
+            .iter()
+            .filter(|cp| cp.active && cp.t_n > 0.0)
+            .map(|cp| cp.t_n * cp.area)
+            .sum();
+        let worst_pen = pair_pens
+            .iter()
+            .copied()
+            .fold(0.0_f64, f64::max)
+            .max(worst_crack_pen);
 
         let mut pair_summaries = Vec::with_capacity(pairs.len());
         for (p_idx, pair) in pairs.iter().enumerate() {

@@ -576,7 +576,7 @@ test('end-to-end Rust HTTP bridge round-trip (probe -> sync -> bake -> poll -> f
     const status = await probeWindowsMcpServer(mockUrl, true);
     assert.equal(status.connectedToWindowsExe, true);
     assert.equal(status.mode, 'windows_exe_connected');
-    assert.equal(status.activeToolsCount, 43);
+    assert.equal(status.activeToolsCount, 45);
     assert.equal(status.serverVersion, '0.5.0-test');
 
     // 2. Full bake syncs scene, deletes stale part, runs HHT-α bake, fetches fragments & frames
@@ -748,5 +748,581 @@ test('buildRustSceneSyncPlan aligns helix primitive upright along Y via [-90, 0,
   assert.deepEqual(plan.bakePayload.fixed_faces, [{ part_id: 'coil_spring_1', face: 'min_y' }]);
   assert.equal((plan.bakePayload.loads as Array<{ face: string }>)[0].face, 'max_y');
 });
+
+test('P5-T44: buildRustSceneSyncPlan forwards distinct gear joint axis and axisB to create_joint axis_a/axis_b', () => {
+  const { parts, joints, config } = makeDualGearClashScene();
+  const gearJoint: KinematicJoint = {
+    id: 'j_bevel_sync',
+    name: 'Bevel Gear',
+    type: 'gear',
+    partA: 'clash_gear_left',
+    partB: 'clash_gear_right',
+    anchor: [0, 0, 0],
+    axis: [0, 0, 1],
+    axisB: [1, 0, 0],
+    motorSpeedRpm: 0,
+    motorTorqueNm: 0,
+    motorEnabled: false,
+    currentAngleRad: 0,
+    gearRatio: 0.5,
+  };
+  const plan = buildRustSceneSyncPlan(
+    parts,
+    [...joints, gearJoint],
+    DEFAULT_MATERIALS,
+    config,
+    'standard'
+  );
+  const gearOp = plan.operations.find(
+    (op) => op.tool === 'create_joint' && op.args.joint_id === 'j_bevel_sync'
+  );
+  assert.ok(gearOp, 'Expected create_joint operation for j_bevel_sync');
+  assert.deepEqual(gearOp.args.axis_a, [0, 0, 1]);
+  assert.deepEqual(gearOp.args.axis_b, [1, 0, 0]);
+  assert.equal(gearOp.args.ratio, 0.5);
+});
+
+test('P5-T45: buildRustSceneSyncPlan forwards limits_unit="rad" for revolute joints with limits and omits it for prismatic/unlimited joints', () => {
+  const { parts, joints, config } = makeDualGearClashScene();
+  const revLimits: [number, number] = [-Math.PI / 2, Math.PI / 3];
+  const prismLimits: [number, number] = [-0.05, 0.12];
+
+  const limitedRevolute: KinematicJoint = {
+    ...joints[0],
+    id: 'rev_left_limited',
+    limits: revLimits,
+  };
+  const unlimitedRevolute: KinematicJoint = {
+    ...joints[1],
+    id: 'rev_right_unlimited',
+    limits: undefined,
+  };
+  const limitedPrismatic: KinematicJoint = {
+    id: 'prism_limited',
+    name: 'Prismatic Slider',
+    type: 'prismatic',
+    partA: 'test_rig_bench',
+    partB: 'clash_gear_right',
+    anchor: [0.0254, 0, 0],
+    axis: [1, 0, 0],
+    limits: prismLimits,
+    motorSpeedRpm: 0,
+    motorLinearSpeedMs: 0.02,
+    motorTorqueNm: 500,
+    motorEnabled: true,
+    currentAngleRad: 0,
+  };
+  const nonFiniteRevolute: KinematicJoint = {
+    ...joints[0],
+    id: 'rev_non_finite_limits',
+    limits: [Number.NaN, Math.PI],
+  };
+
+  const plan = buildRustSceneSyncPlan(
+    parts,
+    [limitedRevolute, unlimitedRevolute, limitedPrismatic, nonFiniteRevolute],
+    DEFAULT_MATERIALS,
+    config,
+    'standard'
+  );
+
+  // 1. Revolute joint with limits MUST emit limits_unit: 'rad' and preserve SI radians verbatim
+  const revLimitedOp = plan.operations.find(
+    (op) => op.tool === 'create_joint' && op.args.joint_id === 'rev_left_limited'
+  );
+  assert.ok(revLimitedOp, 'Expected create_joint operation for rev_left_limited');
+  assert.equal(revLimitedOp.args.length_unit, 'm');
+  assert.deepEqual(revLimitedOp.args.limits, [-Math.PI / 2, Math.PI / 3]);
+  assert.notEqual(
+    revLimitedOp.args.limits,
+    revLimits,
+    'Expected createArgs.limits to be a defensive copy, not a shared reference'
+  );
+  assert.equal(revLimitedOp.args.limits_unit, 'rad');
+
+  // 2. Revolute joint without limits MUST NOT emit limits or limits_unit
+  const revUnlimitedOp = plan.operations.find(
+    (op) => op.tool === 'create_joint' && op.args.joint_id === 'rev_right_unlimited'
+  );
+  assert.ok(revUnlimitedOp, 'Expected create_joint operation for rev_right_unlimited');
+  assert.equal(revUnlimitedOp.args.limits, undefined);
+  assert.equal(revUnlimitedOp.args.limits_unit, undefined);
+
+  // 3. Prismatic joint with limits MUST preserve linear meter limits without limits_unit='rad'
+  const prismOp = plan.operations.find(
+    (op) => op.tool === 'create_joint' && op.args.joint_id === 'prism_limited'
+  );
+  assert.ok(prismOp, 'Expected create_joint operation for prism_limited');
+  assert.equal(prismOp.args.length_unit, 'm');
+  assert.deepEqual(prismOp.args.limits, [-0.05, 0.12]);
+  assert.equal(prismOp.args.limits_unit, undefined);
+
+  // 4. Non-finite limits MUST be ignored instead of emitting invalid JSON null/NaN limits
+  const nonFiniteOp = plan.operations.find(
+    (op) => op.tool === 'create_joint' && op.args.joint_id === 'rev_non_finite_limits'
+  );
+  assert.ok(nonFiniteOp, 'Expected create_joint operation for rev_non_finite_limits');
+  assert.equal(nonFiniteOp.args.limits, undefined);
+  assert.equal(nonFiniteOp.args.limits_unit, undefined);
+});
+
+test('P5-T49: buildRustSceneSyncPlan computes world anchor_a and anchor_b from joint.anchor, joint.anchorB, and syncedPositions', () => {
+  const assertVec3Close = (
+    actual: unknown,
+    expected: [number, number, number],
+    label: string,
+    tol = 1e-12
+  ) => {
+    assert.ok(Array.isArray(actual) && actual.length === 3, `${label}: expected Vec3`);
+    for (let i = 0; i < 3; i++) {
+      assert.ok(
+        Math.abs(Number(actual[i]) - expected[i]) <= tol,
+        `${label}[${i}]: expected ${expected[i]}, got ${actual[i]}`
+      );
+    }
+  };
+
+  const baseConfig: DestructionSimConfig = {
+    scenarioMode: 'impact_crush',
+    durationSec: 1.5,
+    fps: 60,
+    motorRpmLeft: 0,
+    motorRpmRight: 0,
+    impactTorqueNm: 150,
+    brittleness: 0.5,
+    shardCountPerPart: 12,
+    gravityY: -9.81,
+    restitution: 0.3,
+    seed: 7,
+  };
+
+  // 1. Non-grounded two-body joints with distinct local anchor / anchorB, world positions, rotation, and scale
+  const linkA: CadPart = {
+    id: 'link_a',
+    name: 'Link A',
+    materialId: 'steel_1045',
+    visible: true,
+    isFixed: false,
+    position: [0.02, 0.01, 0],
+    rotation: [0, 0, Math.PI / 2], // +X maps to +Y
+    scale: [2, 1, 1], // scale [0.05, 0, 0] -> [0.10, 0, 0], then rotate +90deg Z -> [0, 0.10, 0]
+    dag: [{ id: 'na', name: 'Box A', type: 'box', enabled: true, params: { width: 0.1, height: 0.02, depth: 0.02 } }],
+    mesh: makeDummyMesh(0.1),
+  };
+  const linkB: CadPart = {
+    id: 'link_b',
+    name: 'Link B',
+    materialId: 'alu_6061',
+    visible: true,
+    isFixed: false,
+    position: [0.02, 0.16, 0.01],
+    rotation: [0, 0, 0],
+    scale: [1, 1, 1],
+    dag: [{ id: 'nb', name: 'Box B', type: 'box', enabled: true, params: { width: 0.1, height: 0.02, depth: 0.02 } }],
+    mesh: makeDummyMesh(0.1),
+  };
+  const bench: CadPart = {
+    id: 'test_rig_bench',
+    name: 'Static Bench',
+    materialId: 'steel_1020',
+    visible: true,
+    isFixed: true,
+    position: [0, -0.04, 0],
+    rotation: [0, 0, 0],
+    scale: [1, 1, 1],
+    dag: [{ id: 'n_bench', name: 'Bench', type: 'box', enabled: true, params: { width: 0.3, height: 0.01, depth: 0.1 } }],
+    mesh: makeDummyMesh(0.1),
+  };
+
+  const anchorAInput: [number, number, number] = [0.05, 0, 0];
+  const anchorBInput: [number, number, number] = [0, -0.05, -0.005];
+  const nonGroundedDistinct: KinematicJoint = {
+    id: 'j_ab_distinct',
+    name: 'Elbow Hinge',
+    type: 'revolute',
+    partA: 'link_a',
+    partB: 'link_b',
+    anchor: anchorAInput,
+    anchorB: anchorBInput,
+    axis: [0, 0, 1],
+    motorSpeedRpm: 0,
+    motorTorqueNm: 0,
+    motorEnabled: false,
+    currentAngleRad: 0,
+  };
+
+  // Non-grounded joint without anchorB -> anchorB defaults to partB local [0,0,0] => partB syncedPos
+  const nonGroundedDefaultB: KinematicJoint = {
+    id: 'j_ab_default_b',
+    name: 'Center Pin',
+    type: 'spherical',
+    partA: 'link_a',
+    partB: 'link_b',
+    anchor: [0.01, 0.02, 0],
+    axis: [0, 0, 1],
+    motorSpeedRpm: 0,
+    motorTorqueNm: 0,
+    motorEnabled: false,
+    currentAngleRad: 0,
+  };
+
+  // 2. Grounded offset pivot (anchor != [0,0,0], anchorB omitted): must NOT be overwritten by targetPos
+  const groundedOffsetPivot: KinematicJoint = {
+    id: 'j_ground_offset_pivot',
+    name: 'Offset Ground Pivot',
+    type: 'prismatic',
+    partA: 'ground',
+    partB: 'link_b',
+    anchor: [0.02, 0.12, 0.005],
+    axis: [0, 1, 0],
+    motorSpeedRpm: 0,
+    motorLinearSpeedMs: -0.02,
+    motorTorqueNm: 200,
+    motorEnabled: true,
+    currentAngleRad: 0,
+  };
+
+  // 3. Grounded joint with explicit anchor & anchorB (including world-origin anchor [0,0,0] with non-zero anchorB)
+  const groundedExplicitDual: KinematicJoint = {
+    id: 'j_ground_explicit_dual',
+    name: 'Ground Dual Anchor',
+    type: 'prismatic',
+    partA: 'World',
+    partB: 'link_b',
+    anchor: [0.02, 0.10, 0.01],
+    anchorB: [0, -0.02, 0],
+    axis: [0, 1, 0],
+    motorSpeedRpm: 0,
+    motorTorqueNm: 0,
+    motorEnabled: false,
+    currentAngleRad: 0,
+  };
+  const groundedOriginHinge: KinematicJoint = {
+    id: 'j_ground_origin_hinge',
+    name: 'Origin Hinge',
+    type: 'revolute',
+    partA: 'ground',
+    partB: 'link_b',
+    anchor: [0, 0, 0],
+    anchorB: [-0.02, -0.16, -0.01],
+    axis: [0, 0, 1],
+    motorSpeedRpm: 0,
+    motorTorqueNm: 0,
+    motorEnabled: false,
+    currentAngleRad: 0,
+  };
+
+  // 4. Static bench mapped to "ground" with explicit bench-local anchor & part-local anchorB
+  const benchExplicitDual: KinematicJoint = {
+    id: 'j_bench_explicit_dual',
+    name: 'Bench Dual Anchor',
+    type: 'fixed',
+    partA: 'test_rig_bench',
+    partB: 'link_b',
+    anchor: [0.02, 0.15, 0.01], // bench pos [0,-0.04,0] + [0.02,0.15,0.01] = [0.02,0.11,0.01]
+    anchorB: [0, -0.05, 0], // linkB pos [0.02,0.16,0.01] + [0,-0.05,0] = [0.02,0.11,0.01]
+    axis: [0, 0, 1],
+    motorSpeedRpm: 0,
+    motorTorqueNm: 0,
+    motorEnabled: false,
+    currentAngleRad: 0,
+  };
+
+  // 5. Reversed grounded joints (partA active, partB = 'GROUND')
+  const reversedExplicitDual: KinematicJoint = {
+    id: 'j_rev_ground_b_dual',
+    name: 'Reversed Ground Dual',
+    type: 'revolute',
+    partA: 'link_b',
+    partB: 'GROUND',
+    anchor: [0, -0.05, 0],
+    anchorB: [0.02, 0.11, 0.01],
+    axis: [0, 0, 1],
+    motorSpeedRpm: 0,
+    motorTorqueNm: 0,
+    motorEnabled: false,
+    currentAngleRad: 0,
+  };
+  const reversedSingleAnchor: KinematicJoint = {
+    id: 'j_rev_ground_b_single',
+    name: 'Reversed Ground Single',
+    type: 'revolute',
+    partA: 'link_b',
+    partB: 'ground',
+    anchor: [0.01, -0.03, 0],
+    axis: [0, 0, 1],
+    motorSpeedRpm: 0,
+    motorTorqueNm: 0,
+    motorEnabled: false,
+    currentAngleRad: 0,
+  };
+
+  // 6. Centered grounded shaft with anchor == [0,0,0] (and undefined or [0,0,0] anchorB) preserves part center
+  const centeredZeroAnchor: KinematicJoint = {
+    id: 'j_centered_zero',
+    name: 'Centered Shaft',
+    type: 'revolute',
+    partA: 'ground',
+    partB: 'link_b',
+    anchor: [0, 0, 0],
+    axis: [0, 0, 1],
+    motorSpeedRpm: 0,
+    motorTorqueNm: 0,
+    motorEnabled: false,
+    currentAngleRad: 0,
+  };
+  const centeredBothZero: KinematicJoint = {
+    id: 'j_centered_both_zero',
+    name: 'Centered Both Zero',
+    type: 'revolute',
+    partA: 'link_b',
+    partB: 'world',
+    anchor: [0, 0, 0],
+    anchorB: [0, 0, 0],
+    axis: [0, 0, 1],
+    motorSpeedRpm: 0,
+    motorTorqueNm: 0,
+    motorEnabled: false,
+    currentAngleRad: 0,
+  };
+
+  const plan = buildRustSceneSyncPlan(
+    [linkA, linkB, bench],
+    [
+      nonGroundedDistinct,
+      nonGroundedDefaultB,
+      groundedOffsetPivot,
+      groundedExplicitDual,
+      groundedOriginHinge,
+      benchExplicitDual,
+      reversedExplicitDual,
+      reversedSingleAnchor,
+      centeredZeroAnchor,
+      centeredBothZero,
+    ],
+    DEFAULT_MATERIALS,
+    baseConfig,
+    'standard'
+  );
+
+  const findJoint = (id: string) => {
+    const op = plan.operations.find((o) => o.tool === 'create_joint' && o.args.joint_id === id);
+    assert.ok(op, `Expected create_joint op for ${id}`);
+    return op.args;
+  };
+
+  // Check 1: Non-grounded distinct anchors with scale+rotation+translation
+  const abDistinct = findJoint('j_ab_distinct');
+  assert.equal(abDistinct.part_a, 'link_a');
+  assert.equal(abDistinct.part_b, 'link_b');
+  assertVec3Close(abDistinct.anchor_a, [0.02, 0.11, 0], 'j_ab_distinct.anchor_a');
+  assertVec3Close(abDistinct.anchor_b, [0.02, 0.11, 0.005], 'j_ab_distinct.anchor_b');
+  assert.notEqual(abDistinct.anchor_a, anchorAInput);
+  assert.notEqual(abDistinct.anchor_b, anchorBInput);
+  assert.notEqual(abDistinct.anchor_a, abDistinct.anchor_b);
+
+  // Check 1b: Non-grounded default anchorB -> partB world origin
+  const abDefaultB = findJoint('j_ab_default_b');
+  // linkA: scale [0.01,0.02,0] -> [0.02,0.02,0], rot +90deg Z -> [-0.02,0.02,0], + pos [0.02,0.01,0] -> [0, 0.03, 0]
+  assertVec3Close(abDefaultB.anchor_a, [0, 0.03, 0], 'j_ab_default_b.anchor_a');
+  assertVec3Close(abDefaultB.anchor_b, [0.02, 0.16, 0.01], 'j_ab_default_b.anchor_b');
+
+  // Check 2: Grounded offset pivot preserved verbatim (NOT overwritten by link_b.position [0.02,0.16,0.01])
+  const offsetPivot = findJoint('j_ground_offset_pivot');
+  assert.equal(offsetPivot.part_a, 'ground');
+  assert.equal(offsetPivot.part_b, 'link_b');
+  assertVec3Close(offsetPivot.anchor_a, [0.02, 0.12, 0.005], 'j_ground_offset_pivot.anchor_a');
+  assertVec3Close(offsetPivot.anchor_b, [0.02, 0.12, 0.005], 'j_ground_offset_pivot.anchor_b');
+  assert.notEqual(offsetPivot.anchor_a, offsetPivot.anchor_b);
+
+  // Check 3: Grounded explicit dual anchors (distinct prismatic offset & world-origin hinge)
+  const gDual = findJoint('j_ground_explicit_dual');
+  assert.equal(gDual.part_a, 'ground');
+  assertVec3Close(gDual.anchor_a, [0.02, 0.10, 0.01], 'j_ground_explicit_dual.anchor_a');
+  assertVec3Close(gDual.anchor_b, [0.02, 0.14, 0.01], 'j_ground_explicit_dual.anchor_b');
+
+  const gOrigin = findJoint('j_ground_origin_hinge');
+  assertVec3Close(gOrigin.anchor_a, [0, 0, 0], 'j_ground_origin_hinge.anchor_a');
+  assertVec3Close(gOrigin.anchor_b, [0, 0, 0], 'j_ground_origin_hinge.anchor_b');
+
+  // Check 4: Bench-local anchor + part-local anchorB both transform to exact world hinge
+  const bDual = findJoint('j_bench_explicit_dual');
+  assert.equal(bDual.part_a, 'ground');
+  assertVec3Close(bDual.anchor_a, [0.02, 0.11, 0.01], 'j_bench_explicit_dual.anchor_a');
+  assertVec3Close(bDual.anchor_b, [0.02, 0.11, 0.01], 'j_bench_explicit_dual.anchor_b');
+
+  // Check 5: Reversed grounded joints (partB -> "ground")
+  const revDual = findJoint('j_rev_ground_b_dual');
+  assert.equal(revDual.part_a, 'link_b');
+  assert.equal(revDual.part_b, 'ground');
+  assertVec3Close(revDual.anchor_a, [0.02, 0.11, 0.01], 'j_rev_ground_b_dual.anchor_a');
+  assertVec3Close(revDual.anchor_b, [0.02, 0.11, 0.01], 'j_rev_ground_b_dual.anchor_b');
+
+  const revSingle = findJoint('j_rev_ground_b_single');
+  assertVec3Close(revSingle.anchor_a, [0.03, 0.13, 0.01], 'j_rev_ground_b_single.anchor_a');
+  assertVec3Close(revSingle.anchor_b, [0.03, 0.13, 0.01], 'j_rev_ground_b_single.anchor_b');
+
+  // Check 6: Zero-anchor grounded shafts keep centered part position
+  const cZero = findJoint('j_centered_zero');
+  assertVec3Close(cZero.anchor_a, [0.02, 0.16, 0.01], 'j_centered_zero.anchor_a');
+  assertVec3Close(cZero.anchor_b, [0.02, 0.16, 0.01], 'j_centered_zero.anchor_b');
+
+  const cBothZero = findJoint('j_centered_both_zero');
+  assertVec3Close(cBothZero.anchor_a, [0.02, 0.16, 0.01], 'j_centered_both_zero.anchor_a');
+  assertVec3Close(cBothZero.anchor_b, [0.02, 0.16, 0.01], 'j_centered_both_zero.anchor_b');
+
+  // Check 7: Non-grounded joint between air-gap-shifted gears uses baked syncedPositions (not raw part.position)
+  const { parts: gearParts, joints: gearJoints, config: clashConfig } = makeDualGearClashScene();
+  const interGearJoint: KinematicJoint = {
+    id: 'j_inter_gear_offset',
+    name: 'Inter-Gear Offset Tie',
+    type: 'spherical',
+    partA: 'clash_gear_left',
+    partB: 'clash_gear_right',
+    anchor: [0.005, 0.002, 0],
+    anchorB: [-0.004, -0.001, 0.003],
+    axis: [0, 0, 1],
+    motorSpeedRpm: 0,
+    motorTorqueNm: 0,
+    motorEnabled: false,
+    currentAngleRad: 0,
+  };
+  const zeroAnchorGearLeft: KinematicJoint = {
+    ...gearJoints[0],
+    id: 'j_gear_left_zero_anchor',
+    anchor: [0, 0, 0],
+  };
+  const clashPlan = buildRustSceneSyncPlan(
+    gearParts,
+    [zeroAnchorGearLeft, gearJoints[1], interGearJoint],
+    DEFAULT_MATERIALS,
+    clashConfig,
+    'standard'
+  );
+  const clashTransforms = clashPlan.operations.filter((o) => o.tool === 'transform_part');
+  const tLeft = clashTransforms[0].args.translation as [number, number, number];
+  const tRight = clashTransforms[1].args.translation as [number, number, number];
+
+  const interOp = clashPlan.operations.find(
+    (o) => o.tool === 'create_joint' && o.args.joint_id === 'j_inter_gear_offset'
+  );
+  assert.ok(interOp, 'Expected create_joint op for j_inter_gear_offset');
+  assertVec3Close(
+    interOp.args.anchor_a,
+    [tLeft[0] + 0.005, tLeft[1] + 0.002, tLeft[2]],
+    'j_inter_gear_offset.anchor_a (uses shifted syncedPositions)'
+  );
+  assertVec3Close(
+    interOp.args.anchor_b,
+    [tRight[0] - 0.004, tRight[1] - 0.001, tRight[2] + 0.003],
+    'j_inter_gear_offset.anchor_b (uses shifted syncedPositions)'
+  );
+
+  const zeroGearOp = clashPlan.operations.find(
+    (o) => o.tool === 'create_joint' && o.args.joint_id === 'j_gear_left_zero_anchor'
+  );
+  assert.ok(zeroGearOp, 'Expected create_joint op for j_gear_left_zero_anchor');
+  assert.deepEqual(zeroGearOp.args.anchor_a, tLeft);
+  assert.deepEqual(zeroGearOp.args.anchor_b, tLeft);
+});
+
+test('buildRustSceneSyncPlan maps sculpt clay blanks, subdivide_mesh, and sculpt_stroke cleanly', () => {
+  const sculptPart: CadPart = {
+    id: 'sculpt_clay_sphere',
+    name: 'Sculpt Sphere',
+    materialId: 'steel_1045',
+    visible: true,
+    position: [0, 0, 0],
+    rotation: [0, 0, 0],
+    scale: [1, 1, 1],
+    mesh: {
+      positions: new Float32Array([0, 0, 0, 0.01, 0, 0, 0, 0.01, 0]),
+      normals: new Float32Array([0, 0, 1, 0, 0, 1, 0, 0, 1]),
+      indices: new Uint32Array([0, 1, 2]),
+      vertexCount: 3,
+      triangleCount: 1,
+      boundingBox: { min: [0, 0, 0], max: [0.01, 0.01, 0] },
+      volumeM3: 0.00001,
+      massKg: 0.078,
+      surfaceAreaM2: 0.001,
+    },
+    dag: [
+      {
+        id: 'n1',
+        name: 'Clay Sphere',
+        type: 'sculpt_clay_sphere',
+        params: { radius: 0.036, subdivisions: 4 },
+        enabled: true,
+      },
+      {
+        id: 'n2',
+        name: 'Subdivide',
+        type: 'subdivide_mesh',
+        params: { iterations: 1, smooth_factor: 0.12 },
+        enabled: true,
+      },
+      {
+        id: 'n3',
+        name: 'Brush',
+        type: 'sculpt_stroke',
+        params: {
+          brush: 'clay_buildup',
+          radius_mm: 12,
+          strength: 0.6,
+          invert: false,
+          falloff: 'smooth',
+          symmetry_x: true,
+          dyntopo_enabled: true,
+          points: [{ position: [0.01, 0.01, 0.03], normal: [0, 0, 1] }],
+        },
+        enabled: true,
+      },
+    ],
+  };
+
+  const bustPart: CadPart = {
+    ...sculptPart,
+    id: 'sculpt_bust_blank',
+    name: 'Bust',
+    dag: [
+      {
+        id: 'b1',
+        name: 'Bust Blank',
+        type: 'sculpt_bust_blank',
+        params: { scale: 0.036, subdivisions: 3 },
+        enabled: true,
+      },
+    ],
+  };
+
+  const plan = buildRustSceneSyncPlan(
+    [sculptPart, bustPart],
+    [],
+    DEFAULT_MATERIALS,
+    {
+      durationSec: 0.01,
+      fps: 30,
+      loadDirection: [0, -1, 0],
+      externalForceN: 100,
+      enableFracture: false,
+    } as DestructionSimConfig,
+    'standard'
+  );
+
+  const primOps = plan.operations.filter((o) => o.tool === 'add_feature_primitive');
+  assert.equal(primOps.length, 2);
+  assert.equal(primOps[0].args.primitive_type, 'sculpt_clay_sphere');
+  assert.equal(primOps[1].args.primitive_type, 'sculpt_bust_blank');
+
+  const subOp = plan.operations.find((o) => o.tool === 'subdivide_mesh');
+  assert.ok(subOp, 'Expected subdivide_mesh op in Rust sync plan');
+  assert.equal(subOp.args.iterations, 1);
+
+  const strokeOp = plan.operations.find((o) => o.tool === 'sculpt_stroke');
+  assert.ok(strokeOp, 'Expected sculpt_stroke op in Rust sync plan');
+  assert.equal(strokeOp.args.brush, 'clay_buildup');
+  assert.equal(strokeOp.args.length_unit, 'm');
+});
+
 
 

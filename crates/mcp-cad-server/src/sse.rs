@@ -9,7 +9,7 @@ use std::sync::Arc;
 
 use axum::{
     extract::{Path, Query, State},
-    http::{header, StatusCode},
+    http::{header, HeaderValue, Method, StatusCode},
     response::{
         sse::{Event, KeepAlive, Sse},
         IntoResponse,
@@ -24,7 +24,7 @@ use serde_json::{json, Value};
 use tokio::sync::broadcast;
 use tokio_stream::wrappers::BroadcastStream;
 use tokio_stream::StreamExt;
-use tower_http::cors::CorsLayer;
+use tower_http::cors::{AllowOrigin, CorsLayer};
 
 use mcp_cad_core::part::Part;
 use mcp_cad_physics::PhysicsWorld;
@@ -397,10 +397,45 @@ pub fn build_router(engine: SharedState) -> (Router, broadcast::Sender<String>) 
             "/api/coupled-sim/fragments/:sim_id",
             get(app_coupled_fragments_by_sim_handler),
         )
-        .layer(CorsLayer::permissive())
+        .layer(build_cors_layer())
         .with_state(app_state);
 
     (router, tx)
+}
+
+/// Builds a strict local-only CORS layer (`P5-T90`).
+/// Allows local Web Studio origins by default plus any explicit comma-separated origins
+/// configured via `MCP_CAD_ALLOWED_ORIGINS` (ignoring wildcard `*`).
+pub fn build_cors_layer() -> CorsLayer {
+    let mut allowed: Vec<HeaderValue> = vec![
+        HeaderValue::from_static("http://localhost:3000"),
+        HeaderValue::from_static("http://127.0.0.1:3000"),
+        HeaderValue::from_static("http://localhost:5173"),
+        HeaderValue::from_static("http://127.0.0.1:5173"),
+    ];
+
+    if let Ok(extra) = std::env::var("MCP_CAD_ALLOWED_ORIGINS") {
+        for raw in extra.split(',') {
+            let trimmed = raw.trim();
+            if trimmed.is_empty() || trimmed == "*" {
+                continue;
+            }
+            if let Ok(val) = HeaderValue::from_str(trimmed) {
+                if !allowed.contains(&val) {
+                    allowed.push(val);
+                }
+            }
+        }
+    }
+
+    CorsLayer::new()
+        .allow_origin(AllowOrigin::list(allowed))
+        .allow_methods([Method::GET, Method::POST, Method::OPTIONS])
+        .allow_headers([
+            header::CONTENT_TYPE,
+            header::ACCEPT,
+            header::AUTHORIZATION,
+        ])
 }
 
 /// Creates a standalone Vulkan-independent Axum router exposing only `/api/coupled-sim/*`
@@ -565,7 +600,7 @@ pub fn build_coupled_sim_router(state: CoupledSimHttpState) -> Router {
         )
         .route("/api/coupled-sim/fragments", get(fragments_latest_h))
         .route("/api/coupled-sim/fragments/:sim_id", get(fragments_by_sim_h))
-        .layer(CorsLayer::permissive())
+        .layer(build_cors_layer())
         .with_state(state)
 }
 
@@ -824,9 +859,9 @@ mod tests {
     }
 
     #[test]
-    fn test_p5_t6_mcp_tool_registry_contract_43_tools() {
+    fn test_p5_t6_mcp_tool_registry_contract_45_tools() {
         let tools = crate::tools::list_tools();
-        assert_eq!(tools.len(), 43, "Expected 43 MCP tools after P5-T6");
+        assert_eq!(tools.len(), 45, "Expected 45 MCP tools after sculpting & P5-T6");
 
         let unit_keywords = [
             "length_unit",
@@ -1411,5 +1446,53 @@ mod tests {
         assert!(light["parts"][0].get("surface_indices").is_none());
         assert!(light["parts"][0]["surface_vertex_count"].is_u64());
         assert!(light["parts"][0]["surface_triangle_count"].is_u64());
+    }
+
+    #[tokio::test]
+    async fn test_p5_t90_cors_restricts_external_origins() {
+        let state = make_test_state_with_beam();
+        let app = build_coupled_sim_router(state);
+
+        // Allowed local Web Studio origin receives matching Access-Control-Allow-Origin
+        let local_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("GET")
+                    .uri("/api/coupled-sim/status")
+                    .header(header::ORIGIN, "http://localhost:3000")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .expect("local origin request");
+        assert_eq!(local_resp.status(), StatusCode::OK);
+        assert_eq!(
+            local_resp
+                .headers()
+                .get(header::ACCESS_CONTROL_ALLOW_ORIGIN)
+                .and_then(|v| v.to_str().ok()),
+            Some("http://localhost:3000")
+        );
+
+        // External third-party origin must NOT receive Access-Control-Allow-Origin
+        let external_resp = app
+            .oneshot(
+                Request::builder()
+                    .method("GET")
+                    .uri("/api/coupled-sim/status")
+                    .header(header::ORIGIN, "https://untrusted.example.com")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .expect("external origin request");
+        assert!(
+            external_resp
+                .headers()
+                .get(header::ACCESS_CONTROL_ALLOW_ORIGIN)
+                .is_none(),
+            "External origin must not be granted CORS access"
+        );
     }
 }

@@ -14,6 +14,8 @@ pub mod import_stl;
 pub mod diagnostics;
 pub mod query_optimizer;
 pub mod gear_strength;
+pub mod sculpt;
+pub mod sculpt_dyntopo;
 
 pub use error::CadError;
 pub use material::{FailureMode, Material, MaterialRegistry, MaterialSpec};
@@ -46,3 +48,11 @@ pub use gear_strength::{
     transmitted_tangential_force, GearManufacturingMethod, GearStrengthCalculationParams,
     GearStrengthReport, LEWIS_Y_RACK_20_DEG, LEWIS_Y_TABLE_20_DEG,
 };
+pub use sculpt::{
+    apply_sculpt_stroke_to_mesh, compute_dyntopo_edge_thresholds, create_sculpt_bust_blank,
+    create_sculpt_clay_sphere, evaluate_sculpt_falloff, expand_symmetry_stroke_points,
+    resolve_sculpt_dyntopo_config, subdivide_mesh_watertight, SculptBrushConfig, SculptBrushType,
+    SculptDyntopoConfig, SculptDyntopoMode, SculptFalloffType, SculptStrokePoint,
+    SculptStrokeSession, SculptSymmetryConfig,
+};
+pub use sculpt_dyntopo::{DynamicSculptMesh, DyntopoPassStats, DyntopoRemeshParams};

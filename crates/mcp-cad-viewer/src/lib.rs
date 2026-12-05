@@ -6,6 +6,7 @@ pub mod offscreen;
 pub mod shader;
 pub(crate) mod software;
 pub mod window;
+pub mod window_state;
 
 pub use camera::{CameraPreset, CameraUniform, OrbitCamera, ProjectionMode};
 pub use error::ViewerError;
@@ -19,4 +20,9 @@ pub use shader::{
 pub use window::{
     create_default_demo_mesh, create_gui_event_loop, extract_wireframe_indices, run_gui_app,
     CadWindowApp, CadWindowViewer, GuiEvent, GuiProxy, RenderMode, ViewportId, ViewportLayout,
+};
+pub use window_state::{
+    AnimationPlaybackState, GpuContext, GpuMeshBuffers, GpuSceneBuffers, GpuSurface,
+    MultiViewCameras, PointerInputState, QuadCameraBuffers, QuadWireframeBindGroups,
+    RenderPipelines, ViewerSceneState,
 };

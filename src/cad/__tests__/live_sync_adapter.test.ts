@@ -8,8 +8,14 @@ import {
   mapRustMaterialToWebStudio,
   sanitizeLivePartId,
   shouldAutoFitCamera,
+  upsertMaterialsList,
 } from '../live_sync_adapter';
-import { DEFAULT_MATERIALS } from '../materials';
+import {
+  DEFAULT_MATERIALS,
+  deriveNonlinearMaterialDefaults,
+  getMaterialById,
+  validateMaterialSpec,
+} from '../materials';
 
 test('mapRustMaterialToWebStudio resolves canonical Rust aliases to built-in Web Studio materials', () => {
   const steel = mapRustMaterialToWebStudio(
@@ -72,6 +78,88 @@ test('mapRustMaterialToWebStudio builds a valid custom MaterialSpec for unknown 
   assert.equal(custom.customMaterial.youngsModulus, 200e9);
   assert.equal(custom.customMaterial.yieldStrength, 1035e6);
   assert.equal(custom.customMaterial.failureMode, 'ductile');
+});
+
+test('verifies P5-T38: mapRustMaterialToWebStudio preserves Phase 5 nonlinear material fields and keeps legacy fallback', () => {
+  // 1. Custom ductile alloy with explicit non-default Phase 5 constitutive parameters
+  const inconel = mapRustMaterialToWebStudio(
+    {
+      name: 'Inconel 718 Custom',
+      youngs_modulus_gpa: 200,
+      poissons_ratio: 0.29,
+      yield_strength_mpa: 1035,
+      density_kg_m3: 8190,
+      failure_mode: 'ductile',
+      ultimate_strength_pa: 1375e6,
+      hardening_modulus_pa: 3.45e9,
+      fracture_strain: 0.19,
+      fracture_energy_j_m2: 52_000,
+      friction_coeff: 0.17,
+    },
+    DEFAULT_MATERIALS
+  );
+  assert.equal(inconel.materialId, 'inconel_718_custom');
+  assert.ok(inconel.customMaterial);
+  assert.equal(inconel.customMaterial.ultimateStrengthPa, 1375e6);
+  assert.equal(inconel.customMaterial.hardeningModulusPa, 3.45e9);
+  assert.equal(inconel.customMaterial.fractureStrain, 0.19);
+  assert.equal(inconel.customMaterial.fractureEnergyJM2, 52_000);
+  assert.equal(inconel.customMaterial.frictionCoeff, 0.17);
+  assert.equal(inconel.customMaterial.failureMode, 'ductile');
+  assert.equal(validateMaterialSpec(inconel.customMaterial).valid, true);
+
+  // 2. Custom brittle ceramic with explicit 0 hardening_modulus_pa and 0 friction_coeff
+  const ceramic = mapRustMaterialToWebStudio(
+    {
+      name: 'SiC Ceramic Custom',
+      youngs_modulus_gpa: 410,
+      poissons_ratio: 0.14,
+      yield_strength_mpa: 350,
+      density_kg_m3: 3100,
+      failure_mode: 'brittle',
+      ultimate_strength_pa: 380e6,
+      hardening_modulus_pa: 0,
+      fracture_strain: 0.0012,
+      fracture_energy_j_m2: 42.5,
+      friction_coeff: 0,
+    },
+    DEFAULT_MATERIALS
+  );
+  assert.equal(ceramic.materialId, 'sic_ceramic_custom');
+  assert.ok(ceramic.customMaterial);
+  assert.equal(ceramic.customMaterial.ultimateStrengthPa, 380e6);
+  assert.equal(ceramic.customMaterial.hardeningModulusPa, 0);
+  assert.equal(ceramic.customMaterial.fractureStrain, 0.0012);
+  assert.equal(ceramic.customMaterial.fractureEnergyJM2, 42.5);
+  assert.equal(ceramic.customMaterial.frictionCoeff, 0);
+  assert.equal(ceramic.customMaterial.failureMode, 'brittle');
+  assert.equal(validateMaterialSpec(ceramic.customMaterial).valid, true);
+
+  // 3. Backward compatibility: legacy 6-field / nullable payload derives valid defaults
+  const legacy = mapRustMaterialToWebStudio(
+    {
+      name: 'Legacy Alloy',
+      youngs_modulus_gpa: 190,
+      poissons_ratio: 0.3,
+      yield_strength_mpa: 400,
+      density_kg_m3: 7900,
+      failure_mode: 'ductile',
+      ultimate_strength_pa: null,
+      hardening_modulus_pa: undefined,
+      fracture_strain: null,
+      fracture_energy_j_m2: undefined,
+      friction_coeff: null,
+    },
+    DEFAULT_MATERIALS
+  );
+  assert.ok(legacy.customMaterial);
+  const expectedDefaults = deriveNonlinearMaterialDefaults(190e9, 400e6, 'ductile');
+  assert.equal(legacy.customMaterial.ultimateStrengthPa, expectedDefaults.ultimateStrengthPa);
+  assert.equal(legacy.customMaterial.hardeningModulusPa, expectedDefaults.hardeningModulusPa);
+  assert.equal(legacy.customMaterial.fractureStrain, expectedDefaults.fractureStrain);
+  assert.equal(legacy.customMaterial.fractureEnergyJM2, expectedDefaults.fractureEnergyJM2);
+  assert.equal(legacy.customMaterial.frictionCoeff, expectedDefaults.frictionCoeff);
+  assert.equal(validateMaterialSpec(legacy.customMaterial).valid, true);
 });
 
 test('mapRustDagNodesToWebStudio preserves parametric op types and safely falls back for empty or unknown ops', () => {
@@ -199,3 +287,172 @@ test('mapLiveToolsToMcpHistory and shouldAutoFitCamera behave deterministically'
   );
   assert.equal(sanitizeLivePartId('spring/1:test'), 'spring_1_test');
 });
+
+test('verifies P5-T65: mapRustMaterialToWebStudio and upsertMaterialsList update existing custom and overridden preset materials on divergence', () => {
+  // 1. Initial registration of a custom material
+  const v1 = mapRustMaterialToWebStudio(
+    {
+      name: 'Inconel 718 Live',
+      youngs_modulus_gpa: 200,
+      poissons_ratio: 0.29,
+      yield_strength_mpa: 1035,
+      density_kg_m3: 8190,
+      failure_mode: 'ductile',
+      ultimate_strength_pa: 1375e6,
+      hardening_modulus_pa: 3.45e9,
+      fracture_strain: 0.19,
+      fracture_energy_j_m2: 52_000,
+      friction_coeff: 0.17,
+    },
+    DEFAULT_MATERIALS
+  );
+  assert.equal(v1.materialId, 'inconel_718_live');
+  assert.ok(v1.customMaterial);
+
+  let studioMaterials = upsertMaterialsList(DEFAULT_MATERIALS, [
+    v1.customMaterial,
+  ]);
+  assert.equal(studioMaterials.length, DEFAULT_MATERIALS.length + 1);
+
+  // 2. Unchanged snapshot returns no customMaterial (idempotent)
+  const unchanged = mapRustMaterialToWebStudio(
+    {
+      name: 'Inconel 718 Live',
+      youngs_modulus_gpa: 200,
+      poissons_ratio: 0.29,
+      yield_strength_mpa: 1035,
+      density_kg_m3: 8190,
+      failure_mode: 'ductile',
+      ultimate_strength_pa: 1375e6,
+      hardening_modulus_pa: 3.45e9,
+      fracture_strain: 0.19,
+      fracture_energy_j_m2: 52_000,
+      friction_coeff: 0.17,
+    },
+    studioMaterials
+  );
+  assert.equal(unchanged.materialId, 'inconel_718_live');
+  assert.equal(unchanged.customMaterial, undefined);
+
+  // 3. Re-defining the custom material with changed linear and Phase 5 nonlinear fields
+  const v2 = mapRustMaterialToWebStudio(
+    {
+      name: 'Inconel 718 Live',
+      youngs_modulus_gpa: 215,
+      poissons_ratio: 0.31,
+      yield_strength_mpa: 1120,
+      density_kg_m3: 8250,
+      failure_mode: 'brittle',
+      ultimate_strength_pa: 1200e6,
+      hardening_modulus_pa: 0,
+      fracture_strain: 0.015,
+      fracture_energy_j_m2: 1800,
+      friction_coeff: 0.12,
+    },
+    studioMaterials
+  );
+  assert.equal(v2.materialId, 'inconel_718_live');
+  assert.ok(v2.customMaterial);
+  assert.equal(v2.customMaterial.id, 'inconel_718_live');
+  assert.equal(v2.customMaterial.density, 8250);
+  assert.equal(v2.customMaterial.youngsModulus, 215e9);
+  assert.equal(v2.customMaterial.poissonsRatio, 0.31);
+  assert.equal(v2.customMaterial.yieldStrength, 1120e6);
+  assert.equal(v2.customMaterial.failureMode, 'brittle');
+  assert.equal(v2.customMaterial.ultimateStrengthPa, 1200e6);
+  assert.equal(v2.customMaterial.hardeningModulusPa, 0);
+  assert.equal(v2.customMaterial.fractureStrain, 0.015);
+  assert.equal(v2.customMaterial.fractureEnergyJM2, 1800);
+  assert.equal(v2.customMaterial.frictionCoeff, 0.12);
+  assert.equal(validateMaterialSpec(v2.customMaterial).valid, true);
+
+  studioMaterials = upsertMaterialsList(studioMaterials, [v2.customMaterial]);
+  assert.equal(
+    studioMaterials.length,
+    DEFAULT_MATERIALS.length + 1,
+    'upsert must update existing material in-place without duplicating entries'
+  );
+  const resolvedCustom = getMaterialById('inconel_718_live', studioMaterials);
+  assert.equal(resolvedCustom.density, 8250);
+  assert.equal(resolvedCustom.hardeningModulusPa, 0);
+  assert.equal(resolvedCustom.fractureStrain, 0.015);
+
+  // 4. Built-in preset matching all 11 fields does NOT emit a customMaterial override
+  const matchingPreset = mapRustMaterialToWebStudio(
+    {
+      name: 'steel_carbon_aisi1045',
+      youngs_modulus_gpa: 205,
+      poissons_ratio: 0.29,
+      yield_strength_mpa: 350,
+      density_kg_m3: 7850,
+      failure_mode: 'ductile',
+      ultimate_strength_pa: 585e6,
+      hardening_modulus_pa: 1.8e9,
+      fracture_strain: 0.16,
+      fracture_energy_j_m2: 28_000,
+      friction_coeff: 0.25,
+    },
+    studioMaterials
+  );
+  assert.equal(matchingPreset.materialId, 'steel_1045');
+  assert.equal(matchingPreset.customMaterial, undefined);
+
+  // 5. Overriding a built-in preset in Rust updates physical fields while preserving preset metadata/PBR
+  const overriddenPreset = mapRustMaterialToWebStudio(
+    {
+      name: 'steel_carbon_aisi1045',
+      youngs_modulus_gpa: 205,
+      poissons_ratio: 0.29,
+      yield_strength_mpa: 480,
+      density_kg_m3: 7850,
+      failure_mode: 'ductile',
+      ultimate_strength_pa: 640e6,
+      hardening_modulus_pa: 2.1e9,
+      fracture_strain: 0.11,
+      fracture_energy_j_m2: 22_000,
+      friction_coeff: 0.28,
+    },
+    studioMaterials
+  );
+  assert.equal(overriddenPreset.materialId, 'steel_1045');
+  assert.ok(overriddenPreset.customMaterial);
+  assert.equal(overriddenPreset.customMaterial.id, 'steel_1045');
+  assert.equal(overriddenPreset.customMaterial.name, 'AISI 1045 Carbon Steel');
+  assert.equal(overriddenPreset.customMaterial.category, 'Metal');
+  assert.equal(overriddenPreset.customMaterial.colorHex, '#8b9bb4');
+  assert.equal(overriddenPreset.customMaterial.yieldStrength, 480e6);
+  assert.equal(overriddenPreset.customMaterial.fractureStrain, 0.11);
+  assert.equal(validateMaterialSpec(overriddenPreset.customMaterial).valid, true);
+
+  studioMaterials = upsertMaterialsList(studioMaterials, [
+    overriddenPreset.customMaterial,
+  ]);
+  assert.equal(studioMaterials.length, DEFAULT_MATERIALS.length + 1);
+  const resolvedSteel = getMaterialById('steel_1045', studioMaterials);
+  assert.equal(resolvedSteel.yieldStrength, 480e6);
+  assert.equal(resolvedSteel.fractureStrain, 0.11);
+
+  // 6. Legacy 6-field update changing yield strength derives valid Phase 5 defaults (sigma_u >= sigma_y)
+  const legacyUpdated = mapRustMaterialToWebStudio(
+    {
+      name: 'Inconel 718 Live',
+      youngs_modulus_gpa: 215,
+      poissons_ratio: 0.31,
+      yield_strength_mpa: 1500,
+      density_kg_m3: 8250,
+      failure_mode: 'ductile',
+    },
+    studioMaterials
+  );
+  assert.ok(legacyUpdated.customMaterial);
+  assert.equal(legacyUpdated.customMaterial.yieldStrength, 1500e6);
+  assert.ok(
+    legacyUpdated.customMaterial.ultimateStrengthPa >=
+      legacyUpdated.customMaterial.yieldStrength
+  );
+  assert.equal(validateMaterialSpec(legacyUpdated.customMaterial).valid, true);
+
+  // 7. Empty updates array preserves exact reference
+  assert.equal(upsertMaterialsList(studioMaterials, []), studioMaterials);
+});
+

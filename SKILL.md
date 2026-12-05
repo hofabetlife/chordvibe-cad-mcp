@@ -122,7 +122,7 @@ If `min_safety_factor` fails, fetch `feature_id` via `get_feature_tree`, update 
    - `analyze_mechanism`: `{}` (checks Grübler + Jacobian SVD `dof_numeric`, `redundant_joint_ids`, `joints_at_limits`, `floating_parts`)
    - `check_interference`: `{ "ignore_adjacent": true }`
    - `sweep_joint`: `{ "joint_id": "j_crank", "from": 0.0, "to": 180.0, "steps": 36, "ignore_adjacent": true }` (non-mutating sweep; reports `first_collision_value`, `lockup_value`, `safe_travel_range`, `min_clearance`)
-5. Actuate & simulate (`set_joint_motor` works **only** on `revolute` [`rad/s`, `N·m`] or `prismatic` [`m/s`, `N`]):
+5. Actuate & simulate (`set_joint_motor` works **only** on `revolute` [`rad/s`, `N·m`] or `prismatic` [`m/s`, `N`]; **always pass the full multi-frame `duration_seconds` in a single `run_physics_simulation` call — never step 1 frame at a time in a loop**):
 ```json
 { "joint_id": "j_crank", "target_velocity": 6.283, "max_force": 50.0 }
 ```
@@ -136,6 +136,9 @@ If `min_safety_factor` fails, fetch `feature_id` via `get_feature_tree`, update 
 
 ### C. Coupled Nonlinear Dynamics (Impact, Plasticity, Contact, Fracture)
 Use `bake_coupled_simulation` + `query_simulation_frame` for transient deformable dynamics (implicit `HHT-alpha`, J2 plasticity, continuum damage/erosion with fragments, Coulomb contact). With `"use_physics_joints": true` (default), active `PhysicsWorld` joints/motors are coupled automatically.
+- **Simulate all frames in ONE call**: Configure `duration_s` and `dt_ms` (or `output_fps` / `max_frames`) so the solver generates the entire multi-frame timeline (e.g., 15–50+ frames) in a single run. **Never** run 1-frame simulations in a loop.
+- **Always use `"accuracy_level": "standard"` by default**: Especially on multi-body contact or gear assemblies, `"high"` (medium TET4) and `"ultra"` (curved TET10) can take 30–90+ seconds just for the first Newton-Raphson contact step.
+- **Do not cancel while `frames_cached: 1, step_count: 0`**: At $t = 0$, the server immediately caches Frame 0 (`frames_cached: 1`) and then solves step 1. Wait for completion using `"wait_timeout_ms": 30000` (up to `120000` ms); both `action: "bake"` and `action: "status"` wait until the **entire simulation finishes** (or the timeout expires) rather than waking up after 1 frame.
 ```json
 {
   "action": "bake",
@@ -148,10 +151,10 @@ Use `bake_coupled_simulation` + `query_simulation_frame` for transient deformabl
   "enable_contact": true,
   "fixed_faces": [{ "part_id": "beam_1", "face": "min_x" }],
   "loads": [{ "part_id": "beam_1", "face": "max_x", "force": [0.0, -5000.0, 0.0] }],
-  "async_mode": false
+  "wait_timeout_ms": 30000
 }
 ```
-> For `async_mode: true`, poll with `{"action": "status", "job_id": "..."}` or abort with `{"action": "cancel", "job_id": "..."}`.
+> If `"status": "running"` is returned after `wait_timeout_ms`, call `{"action": "status", "job_id": "...", "wait_timeout_ms": 30000}` to wait for full completion (or abort with `{"action": "cancel", "job_id": "..."}`).
 
 Query frames with `query_simulation_frame` (use `"include_mesh_fields": false` for compact scalar/energy/fragment summaries):
 ```json
@@ -220,7 +223,7 @@ Built-in presets (10):
 | `nylon_pa12` | `nylon_pa6`, `nylon` | 1.8 | 45 | 1010 |
 | `borosilicate_glass` | `pyrex`, `glass`, `borosilicate` | 64.0 | 120 (brittle) | 2500 |
 
-Custom materials via `define_material`: required `id`, `young_modulus_gpa`, `poisson_ratio` in `(0, 0.5)`, `yield_strength_mpa`, `density_kg_m3`; optional nonlinear `ultimate_strength_mpa` (or `ultimate_strength_pa`), `hardening_modulus_pa`, `fracture_strain`, `fracture_energy_j_m2`, `friction_coeff`, `failure_mode` (`"ductile"|"brittle"`).
+Custom materials via `define_material`: required `id`, `young_modulus_gpa`, `poisson_ratio` in `(0, 0.5)`, `yield_strength_mpa`, `density_kg_m3`; optional nonlinear `ultimate_strength_mpa` (or `ultimate_strength_pa`), `hardening_modulus_gpa` (or `hardening_modulus_pa`), `fracture_strain`, `fracture_energy_j_m2`, `friction_coeff`, `failure_mode` (`"ductile"|"brittle"`).
 
 ---
 
@@ -243,6 +246,7 @@ Custom materials via `define_material`: required `id`, `young_modulus_gpa`, `poi
 - **Repeated `add_feature_primitive`**: Does not replace dimensions; call `get_feature_tree` + `modify_feature` instead.
 - **`import_stl` millimeter scale**: External STL exported in mm (e.g., `16×16×8`) imports as `16×16×8 m` and warns `SCALE_TOO_LARGE`; rescale via `transform_part` with `"scale": [0.001, 0.001, 0.001]`.
 - **FEA visualization**: `capture_viewport` has no stress mode; always use `get_fea_heatmap_image`.
+- **1-frame simulations or premature cancellation in `bake_coupled_simulation`**: Never run simulations 1 frame at a time in a loop; always set the full multi-frame `duration_s` / `duration_seconds` in one call. For `bake_coupled_simulation`, start with `"accuracy_level": "standard"` and `"wait_timeout_ms": 30000` (do not cancel when `frames_cached: 1, step_count: 0` — Frame 0 is the initial $t=0$ state while step 1 solves).
 
 ### Error Codes (`result.isError: true`)
 | `error.code` | Cause | Action |

@@ -23,7 +23,7 @@ use mcp_cad_fea::dynamics::{
     solve_dynamic_hht_coupled_with_frames, DynamicBodySpec, DynamicContactForce,
     DynamicEnergyBalance, DynamicFrameSnapshot, DynamicHhtReport, DynamicHubCoupling,
     DynamicHubReaction, DynamicPrismaticDrive, DynamicProgressUpdate, DynamicRevoluteDrive,
-    DynamicTimelineEvent, HhtOptions, MassMatrixKind, TimeForceCurve,
+    DynamicTimelineEvent, HhtOptions, InitialContactOverlapMode, MassMatrixKind, TimeForceCurve,
 };
 use mcp_cad_fea::elasticity::J2MaterialParams;
 use mcp_cad_fea::sparse_solver::LinearSolverKind;
@@ -51,7 +51,7 @@ pub enum CoupledAccuracyLevel {
     Standard,
     /// High-resolution boundary-snapped volumetric mesh (`MeshDensity::Medium`, `AccuracyMode::Standard`).
     High,
-    /// Curved quadratic `TET10` boundary-conforming mesh (`MeshDensity::Medium`, `AccuracyMode::High`).
+    /// Curved quadratic `TET10` boundary-conforming mesh (`MeshDensity::Coarse`, `AccuracyMode::High`).
     Ultra,
 }
 
@@ -560,6 +560,11 @@ impl CoupledSimulationManager {
             job.frames_cached = frames_cached;
             job.frame_count = job.frame_count.max(frames_cached);
             job.latest_frame_index = Some(latest_frame_index);
+            if job.step_count == 0 && frames_cached == 1 {
+                job.stage_label =
+                    "Кадр 0 (t=0) записан · решение 1-го неявного шага Ньютона–Рафсона (HHT-α)..."
+                        .to_string();
+            }
             if let Some(t0) = self.job_starts.get(job_id) {
                 job.elapsed_ms = Some((t0.elapsed().as_secs_f64() * 1000.0 * 10.0).round() / 10.0);
             }
@@ -724,6 +729,14 @@ pub struct PreparedCoupledBake {
     pub applied_gear_couplings: Vec<GearJointCouplingSpec>,
 }
 
+/// Parsed per-part AABB face load entry (`face`, `force` in Newtons, optional `tolerance` in meters).
+#[derive(Debug, Clone)]
+struct PartFaceLoadSpec {
+    face: String,
+    force: [f64; 3],
+    tolerance_m: Option<f64>,
+}
+
 /// Parses an AABB face label (`min_x`, `max_x`, etc.).
 fn parse_aabb_face(s: &str) -> Option<AabbFace> {
     match s.to_lowercase().replace('-', "_").as_str() {
@@ -757,6 +770,42 @@ fn parse_vec3(v: &Value, field: &str) -> Result<[f64; 3], ServerError> {
         })?;
     }
     Ok(out)
+}
+
+/// Strictly parses an optional finite `f64` from a JSON value (`None` or `Value::Null` => `Ok(None)`).
+fn parse_opt_f64_value(val: Option<&Value>, field: &str) -> Result<Option<f64>, ServerError> {
+    let Some(v) = val else {
+        return Ok(None);
+    };
+    if v.is_null() {
+        return Ok(None);
+    }
+    v.as_f64()
+        .filter(|x| x.is_finite())
+        .map(Some)
+        .ok_or_else(|| {
+            ServerError::InvalidArgument(format!("Invalid '{field}': must be a finite number"))
+        })
+}
+
+/// Strictly parses an optional finite `f64` argument by key (`None` or `Value::Null` => `Ok(None)`).
+fn parse_opt_f64(args: &Value, field: &str) -> Result<Option<f64>, ServerError> {
+    parse_opt_f64_value(args.get(field), field)
+}
+
+/// Strictly parses an optional non-negative integer (`u64`) argument by key (`None` or `Value::Null` => `Ok(None)`).
+fn parse_opt_u64(args: &Value, field: &str) -> Result<Option<u64>, ServerError> {
+    let Some(v) = args.get(field) else {
+        return Ok(None);
+    };
+    if v.is_null() {
+        return Ok(None);
+    }
+    v.as_u64().map(Some).ok_or_else(|| {
+        ServerError::InvalidArgument(format!(
+            "Invalid '{field}': must be a non-negative integer"
+        ))
+    })
 }
 
 /// Parses optional `TimeForceCurve` from JSON object (`type`: `constant` | `ramp` | `pulse` | `sine`).
@@ -1097,10 +1146,7 @@ pub fn prepare_coupled_bake_from_parts_with_physics(
         None => CoupledAccuracyLevel::Standard,
     };
 
-    let duration_s = args
-        .get("duration_s")
-        .and_then(|v| v.as_f64())
-        .unwrap_or(0.02);
+    let duration_s = parse_opt_f64(args, "duration_s")?.unwrap_or(0.02);
     if !duration_s.is_finite() || duration_s <= 0.0 || duration_s > 600.0 {
         return Err(ServerError::InvalidArgument(format!(
             "Invalid 'duration_s' ({duration_s}): must be finite in (0, 600] seconds"
@@ -1109,8 +1155,8 @@ pub fn prepare_coupled_bake_from_parts_with_physics(
 
     let mut options = accuracy_level.default_hht_options(duration_s);
 
-    if let Some(alpha) = args.get("hht_alpha").and_then(|v| v.as_f64()) {
-        if !alpha.is_finite() || !(-0.3..=0.0).contains(&alpha) {
+    if let Some(alpha) = parse_opt_f64(args, "hht_alpha")? {
+        if !(-0.3..=0.0).contains(&alpha) {
             return Err(ServerError::InvalidArgument(format!(
                 "Invalid 'hht_alpha' ({alpha}): must lie in [-0.3, 0.0] for unconditional stability"
             )));
@@ -1118,24 +1164,24 @@ pub fn prepare_coupled_bake_from_parts_with_physics(
         options.alpha = alpha;
     }
 
-    if let Some(dt_ms) = args.get("dt_ms").and_then(|v| v.as_f64()) {
-        if !dt_ms.is_finite() || dt_ms <= 0.0 {
+    if let Some(dt_ms) = parse_opt_f64(args, "dt_ms")? {
+        if dt_ms <= 0.0 {
             return Err(ServerError::InvalidArgument(
                 "Invalid 'dt_ms': must be a positive finite number in milliseconds".to_string(),
             ));
         }
         options.dt_initial_s = dt_ms * 1e-3;
     }
-    if let Some(dt_min_ms) = args.get("dt_min_ms").and_then(|v| v.as_f64()) {
-        if !dt_min_ms.is_finite() || dt_min_ms <= 0.0 {
+    if let Some(dt_min_ms) = parse_opt_f64(args, "dt_min_ms")? {
+        if dt_min_ms <= 0.0 {
             return Err(ServerError::InvalidArgument(
                 "Invalid 'dt_min_ms': must be a positive finite number in milliseconds".to_string(),
             ));
         }
         options.dt_min_s = dt_min_ms * 1e-3;
     }
-    if let Some(dt_max_ms) = args.get("dt_max_ms").and_then(|v| v.as_f64()) {
-        if !dt_max_ms.is_finite() || dt_max_ms <= 0.0 {
+    if let Some(dt_max_ms) = parse_opt_f64(args, "dt_max_ms")? {
+        if dt_max_ms <= 0.0 {
             return Err(ServerError::InvalidArgument(
                 "Invalid 'dt_max_ms': must be a positive finite number in milliseconds".to_string(),
             ));
@@ -1149,15 +1195,15 @@ pub fn prepare_coupled_bake_from_parts_with_physics(
         options.dt_min_s = (options.dt_initial_s * 0.01).max(1e-8);
     }
 
-    if let Some(fps) = args.get("output_fps").and_then(|v| v.as_f64()) {
-        if !fps.is_finite() || fps <= 0.0 {
+    if let Some(fps) = parse_opt_f64(args, "output_fps")? {
+        if fps <= 0.0 {
             return Err(ServerError::InvalidArgument(
                 "Invalid 'output_fps': must be a positive finite number".to_string(),
             ));
         }
         options.output_interval_s = 1.0 / fps;
     }
-    if let Some(max_f) = args.get("max_frames").and_then(|v| v.as_u64()) {
+    if let Some(max_f) = parse_opt_u64(args, "max_frames")? {
         if max_f == 0 || max_f > 5000 {
             return Err(ServerError::InvalidArgument(
                 "Invalid 'max_frames': must be an integer in [1, 5000]".to_string(),
@@ -1165,6 +1211,55 @@ pub fn prepare_coupled_bake_from_parts_with_physics(
         }
         options.max_frames = max_f as usize;
     }
+
+    let contact_friction = match parse_opt_f64(args, "contact_friction")? {
+        Some(mu) if mu >= 0.0 => mu,
+        Some(mu) => {
+            return Err(ServerError::InvalidArgument(format!(
+                "Invalid 'contact_friction' ({mu}): must be a finite number >= 0.0"
+            )));
+        }
+        None => 0.2,
+    };
+
+    let initial_overlap_ramp_ms = match parse_opt_f64(args, "initial_overlap_ramp_ms")? {
+        Some(ms) if ms > 0.0 => Some(ms),
+        Some(ms) => {
+            return Err(ServerError::InvalidArgument(format!(
+                "Invalid 'initial_overlap_ramp_ms' ({ms}): must be a positive finite number in milliseconds"
+            )));
+        }
+        None => None,
+    };
+
+    let overlap_mode_str = match args.get("initial_overlap_mode") {
+        None => "offset".to_string(),
+        Some(v) if v.is_null() => "offset".to_string(),
+        Some(v) => v
+            .as_str()
+            .map(|s| s.trim().to_ascii_lowercase())
+            .ok_or_else(|| {
+                ServerError::InvalidArgument(
+                    "Invalid 'initial_overlap_mode': must be a string ('offset', 'ramp_in', or 'strict')"
+                        .to_string(),
+                )
+            })?,
+    };
+    options.initial_overlap_mode = match overlap_mode_str.as_str() {
+        "offset" => InitialContactOverlapMode::Offset,
+        "ramp_in" => {
+            let ramp_s = initial_overlap_ramp_ms
+                .map(|ms| ms * 1e-3)
+                .unwrap_or_else(|| (options.dt_initial_s * 2.0).max(0.10 * duration_s));
+            InitialContactOverlapMode::RampIn { duration_s: ramp_s }
+        }
+        "strict" => InitialContactOverlapMode::Strict,
+        other => {
+            return Err(ServerError::InvalidArgument(format!(
+                "Invalid 'initial_overlap_mode' '{other}': expected 'offset', 'ramp_in', or 'strict'"
+            )));
+        }
+    };
 
     if let Some(mm) = args.get("mass_matrix").and_then(|v| v.as_str()) {
         options.mass_matrix_kind = match mm.trim().to_ascii_lowercase().as_str() {
@@ -1225,10 +1320,7 @@ pub fn prepare_coupled_bake_from_parts_with_physics(
         .or_else(|| args.get("async"))
         .and_then(|v| v.as_bool());
     let async_mode = async_mode_explicit.unwrap_or(false);
-    let wait_timeout_ms = args
-        .get("wait_timeout_ms")
-        .and_then(|v| v.as_u64())
-        .map(|ms| ms.min(120_000));
+    let wait_timeout_ms = parse_opt_u64(args, "wait_timeout_ms")?.map(|ms| ms.min(120_000));
 
     // Select parts to include
     let selected_ids: Vec<String> = if let Some(arr) = args.get("part_ids").and_then(|v| v.as_array())
@@ -1267,8 +1359,10 @@ pub fn prepare_coupled_bake_from_parts_with_physics(
         ids
     };
 
+    let tol_scale = unit.to_meters_factor();
+
     // Per-part fixed faces map: accepts either simple strings ["min_x"] (applied to first part)
-    // or objects [{"part_id": "p1", "face": "min_x", "tolerance": 0.001}].
+    // or objects [{"part_id": "p1", "face": "min_x", "tolerance": 1.0}] (tolerance in active length_unit).
     let mut fixed_by_part: HashMap<String, Vec<(String, Option<f64>)>> = HashMap::new();
     if let Some(arr) = args.get("fixed_faces").and_then(|v| v.as_array()) {
         for item in arr {
@@ -1291,10 +1385,18 @@ pub fn prepare_coupled_bake_from_parts_with_physics(
                             "Each object in 'fixed_faces' must specify 'face'".to_string(),
                         )
                     })?;
-                let tol = obj
-                    .get("tolerance")
-                    .and_then(|v| v.as_f64())
-                    .filter(|v| v.is_finite() && *v > 0.0);
+                let tol = match parse_opt_f64_value(
+                    obj.get("tolerance"),
+                    "fixed_faces[].tolerance",
+                )? {
+                    Some(t) if t > 0.0 => Some(t * tol_scale),
+                    Some(t) => {
+                        return Err(ServerError::InvalidArgument(format!(
+                            "Invalid 'fixed_faces[].tolerance' ({t}): must be a positive finite number in active length_unit"
+                        )));
+                    }
+                    None => None,
+                };
                 fixed_by_part
                     .entry(pid)
                     .or_default()
@@ -1303,8 +1405,8 @@ pub fn prepare_coupled_bake_from_parts_with_physics(
         }
     }
 
-    // Per-part loads: [{"part_id": ..., "face": "max_x", "force": [fx, fy, fz], "tolerance": 0.001}]
-    let mut loads_by_part: HashMap<String, Vec<(String, [f64; 3], Option<f64>)>> = HashMap::new();
+    // Per-part loads: [{"part_id": ..., "face": "max_x", "force": [fx, fy, fz], "tolerance": 1.0}] (tolerance in active length_unit)
+    let mut loads_by_part: HashMap<String, Vec<PartFaceLoadSpec>> = HashMap::new();
     if let Some(arr) = args.get("loads").and_then(|v| v.as_array()) {
         for item in arr {
             let pid = item
@@ -1312,7 +1414,7 @@ pub fn prepare_coupled_bake_from_parts_with_physics(
                 .and_then(|v| v.as_str())
                 .unwrap_or(&selected_ids[0])
                 .to_string();
-            let face_str = item
+            let face = item
                 .get("face")
                 .and_then(|v| v.as_str())
                 .unwrap_or("max_x")
@@ -1324,14 +1426,24 @@ pub fn prepare_coupled_bake_from_parts_with_physics(
                 )
             })?;
             let force = parse_vec3(force_val, "loads[].force")?;
-            let tol = item
-                .get("tolerance")
-                .and_then(|v| v.as_f64())
-                .filter(|v| v.is_finite() && *v > 0.0);
+            let tolerance_m = match parse_opt_f64_value(item.get("tolerance"), "loads[].tolerance")?
+            {
+                Some(t) if t > 0.0 => Some(t * tol_scale),
+                Some(t) => {
+                    return Err(ServerError::InvalidArgument(format!(
+                        "Invalid 'loads[].tolerance' ({t}): must be a positive finite number in active length_unit"
+                    )));
+                }
+                None => None,
+            };
             loads_by_part
                 .entry(pid)
                 .or_default()
-                .push((face_str, force, tol));
+                .push(PartFaceLoadSpec {
+                    face,
+                    force,
+                    tolerance_m,
+                });
         }
     }
 
@@ -1372,8 +1484,6 @@ pub fn prepare_coupled_bake_from_parts_with_physics(
         }
         None => default_density,
     };
-
-    let _ = unit; // Future unit overrides for coordinate-based face selectors
 
     // Extract active PhysicsWorld joints, motors, and gear pairs when enabled (P5-T14)
     let selected_set: HashSet<&str> = selected_ids.iter().map(String::as_str).collect();
@@ -1470,16 +1580,17 @@ pub fn prepare_coupled_bake_from_parts_with_physics(
             }
         }
         if let Some(part_loads) = loads_by_part.get(pid) {
-            for (f_str, force, tol_opt) in part_loads {
-                let face = parse_aabb_face(f_str).ok_or_else(|| {
+            for load in part_loads {
+                let face = parse_aabb_face(&load.face).ok_or_else(|| {
                     ServerError::InvalidArgument(format!(
-                        "Invalid AABB face '{f_str}' in 'loads': expected min_x, max_x, min_y, max_y, min_z, or max_z"
+                        "Invalid AABB face '{}' in 'loads': expected min_x, max_x, min_y, max_y, min_z, or max_z",
+                        load.face
                     ))
                 })?;
                 bc.neumann.push(NeumannLoad::AabbFaceForce {
                     face,
-                    tolerance: tol_opt.unwrap_or(default_aabb_tol),
-                    total_force: *force,
+                    tolerance: load.tolerance_m.unwrap_or(default_aabb_tol),
+                    total_force: load.force,
                 });
             }
         }
@@ -1531,14 +1642,36 @@ pub fn prepare_coupled_bake_from_parts_with_physics(
         bodies.push(spec);
     }
 
-    // Build all pairwise deformable-to-deformable contact pairs when >1 body and contact enabled
+    // Build all pairwise deformable-to-deformable contact pairs (and intra-body self-contact pairs
+    // for non-fixed bodies such as helical coil springs) when contact is enabled.
     let mut contact_pairs = Vec::new();
-    if enable_contact && bodies.len() > 1 {
-        let friction = args
-            .get("contact_friction")
-            .and_then(|v| v.as_f64())
-            .filter(|v| v.is_finite() && *v >= 0.0)
-            .unwrap_or(0.2);
+    if enable_contact && !bodies.is_empty() {
+        let friction = contact_friction;
+
+        // 1. Intra-body self-contact (prevents adjacent turns of a helical spring from passing through each other)
+        for i in 0..bodies.len() {
+            if fully_fixed_body[i] {
+                continue;
+            }
+            let pid = &selected_ids[i];
+            let is_gear_part = applied_gear_couplings
+                .iter()
+                .any(|g| g.part_a == *pid || g.part_b == *pid);
+            if !is_gear_part {
+                contact_pairs.push(ContactPairSpec::DeformablePair {
+                    body_a: i,
+                    body_b: i,
+                    friction_coeff: friction,
+                    symmetric: true,
+                    slave_a_nodes: None,
+                    slave_b_nodes: None,
+                    search_distance: None,
+                    max_normal_dot: Some(-0.10),
+                });
+            }
+        }
+
+        // 2. Inter-body deformable-to-deformable contact pairs
         for i in 0..bodies.len() {
             for j in (i + 1)..bodies.len() {
                 if fully_fixed_body[i] && fully_fixed_body[j] {
@@ -2328,7 +2461,7 @@ fn format_running_job_ack_json(
         "sse_endpoint": "/api/coupled-sim/events",
         "message": "Coupled HHT-alpha bake is running in the background and streaming solved frames live.",
         "next_step": format!(
-            "Call 'bake_coupled_simulation' with {{\"action\": \"status\", \"job_id\": \"{}\", \"wait_timeout_ms\": 5000}} to wait for the next frame/completion, or call 'query_simulation_frame' with {{\"simulation_id\": \"{}\"}} to inspect already-cached frames right away.",
+            "Call 'bake_coupled_simulation' with {{\"action\": \"status\", \"job_id\": \"{}\", \"wait_timeout_ms\": 30000}} to wait for full simulation completion (note: frames_cached=1 with step_count=0 is the initial t=0 frame while step 1 solves — do not cancel prematurely), or call 'query_simulation_frame' with {{\"simulation_id\": \"{}\"}} to inspect already-cached frames.",
             job.job_id, job.simulation_id
         ),
         "units": unit.units_metadata()
@@ -2336,8 +2469,8 @@ fn format_running_job_ack_json(
 }
 
 /// Launches a prepared bake either asynchronously, synchronously (`async_mode: false`), or with
-/// a bounded wait window (`async_mode` omitted -> yields `"running"` after `wait_timeout_ms`, default 12s)
-/// so short solves return inline while heavy solves never hang an MCP agent.
+/// a bounded wait window (`async_mode` omitted -> yields `"running"` after `wait_timeout_ms`, default 30s)
+/// so multi-frame solves return inline while heavy solves never hang an MCP agent.
 pub fn launch_prepared_bake(
     prepared: PreparedCoupledBake,
     manager: SharedCoupledSimManager,
@@ -2400,9 +2533,9 @@ pub fn launch_prepared_bake(
         }
     }
 
-    // Bounded interactive wait when `async_mode` is omitted: fast solves complete inline,
+    // Bounded interactive wait when `async_mode` is omitted: multi-frame solves complete inline,
     // heavy solves cleanly yield `"status": "running"` with live progress/ETA instead of hanging.
-    let timeout = Duration::from_millis(wait_timeout_ms.unwrap_or(12_000));
+    let timeout = Duration::from_millis(wait_timeout_ms.unwrap_or(30_000));
     match done_rx.recv_timeout(timeout) {
         Ok(Ok(record)) => Ok(format_baked_summary_json(&record, unit)),
         Ok(Err(err)) => Err(err),
@@ -2542,34 +2675,55 @@ pub fn query_cached_frame_from_manager(
             )));
         }
 
-        let frame_idx = if let Some(idx_u64) = args.get("frame_index").and_then(|v| v.as_u64()) {
-            let idx = idx_u64 as usize;
-            if idx >= record.frames.len() {
-                return Err(ServerError::InvalidArgument(format!(
-                    "FRAME_OUT_OF_RANGE: frame_index {idx} exceeds available frames [0..{}]",
-                    record.frames.len() - 1
-                )));
-            }
-            idx
-        } else if let Some(t_req) = args.get("time_s").and_then(|v| v.as_f64()) {
-            if !t_req.is_finite() || t_req < 0.0 {
+        let requested_time_s = match parse_opt_f64(args, "time_s")? {
+            Some(t_req) if t_req >= 0.0 => Some(t_req),
+            Some(t_req) => {
                 return Err(ServerError::InvalidArgument(format!(
                     "Invalid 'time_s' ({t_req}): must be a non-negative finite number in seconds"
                 )));
             }
-            record
-                .frames
-                .iter()
-                .enumerate()
-                .min_by(|(_, a), (_, b)| {
-                    (a.time_s - t_req)
-                        .abs()
-                        .partial_cmp(&(b.time_s - t_req).abs())
-                        .unwrap_or(std::cmp::Ordering::Equal)
-                })
-                .map_or(0, |(idx, _)| idx)
-        } else {
-            record.frames.len() - 1
+            None => None,
+        };
+
+        let frame_idx = match args.get("frame_index") {
+            Some(v) if !v.is_null() => {
+                if let Some(idx_u64) = v.as_u64() {
+                    let idx = usize::try_from(idx_u64).unwrap_or(usize::MAX);
+                    if idx >= record.frames.len() {
+                        return Err(ServerError::InvalidArgument(format!(
+                            "FRAME_OUT_OF_RANGE: frame_index {idx_u64} exceeds available frames [0..{}]",
+                            record.frames.len() - 1
+                        )));
+                    }
+                    idx
+                } else if let Some(neg) = v.as_i64() {
+                    return Err(ServerError::InvalidArgument(format!(
+                        "FRAME_OUT_OF_RANGE: frame_index {neg} must be >= 0 (available frames [0..{}])",
+                        record.frames.len() - 1
+                    )));
+                } else {
+                    return Err(ServerError::InvalidArgument(
+                        "Invalid 'frame_index': must be a non-negative integer".to_string(),
+                    ));
+                }
+            }
+            _ => {
+                if let Some(t_req) = requested_time_s {
+                    record
+                        .frames
+                        .iter()
+                        .enumerate()
+                        .min_by(|(_, a), (_, b)| {
+                            (a.time_s - t_req)
+                                .abs()
+                                .partial_cmp(&(b.time_s - t_req).abs())
+                                .unwrap_or(std::cmp::Ordering::Equal)
+                        })
+                        .map_or(0, |(idx, _)| idx)
+                } else {
+                    record.frames.len() - 1
+                }
+            }
         };
 
         let frame = &record.frames[frame_idx];
@@ -2780,11 +2934,13 @@ pub fn bake_coupled_simulation(args: &Value, state: &mut EngineState) -> Result<
     match action.as_str() {
         "status" => {
             let job_id = args.get("job_id").and_then(|v| v.as_str());
-            let wait_ms = args
-                .get("wait_timeout_ms")
-                .and_then(|v| v.as_u64())
-                .unwrap_or(0)
-                .min(30_000);
+            let wait_ms = parse_opt_u64(args, "wait_timeout_ms")?
+                .unwrap_or(30_000)
+                .min(120_000);
+            let wait_for_new_frame = args
+                .get("wait_for_new_frame")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
 
             let initial_status = {
                 let m = state.coupled_sim.read();
@@ -2817,7 +2973,8 @@ pub fn bake_coupled_simulation(args: &Value, state: &mut EngineState) -> Result<
                         latest.state,
                         BakeJobState::Running | BakeJobState::Cancelling
                     );
-                    let got_new_frame = latest.frames_cached > initial_frames;
+                    let got_new_frame =
+                        wait_for_new_frame && latest.frames_cached > initial_frames;
                     if finished || got_new_frame || start.elapsed() >= timeout {
                         break latest;
                     }
@@ -2830,11 +2987,14 @@ pub fn bake_coupled_simulation(args: &Value, state: &mut EngineState) -> Result<
                 BakeJobState::Running | BakeJobState::Cancelling => {
                     if let Some(latest_idx) = status.latest_frame_index {
                         format!(
-                            "Inspect cached frame 0..{latest_idx} via query_simulation_frame {{\"simulation_id\": \"{}\", \"frame_index\": {latest_idx}}} or poll status again.",
-                            status.simulation_id
+                            "Simulation is still running ({:.1}% complete, {} frames cached so far). Call bake_coupled_simulation {{\"action\": \"status\", \"job_id\": \"{}\", \"wait_timeout_ms\": 30000}} to wait for full completion, or inspect cached frames 0..{latest_idx} via query_simulation_frame {{\"simulation_id\": \"{}\", \"frame_index\": {latest_idx}}}.",
+                            status.progress_pct, status.frames_cached, status.job_id, status.simulation_id
                         )
                     } else {
-                        "Solver is advancing the first step; poll status again with wait_timeout_ms.".to_string()
+                        format!(
+                            "Solver is computing the first implicit HHT-alpha step; call bake_coupled_simulation {{\"action\": \"status\", \"job_id\": \"{}\", \"wait_timeout_ms\": 30000}} to wait for completion.",
+                            status.job_id
+                        )
                     }
                 }
                 BakeJobState::Completed | BakeJobState::Cancelled => format!(
@@ -2909,3 +3069,445 @@ pub fn query_simulation_frame(args: &Value, state: &mut EngineState) -> Result<V
     let unit = state.resolve_length_unit(args)?;
     query_cached_frame_from_manager(args, &state.coupled_sim, unit)
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use mcp_cad_core::dag::FeatureOp;
+    use mcp_cad_core::material::MaterialRegistry;
+
+    fn sample_beam_parts() -> HashMap<String, Part> {
+        let mat = MaterialRegistry::new()
+            .get("steel_structural_aisi1020")
+            .expect("steel_structural_aisi1020 preset")
+            .clone();
+        let mut part = Part::new("beam_1", "Beam", mat);
+        part.dag.add_feature(
+            FeatureOp::AddBox {
+                width: 0.10,
+                height: 0.02,
+                depth: 0.02,
+                position: None,
+                rotation_deg: None,
+            },
+            Some("Base Beam".to_string()),
+        );
+        part.rebuild().expect("rebuild beam_1 must succeed");
+        let mut parts = HashMap::new();
+        parts.insert("beam_1".to_string(), part);
+        parts
+    }
+
+    fn seeded_manager_with_two_frames() -> SharedCoupledSimManager {
+        let manager = Arc::new(RwLock::new(CoupledSimulationManager::new()));
+        let make_frame = |idx: usize, time_s: f64| BakedFrameCache {
+            frame_index: idx,
+            time_s,
+            dt_used_s: 0.001,
+            newton_iterations: 2,
+            parts: vec![BakedPartFrame {
+                part_id: "beam_1".to_string(),
+                node_count: 1,
+                active_element_count: 1,
+                eroded_element_indices: vec![],
+                surface_topology_index: 0,
+                deformed_positions_m: vec![[0.0, 0.0, 0.0]],
+                displacements_m: vec![[0.0, 0.0, 0.0]],
+                nodal_von_mises_mpa: vec![12.5],
+                nodal_equiv_plastic_strain: vec![0.0],
+                nodal_damage: vec![0.0],
+                max_displacement_mm: 0.0,
+                max_von_mises_mpa: 12.5,
+                max_equiv_plastic_strain: 0.0,
+                max_damage: 0.0,
+            }],
+            detached_fragments: vec![],
+            contact_forces: vec![],
+            hub_reactions: vec![],
+            energy: DynamicEnergyBalance::default(),
+        };
+        let record = BakedSimulationRecord {
+            simulation_id: "sim_p5_t51".to_string(),
+            job_id: "job_p5_t51".to_string(),
+            accuracy_level: CoupledAccuracyLevel::Standard,
+            part_ids: vec!["beam_1".to_string()],
+            duration_s: 0.002,
+            topologies: vec![BakedPartTopology {
+                part_id: "beam_1".to_string(),
+                node_count: 1,
+                element_count: 1,
+                element_order: "TET4".to_string(),
+                reference_positions_m: vec![[0.0, 0.0, 0.0]],
+            }],
+            surface_topologies: vec![ActiveSurfaceTopology {
+                surface_node_indices: vec![0],
+                surface_indices: vec![],
+            }],
+            fragment_meshes: vec![],
+            frames: vec![make_frame(0, 0.0), make_frame(1, 0.001)],
+            events: vec![],
+            applied_joint_couplings: vec![],
+            applied_gear_couplings: vec![],
+            cfl_critical_dt_s: 1e-6,
+            cfl_ratio_max: 1.0,
+            initial_total_energy_j: 0.0,
+            final_total_energy_j: 0.0,
+            max_energy_drift_pct: 0.0,
+            total_steps: 1,
+            total_newton_iterations: 2,
+            total_bisections: 0,
+            min_dt_used_s: 0.001,
+            max_dt_used_s: 0.001,
+            cancelled: false,
+            elapsed_ms: 1.0,
+        };
+        manager.write().finish_job_with_record("job_p5_t51", record);
+        manager
+    }
+
+    #[test]
+    fn test_p5_t51_ultra_mesh_preset_matches_contract() {
+        assert_eq!(
+            CoupledAccuracyLevel::Ultra.mesh_preset(),
+            (MeshDensity::Coarse, AccuracyMode::High)
+        );
+    }
+
+    #[test]
+    fn test_p5_t51_tolerance_scales_with_length_unit_and_rejects_invalid() {
+        let parts = sample_beam_parts();
+        let args = json!({
+            "part_ids": ["beam_1"],
+            "duration_s": 0.005,
+            "fixed_faces": [{"part_id": "beam_1", "face": "min_x", "tolerance": 2.5}],
+            "loads": [{"part_id": "beam_1", "face": "max_x", "force": [0.0, -100.0, 0.0], "tolerance": 4.0}]
+        });
+
+        let prep_mm =
+            prepare_coupled_bake_from_parts(&args, &parts, LengthUnit::Mm).expect("mm bake prep");
+        match &prep_mm.bodies[0].boundary.dirichlet[0] {
+            DirichletConstraint::FixedAabbFace { tolerance, .. } => {
+                assert!(
+                    (*tolerance - 0.0025).abs() < 1e-12,
+                    "Expected 2.5 mm => 0.0025 m, got {tolerance}"
+                );
+            }
+            other => panic!("Expected FixedAabbFace, got {other:?}"),
+        }
+        match &prep_mm.bodies[0].boundary.neumann[0] {
+            NeumannLoad::AabbFaceForce { tolerance, .. } => {
+                assert!(
+                    (*tolerance - 0.004).abs() < 1e-12,
+                    "Expected 4.0 mm => 0.004 m, got {tolerance}"
+                );
+            }
+            other => panic!("Expected AabbFaceForce, got {other:?}"),
+        }
+
+        let prep_m =
+            prepare_coupled_bake_from_parts(&args, &parts, LengthUnit::M).expect("m bake prep");
+        match &prep_m.bodies[0].boundary.dirichlet[0] {
+            DirichletConstraint::FixedAabbFace { tolerance, .. } => {
+                assert!(
+                    (*tolerance - 2.5).abs() < 1e-12,
+                    "Expected 2.5 m => 2.5 m, got {tolerance}"
+                );
+            }
+            other => panic!("Expected FixedAabbFace, got {other:?}"),
+        }
+        match &prep_m.bodies[0].boundary.neumann[0] {
+            NeumannLoad::AabbFaceForce { tolerance, .. } => {
+                assert!(
+                    (*tolerance - 4.0).abs() < 1e-12,
+                    "Expected 4.0 m => 4.0 m, got {tolerance}"
+                );
+            }
+            other => panic!("Expected AabbFaceForce, got {other:?}"),
+        }
+
+        // Reject <= 0 and non-numeric tolerance in both fixed_faces and loads
+        for bad_tol in [json!(0.0), json!(-1.5), json!("2.0"), json!(true)] {
+            let bad_fixed = json!({
+                "part_ids": ["beam_1"],
+                "fixed_faces": [{"part_id": "beam_1", "face": "min_x", "tolerance": bad_tol}]
+            });
+            let err = prepare_coupled_bake_from_parts(&bad_fixed, &parts, LengthUnit::Mm)
+                .expect_err("invalid fixed_faces[].tolerance must fail");
+            assert!(
+                matches!(err, ServerError::InvalidArgument(ref m) if m.contains("fixed_faces[].tolerance")),
+                "Unexpected error for fixed_faces[].tolerance={bad_tol}: {err:?}"
+            );
+
+            let bad_load = json!({
+                "part_ids": ["beam_1"],
+                "loads": [{"part_id": "beam_1", "face": "max_x", "force": [0.0, -10.0, 0.0], "tolerance": bad_tol}]
+            });
+            let err = prepare_coupled_bake_from_parts(&bad_load, &parts, LengthUnit::Mm)
+                .expect_err("invalid loads[].tolerance must fail");
+            assert!(
+                matches!(err, ServerError::InvalidArgument(ref m) if m.contains("loads[].tolerance")),
+                "Unexpected error for loads[].tolerance={bad_tol}: {err:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn test_p5_t51_strict_numeric_and_integer_validation_in_bake_and_status() {
+        let parts = sample_beam_parts();
+
+        let invalid_cases: Vec<(&str, Value)> = vec![
+            ("contact_friction", json!(-0.5)),
+            ("contact_friction", json!("0.2")),
+            ("contact_friction", json!(true)),
+            ("max_frames", json!(-1)),
+            ("max_frames", json!(10.5)),
+            ("max_frames", json!("10")),
+            ("max_frames", json!(0)),
+            ("max_frames", json!(5001)),
+            ("dt_ms", json!(-1.0)),
+            ("dt_ms", json!(0.0)),
+            ("dt_ms", json!("1.0")),
+            ("dt_min_ms", json!(-0.01)),
+            ("dt_min_ms", json!("0.01")),
+            ("dt_max_ms", json!(-2.0)),
+            ("dt_max_ms", json!(false)),
+            ("output_fps", json!(0.0)),
+            ("output_fps", json!(-60.0)),
+            ("output_fps", json!("60")),
+            ("hht_alpha", json!(0.1)),
+            ("hht_alpha", json!(-0.5)),
+            ("hht_alpha", json!("-0.05")),
+            ("wait_timeout_ms", json!(-500)),
+            ("wait_timeout_ms", json!(12.5)),
+            ("wait_timeout_ms", json!("30000")),
+            ("duration_s", json!("0.02")),
+            ("duration_s", json!(true)),
+        ];
+
+        for (param, bad_val) in invalid_cases {
+            let args = json!({
+                "part_ids": ["beam_1"],
+                param: bad_val
+            });
+            let err = prepare_coupled_bake_from_parts(&args, &parts, LengthUnit::Mm)
+                .expect_err(&format!("Expected '{param}'={bad_val} to be rejected"));
+            let body = err.to_error_body();
+            assert_eq!(
+                body.code, "INVALID_ARGUMENT",
+                "Expected INVALID_ARGUMENT for '{param}'={bad_val}, got {body:?}"
+            );
+            assert_eq!(
+                body.param.as_deref(),
+                Some(param),
+                "Expected param '{param}' for {bad_val}, got {body:?}"
+            );
+        }
+
+        // Null optional parameters must still cleanly fall back to defaults
+        let null_args = json!({
+            "part_ids": ["beam_1"],
+            "duration_s": null,
+            "hht_alpha": null,
+            "dt_ms": null,
+            "dt_min_ms": null,
+            "dt_max_ms": null,
+            "output_fps": null,
+            "max_frames": null,
+            "contact_friction": null,
+            "wait_timeout_ms": null,
+            "fixed_faces": [{"part_id": "beam_1", "face": "min_x", "tolerance": null}],
+            "loads": [{"part_id": "beam_1", "face": "max_x", "force": [0.0, -50.0, 0.0], "tolerance": null}]
+        });
+        let prep_null = prepare_coupled_bake_from_parts(&null_args, &parts, LengthUnit::Mm)
+            .expect("explicit null optional params should fall back to defaults");
+        assert!((prep_null.options.total_time_s - 0.02).abs() < 1e-12);
+        assert_eq!(prep_null.wait_timeout_ms, None);
+
+        // Status action must also strictly reject invalid wait_timeout_ms
+        let mut state = EngineState::new().expect("EngineState init");
+        for bad_wait in [json!(-100), json!(5.5), json!("1000"), json!(true)] {
+            let err = bake_coupled_simulation(
+                &json!({ "action": "status", "wait_timeout_ms": bad_wait }),
+                &mut state,
+            )
+            .expect_err(&format!("status wait_timeout_ms={bad_wait} must fail"));
+            let body = err.to_error_body();
+            assert_eq!(body.code, "INVALID_ARGUMENT");
+            assert_eq!(body.param.as_deref(), Some("wait_timeout_ms"));
+        }
+    }
+
+    #[test]
+    fn test_p5_t51_query_frame_rejects_negative_and_invalid_frame_index_and_time_s() {
+        let manager = seeded_manager_with_two_frames();
+
+        // Negative integer frame_index must return FRAME_OUT_OF_RANGE (not silently return last frame)
+        for neg in [-1_i64, -5, -100] {
+            let err = query_cached_frame_from_manager(
+                &json!({ "simulation_id": "sim_p5_t51", "frame_index": neg }),
+                &manager,
+                LengthUnit::Mm,
+            )
+            .expect_err(&format!("negative frame_index={neg} must fail"));
+            let body = err.to_error_body();
+            assert_eq!(
+                body.code, "FRAME_OUT_OF_RANGE",
+                "Expected FRAME_OUT_OF_RANGE for frame_index={neg}, got {body:?}"
+            );
+            assert_eq!(body.param.as_deref(), Some("frame_index"));
+        }
+
+        // Upper-bound out-of-range integer frame_index must also return FRAME_OUT_OF_RANGE
+        let err_oob = query_cached_frame_from_manager(
+            &json!({ "simulation_id": "sim_p5_t51", "frame_index": 2 }),
+            &manager,
+            LengthUnit::Mm,
+        )
+        .expect_err("out-of-range frame_index=2 must fail");
+        let body_oob = err_oob.to_error_body();
+        assert_eq!(body_oob.code, "FRAME_OUT_OF_RANGE");
+        assert_eq!(body_oob.param.as_deref(), Some("frame_index"));
+
+        // Non-integer / non-numeric frame_index must return INVALID_ARGUMENT
+        for bad_idx in [json!(0.5), json!(-0.5), json!("0"), json!(true), json!([0]), json!({})] {
+            let err = query_cached_frame_from_manager(
+                &json!({ "simulation_id": "sim_p5_t51", "frame_index": bad_idx }),
+                &manager,
+                LengthUnit::Mm,
+            )
+            .expect_err(&format!("non-integer frame_index={bad_idx} must fail"));
+            let body = err.to_error_body();
+            assert_eq!(
+                body.code, "INVALID_ARGUMENT",
+                "Expected INVALID_ARGUMENT for frame_index={bad_idx}, got {body:?}"
+            );
+            assert_eq!(body.param.as_deref(), Some("frame_index"));
+        }
+
+        // Negative or non-numeric time_s must return INVALID_ARGUMENT
+        for bad_t in [json!(-0.001), json!("0.001"), json!(false), json!([])] {
+            let err = query_cached_frame_from_manager(
+                &json!({ "simulation_id": "sim_p5_t51", "time_s": bad_t }),
+                &manager,
+                LengthUnit::Mm,
+            )
+            .expect_err(&format!("invalid time_s={bad_t} must fail"));
+            let body = err.to_error_body();
+            assert_eq!(body.code, "INVALID_ARGUMENT");
+            assert_eq!(body.param.as_deref(), Some("time_s"));
+        }
+
+        // Omitted or null frame_index/time_s still returns the latest cached frame (index 1)
+        for ok_args in [
+            json!({ "simulation_id": "sim_p5_t51" }),
+            json!({ "simulation_id": "sim_p5_t51", "frame_index": null, "time_s": null }),
+        ] {
+            let res = query_cached_frame_from_manager(&ok_args, &manager, LengthUnit::Mm)
+                .expect("omitted/null frame_index must return latest frame");
+            assert_eq!(res["frame_index"], 1);
+        }
+    }
+
+    #[test]
+    fn test_p5_t58_initial_overlap_mode_and_ramp_ms_parsing_and_validation() {
+        let parts = sample_beam_parts();
+
+        // 1. Default (omitted or null) -> InitialContactOverlapMode::Offset
+        for args in [
+            json!({ "part_ids": ["beam_1"] }),
+            json!({ "part_ids": ["beam_1"], "initial_overlap_mode": null, "initial_overlap_ramp_ms": null }),
+            json!({ "part_ids": ["beam_1"], "initial_overlap_mode": "offset" }),
+            json!({ "part_ids": ["beam_1"], "initial_overlap_mode": " OFFSET " }),
+        ] {
+            let prep = prepare_coupled_bake_from_parts(&args, &parts, LengthUnit::Mm)
+                .expect("default/offset initial_overlap_mode must succeed");
+            assert_eq!(
+                prep.options.initial_overlap_mode,
+                InitialContactOverlapMode::Offset
+            );
+        }
+
+        // 2. "strict" -> InitialContactOverlapMode::Strict
+        let prep_strict = prepare_coupled_bake_from_parts(
+            &json!({ "part_ids": ["beam_1"], "initial_overlap_mode": "strict" }),
+            &parts,
+            LengthUnit::Mm,
+        )
+        .expect("strict initial_overlap_mode must succeed");
+        assert_eq!(
+            prep_strict.options.initial_overlap_mode,
+            InitialContactOverlapMode::Strict
+        );
+
+        // 3. "ramp_in" with explicit initial_overlap_ramp_ms (e.g. 2.5 ms -> 0.0025 s)
+        let prep_ramp_explicit = prepare_coupled_bake_from_parts(
+            &json!({
+                "part_ids": ["beam_1"],
+                "initial_overlap_mode": "ramp_in",
+                "initial_overlap_ramp_ms": 2.5
+            }),
+            &parts,
+            LengthUnit::Mm,
+        )
+        .expect("ramp_in with explicit initial_overlap_ramp_ms must succeed");
+        match prep_ramp_explicit.options.initial_overlap_mode {
+            InitialContactOverlapMode::RampIn { duration_s } => {
+                assert!(
+                    (duration_s - 0.0025).abs() < 1e-12,
+                    "Expected 2.5 ms => 0.0025 s, got {duration_s}"
+                );
+            }
+            other => panic!("Expected RampIn, got {other:?}"),
+        }
+
+        // 4. "ramp_in" with omitted initial_overlap_ramp_ms -> positive default ramp duration
+        let prep_ramp_default = prepare_coupled_bake_from_parts(
+            &json!({
+                "part_ids": ["beam_1"],
+                "duration_s": 0.02,
+                "dt_ms": 1.0,
+                "initial_overlap_mode": "ramp_in"
+            }),
+            &parts,
+            LengthUnit::Mm,
+        )
+        .expect("ramp_in with default ramp duration must succeed");
+        match prep_ramp_default.options.initial_overlap_mode {
+            InitialContactOverlapMode::RampIn { duration_s } => {
+                assert!(
+                    (duration_s - 0.002).abs() < 1e-12,
+                    "Expected default ramp duration max(2*dt, 0.1*duration_s) = 0.002 s, got {duration_s}"
+                );
+            }
+            other => panic!("Expected RampIn, got {other:?}"),
+        }
+
+        // 5. Reject invalid initial_overlap_mode and initial_overlap_ramp_ms
+        let invalid_cases: Vec<(&str, Value)> = vec![
+            ("initial_overlap_mode", json!("unknown")),
+            ("initial_overlap_mode", json!("")),
+            ("initial_overlap_mode", json!(123)),
+            ("initial_overlap_mode", json!(true)),
+            ("initial_overlap_mode", json!(["offset"])),
+            ("initial_overlap_ramp_ms", json!(0.0)),
+            ("initial_overlap_ramp_ms", json!(-1.5)),
+            ("initial_overlap_ramp_ms", json!("2.0")),
+            ("initial_overlap_ramp_ms", json!(false)),
+        ];
+        for (param, bad_val) in invalid_cases {
+            let err = prepare_coupled_bake_from_parts(
+                &json!({
+                    "part_ids": ["beam_1"],
+                    param: bad_val
+                }),
+                &parts,
+                LengthUnit::Mm,
+            )
+            .expect_err(&format!("Expected '{param}'={bad_val} to be rejected"));
+            let body = err.to_error_body();
+            assert_eq!(body.code, "INVALID_ARGUMENT");
+            assert_eq!(body.param.as_deref(), Some(param));
+        }
+    }
+}
+

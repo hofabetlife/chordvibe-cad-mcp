@@ -4,36 +4,48 @@
 @custom-variant dark (&:where(.dark, .dark *));
 
 :root {
-  font-family: 'Plus Jakarta Sans', -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif;
+  font-family: 'Plus Jakarta Sans', -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif;
   color-scheme: dark;
+  --surface-canvas: #16181c;
+  --surface-shell: #0f1013;
+  --surface-panel: #131519;
+  --surface-elevated: #1b1e24;
+  --border-subtle: rgba(255, 255, 255, 0.07);
+  --border-strong: rgba(255, 255, 255, 0.13);
 }
 
 code, kbd, samp, pre, .font-mono {
   font-family: 'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
 }
 
-/* Custom CAD scrollbars */
+/* Subtle modern scrollbars */
 ::-webkit-scrollbar {
-  width: 6px;
-  height: 6px;
+  width: 5px;
+  height: 5px;
 }
 ::-webkit-scrollbar-track {
-  background: #181b20;
+  background: transparent;
 }
 ::-webkit-scrollbar-thumb {
-  background: #2b303b;
-  border-radius: 3px;
+  background: rgba(255, 255, 255, 0.12);
+  border-radius: 9999px;
 }
 ::-webkit-scrollbar-thumb:hover {
-  background: #3b4252;
+  background: rgba(255, 255, 255, 0.22);
 }
 
-/* Custom engineering slider inputs */
+/* Precision engineering range inputs */
 input[type="range"] {
-  accent-color: #0284c7;
+  accent-color: #38bdf8;
 }
 
-/* Canvas styling */
+/* Native dark select dropdown options */
+select option,
+select optgroup {
+  background-color: #16181d;
+  color: #e4e4e7;
+}
+
 canvas {
   outline: none;
 }

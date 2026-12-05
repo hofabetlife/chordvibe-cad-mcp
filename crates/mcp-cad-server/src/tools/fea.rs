@@ -844,14 +844,13 @@ pub fn run_fea_analysis(args: &Value, state: &mut EngineState) -> Result<Value, 
     let tet_surface_mesh = TriangleMesh::new(vertices, indices);
     state.send_gui_fea(&tet_surface_mesh, &report.normalized_stresses);
 
-    state.last_fea_reports.insert(part_id.to_string(), report.clone());
-    state.last_fea_revisions.insert(part_id.to_string(), part_revision);
-    if let Some(ref case_name) = fea_case_opt {
-        state
-            .fea_case_reports
-            .insert((part_id.to_string(), case_name.clone()), (report.clone(), part_revision));
-    }
-    state.last_fea_meshes.insert(part_id.to_string(), tet_mesh);
+    state.fea.record(
+        part_id,
+        part_revision,
+        fea_case_opt.as_deref(),
+        report.clone(),
+        tet_mesh,
+    );
 
     let mut out = json!({
         "max_von_mises_mpa": report.max_stress_von_mises_pa / 1.0e6,
@@ -1320,18 +1319,6 @@ pub fn run_fea_from_simulation(args: &Value, state: &mut EngineState) -> Result<
     let tet_surface_mesh = TriangleMesh::new(vertices, indices);
     state.send_gui_fea(&tet_surface_mesh, &report.normalized_stresses);
 
-    state
-        .last_fea_reports
-        .insert(part_id.to_string(), report.clone());
-    state
-        .last_fea_revisions
-        .insert(part_id.to_string(), part_revision);
-    if let Some(ref case_name) = fea_case_opt {
-        state.fea_case_reports.insert(
-            (part_id.to_string(), case_name.clone()),
-            (report.clone(), part_revision),
-        );
-    }
     let peak_loc = if report.critical_node_stress < tet_mesh.nodes.len() {
         let p = tet_mesh.nodes[report.critical_node_stress].position;
         [p[0] * k_from_m, p[1] * k_from_m, p[2] * k_from_m]
@@ -1339,7 +1326,13 @@ pub fn run_fea_from_simulation(args: &Value, state: &mut EngineState) -> Result<
         [0.0, 0.0, 0.0]
     };
 
-    state.last_fea_meshes.insert(part_id.to_string(), tet_mesh);
+    state.fea.record(
+        part_id,
+        part_revision,
+        fea_case_opt.as_deref(),
+        report.clone(),
+        tet_mesh,
+    );
 
     let mut out = json!({
         "part_id": part_id,
@@ -1399,23 +1392,24 @@ pub fn get_fea_heatmap_image(args: &Value, state: &mut EngineState) -> Result<Va
         .ok_or_else(|| ServerError::InvalidArgument("Missing required argument 'part_id'".to_string()))?;
 
     // Check if report exists; if not, run default FEA analysis first
-    if !state.last_fea_reports.contains_key(part_id) || !state.last_fea_meshes.contains_key(part_id) {
+    if !state.fea.has_heatmap_data(part_id) {
         run_fea_analysis(args, state)?;
     }
 
     let report = state
-        .last_fea_reports
+        .fea
+        .reports
         .get(part_id)
         .ok_or_else(|| ServerError::PartNotFound(part_id.to_string()))?;
 
     let tet_mesh = state
-        .last_fea_meshes
+        .fea
+        .meshes
         .get(part_id)
         .ok_or_else(|| ServerError::PartNotFound(part_id.to_string()))?;
 
     let preset = parse_camera_preset(args.get("camera_preset").and_then(|v| v.as_str()));
-    let width = args.get("width").and_then(|v| v.as_u64()).unwrap_or(800) as u32;
-    let height = args.get("height").and_then(|v| v.as_u64()).unwrap_or(600) as u32;
+    let (width, height) = crate::path_safety::validate_render_dimensions(args, 800, 600)?;
 
     // Construct external boundary surface mesh corresponding 1:1 to tet_mesh nodes
     let surface_tris = tet_mesh.extract_surface_triangles();

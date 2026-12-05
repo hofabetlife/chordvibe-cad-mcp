@@ -171,28 +171,26 @@ impl ToolCallResult {
 /// Concise agent operating instructions returned in the MCP `initialize` response (`instructions` field).
 /// Summarizes the full guide in `docs/AGENT_GUIDE.md` (~1580 characters).
 pub const AGENT_INSTRUCTIONS: &str = "\
-MCP-CAD Agent Guide (docs/AGENT_GUIDE.md, SKILL.md, docs/MCP_API_REFERENCE.md):
-DO NOT read Rust source files in crates/ — all coordinates and contracts are specified here.
-1. PRIMITIVES (Z-up, origin [0,0,0], centered in [-height/2, +height/2]):
+MCP-CAD Guide (docs/AGENT_GUIDE.md, SKILL.md, docs/MCP_API_REFERENCE.md):
+DO NOT read Rust in crates/ — all contracts are here.
+1. PRIMITIVES (Z-up, [0,0,0], [-height/2, +height/2]):
 - box: X[-width/2,+width/2], Y[-height/2,+height/2], Z[-depth/2,+depth/2]
-- cylinder: x^2+y^2<=radius^2, Z[-height/2,+height/2] (cap_bottom/cap_top)
-- cone: radius_bottom at Z=-height/2, radius_top at Z=+height/2
-- sphere: radius at [0,0,0]; revolve: 2D [r,z] around Z
-- polygon_prism: N-gon, Z[-height/2,+height/2], optional chamfer_radius
-- spur_gear: DIN 867, Z[-face_width/2,+face_width/2], bore/hub/keyway
-- wheel_rim: Z[-rim_width/2,+rim_width/2], PCD bolts, hub bore
-- helix (alias coil_spring): circular wire (wire_radius, helix_radius, pitch, height/turns) centered along Z[-height/2,+height/2] (cap_bottom/cap_top/side)
-2. DAG & SPECIAL TOOLS:
-- 1st add_feature_primitive creates base; subsequent calls on same part_id auto-apply csg_union (never overwrite).
-- cut_hole (through:true, keyway_width/depth) & cut_helical_groove (profile_type: circular|metric_60; start_z auto-aligns to bounding_box.min[2]) auto-apply csg_difference.
+- cylinder: r, Z[-height/2,+height/2] (cap_bottom/cap_top)
+- cone: radius_bottom at -height/2, radius_top at +height/2
+- sphere: r; revolve: [[r,z]] around Z; polygon_prism: N-gon, chamfer_radius
+- spur_gear: DIN 867, face_width; wheel_rim: rim_width, PCD
+- helix (coil_spring): wire_radius, helix_radius, pitch, height/turns
+2. DAG & RECIPES:
+- 1st add_feature_primitive=base; next calls on part_id auto-apply csg_union.
+- cut_hole (through:true) & cut_helical_groove auto-apply csg_difference.
 - apply_recipe: flanged_bushing | stepped_shaft | gear_transmission | coil_spring.
-3. GUI VS HEADLESS:
-- capture_viewport: offscreen Base64 PNG for AI (works headless).
-- open_preview_window: WGPU 3D window for user (auto-spawns --stl in stdio mode).
-4. UNITS, WORKFLOW & ERRORS:
-- Default length_unit='mm' (N, N*m, MPa, GPa, kg, deg; STL on disk=m).
-- Cycle: get_scene_summary -> set_requirements(auto_check:true) -> batch_cad_operations -> validate_mesh -> query_part_geometry(faces) -> run_fea_analysis (rerun if STALE) -> save_project.
-- Tool failures return result.isError=true with JSON {code,param,hint,details}.";
+3. VIEW & SIMULATIONS:
+- capture_viewport: Base64 PNG; open_preview_window: WGPU 3D window.
+- run_physics_simulation & bake_coupled_simulation: ALWAYS simulate full multi-frame duration in 1 call (never 1 frame at a time); use accuracy_level='standard' & wait_timeout_ms:30000 until completed (frames_cached=1,step_count=0 is t=0 while step 1 solves).
+4. UNITS & WORKFLOW:
+- length_unit='mm' (N, N*m, MPa, GPa, kg, deg; STL=m).
+- Cycle: get_scene_summary -> set_requirements(auto_check:true) -> batch_cad_operations -> validate_mesh -> query_part_geometry -> run_fea_analysis (rerun if STALE) -> save_project.
+- Errors: result.isError=true JSON {code,param,hint,details}.";
 
 /// Dispatches an MCP request and returns the optional JSON-RPC response.
 pub async fn handle_request(req: JsonRpcRequest, state: &SharedState) -> Option<JsonRpcResponse> {

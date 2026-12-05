@@ -236,8 +236,8 @@ pub fn amd_ordering(matrix: &CsrMatrix) -> Vec<usize> {
     let mut elem_vars: Vec<Vec<usize>> = vec![Vec::new(); m];
     let mut deg: Vec<usize> = Vec::with_capacity(m);
     let mut heap: BinaryHeap<Reverse<(usize, usize)>> = BinaryHeap::with_capacity(m);
-    for sn in 0..m {
-        let d: usize = var_adj[sn].iter().map(|&v| weight[v]).sum();
+    for (sn, adj_sn) in var_adj.iter().enumerate() {
+        let d: usize = adj_sn.iter().map(|&v| weight[v]).sum();
         deg.push(d);
         heap.push(Reverse((d, sn)));
     }
@@ -428,8 +428,8 @@ impl SymbolicLdlt {
             }
             let mut parent0 = vec![NONE; n];
             let mut anc = vec![NONE; n];
-            for k in 0..n {
-                for &i0 in &u_cols0[k] {
+            for (k, col_rows) in u_cols0.iter().enumerate() {
+                for &i0 in col_rows {
                     let mut i = i0;
                     while i != NONE && i < k {
                         let next = anc[i];
@@ -562,8 +562,8 @@ impl SymbolicLdlt {
 
         for k in 0..n {
             flag[k] = k;
-            for p in upper_col_ptr[k]..upper_col_ptr[k + 1] {
-                let mut i = upper_col_row[p] as usize;
+            for &row in &upper_col_row[upper_col_ptr[k]..upper_col_ptr[k + 1]] {
+                let mut i = row as usize;
                 if i >= k {
                     continue;
                 }
@@ -590,8 +590,8 @@ impl SymbolicLdlt {
         flag.fill(NONE);
         for k in 0..n {
             flag[k] = k;
-            for p in upper_col_ptr[k]..upper_col_ptr[k + 1] {
-                let mut cur = upper_col_row[p] as usize;
+            for &row in &upper_col_row[upper_col_ptr[k]..upper_col_ptr[k + 1]] {
+                let mut cur = row as usize;
                 if cur >= k {
                     continue;
                 }
@@ -671,9 +671,7 @@ impl SymbolicLdlt {
         for (s_id, &(start, w, _)) in merged_snodes.iter().enumerate() {
             orig_col_start.push(start);
             orig_w.push(w);
-            for col in start..start + w {
-                col_to_orig_snode[col] = s_id;
-            }
+            col_to_orig_snode[start..start + w].fill(s_id);
         }
 
         let mut s_level = vec![0usize; num_snodes];
@@ -725,8 +723,8 @@ impl SymbolicLdlt {
         let mut level_flops = vec![0.0_f64; max_level + 1];
         for (lv, lf) in level_flops.iter_mut().enumerate() {
             let mut sum = 0.0;
-            for lv_id in level_start[lv]..level_start[lv + 1] {
-                sum += meta[lv_id].flops_est;
+            for m in &meta[level_start[lv]..level_start[lv + 1]] {
+                sum += m.flops_est;
             }
             *lf = sum;
         }
@@ -760,8 +758,9 @@ impl SymbolicLdlt {
                     q0 as u32
                 } else {
                     let h_start = dep_hits.len();
-                    for qq in q0..q {
-                        dep_hits.push((qq as u32, (rows_i[qq] as usize - dst_col0) as u16));
+                    for (offset, &row) in rows_i[q0..q].iter().enumerate() {
+                        let qq = q0 + offset;
+                        dep_hits.push((qq as u32, (row as usize - dst_col0) as u16));
                     }
                     h_start as u32
                 };
@@ -1958,9 +1957,14 @@ pub fn solve_pcg_with_ldlt_precond(
             return None;
         }
         let alpha = rho / p_ap;
-        for i in 0..n {
-            x[i] += alpha * scratch.p[i];
-            scratch.r[i] -= alpha * scratch.ap[i];
+        for (((xi, &pi), ri), &api) in x
+            .iter_mut()
+            .zip(scratch.p.iter())
+            .zip(scratch.r.iter_mut())
+            .zip(scratch.ap.iter())
+        {
+            *xi += alpha * pi;
+            *ri -= alpha * api;
         }
         let norm_r = norm(&scratch.r);
         if !norm_r.is_finite() {

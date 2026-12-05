@@ -411,3 +411,61 @@ fn test_p5_t9_cpu_fallback_and_shared_renderer_without_gpu() {
         .expect("Shared renderer Base64 output must succeed");
     assert!(b64.starts_with("iVBORw0KGgo"));
 }
+
+#[test]
+fn test_decomposed_multi_view_cameras_and_playback_state() {
+    use std::time::{Duration, Instant};
+    use mcp_cad_viewer::{
+        AnimationPlaybackState, CadWindowApp, MultiViewCameras, ViewportId, ViewportLayout,
+    };
+
+    let mut cams = MultiViewCameras::default();
+    assert_eq!(cams.layout, ViewportLayout::FourView);
+    assert_eq!(cams.calculate_viewport_at(100.0, 10.0, 1000.0, 800.0), None);
+    assert_eq!(
+        cams.calculate_viewport_at(100.0, 100.0, 1000.0, 800.0),
+        Some(ViewportId::Perspective)
+    );
+    assert_eq!(
+        cams.calculate_viewport_at(700.0, 100.0, 1000.0, 800.0),
+        Some(ViewportId::Top)
+    );
+    assert_eq!(
+        cams.calculate_viewport_at(100.0, 600.0, 1000.0, 800.0),
+        Some(ViewportId::Right)
+    );
+    assert_eq!(
+        cams.calculate_viewport_at(700.0, 600.0, 1000.0, 800.0),
+        Some(ViewportId::Front)
+    );
+
+    cams.toggle_layout(ViewportId::Top);
+    assert_eq!(cams.layout, ViewportLayout::Single(ViewportId::Top));
+    assert_eq!(cams.active_viewport, ViewportId::Top);
+    cams.toggle_layout(ViewportId::Top);
+    assert_eq!(cams.layout, ViewportLayout::FourView);
+
+    // Verify right-drag synchronizes target across all 4 cameras
+    cams.handle_right_drag(25.0, -15.0);
+    assert_eq!(cams.perspective.target, cams.top.target);
+    assert_eq!(cams.top.target, cams.right.target);
+    assert_eq!(cams.right.target, cams.front.target);
+
+    // Verify AnimationPlaybackState advances frames on schedule
+    let f0 = create_box(1.0, 1.0, 1.0);
+    let f1 = create_box(2.0, 1.0, 1.0);
+    let mut playback = AnimationPlaybackState::default();
+    playback.set_animation(vec![f0, f1], 20.0);
+    assert!(playback.playing);
+    assert_eq!(playback.current_frame_idx, 0);
+    let later = Instant::now() + Duration::from_millis(100);
+    let next = playback.advance_if_due(later);
+    assert!(next.is_some());
+    assert_eq!(playback.current_frame_idx, 1);
+
+    // Verify CadWindowApp composes cleanly with None GPU before window open
+    let app = CadWindowApp::new("Refactored Test").with_exit_on_close(true);
+    assert!(app.gpu.is_none());
+    assert!(app.exit_on_close);
+}
+

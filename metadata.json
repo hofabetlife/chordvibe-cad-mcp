@@ -1,6 +1,6 @@
 {
   "name": "MCP-CAD Studio",
-  "description": "Windows-synchronized 3D CAD/CAE modeling and simulation suite with parametric DAG, Rapier3D kinematics, FEA stress analysis, and MCP tools dispatcher.",
+  "description": "3D CAD/CAE modeling and simulation studio with parametric Solid DAG, f64 DAE kinematics, nonlinear TET4/TET10 FEA stress & fracture analysis, and MCP tools dispatcher.",
   "requestFramePermissions": [],
   "majorCapabilities": [
     "MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"

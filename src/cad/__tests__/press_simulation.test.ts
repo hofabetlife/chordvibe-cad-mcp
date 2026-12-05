@@ -647,3 +647,191 @@ test('helical spring Kirchhoff deformation works for Y-up right-handed springs',
   );
 });
 
+test('2-part cube dropped onto aluminum spring prevents coil interpenetration, stresses pressed start/end turn, and fractures aluminum', () => {
+  const steelMat = getMaterialById('steel_1045', DEFAULT_MATERIALS);
+  const aluMat = getMaterialById('alu_6061', DEFAULT_MATERIALS);
+
+  // 2-part scene matching the user's screenshot: a cube above an aluminum helical spring (no separate base_plate part)
+  const springMesh = createHelixMesh(0.015, 0.0022, 0.011, 0.055, 1, false, 'draft', aluMat.density);
+  const cubeMesh = translateMeshInPlace(
+    createBoxMesh(0.05, 0.05, 0.05, steelMat.density),
+    [0, 0.056, 0]
+  );
+
+  const parts: CadPart[] = [
+    {
+      id: 'spring_alu',
+      name: 'Aluminum Spring',
+      materialId: 'alu_6061',
+      dag: [
+        {
+          id: 'h1',
+          name: 'Helix',
+          type: 'helix',
+          params: { helix_radius: 0.015, wire_radius: 0.0022, pitch: 0.011, height: 0.055 },
+          enabled: true,
+        },
+      ],
+      mesh: springMesh,
+      visible: true,
+      isFixed: false,
+      position: [0, 0, 0],
+      rotation: [0, 0, 0],
+      scale: [1, 1, 1],
+    },
+    {
+      id: 'heavy_cube',
+      name: 'Cube',
+      materialId: 'steel_1045',
+      dag: [
+        {
+          id: 'c1',
+          name: 'Box',
+          type: 'box',
+          params: { width: 0.05, height: 0.05, depth: 0.05 },
+          enabled: true,
+        },
+      ],
+      mesh: cubeMesh,
+      visible: true,
+      isFixed: false,
+      position: [0, 0, 0],
+      rotation: [0, 0, 0],
+      scale: [1, 1, 1],
+    },
+  ];
+
+  const detected = detectPressAssembly(parts, [], DEFAULT_MATERIALS);
+  assert.ok(detected, 'Expected 2-part cube + helical spring assembly to be detected');
+  assert.equal(detected.pressPart.id, 'heavy_cube');
+  assert.equal(detected.specimenParts[0].id, 'spring_alu');
+  assert.equal(detected.isHelicalSpring, true);
+
+  const cache = bakeDestructionCacheSync(parts, [], DEFAULT_MATERIALS, {
+    ...DEFAULT_DESTRUCTION_CONFIG,
+    scenarioMode: 'impact_crush',
+    durationSec: 2.0,
+    fps: 30,
+  });
+
+  // 1. Aluminum spring must fracture under the cube compression rather than squishing endlessly
+  assert.ok(
+    cache.maxDamageOverall >= 0.99,
+    `Expected aluminum spring to reach full fracture damage >= 0.99, got ${cache.maxDamageOverall}`
+  );
+  const lastFrame = cache.frames[cache.frames.length - 1];
+  assert.ok(
+    lastFrame.metrics.activeShardsCount > 0 && lastFrame.metrics.fracturedPartsCount >= 1,
+    `Expected aluminum spring to break into active shards, got activeShards=${lastFrame.metrics.activeShardsCount}`
+  );
+
+  // 2. Check coil-to-coil non-penetration across BOTH +X (phi ≈ 0) and -X (phi ≈ ±pi branch cut!) sectors
+  // on every pre-fracture frame
+  const wireDiam = 0.0044;
+  const verts = springMesh.vertices;
+  const vCount = springMesh.vertexCount;
+
+  for (const sectorSign of [1, -1]) {
+    const sectorVerts: { vi: number; y: number }[] = [];
+    for (let vi = 0; vi < vCount; vi++) {
+      const x = verts[vi * 3];
+      const y = verts[vi * 3 + 1];
+      const z = verts[vi * 3 + 2];
+      const r = Math.hypot(x, z);
+      if (r > 0.01 && x * sectorSign > 0.011 && Math.abs(z) < 0.003) {
+        sectorVerts.push({ vi, y });
+      }
+    }
+    sectorVerts.sort((a, b) => a.y - b.y);
+    const turnClusters: number[][] = [];
+    for (const item of sectorVerts) {
+      const last = turnClusters[turnClusters.length - 1];
+      if (!last) {
+        turnClusters.push([item.vi]);
+      } else {
+        const prevY = verts[last[last.length - 1] * 3 + 1];
+        if (item.y - prevY < 0.0055) {
+          last.push(item.vi);
+        } else {
+          turnClusters.push([item.vi]);
+        }
+      }
+    }
+    assert.ok(turnClusters.length >= 4, `Expected >= 4 turns in sector ${sectorSign}, got ${turnClusters.length}`);
+
+    for (let fi = 0; fi < cache.frames.length; fi++) {
+      const st = cache.frames[fi].partStates.spring_alu;
+      if (!st.intact || !st.deformedDisplacements) continue;
+      const disp = st.deformedDisplacements;
+      const centersY: number[] = [];
+      for (const cluster of turnClusters) {
+        let sumY = 0;
+        for (const vi of cluster) {
+          sumY += verts[vi * 3 + 1] + disp[vi * 3 + 1];
+        }
+        centersY.push(sumY / cluster.length);
+      }
+      for (let c = 1; c < centersY.length; c++) {
+        const pitchY = centersY[c] - centersY[c - 1];
+        assert.ok(
+          pitchY >= wireDiam * 0.96,
+          `Coil interpenetration detected at frame ${fi} sector ${sectorSign}: turn ${c - 1}->${c} pitch=${(pitchY * 1000).toFixed(2)}mm < wireDiam=${(wireDiam * 1000).toFixed(2)}mm`
+        );
+      }
+    }
+  }
+
+  // 3. Start/end of the spring on the plane pressed by the cube must show high contact stress (never cold blue 0 MPa)
+  const bindFrame = cache.frames[Math.floor(cache.frames.length * 0.45)];
+  const springState = bindFrame.partStates.spring_alu;
+  const nodalStress = springState.nodalStressMPa!;
+  assert.ok(nodalStress, 'Expected nodalStressMPa on spring_alu');
+
+  let maxY = -Infinity;
+  let minY = Infinity;
+  for (let vi = 0; vi < vCount; vi++) {
+    const y = verts[vi * 3 + 1];
+    if (y > maxY) maxY = y;
+    if (y < minY) minY = y;
+  }
+
+  let pressedEndStressSum = 0;
+  let pressedEndMinStress = Infinity;
+  let pressedEndCount = 0;
+  for (let vi = 0; vi < vCount; vi++) {
+    const y = verts[vi * 3 + 1];
+    if (y >= maxY - 0.0045) {
+      const s = nodalStress[vi];
+      pressedEndStressSum += s;
+      if (s < pressedEndMinStress) pressedEndMinStress = s;
+      pressedEndCount++;
+    }
+  }
+  assert.ok(pressedEndCount > 0, 'Expected vertices on the pressed start/end plane of the spring');
+  const pressedEndMeanStress = pressedEndStressSum / pressedEndCount;
+  assert.ok(
+    pressedEndMinStress > 180 && pressedEndMeanStress > 250,
+    `Pressed spring end on cube contact plane must be hot (high stress), not blue! min=${pressedEndMinStress.toFixed(1)} MPa, mean=${pressedEndMeanStress.toFixed(1)} MPa`
+  );
+
+  // 4. Verify the pressing cube never penetrates into the intact spring coils
+  const cubeBaseMinY = cubeMesh.boundingBox.min[1];
+  for (let fi = 0; fi < cache.frames.length; fi++) {
+    const spSt = cache.frames[fi].partStates.spring_alu;
+    const cbSt = cache.frames[fi].partStates.heavy_cube;
+    if (!spSt.intact || !spSt.deformedDisplacements) continue;
+    const disp = spSt.deformedDisplacements;
+    let springTopY = -Infinity;
+    for (let vi = 0; vi < vCount; vi++) {
+      const y = verts[vi * 3 + 1] + disp[vi * 3 + 1];
+      if (y > springTopY) springTopY = y;
+    }
+    const cubeBottomY = cubeBaseMinY + cbSt.position[1];
+    assert.ok(
+      cubeBottomY >= springTopY - 0.001,
+      `Cube penetrated intact spring at frame ${fi}: cubeBottomY=${(cubeBottomY * 1000).toFixed(2)}mm < springTopY=${(springTopY * 1000).toFixed(2)}mm`
+    );
+  }
+});
+
+

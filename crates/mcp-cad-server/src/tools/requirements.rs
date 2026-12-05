@@ -997,24 +997,9 @@ fn evaluate_single_requirement(
             };
 
             // Lookup FEA report and the revision at which it was computed
-            let fea_entry = if let Some(case_name) = fea_case {
-                state
-                    .fea_case_reports
-                    .get(&(part.id.clone(), case_name.clone()))
-                    .map(|(rep, rev)| (rep, *rev))
-                    .or_else(|| {
-                        // Fallback to latest FEA report on part if no named case matched
-                        state.last_fea_reports.get(&part.id).map(|rep| {
-                            let rev = state.last_fea_revisions.get(&part.id).copied().unwrap_or(0);
-                            (rep, rev)
-                        })
-                    })
-            } else {
-                state.last_fea_reports.get(&part.id).map(|rep| {
-                    let rev = state.last_fea_revisions.get(&part.id).copied().unwrap_or(0);
-                    (rep, rev)
-                })
-            };
+            let fea_entry = state
+                .fea
+                .lookup_case_or_latest(&part.id, fea_case.as_deref());
 
             let Some((report, fea_rev)) = fea_entry else {
                 return json!({

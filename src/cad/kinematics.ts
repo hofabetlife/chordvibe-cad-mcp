@@ -44,8 +44,37 @@ export function stepKinematicsAssembly(
         Math.abs(joint.motorSpeedRpm) <= 25
           ? joint.motorSpeedRpm
           : (joint.motorSpeedRpm * 2 * Math.PI) / 60;
-      const dTheta = omegaRadSec * dtSeconds;
-      joint.currentAngleRad += dTheta;
+      let dTheta = omegaRadSec * dtSeconds;
+      let effectiveOmega = omegaRadSec;
+      let nextAngle = joint.currentAngleRad + dTheta;
+
+      if (
+        Array.isArray(joint.limits) &&
+        joint.limits.length === 2 &&
+        Number.isFinite(joint.limits[0]) &&
+        Number.isFinite(joint.limits[1])
+      ) {
+        const minL = Math.min(joint.limits[0], joint.limits[1]);
+        const maxL = Math.max(joint.limits[0], joint.limits[1]);
+        if (maxL - minL <= 1e-12) {
+          dTheta = minL - joint.currentAngleRad;
+          nextAngle = minL;
+          effectiveOmega = 0;
+        } else if (nextAngle <= minL) {
+          dTheta = minL - joint.currentAngleRad;
+          nextAngle = minL;
+          if (omegaRadSec <= 0) {
+            effectiveOmega = 0;
+          }
+        } else if (nextAngle >= maxL) {
+          dTheta = maxL - joint.currentAngleRad;
+          nextAngle = maxL;
+          if (omegaRadSec >= 0) {
+            effectiveOmega = 0;
+          }
+        }
+      }
+      joint.currentAngleRad = nextAngle;
 
       const targetPart =
         partMap.get(joint.partB) ||
@@ -54,16 +83,19 @@ export function stepKinematicsAssembly(
       if (targetPart) {
         if (Math.abs(joint.axis[2]) > 0.5) {
           const sign = Math.sign(joint.axis[2]) || 1;
+          const signedOmega = effectiveOmega === 0 ? 0 : effectiveOmega * sign;
           targetPart.rotation[2] += dTheta * sign;
-          angularVelocities[targetPart.id] = [0, 0, omegaRadSec * sign];
+          angularVelocities[targetPart.id] = [0, 0, signedOmega];
         } else if (Math.abs(joint.axis[1]) > 0.5) {
           const sign = Math.sign(joint.axis[1]) || 1;
+          const signedOmega = effectiveOmega === 0 ? 0 : effectiveOmega * sign;
           targetPart.rotation[1] += dTheta * sign;
-          angularVelocities[targetPart.id] = [0, omegaRadSec * sign, 0];
+          angularVelocities[targetPart.id] = [0, signedOmega, 0];
         } else {
           const sign = Math.sign(joint.axis[0]) || 1;
+          const signedOmega = effectiveOmega === 0 ? 0 : effectiveOmega * sign;
           targetPart.rotation[0] += dTheta * sign;
-          angularVelocities[targetPart.id] = [omegaRadSec * sign, 0, 0];
+          angularVelocities[targetPart.id] = [signedOmega, 0, 0];
         }
       }
     } else if (joint.type === 'prismatic') {
@@ -931,7 +963,7 @@ export function analyzeMechanism(
       } else if (j.type === 'gear') {
         const ratio = j.gearRatio ?? 1.0;
         const zA = mat3Vec3(poseA.rot, normalize3(j.axis || [0, 0, 1]));
-        const zB = mat3Vec3(poseB.rot, normalize3(j.axis || [0, 0, 1]));
+        const zB = mat3Vec3(poseB.rot, normalize3(j.axisB || j.axis || [0, 0, 1]));
         addVec(curRow, colA, true, scale3(zA, ratio));
         addVec(curRow, colB, true, zB);
         curRow += 1;
@@ -2401,7 +2433,7 @@ function createClosedLoopSolverTS(
       } else if (j.type === 'gear') {
         const ratio = j.gearRatio ?? 1.0;
         const uA = normalizeOrDefault3(j.axis || [0, 0, 1], [0, 0, 1]);
-        const uB = normalizeOrDefault3(j.axis || [0, 0, 1], [0, 0, 1]);
+        const uB = normalizeOrDefault3(j.axisB || j.axis || [0, 0, 1], [0, 0, 1]);
         const paBase = basePoses.get(j.partA)!;
         const pbBase = basePoses.get(j.partB)!;
         const dta = dot3(
@@ -2456,6 +2488,7 @@ function createClosedLoopSolverTS(
       const entry = activeJoints[i];
       if (entry.joint.type === 'gear') {
         const uA = normalizeOrDefault3(entry.joint.axis || [0, 0, 1], [0, 0, 1]);
+        const uB = normalizeOrDefault3(entry.joint.axisB || entry.joint.axis || [0, 0, 1], [0, 0, 1]);
         const paCur = poses.get(entry.joint.partA)!;
         const pbCur = poses.get(entry.joint.partB)!;
         const paBase = basePoses.get(entry.joint.partA)!;
@@ -2466,7 +2499,7 @@ function createClosedLoopSolverTS(
         );
         const dtb = dot3(
           mat3ToScaledAxisTS(mat3Mul(pbCur.rot, transpose3(pbBase.rot))),
-          mat3Vec3(pbBase.rot, uA)
+          mat3Vec3(pbBase.rot, uB)
         );
         entry.gearThetaA = baseGears[i][0] + dta;
         entry.gearThetaB = baseGears[i][1] + dtb;

@@ -1,7 +1,6 @@
 import React, { useEffect, useState } from 'react';
 import {
   GitBranch,
-  Layers,
   Palette,
   Eye,
   EyeOff,
@@ -14,6 +13,8 @@ import {
   Check,
   RotateCw,
   ShieldAlert,
+  Brush,
+  Sparkles,
 } from 'lucide-react';
 import {
   CadPart,
@@ -23,9 +24,20 @@ import {
   MaterialSpec,
 } from '../types/cad';
 import { deriveNonlinearMaterialDefaults, getMaterialById } from '../cad/materials';
+import { buildDagInspectorEntries } from '../cad/dag_inspector';
+import {
+  dagDisplayToRawValue,
+  dagRawToDisplayValue,
+  formatDagParamLabel,
+  formatDagReadonlyValue,
+  getDagParamDisplaySpec,
+} from '../cad/ui_formatters';
+import { SCULPT_BRUSH_CATALOG } from '../cad/sculpt_engine';
+import type { SculptingBundle } from '../types/ui_contracts';
 
 interface CadLeftSidebarProps {
   activeWorkbench: EngineeringWorkbench;
+  sculpting?: SculptingBundle;
   parts: CadPart[];
   selectedPartId: string;
   onSelectPart: (id: string) => void;
@@ -69,6 +81,7 @@ export const CadLeftSidebar: React.FC<CadLeftSidebarProps> = ({
   onUpdateJointMotor,
   onAddJoint,
   onDeleteJoint,
+  sculpting,
 }) => {
   const [modelingSubTab, setModelingSubTab] = useState<'dag' | 'materials'>(
     'dag'
@@ -90,7 +103,7 @@ export const CadLeftSidebar: React.FC<CadLeftSidebarProps> = ({
 
   // Inline Define Material state
   const [showNewMatForm, setShowNewMatForm] = useState(false);
-  const [newMatName, setNewMatName] = useState('Inconel 718 Superalloy');
+  const [newMatName, setNewMatName] = useState('Inconel 718');
   const [newMatDensity, setNewMatDensity] = useState(8190);
   const [newMatE, setNewMatE] = useState(200);
   const [newMatNu, setNewMatNu] = useState(0.29);
@@ -150,7 +163,7 @@ export const CadLeftSidebar: React.FC<CadLeftSidebarProps> = ({
     const nonlinear = deriveNonlinearMaterialDefaults(youngsModulus, yieldStrength, 'ductile');
     const spec: MaterialSpec = {
       id,
-      name: newMatName || 'Custom Alloy',
+      name: newMatName || 'Свой сплав',
       category: 'Custom',
       density: Math.max(100, Number(newMatDensity)),
       youngsModulus,
@@ -170,11 +183,11 @@ export const CadLeftSidebar: React.FC<CadLeftSidebarProps> = ({
 
   const renderPartsList = (compactLabel = 'Детали сцены') => (
     <div>
-      <div className="flex items-center justify-between text-[10px] font-mono uppercase tracking-wider text-[#64748b] mb-2">
-        <span>
-          {compactLabel} ({parts.length})
+      <div className="flex items-center justify-between text-xs font-medium text-zinc-400 mb-2">
+        <span>{compactLabel}</span>
+        <span className="font-mono text-[11px] text-zinc-500 tabular-nums">
+          {parts.length}
         </span>
-        <Layers className="w-3 h-3" />
       </div>
 
       <div className="space-y-1">
@@ -184,49 +197,43 @@ export const CadLeftSidebar: React.FC<CadLeftSidebarProps> = ({
             <div
               key={part.id}
               onClick={() => onSelectPart(part.id)}
-              className={`group flex items-center justify-between px-2.5 py-1.5 rounded text-xs cursor-pointer border transition-colors ${
+              className={`group flex items-center justify-between px-2.5 py-2 rounded-lg text-xs cursor-pointer transition-colors ${
                 isSelected
-                  ? 'bg-[#1e2533] border-[#38bdf8]/60 text-[#f1f5f9]'
-                  : 'bg-[#181c24] border-[#242936] text-[#94a3b8] hover:bg-[#1b202b]'
+                  ? 'bg-white/[0.09] text-white'
+                  : 'text-zinc-400 hover:bg-white/[0.04] hover:text-zinc-200'
               }`}
             >
-              <div className="flex items-center gap-2 truncate">
-                <span
-                  className={`w-2 h-2 rounded-full shrink-0 ${
-                    isSelected ? 'bg-[#38bdf8]' : 'bg-[#64748b]'
-                  }`}
-                />
-                <span className="truncate font-medium">{part.name}</span>
-              </div>
+              <span className="truncate font-medium pr-2">{part.name}</span>
 
               <div className="flex items-center gap-1 shrink-0">
-                <span className="text-[10px] font-mono text-[#64748b] tabular-nums">
-                  {part.mesh.triangleCount}Δ
-                </span>
                 <button
+                  type="button"
                   onClick={(e) => {
                     e.stopPropagation();
                     onTogglePartVisibility(part.id);
                   }}
-                  title="Скрыть / Показать деталь"
-                  className="p-1 text-[#64748b] hover:text-[#f1f5f9] cursor-pointer"
+                  aria-label={part.visible ? `Скрыть ${part.name}` : `Показать ${part.name}`}
+                  title={part.visible ? 'Скрыть деталь' : 'Показать деталь'}
+                  className="p-1 rounded text-zinc-500 hover:text-zinc-100 hover:bg-white/[0.06] cursor-pointer transition-colors"
                 >
                   {part.visible ? (
-                    <Eye className="w-3 h-3" />
+                    <Eye className="w-3.5 h-3.5" />
                   ) : (
-                    <EyeOff className="w-3 h-3 text-[#ef4444]" />
+                    <EyeOff className="w-3.5 h-3.5 text-rose-400" />
                   )}
                 </button>
                 {parts.length > 1 && (
                   <button
+                    type="button"
                     onClick={(e) => {
                       e.stopPropagation();
                       onDeletePart(part.id);
                     }}
+                    aria-label={`Удалить ${part.name}`}
                     title="Удалить деталь"
-                    className="p-1 text-[#64748b] hover:text-[#ef4444] cursor-pointer"
+                    className="p-1 rounded text-zinc-500 hover:text-rose-400 hover:bg-white/[0.06] cursor-pointer transition-colors"
                   >
-                    <Trash2 className="w-3 h-3" />
+                    <Trash2 className="w-3.5 h-3.5" />
                   </button>
                 )}
               </div>
@@ -240,11 +247,11 @@ export const CadLeftSidebar: React.FC<CadLeftSidebarProps> = ({
   const renderDagTree = () => {
     if (!selectedPart) return null;
     return (
-      <div>
-        <div className="flex items-center justify-between text-[10px] font-mono uppercase tracking-wider text-[#64748b] mb-2 pt-2 border-t border-[#262b36]">
-          <span className="truncate">Дерево операций: {selectedPart.name}</span>
-          <span className="text-[#f59e0b] shrink-0">
-            {selectedPart.dag.length} оп.
+      <div className="pt-3 border-t border-white/[0.07]">
+        <div className="flex items-center justify-between text-xs font-medium text-zinc-400 mb-2.5">
+          <span>Дерево операций</span>
+          <span className="font-mono text-[11px] text-zinc-500 tabular-nums">
+            {selectedPart.dag.length}
           </span>
         </div>
 
@@ -254,119 +261,133 @@ export const CadLeftSidebar: React.FC<CadLeftSidebarProps> = ({
             return (
               <div
                 key={node.id}
-                className={`rounded border overflow-hidden transition-opacity ${
+                className={`rounded-lg border overflow-hidden transition-opacity ${
                   node.enabled
-                    ? 'bg-[#181c24] border-[#282e3d]'
-                    : 'bg-[#14171e] border-[#222632] opacity-60'
+                    ? 'bg-white/[0.025] border-white/[0.07]'
+                    : 'bg-white/[0.01] border-white/[0.04] opacity-55'
                 }`}
               >
-                <div className="flex items-center justify-between px-2.5 py-1.5 bg-[#1b202b]">
-                  <div
+                <div className="flex items-center justify-between px-2.5 py-2">
+                  <button
+                    type="button"
                     onClick={() => toggleNodeExpand(node.id)}
-                    className="flex items-center gap-1.5 text-xs font-medium text-[#e2e8f0] cursor-pointer flex-1 truncate"
+                    aria-expanded={isExpanded}
+                    className="flex items-center gap-1.5 text-xs font-medium text-zinc-200 hover:text-white cursor-pointer flex-1 min-w-0 text-left"
                   >
                     {isExpanded ? (
-                      <ChevronDown className="w-3.5 h-3.5 text-[#94a3b8] shrink-0" />
+                      <ChevronDown className="w-3.5 h-3.5 text-zinc-500 shrink-0" />
                     ) : (
-                      <ChevronRight className="w-3.5 h-3.5 text-[#94a3b8] shrink-0" />
+                      <ChevronRight className="w-3.5 h-3.5 text-zinc-500 shrink-0" />
                     )}
-                    <span className="text-[10px] font-mono px-1 py-0.2 rounded bg-[#262d3d] text-[#38bdf8]">
-                      #{idx + 1}
+                    <span className="text-[11px] font-mono text-zinc-500 shrink-0 tabular-nums">
+                      {idx + 1}.
                     </span>
                     <span className="truncate">{node.name}</span>
-                  </div>
+                  </button>
 
-                  <div className="flex items-center gap-1 ml-1">
+                  <div className="flex items-center gap-1.5 ml-2 shrink-0">
                     <input
                       type="checkbox"
+                      aria-label={`Включить операцию ${node.name}`}
                       checked={node.enabled}
                       onChange={() =>
                         onToggleDagNode(selectedPart.id, node.id)
                       }
-                      title="Включить / Подавить операцию в дереве DAG"
-                      className="accent-[#f59e0b] cursor-pointer w-3 h-3"
+                      title="Включить / отключить операцию"
+                      className="accent-[#38bdf8] cursor-pointer w-3.5 h-3.5 rounded"
                     />
                     {selectedPart.dag.length > 1 && (
                       <button
+                        type="button"
                         onClick={() =>
                           onDeleteDagNode(selectedPart.id, node.id)
                         }
+                        aria-label={`Удалить операцию ${node.name}`}
                         title="Удалить операцию"
-                        className="p-0.5 text-[#64748b] hover:text-[#ef4444] cursor-pointer"
+                        className="p-0.5 text-zinc-500 hover:text-rose-400 cursor-pointer transition-colors"
                       >
-                        <Trash2 className="w-3 h-3" />
+                        <Trash2 className="w-3.5 h-3.5" />
                       </button>
                     )}
                   </div>
                 </div>
 
                 {isExpanded && (
-                  <div className="p-2.5 space-y-2 border-t border-[#242936]">
-                    {Object.entries(node.params).map(([key, val]) => {
-                      if (typeof val === 'number') {
-                        const step =
-                          key.includes('teeth') ||
-                          key.includes('sides') ||
-                          key.includes('starts') ||
-                          key.includes('spokes') ||
-                          key.includes('count')
-                            ? 1
-                            : Math.abs(val) < 0.02
-                              ? 0.0005
-                              : 0.002;
+                  <div className="px-3 pb-3 pt-2 space-y-2 border-t border-white/[0.06]">
+                    {buildDagInspectorEntries(node.params).map((entry) => {
+                      const spec = getDagParamDisplaySpec(entry.key);
+                      const humanLabel = spec.label || formatDagParamLabel(entry.key);
+
+                      if (entry.kind === 'number') {
+                        const { key, value: rawVal } = entry;
+                        const displayVal = dagRawToDisplayValue(key, rawVal);
                         return (
                           <div
                             key={key}
-                            className="flex items-center justify-between gap-2 text-[11px]"
+                            className="flex items-center justify-between gap-2 text-xs"
                           >
-                            <label className="text-[#94a3b8] font-mono truncate">
-                              {key}:
+                            <label className="text-zinc-400 truncate" title={key}>
+                              {humanLabel}
                             </label>
-                            <input
-                              type="number"
-                              step={step}
-                              value={val}
-                              onChange={(e) => {
-                                const num = parseFloat(e.target.value);
-                                if (!Number.isNaN(num)) {
-                                  onUpdateDagNodeParams(
-                                    selectedPart.id,
-                                    node.id,
-                                    {
-                                      ...node.params,
-                                      [key]: num,
-                                    }
-                                  );
+                            <div className="flex items-center gap-1 shrink-0">
+                              <input
+                                type="number"
+                                aria-label={
+                                  spec.unit
+                                    ? `${humanLabel} (${spec.unit})`
+                                    : humanLabel
                                 }
-                              }}
-                              className="w-24 bg-[#11141b] border border-[#2d3545] focus:border-[#f59e0b] rounded px-1.5 py-0.5 text-right font-mono text-[#f1f5f9] focus:outline-none tabular-nums"
-                            />
+                                step={spec.step}
+                                value={displayVal}
+                                onChange={(e) => {
+                                  const num = parseFloat(e.target.value);
+                                  if (!Number.isNaN(num)) {
+                                    onUpdateDagNodeParams(
+                                      selectedPart.id,
+                                      node.id,
+                                      {
+                                        ...node.params,
+                                        [key]: dagDisplayToRawValue(key, num),
+                                      }
+                                    );
+                                  }
+                                }}
+                                className="w-20 bg-[#0f1013] border border-white/[0.09] focus:border-[#38bdf8]/60 rounded-md px-2 py-1 text-right font-mono text-[11px] text-zinc-100 focus:outline-none tabular-nums"
+                              />
+                              {spec.unit && (
+                                <span className="text-[10px] font-mono text-zinc-500 w-5 text-left select-none">
+                                  {spec.unit}
+                                </span>
+                              )}
+                            </div>
                           </div>
                         );
                       }
 
-                      if (
-                        Array.isArray(val) &&
-                        val.length === 3 &&
-                        typeof val[0] === 'number'
-                      ) {
+                      if (entry.kind === 'vec3') {
+                        const { key, value: rawVec } = entry;
                         return (
-                          <div key={key} className="space-y-1 text-[10px]">
-                            <span className="text-[#94a3b8] font-mono block">
-                              {key} [x, y, z]:
+                          <div key={key} className="space-y-1.5 text-xs">
+                            <span className="text-zinc-400 block" title={key}>
+                              {humanLabel} (X, Y, Z{spec.unit ? `, ${spec.unit}` : ''})
                             </span>
-                            <div className="grid grid-cols-3 gap-1">
-                              {[0, 1, 2].map((axisIdx) => (
+                            <div className="grid grid-cols-3 gap-1.5">
+                              {(['X', 'Y', 'Z'] as const).map((axisLabel, axisIdx) => (
                                 <input
-                                  key={axisIdx}
+                                  key={axisLabel}
                                   type="number"
-                                  step={0.002}
-                                  value={val[axisIdx]}
+                                  aria-label={
+                                    spec.unit
+                                      ? `${humanLabel} ${axisLabel} (${spec.unit})`
+                                      : `${humanLabel} ${axisLabel}`
+                                  }
+                                  step={spec.step}
+                                  value={dagRawToDisplayValue(key, rawVec[axisIdx])}
                                   onChange={(e) => {
                                     const num = parseFloat(e.target.value);
                                     if (!Number.isNaN(num)) {
-                                      const nextArr = [...val];
-                                      nextArr[axisIdx] = num;
+                                      const nextArr = [...rawVec];
+                                      nextArr[axisIdx] = dagDisplayToRawValue(key, num);
                                       onUpdateDagNodeParams(
                                         selectedPart.id,
                                         node.id,
@@ -377,7 +398,7 @@ export const CadLeftSidebar: React.FC<CadLeftSidebarProps> = ({
                                       );
                                     }
                                   }}
-                                  className="bg-[#11141b] border border-[#2d3545] rounded px-1 py-0.5 text-right font-mono text-[#cbd5e1] tabular-nums"
+                                  className="bg-[#0f1013] border border-white/[0.09] focus:border-[#38bdf8]/60 rounded-md px-1.5 py-1 text-right font-mono text-[11px] text-zinc-200 focus:outline-none tabular-nums"
                                 />
                               ))}
                             </div>
@@ -385,16 +406,43 @@ export const CadLeftSidebar: React.FC<CadLeftSidebarProps> = ({
                         );
                       }
 
+                      if (entry.kind === 'mesh_summary') {
+                        return (
+                          <div
+                            key={entry.key}
+                            className="flex items-center justify-between gap-2 text-xs"
+                            title={entry.title}
+                          >
+                            <span className="text-zinc-400 truncate">
+                              {humanLabel}
+                            </span>
+                            <span className="text-zinc-300 font-mono text-[11px] tabular-nums shrink-0">
+                              {entry.summary}
+                            </span>
+                          </div>
+                        );
+                      }
+
+                      const rawVal = node.params?.[entry.key];
+                      const cleanDisplay = formatDagReadonlyValue(
+                        entry.key,
+                        rawVal,
+                        entry.displayValue
+                      );
+
                       return (
                         <div
-                          key={key}
-                          className="flex items-center justify-between text-[11px]"
+                          key={entry.key}
+                          className="flex items-center justify-between gap-2 text-xs"
                         >
-                          <span className="text-[#94a3b8] font-mono">
-                            {key}:
+                          <span className="text-zinc-400 truncate" title={entry.key}>
+                            {humanLabel}
                           </span>
-                          <span className="text-[#cbd5e1] font-mono truncate max-w-[120px]">
-                            {JSON.stringify(val)}
+                          <span
+                            className="text-zinc-300 font-mono text-[11px] truncate max-w-[120px] tabular-nums"
+                            title={entry.displayValue}
+                          >
+                            {cleanDisplay}
                           </span>
                         </div>
                       );
@@ -412,14 +460,15 @@ export const CadLeftSidebar: React.FC<CadLeftSidebarProps> = ({
   const renderMaterialsSection = () => {
     if (!selectedPart) return null;
     return (
-      <div className="space-y-2.5">
+      <div className="pt-3 border-t border-white/[0.07] space-y-2.5">
         <div className="flex items-center justify-between">
-          <span className="text-[10px] font-mono uppercase tracking-wider text-[#64748b] truncate">
-            Материал: {selectedPart.name}
+          <span className="text-xs font-medium text-zinc-400">
+            Материал детали
           </span>
           <button
+            type="button"
             onClick={() => setShowNewMatForm((v) => !v)}
-            className="flex items-center gap-1 px-2 py-0.5 rounded bg-[#10b981]/15 hover:bg-[#10b981]/25 text-[#10b981] border border-[#10b981]/40 text-[10px] font-mono cursor-pointer shrink-0"
+            className="flex items-center gap-1 px-2 py-1 rounded-md bg-white/[0.04] hover:bg-white/[0.08] text-zinc-200 border border-white/[0.08] text-[11px] font-medium cursor-pointer transition-colors"
           >
             <Plus className="w-3 h-3" />
             <span>Свой сплав</span>
@@ -429,191 +478,201 @@ export const CadLeftSidebar: React.FC<CadLeftSidebarProps> = ({
         {showNewMatForm && (
           <form
             onSubmit={handleDefineMaterialSubmit}
-            className="bg-[#181c24] border border-[#10b981]/50 rounded p-2.5 space-y-2 text-xs"
+            className="bg-white/[0.03] border border-white/[0.10] rounded-lg p-3 space-y-2.5 text-xs"
           >
-            <div className="text-[11px] font-semibold text-[#10b981]">
-              Новый изотропный материал
+            <div className="font-medium text-zinc-100">
+              Новый материал
             </div>
             <input
               type="text"
               placeholder="Название сплава"
               value={newMatName}
               onChange={(e) => setNewMatName(e.target.value)}
-              className="w-full bg-[#11141b] border border-[#2d3545] rounded px-2 py-1 text-xs text-[#f1f5f9]"
+              className="w-full bg-[#0f1013] border border-white/[0.09] rounded-md px-2.5 py-1.5 text-xs text-zinc-100 focus:outline-none focus:border-[#38bdf8]/60"
             />
-            <div className="grid grid-cols-2 gap-1.5 text-[10px] font-mono">
+            <div className="grid grid-cols-2 gap-2 text-[11px]">
               <div>
-                <label className="text-[#94a3b8] block">Плотность (кг/м³)</label>
+                <label className="text-zinc-400 block mb-1">Плотность (кг/м³)</label>
                 <input
                   type="number"
                   value={newMatDensity}
                   onChange={(e) => setNewMatDensity(Number(e.target.value))}
-                  className="w-full bg-[#11141b] border border-[#2d3545] rounded px-1.5 py-0.5 text-[#f1f5f9]"
+                  className="w-full bg-[#0f1013] border border-white/[0.09] rounded-md px-2 py-1 font-mono text-zinc-100"
                 />
               </div>
               <div>
-                <label className="text-[#94a3b8] block">Модуль Юнга (ГПа)</label>
+                <label className="text-zinc-400 block mb-1">Модуль E (ГПа)</label>
                 <input
                   type="number"
                   value={newMatE}
                   onChange={(e) => setNewMatE(Number(e.target.value))}
-                  className="w-full bg-[#11141b] border border-[#2d3545] rounded px-1.5 py-0.5 text-[#f1f5f9]"
+                  className="w-full bg-[#0f1013] border border-white/[0.09] rounded-md px-2 py-1 font-mono text-zinc-100"
                 />
               </div>
               <div>
-                <label className="text-[#94a3b8] block">Текучесть (МПа)</label>
+                <label className="text-zinc-400 block mb-1">Текучесть (МПа)</label>
                 <input
                   type="number"
                   value={newMatYield}
                   onChange={(e) => setNewMatYield(Number(e.target.value))}
-                  className="w-full bg-[#11141b] border border-[#2d3545] rounded px-1.5 py-0.5 text-[#f1f5f9]"
+                  className="w-full bg-[#0f1013] border border-white/[0.09] rounded-md px-2 py-1 font-mono text-zinc-100"
                 />
               </div>
               <div>
-                <label className="text-[#94a3b8] block">Пуассон ν и Цвет</label>
-                <div className="flex gap-1">
+                <label className="text-zinc-400 block mb-1">Пуассон и цвет</label>
+                <div className="flex items-center gap-1.5">
                   <input
                     type="number"
                     step={0.01}
                     value={newMatNu}
                     onChange={(e) => setNewMatNu(Number(e.target.value))}
-                    className="w-14 bg-[#11141b] border border-[#2d3545] rounded px-1 py-0.5 text-[#f1f5f9]"
+                    className="w-16 bg-[#0f1013] border border-white/[0.09] rounded-md px-1.5 py-1 font-mono text-zinc-100"
                   />
                   <input
                     type="color"
                     value={newMatColor}
                     onChange={(e) => setNewMatColor(e.target.value)}
-                    className="w-7 h-5 bg-transparent cursor-pointer"
+                    className="w-7 h-6 bg-transparent cursor-pointer rounded"
                   />
                 </div>
               </div>
             </div>
             <button
               type="submit"
-              className="w-full py-1 rounded bg-[#10b981] hover:bg-[#10b981]/90 text-[#0c0e12] font-semibold text-xs cursor-pointer"
+              className="w-full py-1.5 rounded-lg bg-[#38bdf8] hover:bg-[#7dd3fc] text-[#0b0d12] font-semibold text-xs cursor-pointer transition-colors"
             >
-              Сохранить и назначить
+              Сохранить и применить
             </button>
           </form>
         )}
 
-        {materials.map((mat) => {
-          const isAssigned = activeMaterial?.id === mat.id;
-          return (
-            <button
-              type="button"
-              key={mat.id}
-              onClick={() => onAssignMaterial(selectedPart.id, mat.id)}
-              aria-pressed={isAssigned}
-              data-material-id={mat.id}
-              data-assigned={isAssigned ? 'true' : 'false'}
-              className={`w-full text-left p-2.5 rounded border cursor-pointer transition-colors ${
-                isAssigned
-                  ? 'bg-[#1d2534] border-[#10b981] text-[#f1f5f9]'
-                  : 'bg-[#181c24] border-[#262b36] text-[#cbd5e1] hover:bg-[#1c212c]'
-              }`}
-            >
-              <div className="flex items-center justify-between mb-1.5">
-                <div className="flex items-center gap-2 min-w-0">
-                  <span
-                    className="w-3.5 h-3.5 rounded-full border border-white/20 shrink-0"
-                    style={{ backgroundColor: mat.colorHex }}
-                  />
-                  <span className="text-xs font-semibold truncate">
-                    {mat.name}
+        <div className="space-y-1.5">
+          {materials.map((mat) => {
+            const isAssigned = activeMaterial?.id === mat.id;
+            return (
+              <button
+                type="button"
+                key={mat.id}
+                onClick={() => onAssignMaterial(selectedPart.id, mat.id)}
+                aria-pressed={isAssigned}
+                data-material-id={mat.id}
+                data-assigned={isAssigned ? 'true' : 'false'}
+                className={`w-full text-left p-2.5 rounded-lg border cursor-pointer transition-colors ${
+                  isAssigned
+                    ? 'bg-white/[0.08] border-[#38bdf8]/45 text-white'
+                    : 'bg-white/[0.02] border-white/[0.06] text-zinc-300 hover:bg-white/[0.05]'
+                }`}
+              >
+                <div className="flex items-center justify-between mb-1.5">
+                  <div className="flex items-center gap-2 min-w-0">
+                    <span
+                      className="w-3 h-3 rounded-full border border-white/20 shrink-0"
+                      style={{ backgroundColor: mat.colorHex }}
+                    />
+                    <span className="text-xs font-medium truncate">
+                      {mat.name}
+                    </span>
+                  </div>
+                  <span className="text-[11px] text-zinc-500 shrink-0">
+                    {mat.category}
                   </span>
                 </div>
-                <span className="text-[10px] font-mono text-[#94a3b8] shrink-0">
-                  {mat.category}
-                </span>
-              </div>
 
-              <div className="grid grid-cols-3 gap-1 text-[10px] font-mono text-[#94a3b8] tabular-nums">
-                <div>
-                  <span className="text-[#64748b] block">Плотность</span>
-                  {(mat.density / 1000).toFixed(2)} г/см³
+                <div className="flex items-center justify-between text-[11px] font-mono text-zinc-400 tabular-nums">
+                  <span>{(mat.density / 1000).toFixed(2)} г/см³</span>
+                  <span className="text-zinc-600">·</span>
+                  <span>{(mat.youngsModulus / 1e9).toFixed(0)} ГПа</span>
+                  <span className="text-zinc-600">·</span>
+                  <span>{(mat.yieldStrength / 1e6).toFixed(0)} МПа</span>
                 </div>
-                <div>
-                  <span className="text-[#64748b] block">Модуль E</span>
-                  {(mat.youngsModulus / 1e9).toFixed(1)} ГПа
-                </div>
-                <div>
-                  <span className="text-[#64748b] block">Предел σy</span>
-                  {(mat.yieldStrength / 1e6).toFixed(0)} МПа
-                </div>
-              </div>
-            </button>
-          );
-        })}
+              </button>
+            );
+          })}
+        </div>
       </div>
     );
   };
 
   return (
-    <aside className="w-72 bg-[#14171f] border-r border-[#262b36] flex flex-col select-none shrink-0">
+    <aside className="w-[276px] bg-[#131519] border-r border-white/[0.07] flex flex-col select-none shrink-0">
       {/* Contextual Top Header per Active Engineering Workbench */}
       {activeWorkbench === 'modeling' && (
-        <div className="grid grid-cols-2 border-b border-[#262b36] bg-[#10131a]">
-          <button
-            onClick={() => setModelingSubTab('dag')}
-            className={`flex items-center justify-center gap-1.5 py-2.5 text-xs font-medium border-b-2 transition-colors cursor-pointer ${
-              modelingSubTab === 'dag'
-                ? 'border-[#38bdf8] text-[#f1f5f9] bg-[#161a24]'
-                : 'border-transparent text-[#94a3b8] hover:text-[#cbd5e1]'
-            }`}
-          >
-            <GitBranch className="w-3.5 h-3.5 text-[#38bdf8]" />
-            <span>Дерево DAG</span>
-          </button>
+        <div className="p-2 border-b border-white/[0.07]">
+          <div className="grid grid-cols-2 gap-1 bg-white/[0.03] p-0.5 rounded-lg border border-white/[0.06]">
+            <button
+              type="button"
+              onClick={() => setModelingSubTab('dag')}
+              className={`flex items-center justify-center gap-1.5 py-1.5 rounded-md text-xs font-medium transition-colors cursor-pointer ${
+                modelingSubTab === 'dag'
+                  ? 'bg-white/[0.10] text-white'
+                  : 'text-zinc-400 hover:text-zinc-200'
+              }`}
+            >
+              <GitBranch className="w-3.5 h-3.5" />
+              <span>Операции</span>
+            </button>
 
-          <button
-            onClick={() => setModelingSubTab('materials')}
-            className={`flex items-center justify-center gap-1.5 py-2.5 text-xs font-medium border-b-2 transition-colors cursor-pointer ${
-              modelingSubTab === 'materials'
-                ? 'border-[#10b981] text-[#f1f5f9] bg-[#161a24]'
-                : 'border-transparent text-[#94a3b8] hover:text-[#cbd5e1]'
-            }`}
-          >
-            <Palette className="w-3.5 h-3.5 text-[#10b981]" />
-            <span>Материалы</span>
-          </button>
+            <button
+              type="button"
+              onClick={() => setModelingSubTab('materials')}
+              className={`flex items-center justify-center gap-1.5 py-1.5 rounded-md text-xs font-medium transition-colors cursor-pointer ${
+                modelingSubTab === 'materials'
+                  ? 'bg-white/[0.10] text-white'
+                  : 'text-zinc-400 hover:text-zinc-200'
+              }`}
+            >
+              <Palette className="w-3.5 h-3.5" />
+              <span>Материалы</span>
+            </button>
+          </div>
+        </div>
+      )}
+
+      {activeWorkbench === 'sculpting' && (
+        <div className="px-3.5 py-3 border-b border-white/[0.07] flex items-center justify-between text-xs font-medium text-zinc-100">
+          <div className="flex items-center gap-2">
+            <Brush className="w-3.5 h-3.5 text-fuchsia-400" />
+            <span>Палитра кистей Z-Sculpt</span>
+          </div>
+          <span className="font-mono text-[11px] text-fuchsia-300">
+            8 кистей
+          </span>
         </div>
       )}
 
       {activeWorkbench === 'fea' && (
-        <div className="px-3 py-2.5 border-b border-[#262b36] bg-[#10131a] flex items-center justify-between">
-          <div className="flex items-center gap-2 text-xs font-semibold text-[#f1f5f9]">
-            <ShieldAlert className="w-3.5 h-3.5 text-[#ef4444]" />
-            <span>Деталь и Свойства материала</span>
-          </div>
-          <span className="text-[10px] font-mono text-[#ef4444]">E, ν, σy</span>
+        <div className="px-3.5 py-3 border-b border-white/[0.07] flex items-center gap-2 text-xs font-medium text-zinc-100">
+          <ShieldAlert className="w-3.5 h-3.5 text-zinc-400" />
+          <span>Деталь и материал</span>
         </div>
       )}
 
       {activeWorkbench === 'simulation' && (
-        <div className="px-3 py-2.5 border-b border-[#262b36] bg-[#10131a] flex items-center justify-between">
-          <div className="flex items-center gap-2 text-xs font-semibold text-[#f1f5f9]">
-            <Link2 className="w-3.5 h-3.5 text-[#10b981]" />
-            <span>Кинематические пары ({joints.length})</span>
+        <div className="px-3.5 py-3 border-b border-white/[0.07] flex items-center justify-between text-xs font-medium text-zinc-100">
+          <div className="flex items-center gap-2">
+            <Link2 className="w-3.5 h-3.5 text-zinc-400" />
+            <span>Механизм и приводы</span>
           </div>
-          <span className="text-[10px] font-mono text-[#10b981]">f64 DAE</span>
+          <span className="font-mono text-[11px] text-zinc-500 tabular-nums">
+            {joints.length}
+          </span>
         </div>
       )}
 
       {activeWorkbench === 'optimizer' && (
-        <div className="px-3 py-2.5 border-b border-[#262b36] bg-[#10131a] flex items-center justify-between">
-          <div className="flex items-center gap-2 text-xs font-semibold text-[#f1f5f9]">
-            <GitBranch className="w-3.5 h-3.5 text-[#f59e0b]" />
-            <span>Исходное / Оптим. дерево DAG</span>
+        <div className="px-3.5 py-3 border-b border-white/[0.07] flex items-center justify-between text-xs font-medium text-zinc-100">
+          <div className="flex items-center gap-2">
+            <GitBranch className="w-3.5 h-3.5 text-zinc-400" />
+            <span>Дерево построения</span>
           </div>
-          <span className="text-[10px] font-mono text-[#f59e0b]">
-            {selectedPart?.dag.length ?? 0} узлов
+          <span className="font-mono text-[11px] text-zinc-500 tabular-nums">
+            {selectedPart?.dag.length ?? 0} узл.
           </span>
         </div>
       )}
 
       {/* Contextual Body Content */}
-      <div className="flex-1 overflow-y-auto p-3 space-y-4">
+      <div className="flex-1 overflow-y-auto p-3.5 space-y-4">
         {activeWorkbench === 'modeling' &&
           (modelingSubTab === 'dag' ? (
             <>
@@ -627,43 +686,148 @@ export const CadLeftSidebar: React.FC<CadLeftSidebarProps> = ({
             </>
           ))}
 
+        {activeWorkbench === 'sculpting' && sculpting && (
+          <div className="space-y-4">
+            {/* Base Clay Primitives */}
+            <div>
+              <div className="flex items-center justify-between text-xs font-medium text-zinc-400 mb-2">
+                <span>Базовые заготовки глины</span>
+                <span className="text-[10px] font-mono text-fuchsia-300">DynaMesh</span>
+              </div>
+              <div className="grid grid-cols-2 gap-1.5">
+                <button
+                  type="button"
+                  onClick={() => sculpting.onCreateClayPreset('clay_sphere')}
+                  className="flex flex-col items-start p-2.5 rounded-lg bg-fuchsia-500/10 hover:bg-fuchsia-500/20 border border-fuchsia-400/25 text-left transition-colors cursor-pointer"
+                >
+                  <div className="flex items-center gap-1.5 text-xs font-semibold text-fuchsia-200">
+                    <Sparkles className="w-3.5 h-3.5 text-fuchsia-400 shrink-0" />
+                    <span>Шар глины</span>
+                  </div>
+                  <span className="text-[10px] text-zinc-400 mt-1">
+                    Polysphere · 5120 тр.
+                  </span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => sculpting.onCreateClayPreset('bust_blank')}
+                  className="flex flex-col items-start p-2.5 rounded-lg bg-white/[0.03] hover:bg-white/[0.07] border border-white/[0.08] text-left transition-colors cursor-pointer"
+                >
+                  <div className="flex items-center gap-1.5 text-xs font-semibold text-zinc-100">
+                    <Brush className="w-3.5 h-3.5 text-fuchsia-400 shrink-0" />
+                    <span>Бюст Z-Bust</span>
+                  </div>
+                  <span className="text-[10px] text-zinc-400 mt-1">
+                    Органика · 5120 тр.
+                  </span>
+                </button>
+              </div>
+            </div>
+
+            {/* 8 ZBrush Brushes Grid */}
+            <div className="pt-3 border-t border-white/[0.07]">
+              <div className="flex items-center justify-between text-xs font-medium text-zinc-400 mb-2">
+                <span>Кисти скульптинга</span>
+                <span className="text-[10px] font-mono text-zinc-500">Клавиши 1–8</span>
+              </div>
+              <div className="grid grid-cols-2 gap-1.5">
+                {SCULPT_BRUSH_CATALOG.map((b) => {
+                  const isSelected = sculpting.config.brush === b.id;
+                  return (
+                    <button
+                      type="button"
+                      key={b.id}
+                      onClick={() => sculpting.onSelectBrush(b.id)}
+                      title={b.descriptionRu}
+                      className={`flex flex-col items-start p-2 rounded-lg border text-left transition-colors cursor-pointer ${
+                        isSelected
+                          ? 'bg-fuchsia-500/20 border-fuchsia-400/50 text-white shadow-[inset_0_1px_0_rgba(240,171,252,0.15)]'
+                          : 'bg-white/[0.025] hover:bg-white/[0.06] border-white/[0.07] text-zinc-300'
+                      }`}
+                    >
+                      <div className="w-full flex items-center justify-between gap-1">
+                        <span className="text-xs font-semibold truncate">
+                          {b.nameRu.split(' (')[0]}
+                        </span>
+                        <span
+                          className={`text-[10px] font-mono px-1 py-0.2 rounded ${
+                            isSelected
+                              ? 'bg-fuchsia-400/25 text-fuchsia-200'
+                              : 'bg-white/[0.05] text-zinc-500'
+                          }`}
+                        >
+                          {b.zbrushName}
+                        </span>
+                      </div>
+                      <span className="text-[10px] text-zinc-400 truncate w-full mt-0.5">
+                        {b.id}
+                      </span>
+                    </button>
+                  );
+                })}
+              </div>
+
+              {/* Active Brush Description */}
+              {(() => {
+                const activeMeta =
+                  SCULPT_BRUSH_CATALOG.find(
+                    (b) => b.id === sculpting.config.brush
+                  ) || SCULPT_BRUSH_CATALOG[0];
+                return (
+                  <div className="mt-2.5 p-2.5 rounded-lg bg-white/[0.02] border border-white/[0.06] text-[11px] text-zinc-300 leading-relaxed">
+                    <div className="font-semibold text-fuchsia-300 mb-0.5">
+                      {activeMeta.nameRu}
+                    </div>
+                    <p className="text-zinc-400">{activeMeta.descriptionRu}</p>
+                    <div className="mt-1.5 pt-1.5 border-t border-white/[0.05] text-[10px] text-zinc-500 flex flex-wrap gap-x-3 gap-y-0.5">
+                      <span>ЛКМ по модели — лепка</span>
+                      <span>Alt — ZSub</span>
+                      <span>Shift — Smooth</span>
+                    </div>
+                  </div>
+                );
+              })()}
+            </div>
+
+            {renderPartsList('Скульптурные тела')}
+            {renderDagTree()}
+          </div>
+        )}
+
         {activeWorkbench === 'fea' && (
           <>
             {renderPartsList('Исследуемая деталь')}
 
-            {/* Active Material Mechanical Tensor Summary */}
             {selectedPart && (
-              <div className="bg-[#181c24] border border-[#282e3d] rounded p-2.5 space-y-2">
-                <div className="flex items-center justify-between border-b border-[#242936] pb-1.5">
-                  <span className="text-[11px] font-semibold text-[#f1f5f9]">
-                    Тензор упругости (Закон Гука)
-                  </span>
-                  <span className="text-[10px] font-mono text-[#ef4444]">
+              <div className="pt-3 border-t border-white/[0.07] space-y-2">
+                <div className="flex items-center justify-between text-xs">
+                  <span className="font-medium text-zinc-400">Механика материала</span>
+                  <span className="text-zinc-200 font-medium truncate max-w-[130px]">
                     {activeMaterial.name.split(' ')[0]}
                   </span>
                 </div>
-                <div className="grid grid-cols-2 gap-1.5 text-[10px] font-mono tabular-nums">
-                  <div className="bg-[#12151c] p-1.5 rounded border border-[#222734]">
-                    <span className="text-[#64748b] block">Модуль Юнга E</span>
-                    <span className="text-[#38bdf8] font-semibold">
+                <div className="grid grid-cols-2 gap-x-3 gap-y-2 text-xs pt-1">
+                  <div>
+                    <span className="text-[11px] text-zinc-500 block">Модуль Юнга</span>
+                    <span className="font-mono tabular-nums text-zinc-100">
                       {(activeMaterial.youngsModulus / 1e9).toFixed(1)} ГПа
                     </span>
                   </div>
-                  <div className="bg-[#12151c] p-1.5 rounded border border-[#222734]">
-                    <span className="text-[#64748b] block">Предел текуч. σy</span>
-                    <span className="text-[#ef4444] font-semibold">
+                  <div>
+                    <span className="text-[11px] text-zinc-500 block">Предел текучести</span>
+                    <span className="font-mono tabular-nums text-zinc-100">
                       {(activeMaterial.yieldStrength / 1e6).toFixed(0)} МПа
                     </span>
                   </div>
-                  <div className="bg-[#12151c] p-1.5 rounded border border-[#222734]">
-                    <span className="text-[#64748b] block">Коэф. Пуассона ν</span>
-                    <span className="text-[#cbd5e1]">
+                  <div>
+                    <span className="text-[11px] text-zinc-500 block">Коэф. Пуассона</span>
+                    <span className="font-mono tabular-nums text-zinc-300">
                       {activeMaterial.poissonsRatio.toFixed(2)}
                     </span>
                   </div>
-                  <div className="bg-[#12151c] p-1.5 rounded border border-[#222734]">
-                    <span className="text-[#64748b] block">Масса детали</span>
-                    <span className="text-[#f59e0b]">
+                  <div>
+                    <span className="text-[11px] text-zinc-500 block">Масса детали</span>
+                    <span className="font-mono tabular-nums text-zinc-300">
                       {(selectedPart.mesh.mass * 1000).toFixed(1)} г
                     </span>
                   </div>
@@ -676,56 +840,57 @@ export const CadLeftSidebar: React.FC<CadLeftSidebarProps> = ({
         )}
 
         {activeWorkbench === 'simulation' && (
-          <div className="space-y-3">
+          <div className="space-y-3.5">
             {renderPartsList('Звенья механизма')}
 
-            <div className="pt-2 border-t border-[#262b36] flex items-center justify-between">
-              <span className="text-[10px] font-mono uppercase tracking-wider text-[#64748b]">
-                Шарниры и Приводы ({joints.length})
+            <div className="pt-3 border-t border-white/[0.07] flex items-center justify-between">
+              <span className="text-xs font-medium text-zinc-400">
+                Шарниры и приводы
               </span>
               <button
+                type="button"
                 onClick={() => setShowNewJointForm((v) => !v)}
-                className="flex items-center gap-1 px-2 py-0.5 rounded bg-[#10b981]/15 hover:bg-[#10b981]/25 text-[#10b981] border border-[#10b981]/40 text-[10px] font-mono cursor-pointer"
+                className="flex items-center gap-1 px-2 py-1 rounded-md bg-white/[0.04] hover:bg-white/[0.08] text-zinc-200 border border-white/[0.08] text-[11px] font-medium cursor-pointer transition-colors"
               >
                 <Plus className="w-3 h-3" />
-                <span>Добавить шарнир</span>
+                <span>Добавить</span>
               </button>
             </div>
 
             {showNewJointForm && (
               <form
                 onSubmit={handleCreateJointSubmit}
-                className="bg-[#181c24] border border-[#10b981]/50 rounded p-2.5 space-y-2 text-xs"
+                className="bg-white/[0.03] border border-white/[0.10] rounded-lg p-3 space-y-2.5 text-xs"
               >
-                <div className="text-[11px] font-semibold text-[#10b981] mb-1">
-                  Новая кинематическая пара (create_joint)
+                <div className="font-medium text-zinc-100">
+                  Новый шарнир
                 </div>
 
-                <div className="flex items-center justify-between">
-                  <span className="text-[11px] text-[#94a3b8]">Тип связи:</span>
+                <div className="flex items-center justify-between gap-2">
+                  <span className="text-zinc-400">Тип</span>
                   <select
                     value={newJointType}
                     onChange={(e) =>
                       setNewJointType(e.target.value as KinematicJoint['type'])
                     }
-                    className="bg-[#11141b] border border-[#2d3545] rounded px-2 py-0.5 text-xs text-[#f1f5f9]"
+                    className="bg-[#0f1013] border border-white/[0.09] rounded-md px-2 py-1 text-xs text-zinc-100"
                   >
-                    <option value="revolute">Вращательная (Revolute)</option>
-                    <option value="prismatic">Поступательная (Ползун)</option>
-                    <option value="gear">Зубчатая передача (Gear)</option>
-                    <option value="fixed">Жесткая фиксация (Fixed)</option>
-                    <option value="spherical">Шаровой шарнир</option>
+                    <option value="revolute">Вращательный</option>
+                    <option value="prismatic">Поступательный</option>
+                    <option value="gear">Зубчатый</option>
+                    <option value="fixed">Жёсткий</option>
+                    <option value="spherical">Шаровой</option>
                   </select>
                 </div>
 
-                <div className="flex items-center justify-between">
-                  <span className="text-[11px] text-[#94a3b8]">Звено A:</span>
+                <div className="flex items-center justify-between gap-2">
+                  <span className="text-zinc-400">Звено A</span>
                   <select
                     value={newJointPartA}
                     onChange={(e) => setNewJointPartA(e.target.value)}
-                    className="bg-[#11141b] border border-[#2d3545] rounded px-2 py-0.5 text-xs text-[#f1f5f9]"
+                    className="bg-[#0f1013] border border-white/[0.09] rounded-md px-2 py-1 text-xs text-zinc-100 max-w-[140px]"
                   >
-                    <option value="world">world (Станина)</option>
+                    <option value="world">Станина</option>
                     {parts.map((p) => (
                       <option key={p.id} value={p.id}>
                         {p.name}
@@ -734,12 +899,12 @@ export const CadLeftSidebar: React.FC<CadLeftSidebarProps> = ({
                   </select>
                 </div>
 
-                <div className="flex items-center justify-between">
-                  <span className="text-[11px] text-[#94a3b8]">Звено B:</span>
+                <div className="flex items-center justify-between gap-2">
+                  <span className="text-zinc-400">Звено B</span>
                   <select
                     value={newJointPartB || selectedPart?.id || ''}
                     onChange={(e) => setNewJointPartB(e.target.value)}
-                    className="bg-[#11141b] border border-[#2d3545] rounded px-2 py-0.5 text-xs text-[#f1f5f9]"
+                    className="bg-[#0f1013] border border-white/[0.09] rounded-md px-2 py-1 text-xs text-zinc-100 max-w-[140px]"
                   >
                     {parts.map((p) => (
                       <option key={p.id} value={p.id}>
@@ -749,18 +914,18 @@ export const CadLeftSidebar: React.FC<CadLeftSidebarProps> = ({
                   </select>
                 </div>
 
-                <div className="flex items-center justify-between">
-                  <span className="text-[11px] text-[#94a3b8]">Ось и об/мин:</span>
+                <div className="flex items-center justify-between gap-2">
+                  <span className="text-zinc-400">Ось и об/мин</span>
                   <div className="flex items-center gap-1">
                     {(['X', 'Y', 'Z'] as const).map((ax) => (
                       <button
                         type="button"
                         key={ax}
                         onClick={() => setNewJointAxis(ax)}
-                        className={`px-1.5 py-0.5 rounded text-[10px] font-mono ${
+                        className={`px-2 py-0.5 rounded text-[11px] font-mono cursor-pointer ${
                           newJointAxis === ax
-                            ? 'bg-[#10b981] text-[#0c0e12] font-bold'
-                            : 'bg-[#11141b] text-[#94a3b8]'
+                            ? 'bg-[#38bdf8] text-[#0b0d12] font-semibold'
+                            : 'bg-[#0f1013] text-zinc-400'
                         }`}
                       >
                         {ax}
@@ -770,74 +935,72 @@ export const CadLeftSidebar: React.FC<CadLeftSidebarProps> = ({
                       type="number"
                       value={newJointRpm}
                       onChange={(e) => setNewJointRpm(Number(e.target.value))}
-                      className="w-14 bg-[#11141b] border border-[#2d3545] rounded px-1 py-0.5 text-right font-mono text-[11px] text-[#f1f5f9]"
+                      className="w-14 bg-[#0f1013] border border-white/[0.09] rounded-md px-1.5 py-0.5 text-right font-mono text-[11px] text-zinc-100"
                     />
                   </div>
                 </div>
 
                 <button
                   type="submit"
-                  className="w-full py-1 rounded bg-[#10b981] hover:bg-[#10b981]/90 text-[#0c0e12] font-semibold text-xs flex items-center justify-center gap-1 cursor-pointer"
+                  className="w-full py-1.5 rounded-lg bg-[#38bdf8] hover:bg-[#7dd3fc] text-[#0b0d12] font-semibold text-xs flex items-center justify-center gap-1 cursor-pointer transition-colors"
                 >
                   <Check className="w-3.5 h-3.5" />
-                  <span>Создать шарнир</span>
+                  <span>Создать</span>
                 </button>
               </form>
             )}
 
             {joints.length === 0 && (
-              <div className="bg-[#181c24] border border-[#242936] rounded p-3 text-xs text-[#94a3b8]">
-                В текущей сцене нет активных шарниров. Нажмите «Добавить шарнир» или выберите сборку в верхней панели.
+              <div className="rounded-lg bg-white/[0.02] border border-white/[0.06] p-3 text-xs text-zinc-400 leading-relaxed">
+                В текущей сцене нет шарниров. Выберите сборку на верхней панели или добавьте связь вручную.
               </div>
             )}
 
             {joints.map((joint) => (
               <div
                 key={joint.id}
-                className="bg-[#181c24] border border-[#282e3d] rounded p-2.5 space-y-2"
+                className="rounded-lg bg-white/[0.025] border border-white/[0.07] p-3 space-y-2.5"
               >
-                <div className="flex items-center justify-between">
+                <div className="flex items-center justify-between gap-2">
                   <div className="flex items-center gap-1.5 min-w-0">
                     <Zap
                       className={`w-3.5 h-3.5 shrink-0 ${
-                        joint.motorEnabled ? 'text-[#f59e0b]' : 'text-[#64748b]'
+                        joint.motorEnabled ? 'text-[#38bdf8]' : 'text-zinc-600'
                       }`}
                     />
-                    <span className="text-xs font-medium text-[#f1f5f9] truncate">
+                    <span className="text-xs font-medium text-zinc-100 truncate">
                       {joint.name}
                     </span>
                   </div>
-                  <div className="flex items-center gap-1 shrink-0">
-                    <span className="text-[10px] font-mono uppercase text-[#38bdf8]">
-                      {joint.type}
-                    </span>
-                    <button
-                      onClick={() => onDeleteJoint(joint.id)}
-                      title="Удалить шарнир"
-                      className="p-0.5 text-[#64748b] hover:text-[#ef4444] cursor-pointer"
-                    >
-                      <Trash2 className="w-3 h-3" />
-                    </button>
-                  </div>
+                  <button
+                    type="button"
+                    onClick={() => onDeleteJoint(joint.id)}
+                    aria-label={`Удалить шарнир ${joint.name}`}
+                    title="Удалить шарнир"
+                    className="p-0.5 text-zinc-500 hover:text-rose-400 cursor-pointer shrink-0"
+                  >
+                    <Trash2 className="w-3.5 h-3.5" />
+                  </button>
                 </div>
 
-                <div className="text-[11px] font-mono text-[#94a3b8] flex justify-between tabular-nums">
+                <div className="text-[11px] text-zinc-400 flex justify-between font-mono tabular-nums">
                   <span className="truncate">
                     {joint.partA} → {joint.partB}
                   </span>
-                  <span className="text-[#10b981] shrink-0">
+                  <span className="text-zinc-200 shrink-0">
                     {joint.type === 'prismatic'
-                      ? `Δ = ${(joint.currentAngleRad * 1000).toFixed(1)} мм`
-                      : `θ = ${((joint.currentAngleRad * 180) / Math.PI).toFixed(1)}°`}
+                      ? `${(joint.currentAngleRad * 1000).toFixed(1)} мм`
+                      : `${((joint.currentAngleRad * 180) / Math.PI).toFixed(1)}°`}
                   </span>
                 </div>
 
                 {(joint.type === 'revolute' || joint.type === 'prismatic') && (
-                  <div className="pt-2 border-t border-[#242936] space-y-2">
-                    <div className="flex items-center justify-between text-[11px]">
-                      <span className="text-[#94a3b8]">Привод активен</span>
-                      <div className="flex items-center gap-1.5">
+                  <div className="pt-2 border-t border-white/[0.06] space-y-2">
+                    <div className="flex items-center justify-between text-xs">
+                      <span className="text-zinc-400">Привод</span>
+                      <div className="flex items-center gap-2">
                         <button
+                          type="button"
                           onClick={() =>
                             onUpdateJointMotor(
                               joint.id,
@@ -846,8 +1009,8 @@ export const CadLeftSidebar: React.FC<CadLeftSidebarProps> = ({
                               joint.motorEnabled
                             )
                           }
-                          title="Реверс направления"
-                          className="p-0.5 rounded bg-[#222836] hover:bg-[#2d3545] text-[#cbd5e1] cursor-pointer"
+                          title="Инвертировать направление"
+                          className="p-1 rounded bg-white/[0.05] hover:bg-white/[0.10] text-zinc-300 cursor-pointer"
                         >
                           <RotateCw className="w-3 h-3" />
                         </button>
@@ -862,24 +1025,24 @@ export const CadLeftSidebar: React.FC<CadLeftSidebarProps> = ({
                               e.target.checked
                             )
                           }
-                          className="accent-[#10b981] cursor-pointer"
+                          className="accent-[#38bdf8] cursor-pointer"
                         />
                       </div>
                     </div>
 
                     {joint.type === 'prismatic' ? (
-                      <div className="space-y-1 text-[10px] font-mono tabular-nums">
+                      <div className="space-y-1 text-[11px] font-mono tabular-nums text-zinc-400">
                         <div className="flex justify-between">
-                          <span className="text-[#64748b]">Усилие / Скорость:</span>
-                          <span className="text-[#f59e0b]">
+                          <span>Усилие / скорость</span>
+                          <span className="text-zinc-200">
                             {Math.round(joint.motorTorqueNm)} Н ·{' '}
                             {Math.round(Math.abs(joint.motorLinearSpeedMs ?? 0.05) * 1000)} мм/с
                           </span>
                         </div>
                         {joint.limits && (
                           <div className="flex justify-between">
-                            <span className="text-[#64748b]">Ход шарнира:</span>
-                            <span className="text-[#38bdf8]">
+                            <span>Ход</span>
+                            <span className="text-zinc-200">
                               [{(joint.limits[0] * 1000).toFixed(0)}, {(joint.limits[1] * 1000).toFixed(0)}] мм
                             </span>
                           </div>
@@ -887,9 +1050,9 @@ export const CadLeftSidebar: React.FC<CadLeftSidebarProps> = ({
                       </div>
                     ) : (
                       <div className="space-y-1">
-                        <div className="flex justify-between text-[10px] font-mono tabular-nums">
-                          <span className="text-[#64748b]">Скорость привода:</span>
-                          <span className="text-[#f59e0b]">
+                        <div className="flex justify-between text-[11px] tabular-nums">
+                          <span className="text-zinc-400">Скорость</span>
+                          <span className="font-mono text-zinc-200">
                             {joint.motorSpeedRpm} об/мин
                           </span>
                         </div>
@@ -907,7 +1070,7 @@ export const CadLeftSidebar: React.FC<CadLeftSidebarProps> = ({
                               true
                             )
                           }
-                          className="w-full accent-[#10b981] h-1 bg-[#262b36] rounded cursor-pointer"
+                          className="w-full h-1 cursor-pointer"
                         />
                       </div>
                     )}

@@ -1,4 +1,4 @@
-import React, { useEffect, useRef, useState } from 'react';
+import React, { useEffect, useLayoutEffect, useRef, useState } from 'react';
 import * as THREE from 'three';
 import { RoomEnvironment } from 'three/examples/jsm/environments/RoomEnvironment.js';
 import {
@@ -6,6 +6,7 @@ import {
   DeformationScalePreset,
   DestructionCache,
   DestructionFieldMode,
+  EngineeringWorkbench,
   FeaSimulationResult,
   KinematicJoint,
   MaterialSpec,
@@ -16,6 +17,15 @@ import {
 import { getMaterialById } from '../cad/materials';
 import { computeOrthoCameraPose, OrthoViewId } from '../cad/ortho_views';
 import {
+  applyOrbitRotationFromAnchor,
+  computeOrbitPanDelta,
+  computeOrbitPivotIndicatorState,
+  createOrbitDragAnchor,
+  OrbitDragAnchor,
+  OrbitPivotSource,
+  Vec3Tuple,
+} from '../cad/orbit_camera';
+import {
   applyRigidAwareScaledDeformation,
   buildFieldLegend,
   DEFORMATION_SCALE_PRESETS,
@@ -24,41 +34,276 @@ import {
   evalVonMisesColormap,
   fillVertexFieldColors,
 } from '../cad/field_colormaps';
-import { Compass, Eye, Layers, Maximize2, ShieldCheck } from 'lucide-react';
+import {
+  Eye,
+  Layers,
+  Maximize2,
+  ShieldCheck,
+  Brush,
+  Image as ImageIcon,
+  Upload,
+  Camera,
+  X,
+} from 'lucide-react';
+import {
+  assignDroppedImagesToReferenceState,
+  compositeReferenceLeftOfCadCanvas,
+  countLoadedReferenceImages,
+  getCachedReferenceImageElement,
+  getReferenceSlotLabelRu,
+  readImageFilesToIncomingReferences,
+  REFERENCE_VIEW_SLOTS,
+  ReferenceViewsState,
+  ReferenceViewSlot,
+  resolveRequestedViewSlot,
+  selectReferenceForCapture,
+} from '../cad/reference_views';
+import { CadReferenceViewsPanel } from './CadReferenceViewsPanel';
+import {
+  createSculptStrokeSessionFromBuffers,
+  finishSculptStrokeSession,
+  resolveSculptDyntopoConfig,
+  SCULPT_BRUSH_CATALOG,
+  SCULPT_MATCAP_CATALOG,
+  SculptBrushConfig,
+  SculptMatcapId,
+  SculptStrokePoint,
+  SculptStrokeSession,
+  stepSculptStrokeSession,
+} from '../cad/sculpt_engine';
+
+import type {
+  DestructionActions,
+  DestructionBakeState,
+  DestructionVisualState,
+  FeaBundle,
+  SceneBundle,
+  SculptingBundle,
+  ViewportDisplayActions,
+  ViewportDisplayState,
+} from '../types/ui_contracts';
 
 const WGPU_ISO_THETA = Math.PI / 4; // 45 deg
 const WGPU_ISO_PHI = Math.acos(1 / Math.sqrt(3)); // ~54.7356 deg (eye at [+d, +d, +d])
 
-interface CadViewport3DProps {
-  parts: CadPart[];
-  joints: KinematicJoint[];
-  selectedPartId: string;
-  onSelectPart: (id: string) => void;
-  renderMode: RenderMode;
-  showCadEdges: boolean;
-  projectionMode: ProjectionMode;
-  viewportLayout: ViewportLayout;
-  onChangeViewportLayout?: (layout: ViewportLayout) => void;
-  onToggleViewportLayout?: () => void;
-  materials: MaterialSpec[];
-  feaResult: FeaSimulationResult | null;
-  deformScale: number;
-  onChangeDeformScale: (scale: number) => void;
-  fitTrigger: number;
+const sculptMatcapTextureCache = new Map<SculptMatcapId, THREE.CanvasTexture>();
+
+function getSculptMatcapTexture(matcapId: SculptMatcapId): THREE.CanvasTexture | null {
+  if (matcapId === 'cad_pbr') return null;
+  const cached = sculptMatcapTextureCache.get(matcapId);
+  if (cached) return cached;
+
+  const size = 256;
+  const canvas = document.createElement('canvas');
+  canvas.width = size;
+  canvas.height = size;
+  const ctx = canvas.getContext('2d');
+  if (!ctx) return null;
+
+  const palettes: Record<
+    Exclude<SculptMatcapId, 'cad_pbr'>,
+    {
+      base: [number, number, number];
+      shadow: [number, number, number];
+      spec: [number, number, number];
+      rim: [number, number, number];
+      specSharpness: number;
+      specIntensity: number;
+    }
+  > = {
+    zbrush_red_wax: {
+      base: [176, 52, 42],
+      shadow: [48, 12, 10],
+      spec: [255, 224, 210],
+      rim: [235, 96, 72],
+      specSharpness: 38,
+      specIntensity: 0.72,
+    },
+    terracotta_clay: {
+      base: [192, 98, 64],
+      shadow: [58, 24, 15],
+      spec: [255, 232, 214],
+      rim: [224, 136, 98],
+      specSharpness: 18,
+      specIntensity: 0.34,
+    },
+    plastiline_grey: {
+      base: [132, 140, 150],
+      shadow: [38, 43, 50],
+      spec: [242, 248, 255],
+      rim: [178, 194, 212],
+      specSharpness: 28,
+      specIntensity: 0.52,
+    },
+    bronze_patina: {
+      base: [152, 114, 66],
+      shadow: [36, 26, 14],
+      spec: [255, 236, 194],
+      rim: [212, 166, 98],
+      specSharpness: 52,
+      specIntensity: 0.92,
+    },
+    skin_ceramic: {
+      base: [224, 206, 189],
+      shadow: [88, 68, 56],
+      spec: [255, 252, 248],
+      rim: [245, 228, 212],
+      specSharpness: 34,
+      specIntensity: 0.58,
+    },
+  };
+
+  const p = palettes[matcapId];
+  const img = ctx.createImageData(size, size);
+  const data = img.data;
+
+  // Normalized key, fill, and rim light vectors in view space
+  const kx = -0.42,
+    ky = 0.62,
+    kz = 0.66;
+  const kLen = Math.hypot(kx, ky, kz);
+  const lx = kx / kLen,
+    ly = ky / kLen,
+    lz = kz / kLen;
+
+  // Halfway vector with view (0, 0, 1)
+  const hx = lx,
+    hy = ly,
+    hz = lz + 1;
+  const hLen = Math.hypot(hx, hy, hz);
+  const nhx = hx / hLen,
+    nhy = hy / hLen,
+    nhz = hz / hLen;
+
+  const fx = 0.65,
+    fy = -0.35,
+    fz = 0.67;
+  const fLen = Math.hypot(fx, fy, fz);
+  const flx = fx / fLen,
+    fly = fy / fLen,
+    flz = fz / fLen;
+
+  for (let py = 0; py < size; py++) {
+    const ny = 1 - (2 * (py + 0.5)) / size;
+    for (let px = 0; px < size; px++) {
+      const nx = (2 * (px + 0.5)) / size - 1;
+      const rSq = nx * nx + ny * ny;
+      const nz = rSq < 1 ? Math.sqrt(1 - rSq) : 0;
+      const len = rSq >= 1 ? Math.sqrt(rSq) : 1;
+      const unx = nx / len;
+      const uny = ny / len;
+      const unz = nz;
+
+      const ndl = Math.max(0, unx * lx + uny * ly + unz * lz);
+      const wrapDiff = Math.max(0, (unx * lx + uny * ly + unz * lz + 0.45) / 1.45);
+      const fillDiff = Math.max(0, unx * flx + uny * fly + unz * flz) * 0.25;
+      const fresnel = Math.pow(1 - Math.max(0, unz), 2.6) * 0.55;
+      const specDot = Math.max(0, unx * nhx + uny * nhy + unz * nhz);
+      const spec = Math.pow(specDot, p.specSharpness) * p.specIntensity * (ndl > 0 ? 1 : 0.2);
+
+      const shade = Math.min(1.15, wrapDiff * 0.82 + fillDiff + 0.14);
+      const r = Math.min(
+        255,
+        p.shadow[0] * (1 - shade) + p.base[0] * shade + p.rim[0] * fresnel + p.spec[0] * spec
+      );
+      const g = Math.min(
+        255,
+        p.shadow[1] * (1 - shade) + p.base[1] * shade + p.rim[1] * fresnel + p.spec[1] * spec
+      );
+      const b = Math.min(
+        255,
+        p.shadow[2] * (1 - shade) + p.base[2] * shade + p.rim[2] * fresnel + p.spec[2] * spec
+      );
+
+      const idx = (py * size + px) * 4;
+      data[idx] = Math.max(0, Math.round(r));
+      data[idx + 1] = Math.max(0, Math.round(g));
+      data[idx + 2] = Math.max(0, Math.round(b));
+      data[idx + 3] = 255;
+    }
+  }
+
+  ctx.putImageData(img, 0, 0);
+  const tex = new THREE.CanvasTexture(canvas);
+  tex.colorSpace = THREE.SRGBColorSpace;
+  tex.needsUpdate = true;
+  sculptMatcapTextureCache.set(matcapId, tex);
+  return tex;
+}
+
+export interface CaptureViewportOptions {
+  cameraPreset?: string | null;
+  view?: string | null;
+  cameraAzimuthDeg?: number | null;
+  cameraElevationDeg?: number | null;
+  includeReference?: boolean;
+}
+
+export interface CaptureViewportResult {
+  dataUrl: string;
+  width: number;
+  height: number;
+  requestedSlot: ReferenceViewSlot;
+  matchedSlot: ReferenceViewSlot | 'single' | null;
+  referenceAttached: boolean;
+}
+
+export interface ViewportReferenceViewsBundle {
+  state: ReferenceViewsState;
+  onChangeState: React.Dispatch<React.SetStateAction<ReferenceViewsState>>;
+  lastCapturedFrame?: {
+    dataUrl: string;
+    requestedSlot: ReferenceViewSlot;
+    matchedSlot: ReferenceViewSlot | 'single' | null;
+    width: number;
+    height: number;
+  } | null;
+  onRequestCaptureView?: (cameraPreset?: ReferenceViewSlot) => void;
+  onNotifyPhotoDropped?: (text: string) => void;
+}
+
+export interface ViewportDestructionProps {
+  cache?: DestructionBakeState['cache'];
+  frameIndex?: number;
+  visual?: Partial<DestructionVisualState>;
+  onChangeFieldMode?: DestructionActions['onChangeFieldMode'];
+  onChangeDeformScale?: DestructionActions['onChangeDeformScale'];
+}
+
+export interface ViewportCallbacks {
   onFpsUpdate: (fps: number) => void;
-  onRegisterCapture?: (fn: () => string | null) => void;
+  onRegisterCapture?: (
+    fn: (options?: CaptureViewportOptions) => string | null,
+    richFn?: (options?: CaptureViewportOptions) => CaptureViewportResult | null
+  ) => void;
+}
+
+export interface ViewportOptions {
   minimalistWindow?: boolean;
-  showReferenceGrid?: boolean;
   windowsWgpuArtifactUrl?: string | null;
-  destructionCache?: DestructionCache | null;
-  destructionFrameIndex?: number;
-  destructionFieldMode?: DestructionFieldMode;
-  destructionDeformScale?: DeformationScalePreset;
-  onChangeDestructionFieldMode?: (mode: DestructionFieldMode) => void;
-  onChangeDestructionDeformScale?: (scale: DeformationScalePreset) => void;
-  showDestructionStressGlow?: boolean;
-  showDestructionSparks?: boolean;
   hideAssemblyBar?: boolean;
+}
+
+export interface CadViewport3DProps {
+  scene: Pick<
+    SceneBundle,
+    'parts' | 'joints' | 'materials' | 'selectedPartId'
+  > & {
+    onSelectPart: (id: string) => void;
+  };
+  display: ViewportDisplayState;
+  displayActions?: Pick<
+    ViewportDisplayActions,
+    'onChangeViewportLayout' | 'onToggleViewportLayout'
+  >;
+  fea: Pick<FeaBundle, 'result' | 'deformScale' | 'onChangeDeformScale'>;
+  destruction?: ViewportDestructionProps;
+  activeWorkbench?: EngineeringWorkbench;
+  sculpting?: SculptingBundle;
+  referenceViews?: ViewportReferenceViewsBundle;
+  fitTrigger: number;
+  callbacks: ViewportCallbacks;
+  options?: ViewportOptions;
 }
 
 function createWorldSpaceNormalMaterial(): THREE.ShaderMaterial {
@@ -98,36 +343,41 @@ function vonMisesToRgb(t: number): [number, number, number] {
 }
 
 export const CadViewport3D: React.FC<CadViewport3DProps> = ({
-  parts,
-  joints,
-  selectedPartId,
-  onSelectPart,
-  renderMode,
-  showCadEdges,
-  projectionMode,
-  viewportLayout,
-  onChangeViewportLayout,
-  onToggleViewportLayout,
-  materials,
-  feaResult,
-  deformScale,
-  onChangeDeformScale,
+  scene,
+  display,
+  displayActions,
+  fea,
+  destruction,
+  activeWorkbench = 'modeling',
+  sculpting,
+  referenceViews,
   fitTrigger,
-  onFpsUpdate,
-  onRegisterCapture,
-  minimalistWindow = false,
-  showReferenceGrid = false,
-  windowsWgpuArtifactUrl = null,
-  destructionCache = null,
-  destructionFrameIndex = 0,
-  destructionFieldMode = 'shaded',
-  destructionDeformScale = 1,
-  onChangeDestructionFieldMode,
-  onChangeDestructionDeformScale,
-  showDestructionStressGlow = true,
-  showDestructionSparks = true,
-  hideAssemblyBar = false,
+  callbacks,
+  options,
 }) => {
+  const { parts, joints, selectedPartId, onSelectPart, materials } = scene;
+  const {
+    renderMode,
+    showCadEdges,
+    projectionMode,
+    viewportLayout,
+    showReferenceGrid = false,
+  } = display;
+  const onChangeViewportLayout = displayActions?.onChangeViewportLayout;
+  const onToggleViewportLayout = displayActions?.onToggleViewportLayout;
+  const { result: feaResult, deformScale, onChangeDeformScale } = fea;
+  const { onFpsUpdate, onRegisterCapture } = callbacks;
+  const minimalistWindow = options?.minimalistWindow ?? false;
+  const windowsWgpuArtifactUrl = options?.windowsWgpuArtifactUrl ?? null;
+  const hideAssemblyBar = options?.hideAssemblyBar ?? false;
+  const destructionCache = destruction?.cache ?? null;
+  const destructionFrameIndex = destruction?.frameIndex ?? 0;
+  const destructionFieldMode = destruction?.visual?.fieldMode ?? 'shaded';
+  const destructionDeformScale = destruction?.visual?.deformScale ?? 1;
+  const showDestructionStressGlow = destruction?.visual?.showStressGlow ?? true;
+  const showDestructionSparks = destruction?.visual?.showSparks ?? true;
+  const onChangeDestructionFieldMode = destruction?.onChangeFieldMode;
+  const onChangeDestructionDeformScale = destruction?.onChangeDeformScale;
   const containerRef = useRef<HTMLDivElement | null>(null);
   const middleDownRef = useRef<{ x: number; y: number; time: number } | null>(null);
   const sceneRef = useRef<THREE.Scene | null>(null);
@@ -179,7 +429,65 @@ export const CadViewport3D: React.FC<CadViewport3DProps> = ({
     phi?: number;
   }
 
-  const orbitRef = useRef({
+  const centerRaycasterRef = useRef<THREE.Raycaster>(new THREE.Raycaster());
+  const centerNdcRef = useRef<THREE.Vector2>(new THREE.Vector2(0, 0));
+  const sculptRaycasterRef = useRef<THREE.Raycaster>(new THREE.Raycaster());
+  const sculptCursorGroupRef = useRef<THREE.Group | null>(null);
+  const sculptPrimaryCursorRef = useRef<THREE.Group | null>(null);
+  const sculptMirrorCursorRef = useRef<THREE.Group | null>(null);
+  const sculptSessionRef = useRef<{
+    partId: string;
+    meshObj: THREE.Mesh;
+    sculptSession: SculptStrokeSession;
+    effectiveConfig: SculptBrushConfig;
+    points: SculptStrokePoint[];
+    lastLocalPos: [number, number, number];
+    lastLocalNormal: [number, number, number];
+    dragPlaneWorld: THREE.Plane;
+  } | null>(null);
+  const sculptTriCountElRef = useRef<HTMLSpanElement | null>(null);
+  const sculptDragRafRef = useRef<number>(0);
+  const pendingSculptMoveRef = useRef<{ x: number; y: number } | null>(null);
+  const sculptHoverRafRef = useRef<number>(0);
+  const pendingSculptHoverRef = useRef<{ x: number; y: number } | null>(null);
+  const sculptScratchRef = useRef({
+    ndc: new THREE.Vector2(),
+    invMat4: new THREE.Matrix4(),
+    normMat3: new THREE.Matrix3(),
+    localPt: new THREE.Vector3(),
+    worldHit: new THREE.Vector3(),
+    faceNormal: new THREE.Vector3(),
+    worldNormal: new THREE.Vector3(),
+    vA: new THREE.Vector3(),
+    vB: new THREE.Vector3(),
+    vC: new THREE.Vector3(),
+    nA: new THREE.Vector3(),
+    nB: new THREE.Vector3(),
+    nC: new THREE.Vector3(),
+    bary: new THREE.Vector3(),
+    interp: new THREE.Vector3(),
+    zAxis: new THREE.Vector3(0, 0, 1),
+    quat: new THREE.Quaternion(),
+    mirrorPos: new THREE.Vector3(),
+    mirrorNorm: new THREE.Vector3(),
+    mirrorQuat: new THREE.Quaternion(),
+    camForward: new THREE.Vector3(),
+  });
+  const [isSculptingStroke, setIsSculptingStroke] = useState(false);
+
+  const orbitRef = useRef<{
+    theta: number;
+    phi: number;
+    radius: number;
+    target: THREE.Vector3;
+    isDragging: boolean;
+    isPanning: boolean;
+    lastX: number;
+    lastY: number;
+    dragAnchor: OrbitDragAnchor | null;
+    pivot: Vec3Tuple;
+    pivotSource: OrbitPivotSource | 'idle';
+  }>({
     theta: WGPU_ISO_THETA,
     phi: WGPU_ISO_PHI,
     radius: 0.12,
@@ -188,6 +496,9 @@ export const CadViewport3D: React.FC<CadViewport3DProps> = ({
     isPanning: false,
     lastX: 0,
     lastY: 0,
+    dragAnchor: null,
+    pivot: [0, 0, 0],
+    pivotSource: 'idle',
   });
 
   const viewsCameraRef = useRef<Record<CadViewportId, ViewCameraState>>({
@@ -217,15 +528,38 @@ export const CadViewport3D: React.FC<CadViewport3DProps> = ({
     azDeg: 45,
     elDeg: 35,
     distMm: 120,
+    targetX: 0,
+    targetY: 0,
+    targetZ: 0,
+    eyeX: 0,
+    eyeY: 0,
+    eyeZ: 0,
+    pivotX: 0,
+    pivotY: 0,
+    pivotZ: 0,
+    pivotSource: 'idle' as OrbitPivotSource | 'idle',
   });
 
   const [compareOverlayActive, setCompareOverlayActive] = useState<boolean>(false);
   const [compareOpacity, setCompareOpacity] = useState<number>(50);
+  const [isOrbiting, setIsOrbiting] = useState<boolean>(false);
+  const [isViewportFileDragOver, setIsViewportFileDragOver] = useState<boolean>(false);
+  const [viewportDropSlotHover, setViewportDropSlotHover] = useState<
+    ReferenceViewSlot | 'single' | 'auto' | null
+  >(null);
+  const [isRefPopoverOpen, setIsRefPopoverOpen] = useState<boolean>(false);
 
   const layoutRef = useRef<ViewportLayout>(viewportLayout);
   const projRef = useRef<ProjectionMode>(projectionMode);
   const [activeView, setActiveView] = useState<CadViewportId>('perspective');
   const activeViewRef = useRef<CadViewportId>('perspective');
+  const referenceStateRef = useRef<ReferenceViewsState | null>(
+    referenceViews?.state ?? null
+  );
+
+  useEffect(() => {
+    referenceStateRef.current = referenceViews?.state ?? null;
+  }, [referenceViews?.state]);
 
   useEffect(() => {
     layoutRef.current = viewportLayout;
@@ -251,6 +585,7 @@ export const CadViewport3D: React.FC<CadViewport3DProps> = ({
     if (perspCameraRef.current) {
       perspCameraRef.current.position.set(x, y, z);
       perspCameraRef.current.lookAt(target);
+      perspCameraRef.current.updateMatrixWorld(true);
     }
 
     if (orthoCameraRef.current && containerRef.current) {
@@ -265,13 +600,87 @@ export const CadViewport3D: React.FC<CadViewport3DProps> = ({
       orthoCameraRef.current.position.set(x, y, z);
       orthoCameraRef.current.lookAt(target);
       orthoCameraRef.current.updateProjectionMatrix();
+      orthoCameraRef.current.updateMatrixWorld(true);
     }
 
+    const [px, py, pz] = orbitRef.current.pivot;
     setCameraHud({
       azDeg: Math.round(((theta * 180) / Math.PI) % 360),
       elDeg: Math.round(90 - (phi * 180) / Math.PI),
       distMm: Math.round(radius * 1000),
+      targetX: Number(target.x.toFixed(6)),
+      targetY: Number(target.y.toFixed(6)),
+      targetZ: Number(target.z.toFixed(6)),
+      eyeX: Number(x.toFixed(6)),
+      eyeY: Number(y.toFixed(6)),
+      eyeZ: Number(z.toFixed(6)),
+      pivotX: Number(px.toFixed(6)),
+      pivotY: Number(py.toFixed(6)),
+      pivotZ: Number(pz.toFixed(6)),
+      pivotSource: orbitRef.current.pivotSource,
     });
+  };
+
+  /**
+   * Casts a ray from the center of the active 3D camera (NDC 0, 0) against
+   * visible CAD part and destruction meshes. Returns the closest world-space
+   * intersection point, or null if the ray misses all objects.
+   */
+  const raycastCenterObjectHit = (): Vec3Tuple | null => {
+    const rayCam =
+      layoutRef.current === 'single' && projRef.current === 'orthographic'
+        ? orthoCameraRef.current
+        : perspCameraRef.current;
+    if (!rayCam) return null;
+
+    rayCam.updateMatrixWorld(true);
+    rayCam.updateProjectionMatrix();
+
+    const targets: THREE.Object3D[] = [];
+    const partGroup = partGroupRef.current;
+    if (partGroup && partGroup.visible) {
+      for (const child of partGroup.children) {
+        if (child instanceof THREE.Mesh && child.visible && child.userData?.partId) {
+          child.updateWorldMatrix(true, false);
+          targets.push(child);
+        }
+      }
+    }
+
+    const dGroup = destructionGroupRef.current;
+    if (dGroup && dGroup.visible) {
+      for (const child of dGroup.children) {
+        if (!child.visible) continue;
+        if (child instanceof THREE.Mesh) {
+          child.updateWorldMatrix(true, false);
+          targets.push(child);
+        } else if (child instanceof THREE.Group) {
+          for (const sub of child.children) {
+            if (sub instanceof THREE.Mesh && sub.visible) {
+              sub.updateWorldMatrix(true, false);
+              targets.push(sub);
+            }
+          }
+        }
+      }
+    }
+
+    if (targets.length === 0) return null;
+
+    const raycaster = centerRaycasterRef.current;
+    raycaster.setFromCamera(centerNdcRef.current, rayCam);
+    const hits = raycaster.intersectObjects(targets, false);
+    for (const hit of hits) {
+      if (
+        hit.distance > 0 &&
+        Number.isFinite(hit.point.x) &&
+        Number.isFinite(hit.point.y) &&
+        Number.isFinite(hit.point.z)
+      ) {
+        return [hit.point.x, hit.point.y, hit.point.z];
+      }
+    }
+    return null;
   };
 
   const fitCameraToParts = (targetParts: CadPart[]) => {
@@ -330,6 +739,10 @@ export const CadViewport3D: React.FC<CadViewport3DProps> = ({
     orbitRef.current.theta = WGPU_ISO_THETA;
     orbitRef.current.phi = WGPU_ISO_PHI;
     orbitRef.current.radius = r;
+    orbitRef.current.dragAnchor = null;
+    orbitRef.current.pivot = [0, 0, 0];
+    orbitRef.current.pivotSource = 'idle';
+    setIsOrbiting(false);
 
     syncCamerasFromOrbit();
   };
@@ -472,13 +885,198 @@ export const CadViewport3D: React.FC<CadViewport3DProps> = ({
     scene.add(sparksLine);
     sparksLineRef.current = sparksLine;
 
+    // ZBrush Dual-Ring 3D Surface Brush Cursor + Mirror Symmetry Ring
+    const buildBrushRingHelper = (hexColor: number) => {
+      const g = new THREE.Group();
+      const segs = 48;
+      const outerPts: THREE.Vector3[] = [];
+      const innerPts: THREE.Vector3[] = [];
+      for (let i = 0; i <= segs; i++) {
+        const a = (i / segs) * Math.PI * 2;
+        outerPts.push(new THREE.Vector3(Math.cos(a), Math.sin(a), 0.0004));
+        innerPts.push(new THREE.Vector3(Math.cos(a) * 0.48, Math.sin(a) * 0.48, 0.0005));
+      }
+      const outerGeom = new THREE.BufferGeometry().setFromPoints(outerPts);
+      const innerGeom = new THREE.BufferGeometry().setFromPoints(innerPts);
+      const pinGeom = new THREE.BufferGeometry().setFromPoints([
+        new THREE.Vector3(0, 0, 0),
+        new THREE.Vector3(0, 0, 0.45),
+      ]);
+      const outerMat = new THREE.LineBasicMaterial({
+        color: hexColor,
+        depthTest: false,
+        transparent: true,
+        opacity: 0.95,
+      });
+      const innerMat = new THREE.LineBasicMaterial({
+        color: hexColor,
+        depthTest: false,
+        transparent: true,
+        opacity: 0.55,
+      });
+      const outerLine = new THREE.Line(outerGeom, outerMat);
+      const innerLine = new THREE.Line(innerGeom, innerMat);
+      const pinLine = new THREE.Line(pinGeom, outerMat);
+      outerLine.renderOrder = 999;
+      innerLine.renderOrder = 999;
+      pinLine.renderOrder = 999;
+      g.add(outerLine, innerLine, pinLine);
+      g.visible = false;
+      return g;
+    };
+
+    const cursorRoot = new THREE.Group();
+    const primaryCursor = buildBrushRingHelper(0xf43f5e);
+    const mirrorCursor = buildBrushRingHelper(0xd946ef);
+    cursorRoot.add(primaryCursor, mirrorCursor);
+    scene.add(cursorRoot);
+    sculptCursorGroupRef.current = cursorRoot;
+    sculptPrimaryCursorRef.current = primaryCursor;
+    sculptMirrorCursorRef.current = mirrorCursor;
+
     syncCamerasFromOrbit();
 
-    if (onRegisterCapture) {
-      onRegisterCapture(() => {
-        if (!rendererRef.current) return null;
-        return rendererRef.current.domElement.toDataURL('image/png');
+    const performViewportCapture = (
+      captureOptions?: CaptureViewportOptions
+    ): CaptureViewportResult | null => {
+      if (!rendererRef.current) return null;
+      const glCanvas = rendererRef.current.domElement;
+
+      const requestedSlot = resolveRequestedViewSlot({
+        cameraPreset: captureOptions?.cameraPreset,
+        view: captureOptions?.view,
+        cameraAzimuthDeg: captureOptions?.cameraAzimuthDeg,
+        cameraElevationDeg: captureOptions?.cameraElevationDeg,
+        activeViewportView: activeViewRef.current,
       });
+
+      const hasExplicitCameraRequest = Boolean(
+        captureOptions?.cameraPreset ||
+          captureOptions?.view ||
+          typeof captureOptions?.cameraAzimuthDeg === 'number' ||
+          typeof captureOptions?.cameraElevationDeg === 'number'
+      );
+
+      // If an explicit view preset or angle was requested (e.g. side view 'right'/'side', 'front', 'top', 'left', 'back'),
+      // orient a capture camera to that exact viewpoint and render the 3D scene before capturing.
+      if (hasExplicitCameraRequest && sceneRef.current && perspCameraRef.current) {
+        const w = Math.max(1, container.clientWidth);
+        const h = Math.max(1, container.clientHeight);
+        const vPersp = viewsCameraRef.current.perspective;
+        const target = vPersp.target.clone();
+        const dist = Math.max(0.02, vPersp.radius);
+
+        const prevPos = perspCameraRef.current.position.clone();
+        const prevUp = perspCameraRef.current.up.clone();
+        const prevQuat = perspCameraRef.current.quaternion.clone();
+
+        if (requestedSlot === 'right') {
+          perspCameraRef.current.position.set(target.x + dist, target.y, target.z);
+          perspCameraRef.current.up.set(0, 1, 0);
+        } else if (requestedSlot === 'left') {
+          perspCameraRef.current.position.set(target.x - dist, target.y, target.z);
+          perspCameraRef.current.up.set(0, 1, 0);
+        } else if (requestedSlot === 'front') {
+          perspCameraRef.current.position.set(target.x, target.y, target.z + dist);
+          perspCameraRef.current.up.set(0, 1, 0);
+        } else if (requestedSlot === 'back') {
+          perspCameraRef.current.position.set(target.x, target.y, target.z - dist);
+          perspCameraRef.current.up.set(0, 1, 0);
+        } else if (requestedSlot === 'top') {
+          perspCameraRef.current.position.set(target.x, target.y + dist, target.z);
+          perspCameraRef.current.up.set(0, 0, -1);
+        } else {
+          const theta = vPersp.theta ?? WGPU_ISO_THETA;
+          const phi = vPersp.phi ?? WGPU_ISO_PHI;
+          perspCameraRef.current.position.set(
+            target.x + dist * Math.sin(phi) * Math.cos(theta),
+            target.y + dist * Math.cos(phi),
+            target.z + dist * Math.sin(phi) * Math.sin(theta)
+          );
+          perspCameraRef.current.up.set(0, 1, 0);
+        }
+
+        perspCameraRef.current.lookAt(target);
+        perspCameraRef.current.aspect = w / h;
+        perspCameraRef.current.updateProjectionMatrix();
+
+        // Ensure shaded surfaces are visible during capture even if user was in an ortho wireframe pane
+        if (partGroupRef.current) {
+          partGroupRef.current.traverse((child) => {
+            if (child instanceof THREE.Mesh && child.userData?.partId) {
+              child.material.visible = true;
+            }
+          });
+        }
+
+        rendererRef.current.setScissorTest(false);
+        rendererRef.current.setViewport(0, 0, w, h);
+        rendererRef.current.render(sceneRef.current, perspCameraRef.current);
+
+        // Restore camera transform state
+        perspCameraRef.current.position.copy(prevPos);
+        perspCameraRef.current.up.copy(prevUp);
+        perspCameraRef.current.quaternion.copy(prevQuat);
+        perspCameraRef.current.updateProjectionMatrix();
+      }
+
+      // Check if a matching reference image exists for the requested view
+      const selectedRef =
+        captureOptions?.includeReference === false
+          ? null
+          : selectReferenceForCapture(referenceStateRef.current, {
+              cameraPreset: captureOptions?.cameraPreset,
+              view: captureOptions?.view,
+              cameraAzimuthDeg: captureOptions?.cameraAzimuthDeg,
+              cameraElevationDeg: captureOptions?.cameraElevationDeg,
+              activeViewportView: activeViewRef.current,
+            });
+
+      if (selectedRef) {
+        const refImg = getCachedReferenceImageElement(selectedRef.entry.dataUrl);
+        if (refImg) {
+          const comp = compositeReferenceLeftOfCadCanvas(
+            refImg,
+            selectedRef.entry.width,
+            selectedRef.entry.height,
+            glCanvas,
+            getReferenceSlotLabelRu(selectedRef.matchedSlot)
+          );
+          if (hasExplicitCameraRequest) {
+            renderOnceRef.current?.();
+          }
+          return {
+            dataUrl: comp.dataUrl,
+            width: comp.width,
+            height: comp.height,
+            requestedSlot,
+            matchedSlot: selectedRef.matchedSlot,
+            referenceAttached: true,
+          };
+        }
+      }
+
+      const rawDataUrl = glCanvas.toDataURL('image/png');
+      const rawW = Math.max(1, glCanvas.width || glCanvas.clientWidth || 800);
+      const rawH = Math.max(1, glCanvas.height || glCanvas.clientHeight || 600);
+      if (hasExplicitCameraRequest) {
+        renderOnceRef.current?.();
+      }
+      return {
+        dataUrl: rawDataUrl,
+        width: rawW,
+        height: rawH,
+        requestedSlot,
+        matchedSlot: null,
+        referenceAttached: false,
+      };
+    };
+
+    if (onRegisterCapture) {
+      onRegisterCapture(
+        (opts) => performViewportCapture(opts)?.dataUrl ?? null,
+        (opts) => performViewportCapture(opts)
+      );
     }
 
     const quadCam = new THREE.OrthographicCamera(
@@ -675,6 +1273,8 @@ export const CadViewport3D: React.FC<CadViewport3DProps> = ({
       disposed = true;
       renderOnceRef.current = null;
       cancelAnimationFrame(animId);
+      if (sculptDragRafRef.current) cancelAnimationFrame(sculptDragRafRef.current);
+      if (sculptHoverRafRef.current) cancelAnimationFrame(sculptHoverRafRef.current);
       clearTimeout(timeoutId);
       resizeObserver.disconnect();
       container.removeEventListener('mousedown', handleNativeMiddleDown);
@@ -781,19 +1381,46 @@ export const CadViewport3D: React.FC<CadViewport3DProps> = ({
           metalness: 0.15,
         });
       } else {
-        material = new THREE.MeshStandardMaterial({
-          color: new THREE.Color(matSpec.colorHex),
-          roughness: matSpec.roughness,
-          metalness: matSpec.metalness,
-          flatShading: renderMode === 'flat_shading',
-          emissive: isSelected
-            ? new THREE.Color(0x1e293b)
-            : new THREE.Color(0x000000),
-          emissiveIntensity: isSelected ? 0.22 : 0,
-          polygonOffset: true,
-          polygonOffsetFactor: 1,
-          polygonOffsetUnits: 1,
-        });
+        const isSculptMatcap =
+          activeWorkbench === 'sculpting' &&
+          sculpting &&
+          sculpting.config.clayMatcap !== 'cad_pbr';
+        const matcapPreset = isSculptMatcap
+          ? SCULPT_MATCAP_CATALOG.find(
+              (m) => m.id === sculpting.config.clayMatcap
+            )
+          : null;
+        const matcapTex = matcapPreset
+          ? getSculptMatcapTexture(matcapPreset.id)
+          : null;
+
+        if (matcapTex && renderMode === 'shaded') {
+          material = new THREE.MeshMatcapMaterial({
+            matcap: matcapTex,
+            flatShading: false,
+            polygonOffset: true,
+            polygonOffsetFactor: 1,
+            polygonOffsetUnits: 1,
+          });
+        } else {
+          material = new THREE.MeshStandardMaterial({
+            color: new THREE.Color(
+              matcapPreset ? matcapPreset.colorHex : matSpec.colorHex
+            ),
+            roughness: matcapPreset ? matcapPreset.roughness : matSpec.roughness,
+            metalness: matcapPreset ? matcapPreset.metalness : matSpec.metalness,
+            flatShading: renderMode === 'flat_shading',
+            emissive: matcapPreset
+              ? new THREE.Color(matcapPreset.emissiveHex)
+              : isSelected
+                ? new THREE.Color(0x1e293b)
+                : new THREE.Color(0x000000),
+            emissiveIntensity: matcapPreset ? 0.25 : isSelected ? 0.22 : 0,
+            polygonOffset: true,
+            polygonOffsetFactor: 1,
+            polygonOffsetUnits: 1,
+          });
+        }
       }
 
       const meshObj = new THREE.Mesh(geom, material);
@@ -880,9 +1507,10 @@ export const CadViewport3D: React.FC<CadViewport3DProps> = ({
         meshObj.add(bMesh);
       }
 
-      // 4. Crisp CAD Feature Edges in Shaded / Flat / FEA modes
+      // 4. Crisp CAD Feature Edges in Shaded / Flat / FEA modes (skipped in organic Sculpting workbench)
       if (
         showCadEdges &&
+        activeWorkbench !== 'sculpting' &&
         (renderMode === 'shaded' ||
           renderMode === 'flat_shading' ||
           renderMode === 'fea_heatmap')
@@ -896,6 +1524,23 @@ export const CadViewport3D: React.FC<CadViewport3DProps> = ({
         const edgesMesh = new THREE.LineSegments(edgesGeom, edgesMat);
         edgesMesh.userData = { isCadEdgesOverlay: true };
         meshObj.add(edgesMesh);
+      }
+
+      // 5. ZBrush Polyframe Overlay when enabled in Sculpting mode
+      if (
+        activeWorkbench === 'sculpting' &&
+        sculpting?.config.wireframeOverlay &&
+        renderMode !== 'wireframe'
+      ) {
+        const polyWfGeom = new THREE.WireframeGeometry(geom);
+        const polyWfMat = new THREE.LineBasicMaterial({
+          color: 0x1e1424,
+          transparent: true,
+          opacity: 0.32,
+        });
+        const polyWfMesh = new THREE.LineSegments(polyWfGeom, polyWfMat);
+        polyWfMesh.userData = { isWfOverlay: true };
+        meshObj.add(polyWfMesh);
       }
 
       group.add(meshObj);
@@ -931,7 +1576,34 @@ export const CadViewport3D: React.FC<CadViewport3DProps> = ({
       }
     }
     renderOnceRef.current?.();
-  }, [parts, joints, selectedPartId, renderMode, showCadEdges, showReferenceGrid, materials, feaResult, deformScale, viewportLayout, activeView]);
+  }, [
+    parts,
+    joints,
+    selectedPartId,
+    renderMode,
+    showCadEdges,
+    showReferenceGrid,
+    materials,
+    feaResult,
+    deformScale,
+    viewportLayout,
+    activeView,
+    activeWorkbench,
+    sculpting?.config.clayMatcap,
+    sculpting?.config.wireframeOverlay,
+  ]);
+
+  useEffect(() => {
+    if (activeWorkbench !== 'sculpting') {
+      if (sculptPrimaryCursorRef.current) {
+        sculptPrimaryCursorRef.current.visible = false;
+      }
+      if (sculptMirrorCursorRef.current) {
+        sculptMirrorCursorRef.current.visible = false;
+      }
+      renderOnceRef.current?.();
+    }
+  }, [activeWorkbench]);
 
   // Build 3D Fracture Shard Meshes & Bench Surface incrementally when a DestructionCache starts or streams new shards
   useEffect(() => {
@@ -1685,7 +2357,262 @@ export const CadViewport3D: React.FC<CadViewport3DProps> = ({
     }
   };
 
+  const raycastSculptPointerHit = (clientX: number, clientY: number) => {
+    if (!containerRef.current || !partGroupRef.current) return null;
+    const rect = containerRef.current.getBoundingClientRect();
+    if (rect.width <= 0 || rect.height <= 0) return null;
+
+    const s = sculptScratchRef.current;
+    s.ndc.set(
+      ((clientX - rect.left) / rect.width) * 2 - 1,
+      -((clientY - rect.top) / rect.height) * 2 + 1
+    );
+
+    const rayCam =
+      layoutRef.current === 'single' && projRef.current === 'orthographic'
+        ? orthoCameraRef.current
+        : perspCameraRef.current;
+    if (!rayCam) return null;
+
+    rayCam.updateMatrixWorld(true);
+    const raycaster = sculptRaycasterRef.current;
+    raycaster.setFromCamera(s.ndc, rayCam);
+
+    const candidateMeshes: THREE.Mesh[] = [];
+    for (const child of partGroupRef.current.children) {
+      if (
+        child instanceof THREE.Mesh &&
+        child.visible &&
+        child.userData?.partId
+      ) {
+        child.updateWorldMatrix(true, false);
+        candidateMeshes.push(child);
+      }
+    }
+    if (candidateMeshes.length === 0) return null;
+
+    // Prefer selected part if hit, otherwise closest visible part
+    const hits = raycaster.intersectObjects(candidateMeshes, false);
+    if (hits.length === 0) return null;
+
+    const hit =
+      hits.find((h) => h.object.userData?.partId === selectedPartId) || hits[0];
+    const meshObj = hit.object as THREE.Mesh;
+    const partId = String(meshObj.userData?.partId || selectedPartId);
+
+    s.invMat4.copy(meshObj.matrixWorld).invert();
+    s.localPt.copy(hit.point).applyMatrix4(s.invMat4);
+
+    // Smooth barycentric-interpolated surface normal so brush strokes & cursor never jitter
+    if (hit.face) {
+      s.faceNormal.copy(hit.face.normal);
+    } else {
+      s.faceNormal.set(0, 1, 0);
+    }
+    const geom = meshObj.geometry as THREE.BufferGeometry;
+    const posAttr = geom.getAttribute('position') as THREE.BufferAttribute | undefined;
+    const normAttr = geom.getAttribute('normal') as THREE.BufferAttribute | undefined;
+    if (hit.face && posAttr && normAttr) {
+      const { a, b, c } = hit.face;
+      s.vA.fromBufferAttribute(posAttr, a);
+      s.vB.fromBufferAttribute(posAttr, b);
+      s.vC.fromBufferAttribute(posAttr, c);
+      if (THREE.Triangle.getBarycoord(s.localPt, s.vA, s.vB, s.vC, s.bary)) {
+        s.nA.fromBufferAttribute(normAttr, a);
+        s.nB.fromBufferAttribute(normAttr, b);
+        s.nC.fromBufferAttribute(normAttr, c);
+        s.interp
+          .set(0, 0, 0)
+          .addScaledVector(s.nA, s.bary.x)
+          .addScaledVector(s.nB, s.bary.y)
+          .addScaledVector(s.nC, s.bary.z);
+        if (s.interp.lengthSq() > 1e-8) {
+          s.faceNormal.copy(s.interp.normalize());
+        }
+      }
+    }
+
+    s.normMat3.getNormalMatrix(meshObj.matrixWorld);
+    s.worldNormal.copy(s.faceNormal).applyMatrix3(s.normMat3).normalize();
+
+    return {
+      partId,
+      meshObj,
+      worldPoint: hit.point.clone(),
+      worldNormal: s.worldNormal.clone(),
+      localPosition: [s.localPt.x, s.localPt.y, s.localPt.z] as [
+        number,
+        number,
+        number,
+      ],
+      localNormal: [s.faceNormal.x, s.faceNormal.y, s.faceNormal.z] as [
+        number,
+        number,
+        number,
+      ],
+    };
+  };
+
+  const raycastDragPlaneLocal = (
+    clientX: number,
+    clientY: number,
+    worldPlane: THREE.Plane,
+    meshObj: THREE.Mesh
+  ) => {
+    if (!containerRef.current) return null;
+    const rect = containerRef.current.getBoundingClientRect();
+    if (rect.width <= 0 || rect.height <= 0) return null;
+
+    const s = sculptScratchRef.current;
+    s.ndc.set(
+      ((clientX - rect.left) / rect.width) * 2 - 1,
+      -((clientY - rect.top) / rect.height) * 2 + 1
+    );
+
+    const rayCam =
+      layoutRef.current === 'single' && projRef.current === 'orthographic'
+        ? orthoCameraRef.current
+        : perspCameraRef.current;
+    if (!rayCam) return null;
+
+    rayCam.updateMatrixWorld(true);
+    const raycaster = sculptRaycasterRef.current;
+    raycaster.setFromCamera(s.ndc, rayCam);
+
+    if (!raycaster.ray.intersectPlane(worldPlane, s.worldHit)) return null;
+
+    meshObj.updateWorldMatrix(true, false);
+    s.invMat4.copy(meshObj.matrixWorld).invert();
+    s.localPt.copy(s.worldHit).applyMatrix4(s.invMat4);
+    return {
+      worldPoint: s.worldHit,
+      localPosition: [s.localPt.x, s.localPt.y, s.localPt.z] as [
+        number,
+        number,
+        number,
+      ],
+    };
+  };
+
+  const syncSessionToMeshObj = (
+    meshObj: THREE.Mesh,
+    sculptSession: SculptStrokeSession,
+    topologyChanged: boolean,
+    stampLocalPos?: [number, number, number],
+    brushRadiusM?: number
+  ) => {
+    const geom = meshObj.geometry as THREE.BufferGeometry;
+    const { dynMesh } = sculptSession;
+
+    const existingPos = geom.getAttribute('position') as THREE.BufferAttribute | undefined;
+    const existingNorm = geom.getAttribute('normal') as THREE.BufferAttribute | undefined;
+    const existingIdx = geom.getIndex() as THREE.BufferAttribute | null;
+
+    const res = dynMesh.exportCompactBuffersInto(
+      existingPos?.array as Float32Array | undefined,
+      existingNorm?.array as Float32Array | undefined,
+      existingIdx?.array as Uint32Array | undefined
+    );
+
+    if (res.reallocated || !existingPos || !existingNorm || !existingIdx) {
+      geom.setAttribute('position', new THREE.BufferAttribute(res.vertices, 3));
+      geom.setAttribute('normal', new THREE.BufferAttribute(res.normals, 3));
+      geom.setIndex(new THREE.BufferAttribute(res.indices, 1));
+    } else {
+      existingPos.needsUpdate = true;
+      existingNorm.needsUpdate = true;
+      if (topologyChanged) {
+        existingIdx.needsUpdate = true;
+      }
+    }
+    geom.setDrawRange(0, res.indexCount);
+
+    // Keep Polyframe wireframe overlay updated live using reusable growable buffer + drawRange
+    for (const sub of meshObj.children) {
+      if (sub instanceof THREE.LineSegments && sub.userData?.isWfOverlay && sub.visible) {
+        const wfPosAttr = sub.geometry.getAttribute('position') as THREE.BufferAttribute | undefined;
+        const wfRes = dynMesh.exportWireframeEdgePositionsInto(
+          wfPosAttr?.array as Float32Array | undefined
+        );
+        if (wfRes.reallocated || !wfPosAttr) {
+          sub.geometry.setAttribute(
+            'position',
+            new THREE.BufferAttribute(wfRes.positions, 3)
+          );
+        } else {
+          wfPosAttr.needsUpdate = true;
+        }
+        sub.geometry.setDrawRange(0, wfRes.vertexCount);
+      }
+    }
+
+    // Incrementally expand boundingSphere in O(1) so Raycaster stays valid without full O(V) scans per frame
+    if (stampLocalPos && brushRadiusM && geom.boundingSphere) {
+      const bs = geom.boundingSphere;
+      const distToStamp = Math.hypot(
+        stampLocalPos[0] - bs.center.x,
+        stampLocalPos[1] - bs.center.y,
+        stampLocalPos[2] - bs.center.z
+      );
+      const neededR = distToStamp + brushRadiusM * 1.65;
+      if (neededR > bs.radius) {
+        bs.radius = neededR;
+      }
+    } else if (!geom.boundingSphere) {
+      geom.computeBoundingSphere();
+    }
+  };
+
+  const updateSculptCursor3D = (
+    hit: {
+      worldPoint: THREE.Vector3;
+      worldNormal: THREE.Vector3;
+    } | null
+  ) => {
+    const primary = sculptPrimaryCursorRef.current;
+    const mirror = sculptMirrorCursorRef.current;
+    if (!primary || !mirror) return;
+
+    if (!hit || activeWorkbench !== 'sculpting' || !sculpting) {
+      primary.visible = false;
+      mirror.visible = false;
+      return;
+    }
+
+    const s = sculptScratchRef.current;
+    const radiusM = Math.max(0.001, sculpting.config.radiusMm * 0.001);
+    s.quat.setFromUnitVectors(s.zAxis, hit.worldNormal);
+
+    primary.position.copy(hit.worldPoint);
+    primary.quaternion.copy(s.quat);
+    primary.scale.setScalar(radiusM);
+    primary.visible = true;
+
+    if (
+      sculpting.config.symmetry.x &&
+      Math.abs(hit.worldPoint.x) > 1e-4
+    ) {
+      s.mirrorPos.set(-hit.worldPoint.x, hit.worldPoint.y, hit.worldPoint.z);
+      s.mirrorNorm.set(-hit.worldNormal.x, hit.worldNormal.y, hit.worldNormal.z).normalize();
+      s.mirrorQuat.setFromUnitVectors(s.zAxis, s.mirrorNorm);
+      mirror.position.copy(s.mirrorPos);
+      mirror.quaternion.copy(s.mirrorQuat);
+      mirror.scale.setScalar(radiusM);
+      mirror.visible = true;
+    } else {
+      mirror.visible = false;
+    }
+  };
+
   const handleMouseDown = (e: React.MouseEvent<HTMLDivElement>) => {
+    if (
+      (e.target as HTMLElement | null)?.closest(
+        'button, input, select, textarea, a'
+      )
+    ) {
+      return;
+    }
+
     const vp = getViewportAtCoords(e.clientX, e.clientY);
     activeInteractionViewportRef.current = vp;
 
@@ -1697,13 +2624,250 @@ export const CadViewport3D: React.FC<CadViewport3DProps> = ({
         time: performance.now(),
       };
     }
+
+    // ZBrush-style 3D Surface Sculpting on Left Click when cursor hits the mesh
+    if (
+      activeWorkbench === 'sculpting' &&
+      sculpting &&
+      e.button === 0 &&
+      !destructionCache
+    ) {
+      const hit = raycastSculptPointerHit(e.clientX, e.clientY);
+      if (hit) {
+        updateSculptCursor3D(hit);
+        if (hit.partId !== selectedPartId) {
+          onSelectPart(hit.partId);
+        }
+        const geom = hit.meshObj.geometry as THREE.BufferGeometry;
+        const posAttr = geom.getAttribute('position') as THREE.BufferAttribute;
+        const normAttr = geom.getAttribute('normal') as THREE.BufferAttribute;
+        const indexAttr = geom.getIndex();
+        if (posAttr && normAttr && indexAttr) {
+          const effectiveConfig: SculptBrushConfig = {
+            ...sculpting.config,
+            dyntopo: resolveSculptDyntopoConfig(sculpting.config),
+            brush: e.shiftKey ? 'smooth' : sculpting.config.brush,
+            invert: e.altKey
+              ? !sculpting.config.invert
+              : sculpting.config.invert,
+          };
+          const sculptSession = createSculptStrokeSessionFromBuffers(
+            posAttr.array as Float32Array,
+            indexAttr.array as Uint32Array,
+            effectiveConfig
+          );
+          const firstPoint: SculptStrokePoint = {
+            position: hit.localPosition,
+            normal: hit.localNormal,
+          };
+          const stepRes = stepSculptStrokeSession(sculptSession, firstPoint);
+          const brushRadiusM = Math.max(0.0005, effectiveConfig.radiusMm * 0.001);
+          hit.meshObj.frustumCulled = false;
+          syncSessionToMeshObj(
+            hit.meshObj,
+            sculptSession,
+            stepRes.topologyChanged,
+            firstPoint.position,
+            brushRadiusM
+          );
+
+          // Hide CAD edge wireframe sub-children during live sculpting so edges don't lag
+          for (const sub of hit.meshObj.children) {
+            if (sub.userData?.isCadEdgesOverlay) {
+              sub.visible = false;
+            }
+          }
+
+          const rayCam =
+            layoutRef.current === 'single' && projRef.current === 'orthographic'
+              ? orthoCameraRef.current
+              : perspCameraRef.current;
+          const sc = sculptScratchRef.current;
+          if (rayCam) {
+            rayCam.getWorldDirection(sc.camForward);
+          } else {
+            sc.camForward.set(0, 0, -1);
+          }
+          const dragPlaneWorld = new THREE.Plane().setFromNormalAndCoplanarPoint(
+            sc.camForward.clone().negate(),
+            hit.worldPoint
+          );
+
+          sculptSessionRef.current = {
+            partId: hit.partId,
+            meshObj: hit.meshObj,
+            sculptSession,
+            effectiveConfig,
+            points: [firstPoint],
+            lastLocalPos: hit.localPosition,
+            lastLocalNormal: hit.localNormal,
+            dragPlaneWorld,
+          };
+          setIsSculptingStroke(true);
+          if (sculptTriCountElRef.current) {
+            sculptTriCountElRef.current.textContent = `· ${sculptSession.dynMesh.activeTriangleCount.toLocaleString('ru-RU')} тр.`;
+          }
+          return;
+        }
+      }
+    }
+
     orbitRef.current.isDragging = true;
     orbitRef.current.isPanning = e.button === 2 || e.button === 1 || e.shiftKey;
     orbitRef.current.lastX = e.clientX;
     orbitRef.current.lastY = e.clientY;
+    orbitRef.current.dragAnchor = null;
+  };
+
+  const applyPendingSculptMoveSample = (clientX: number, clientY: number) => {
+    const session = sculptSessionRef.current;
+    if (!session || !sculpting) return;
+
+    const brushRadiusM = Math.max(0.0005, session.effectiveConfig.radiusMm * 0.001);
+    const isPlaneDragBrush =
+      session.effectiveConfig.brush === 'move' ||
+      session.effectiveConfig.brush === 'snake_hook';
+
+    if (isPlaneDragBrush) {
+      const planeHit = raycastDragPlaneLocal(
+        clientX,
+        clientY,
+        session.dragPlaneWorld,
+        session.meshObj
+      );
+      if (planeHit) {
+        const sc = sculptScratchRef.current;
+        sc.normMat3.getNormalMatrix(session.meshObj.matrixWorld);
+        sc.worldNormal
+          .set(
+            session.lastLocalNormal[0],
+            session.lastLocalNormal[1],
+            session.lastLocalNormal[2]
+          )
+          .applyMatrix3(sc.normMat3)
+          .normalize();
+        updateSculptCursor3D({
+          worldPoint: planeHit.worldPoint,
+          worldNormal: sc.worldNormal,
+        });
+
+        const [lx, ly, lz] = session.lastLocalPos;
+        const [nx, ny, nz] = planeHit.localPosition;
+        const dist = Math.hypot(nx - lx, ny - ly, nz - lz);
+        const minSpacing = Math.max(0.0004, brushRadiusM * 0.16);
+        if (dist >= minSpacing) {
+          // For fast mouse sweeps with Snake Hook, interpolate at most 2 substeps so pulled necks stay smooth
+          const substeps =
+            session.effectiveConfig.brush === 'snake_hook' && dist > brushRadiusM * 0.7
+              ? 2
+              : 1;
+          let anyTopoChanged = false;
+          const stepDx = (nx - lx) / substeps;
+          const stepDy = (ny - ly) / substeps;
+          const stepDz = (nz - lz) / substeps;
+          for (let k = 1; k <= substeps; k++) {
+            const ptPos: [number, number, number] = [
+              lx + stepDx * k,
+              ly + stepDy * k,
+              lz + stepDz * k,
+            ];
+            const strokePt: SculptStrokePoint = {
+              position: ptPos,
+              normal: session.lastLocalNormal,
+              delta: [stepDx, stepDy, stepDz],
+            };
+            const stepRes = stepSculptStrokeSession(session.sculptSession, strokePt);
+            if (stepRes.topologyChanged) anyTopoChanged = true;
+            session.points.push(strokePt);
+          }
+          syncSessionToMeshObj(
+            session.meshObj,
+            session.sculptSession,
+            anyTopoChanged,
+            planeHit.localPosition,
+            brushRadiusM
+          );
+          session.lastLocalPos = planeHit.localPosition;
+          if (sculptTriCountElRef.current) {
+            sculptTriCountElRef.current.textContent = `· ${session.sculptSession.dynMesh.activeTriangleCount.toLocaleString('ru-RU')} тр.`;
+          }
+        }
+      }
+      return;
+    }
+
+    const hit = raycastSculptPointerHit(clientX, clientY);
+    if (hit && hit.partId === session.partId) {
+      updateSculptCursor3D(hit);
+      const [lx, ly, lz] = session.lastLocalPos;
+      const [nx, ny, nz] = hit.localPosition;
+      const dist = Math.hypot(nx - lx, ny - ly, nz - lz);
+      const minSpacing = Math.max(0.0004, brushRadiusM * 0.16);
+      if (dist >= minSpacing) {
+        const strokePt: SculptStrokePoint = {
+          position: hit.localPosition,
+          normal: hit.localNormal,
+          delta: [nx - lx, ny - ly, nz - lz],
+        };
+        const stepRes = stepSculptStrokeSession(session.sculptSession, strokePt);
+        syncSessionToMeshObj(
+          session.meshObj,
+          session.sculptSession,
+          stepRes.topologyChanged,
+          hit.localPosition,
+          brushRadiusM
+        );
+        session.points.push(strokePt);
+        session.lastLocalPos = hit.localPosition;
+        session.lastLocalNormal = hit.localNormal;
+        if (sculptTriCountElRef.current) {
+          sculptTriCountElRef.current.textContent = `· ${session.sculptSession.dynMesh.activeTriangleCount.toLocaleString('ru-RU')} тр.`;
+        }
+      }
+    }
   };
 
   const handleMouseMove = (e: React.MouseEvent<HTMLDivElement>) => {
+    // Active 3D sculpting stroke: coalesce rapid mouse events to 1 batch per animation frame
+    if (sculptSessionRef.current && sculpting) {
+      pendingSculptMoveRef.current = { x: e.clientX, y: e.clientY };
+      if (!sculptDragRafRef.current) {
+        sculptDragRafRef.current = requestAnimationFrame(() => {
+          sculptDragRafRef.current = 0;
+          const sample = pendingSculptMoveRef.current;
+          pendingSculptMoveRef.current = null;
+          if (sample) {
+            applyPendingSculptMoveSample(sample.x, sample.y);
+          }
+        });
+      }
+      return;
+    }
+
+    // Hovering in Sculpting mode: coalesce cursor raycast to at most 1 per animation frame
+    if (
+      activeWorkbench === 'sculpting' &&
+      !orbitRef.current.isDragging &&
+      !destructionCache
+    ) {
+      pendingSculptHoverRef.current = { x: e.clientX, y: e.clientY };
+      if (!sculptHoverRafRef.current) {
+        sculptHoverRafRef.current = requestAnimationFrame(() => {
+          sculptHoverRafRef.current = 0;
+          const sample = pendingSculptHoverRef.current;
+          pendingSculptHoverRef.current = null;
+          if (
+            sample &&
+            !sculptSessionRef.current &&
+            !orbitRef.current.isDragging
+          ) {
+            const hit = raycastSculptPointerHit(sample.x, sample.y);
+            updateSculptCursor3D(hit);
+          }
+        });
+      }
+    }
+
     if (!orbitRef.current.isDragging) return;
     const dx = e.clientX - orbitRef.current.lastX;
     const dy = e.clientY - orbitRef.current.lastY;
@@ -1716,49 +2880,151 @@ export const CadViewport3D: React.FC<CadViewport3DProps> = ({
 
     if (vp === 'perspective') {
       if (isPan) {
-        const panSpeed = cam.radius * 0.0015;
-        cam.target.x -= dx * panSpeed;
-        cam.target.y += dy * panSpeed;
+        const theta = cam.theta ?? WGPU_ISO_THETA;
+        const phi = cam.phi ?? WGPU_ISO_PHI;
+        const [panX, panY, panZ] = computeOrbitPanDelta(
+          theta,
+          phi,
+          cam.radius,
+          dx,
+          dy
+        );
+        cam.target.x += panX;
+        cam.target.y += panY;
+        cam.target.z += panZ;
         orbitRef.current.target.copy(cam.target);
+        orbitRef.current.dragAnchor = null;
       } else {
-        cam.theta = (cam.theta ?? WGPU_ISO_THETA) + dx * 0.008;
-        cam.phi = Math.max(
+        if (dx === 0 && dy === 0) return;
+
+        if (!orbitRef.current.dragAnchor) {
+          syncCamerasFromOrbit();
+          const hitPoint = raycastCenterObjectHit();
+          const isOrtho3D =
+            layoutRef.current === 'single' &&
+            projRef.current === 'orthographic';
+          const startPose = {
+            target: [cam.target.x, cam.target.y, cam.target.z] as Vec3Tuple,
+            radius: cam.radius,
+            theta: cam.theta ?? WGPU_ISO_THETA,
+            phi: cam.phi ?? WGPU_ISO_PHI,
+          };
+          const { anchor, pose: anchoredPose } = createOrbitDragAnchor(
+            startPose,
+            hitPoint,
+            { reanchorOnHit: !isOrtho3D }
+          );
+          orbitRef.current.dragAnchor = anchor;
+          orbitRef.current.pivot = anchor.pivot;
+          orbitRef.current.pivotSource = anchor.source;
+          setIsOrbiting(true);
+          cam.target.set(
+            anchoredPose.target[0],
+            anchoredPose.target[1],
+            anchoredPose.target[2]
+          );
+          cam.radius = anchoredPose.radius;
+          orbitRef.current.target.copy(cam.target);
+          orbitRef.current.radius = cam.radius;
+        }
+
+        const nextTheta = (cam.theta ?? WGPU_ISO_THETA) + dx * 0.008;
+        const nextPhi = Math.max(
           0.12,
           Math.min(Math.PI - 0.12, (cam.phi ?? WGPU_ISO_PHI) - dy * 0.008)
         );
+        const rotated = applyOrbitRotationFromAnchor(
+          orbitRef.current.dragAnchor,
+          nextTheta,
+          nextPhi
+        );
+        cam.theta = rotated.theta;
+        cam.phi = rotated.phi;
+        cam.radius = rotated.radius;
+        cam.target.set(
+          rotated.target[0],
+          rotated.target[1],
+          rotated.target[2]
+        );
         orbitRef.current.theta = cam.theta;
         orbitRef.current.phi = cam.phi;
+        orbitRef.current.radius = cam.radius;
+        orbitRef.current.target.copy(cam.target);
       }
       syncCamerasFromOrbit();
     } else if (vp === 'top') {
-      // Top ortho view: looking down Y axis onto XZ plane. Up vector is -Z (0, 0, -1).
-      // Screen X moves target.X, Screen Y moves target.Z (down screen = +Z in world)
       const panSpeed = cam.radius * 0.0018;
       cam.target.x -= dx * panSpeed;
       cam.target.z -= dy * panSpeed;
     } else if (vp === 'right') {
-      // Right ortho view: looking down X axis onto ZY plane. Up vector is +Y (0, 1, 0).
-      // Screen X moves target.Z, Screen Y moves target.Y
       const panSpeed = cam.radius * 0.0018;
       cam.target.z += dx * panSpeed;
       cam.target.y += dy * panSpeed;
     } else if (vp === 'front') {
-      // Front ortho view: looking along Z axis onto XY plane. Up vector is +Y (0, 1, 0).
-      // Screen X moves target.X, Screen Y moves target.Y
       const panSpeed = cam.radius * 0.0018;
       cam.target.x -= dx * panSpeed;
       cam.target.y += dy * panSpeed;
     }
   };
 
+  const commitActiveSculptSession = () => {
+    if (sculptDragRafRef.current) {
+      cancelAnimationFrame(sculptDragRafRef.current);
+      sculptDragRafRef.current = 0;
+    }
+    const pendingSample = pendingSculptMoveRef.current;
+    pendingSculptMoveRef.current = null;
+    if (pendingSample && sculptSessionRef.current) {
+      applyPendingSculptMoveSample(pendingSample.x, pendingSample.y);
+    }
+
+    const session = sculptSessionRef.current;
+    if (!session) return;
+    sculptSessionRef.current = null;
+    session.meshObj.frustumCulled = true;
+    const geom = session.meshObj.geometry as THREE.BufferGeometry;
+    geom.computeBoundingBox();
+    geom.computeBoundingSphere();
+
+    setIsSculptingStroke(false);
+    if (sculpting && session.points.length > 0) {
+      const targetPart = parts.find((p) => p.id === session.partId);
+      const density = targetPart
+        ? getMaterialById(targetPart.materialId, materials).density
+        : 1800;
+      const finalMesh = finishSculptStrokeSession(session.sculptSession, density);
+      if (sculptTriCountElRef.current) {
+        sculptTriCountElRef.current.textContent = `· ${finalMesh.triangleCount.toLocaleString('ru-RU')} тр.`;
+      }
+      sculpting.onCommitStroke(session.points, session.effectiveConfig, finalMesh);
+    }
+  };
+
+  const commitActiveSculptSessionRef = useRef(commitActiveSculptSession);
+  commitActiveSculptSessionRef.current = commitActiveSculptSession;
+
+  useEffect(() => {
+    if (!isSculptingStroke) return;
+    const onWindowMouseUp = () => {
+      if (sculptSessionRef.current) {
+        commitActiveSculptSessionRef.current();
+      }
+    };
+    window.addEventListener('mouseup', onWindowMouseUp);
+    return () => window.removeEventListener('mouseup', onWindowMouseUp);
+  }, [isSculptingStroke]);
+
   const handleMouseUp = (e: React.MouseEvent<HTMLDivElement>) => {
+    if (sculptSessionRef.current) {
+      commitActiveSculptSession();
+      return;
+    }
     if (e.button === 1) {
       e.preventDefault();
       if (middleDownRef.current) {
         const dx = e.clientX - middleDownRef.current.x;
         const dy = e.clientY - middleDownRef.current.y;
         const dist = Math.hypot(dx, dy);
-        // If distance < 8 pixels, it's a click on the mouse wheel (not a drag)
         if (dist < 8) {
           handleMiddleClickToggle(e.clientX, e.clientY);
         }
@@ -1766,11 +3032,29 @@ export const CadViewport3D: React.FC<CadViewport3DProps> = ({
       }
     }
     orbitRef.current.isDragging = false;
+    orbitRef.current.dragAnchor = null;
+    setIsOrbiting(false);
   };
 
   const handleMouseLeave = () => {
+    if (sculptHoverRafRef.current) {
+      cancelAnimationFrame(sculptHoverRafRef.current);
+      sculptHoverRafRef.current = 0;
+    }
+    pendingSculptHoverRef.current = null;
+    if (sculptSessionRef.current) {
+      commitActiveSculptSession();
+    }
+    if (sculptPrimaryCursorRef.current) {
+      sculptPrimaryCursorRef.current.visible = false;
+    }
+    if (sculptMirrorCursorRef.current) {
+      sculptMirrorCursorRef.current.visible = false;
+    }
     orbitRef.current.isDragging = false;
+    orbitRef.current.dragAnchor = null;
     middleDownRef.current = null;
+    setIsOrbiting(false);
   };
 
   const handleAuxClick = (e: React.MouseEvent<HTMLDivElement>) => {
@@ -1802,6 +3086,17 @@ export const CadViewport3D: React.FC<CadViewport3DProps> = ({
 
   const activePart = parts.find((p) => p.id === selectedPartId) || parts[0];
 
+  useLayoutEffect(() => {
+    if (
+      activeWorkbench === 'sculpting' &&
+      !sculptSessionRef.current &&
+      sculptTriCountElRef.current &&
+      activePart
+    ) {
+      sculptTriCountElRef.current.textContent = `· ${activePart.mesh.triangleCount.toLocaleString('ru-RU')} тр.`;
+    }
+  }, [activeWorkbench, activePart?.mesh.triangleCount, isSculptingStroke]);
+
   const activeDestructionFrame =
     destructionCache && destructionCache.frames.length > 0
       ? destructionCache.frames[
@@ -1822,9 +3117,62 @@ export const CadViewport3D: React.FC<CadViewport3DProps> = ({
       )
     : null;
 
+  const isPerspectiveViewportActive =
+    viewportLayout === 'quad' || activeView === 'perspective';
+  const pivotIndicator = computeOrbitPivotIndicatorState(
+    isOrbiting && isPerspectiveViewportActive,
+    cameraHud.pivotSource,
+    viewportLayout
+  );
+
+  const loadedRefCount = referenceViews
+    ? countLoadedReferenceImages(referenceViews.state)
+    : 0;
+  const activeMatchedRef = referenceViews
+    ? selectReferenceForCapture(referenceViews.state, {
+        activeViewportView: activeView,
+      })
+    : null;
+
+  const handleViewportFilesDrop = async (
+    fileList: FileList | File[] | null,
+    targetSlot: ReferenceViewSlot | 'single' | 'auto' = 'auto'
+  ) => {
+    setIsViewportFileDragOver(false);
+    setViewportDropSlotHover(null);
+    if (!referenceViews || !fileList || fileList.length === 0) return;
+    const incoming = await readImageFilesToIncomingReferences(fileList);
+    if (incoming.length === 0) return;
+
+    referenceViews.onChangeState((prev) =>
+      assignDroppedImagesToReferenceState(prev, incoming, {
+        targetSlot,
+        activeViewportView: activeView,
+      })
+    );
+
+    const slotDesc =
+      targetSlot === 'single'
+        ? 'Универсальный референс'
+        : targetSlot !== 'auto'
+        ? `Вид: ${getReferenceSlotLabelRu(targetSlot)}`
+        : incoming.length > 1
+        ? `${incoming.length} видов объекта`
+        : incoming[0].name;
+    referenceViews.onNotifyPhotoDropped?.(
+      `Загружен референс (${slotDesc}) — приклеится слева при запросе кадра CAD`
+    );
+  };
+
   return (
     <div
       data-testid="cad-viewport"
+      data-camera-az={cameraHud.azDeg}
+      data-camera-el={cameraHud.elDeg}
+      data-camera-target={`${cameraHud.targetX},${cameraHud.targetY},${cameraHud.targetZ}`}
+      data-camera-eye={`${cameraHud.eyeX},${cameraHud.eyeY},${cameraHud.eyeZ}`}
+      data-orbit-pivot={`${cameraHud.pivotX},${cameraHud.pivotY},${cameraHud.pivotZ}`}
+      data-orbit-pivot-source={cameraHud.pivotSource}
       data-destruction-cached={destructionCache ? 'true' : 'false'}
       data-destruction-frame={destructionCache ? destructionFrameIndex : -1}
       data-field-mode={destructionFieldMode}
@@ -1835,7 +3183,9 @@ export const CadViewport3D: React.FC<CadViewport3DProps> = ({
           ? activeDestructionFrame.metrics.activeShardsCount
           : 0
       }
-      className="relative flex-1 h-full bg-[#262b33] overflow-hidden select-none"
+      data-reference-count={loadedRefCount}
+      data-active-reference-slot={activeMatchedRef?.matchedSlot ?? 'none'}
+      className="relative flex-1 h-full bg-[#1a1d23] overflow-hidden select-none"
       onMouseDown={handleMouseDown}
       onMouseMove={handleMouseMove}
       onMouseUp={handleMouseUp}
@@ -1843,11 +3193,286 @@ export const CadViewport3D: React.FC<CadViewport3DProps> = ({
       onAuxClick={handleAuxClick}
       onWheel={handleWheel}
       onContextMenu={(e) => e.preventDefault()}
+      onDragOver={(e) => {
+        if (
+          referenceViews &&
+          e.dataTransfer?.types &&
+          Array.from(e.dataTransfer.types).includes('Files')
+        ) {
+          e.preventDefault();
+          setIsViewportFileDragOver(true);
+        }
+      }}
+      onDragLeave={(e) => {
+        if (e.currentTarget === e.target) {
+          setIsViewportFileDragOver(false);
+          setViewportDropSlotHover(null);
+        }
+      }}
+      onDrop={(e) => {
+        if (referenceViews && e.dataTransfer?.files?.length) {
+          e.preventDefault();
+          void handleViewportFilesDrop(
+            e.dataTransfer.files,
+            viewportDropSlotHover ?? 'auto'
+          );
+        }
+      }}
     >
       {/* WebGL Canvas Container */}
-      <div ref={containerRef} className="w-full h-full cursor-grab active:cursor-grabbing" />
+      <div
+        ref={containerRef}
+        className={`w-full h-full ${
+          activeWorkbench === 'sculpting'
+            ? 'cursor-crosshair'
+            : 'cursor-grab active:cursor-grabbing'
+        }`}
+      />
 
-      {/* Windows WGPU Golden PNG Reference Overlay (1:1 Parity Verification) */}
+      {/* Full-Viewport Drag-and-Drop Overlay for Reference Photos ("перетянуть фото в программу") */}
+      {isViewportFileDragOver && referenceViews && (
+        <div
+          data-testid="viewport-reference-drop-overlay"
+          onDragOver={(e) => {
+            e.preventDefault();
+            e.stopPropagation();
+          }}
+          onDrop={(e) => {
+            e.preventDefault();
+            e.stopPropagation();
+            void handleViewportFilesDrop(
+              e.dataTransfer?.files ?? null,
+              viewportDropSlotHover ?? 'auto'
+            );
+          }}
+          className="absolute inset-0 z-40 bg-[#0d1016]/85 backdrop-blur-md flex flex-col items-center justify-center p-6 gap-4 border-2 border-dashed border-[#38bdf8]"
+        >
+          <div className="flex flex-col items-center gap-1.5 text-center max-w-md">
+            <div className="w-11 h-11 rounded-2xl bg-[#38bdf8]/20 border border-[#38bdf8]/40 flex items-center justify-center text-[#7dd3fc]">
+              <Upload className="w-5 h-5" />
+            </div>
+            <div className="text-sm font-semibold text-zinc-100">
+              Перетащите фото референса в программу
+            </div>
+            <div className="text-xs text-zinc-400">
+              Отпустите в центре для автоопределения (1 картинка или несколько видов по имени файла) либо наведите на конкретный ракурс ниже:
+            </div>
+          </div>
+
+          <div className="grid grid-cols-3 sm:grid-cols-4 gap-2 max-w-xl w-full">
+            <div
+              onDragOver={(e) => {
+                e.preventDefault();
+                e.stopPropagation();
+                setViewportDropSlotHover('single');
+              }}
+              onDrop={(e) => {
+                e.preventDefault();
+                e.stopPropagation();
+                void handleViewportFilesDrop(e.dataTransfer?.files ?? null, 'single');
+              }}
+              className={`p-3 rounded-xl border text-center transition-colors ${
+                viewportDropSlotHover === 'single'
+                  ? 'border-[#38bdf8] bg-[#38bdf8]/25 text-white'
+                  : 'border-white/[0.14] bg-[#161a22]/90 text-zinc-200'
+              }`}
+            >
+              <div className="text-xs font-semibold">Одна картинка</div>
+              <div className="text-[10px] text-zinc-400 mt-0.5">Универсальный вид</div>
+            </div>
+
+            {REFERENCE_VIEW_SLOTS.map((slotMeta) => (
+              <div
+                key={slotMeta.slot}
+                onDragOver={(e) => {
+                  e.preventDefault();
+                  e.stopPropagation();
+                  setViewportDropSlotHover(slotMeta.slot);
+                }}
+                onDrop={(e) => {
+                  e.preventDefault();
+                  e.stopPropagation();
+                  void handleViewportFilesDrop(
+                    e.dataTransfer?.files ?? null,
+                    slotMeta.slot
+                  );
+                }}
+                className={`p-3 rounded-xl border text-center transition-colors ${
+                  viewportDropSlotHover === slotMeta.slot
+                    ? 'border-[#38bdf8] bg-[#38bdf8]/25 text-white'
+                    : 'border-white/[0.14] bg-[#161a22]/90 text-zinc-200'
+                }`}
+              >
+                <div className="text-xs font-semibold">Вид: {slotMeta.shortRu}</div>
+                <div className="text-[10px] text-zinc-400 mt-0.5">{slotMeta.labelEn}</div>
+              </div>
+            ))}
+          </div>
+
+          <button
+            type="button"
+            onClick={() => {
+              setIsViewportFileDragOver(false);
+              setViewportDropSlotHover(null);
+            }}
+            className="px-3 py-1 rounded-lg bg-white/[0.06] hover:bg-white/[0.12] text-xs text-zinc-300 cursor-pointer"
+          >
+            Отмена
+          </button>
+        </div>
+      )}
+
+      {/* Live Left-Side Reference Dock (Stitched on the LEFT of the 3D Sculpture inside Viewport) */}
+      {referenceViews &&
+        referenceViews.state.showOverlayInViewport &&
+        activeMatchedRef && (
+          <div
+            data-testid="viewport-left-reference-dock"
+            onMouseDown={(e) => e.stopPropagation()}
+            className="absolute top-14 bottom-14 left-3 z-20 w-[260px] sm:w-[300px] rounded-xl bg-[#121418]/92 backdrop-blur-md border border-[#38bdf8]/40 shadow-2xl flex flex-col overflow-hidden"
+          >
+            <div className="px-3 py-2 border-b border-white/[0.08] flex items-center justify-between gap-2 bg-[#161922]">
+              <div className="flex items-center gap-1.5 min-w-0">
+                <ImageIcon className="w-3.5 h-3.5 text-[#38bdf8] shrink-0" />
+                <span className="text-xs font-semibold text-zinc-100 truncate">
+                  Референс · {getReferenceSlotLabelRu(activeMatchedRef.matchedSlot)}
+                </span>
+              </div>
+              <button
+                type="button"
+                onClick={() =>
+                  referenceViews.onChangeState((prev) => ({
+                    ...prev,
+                    showOverlayInViewport: false,
+                  }))
+                }
+                aria-label="Скрыть панель референса слева"
+                className="p-1 rounded text-zinc-400 hover:text-white hover:bg-white/[0.08] cursor-pointer"
+              >
+                <X className="w-3.5 h-3.5" />
+              </button>
+            </div>
+            <div className="flex-1 min-h-0 p-2 flex items-center justify-center bg-[#0d0f14]">
+              <img
+                src={activeMatchedRef.entry.dataUrl}
+                alt={activeMatchedRef.entry.name}
+                className="max-h-full max-w-full object-contain rounded"
+              />
+            </div>
+            <div className="px-3 py-1.5 border-t border-white/[0.07] bg-[#161922] flex items-center justify-between text-[10px] text-zinc-400">
+              <span className="truncate">{activeMatchedRef.entry.name}</span>
+              {referenceViews.onRequestCaptureView && (
+                <button
+                  type="button"
+                  onClick={() =>
+                    referenceViews.onRequestCaptureView?.(
+                      activeMatchedRef.requestedSlot
+                    )
+                  }
+                  className="flex items-center gap-1 px-2 py-0.5 rounded bg-[#38bdf8]/20 hover:bg-[#38bdf8]/30 text-[#7dd3fc] font-medium cursor-pointer shrink-0"
+                >
+                  <Camera className="w-3 h-3" />
+                  <span>Склеить кадр</span>
+                </button>
+              )}
+            </div>
+          </div>
+        )}
+
+      {/* Top-Left ZBrush Sculpting Status HUD */}
+      {activeWorkbench === 'sculpting' && sculpting && activePart && (
+        <div
+          data-testid="sculpt-viewport-hud"
+          className="absolute top-3 left-3 pointer-events-none z-10 flex items-center gap-2 px-3 py-1.5 rounded-xl bg-[#121418]/92 border border-fuchsia-400/30 text-xs text-zinc-100 shadow-lg"
+        >
+          <Brush className="w-3.5 h-3.5 text-fuchsia-400 shrink-0" />
+          <span className="font-semibold text-fuchsia-200">
+            {
+              (
+                SCULPT_BRUSH_CATALOG.find(
+                  (b) => b.id === sculpting.config.brush
+                ) || SCULPT_BRUSH_CATALOG[0]
+              ).nameRu.split(' (')[0]
+            }
+          </span>
+          <span
+            className={`px-1.5 py-0.2 rounded text-[10px] font-mono font-bold ${
+              sculpting.config.invert
+                ? 'bg-amber-400/20 text-amber-300'
+                : 'bg-fuchsia-500/25 text-fuchsia-200'
+            }`}
+          >
+            {sculpting.config.invert ? 'ZSub' : 'ZAdd'}
+          </span>
+          <span className="text-[11px] font-mono text-zinc-300 tabular-nums">
+            R={sculpting.config.radiusMm}мм ·{' '}
+            {Math.round(sculpting.config.strength * 100)}%
+          </span>
+          <span
+            data-testid="sculpt-dyntopo-status"
+            className={`text-[11px] font-medium ${
+              resolveSculptDyntopoConfig(sculpting.config).enabled
+                ? 'text-fuchsia-300'
+                : 'text-zinc-500'
+            }`}
+          >
+            · {resolveSculptDyntopoConfig(sculpting.config).enabled ? 'Dyntopo' : 'Фикс. сетка'}
+          </span>
+          <span
+            ref={sculptTriCountElRef}
+            data-testid="sculpt-tri-count"
+            className="text-[11px] font-mono text-emerald-400 tabular-nums"
+          />
+          {isSculptingStroke && (
+            <span className="text-[10px] font-mono text-fuchsia-300">
+              Лепка
+            </span>
+          )}
+        </div>
+      )}
+
+      {/* Subtle Orbit Pivot Reticle (shown only while rotating around a point on an object) */}
+      <div
+        data-testid="orbit-pivot-indicator"
+        data-visible={pivotIndicator.visible ? 'true' : 'false'}
+        aria-hidden="true"
+        className={`pointer-events-none select-none absolute -translate-x-1/2 -translate-y-1/2 z-10 transition-opacity duration-150 ${
+          pivotIndicator.xPct === 25 ? 'left-1/4 top-1/4' : 'left-1/2 top-1/2'
+        } ${pivotIndicator.visible ? 'opacity-100' : 'opacity-0'}`}
+      >
+        <svg
+          width="24"
+          height="24"
+          viewBox="0 0 24 24"
+          fill="none"
+          className="block"
+        >
+          {/* Subtle dark contrast halo so lines stay legible on bright metallic highlights */}
+          <g
+            stroke="rgba(15, 23, 42, 0.55)"
+            strokeWidth="2.2"
+            strokeLinecap="round"
+          >
+            <line x1="12" y1="3.5" x2="12" y2="8" />
+            <line x1="12" y1="16" x2="12" y2="20.5" />
+            <line x1="3.5" y1="12" x2="8" y2="12" />
+            <line x1="16" y1="12" x2="20.5" y2="12" />
+          </g>
+          {/* Crisp understated CAD crosshair lines */}
+          <g
+            stroke="rgba(226, 232, 240, 0.85)"
+            strokeWidth="1.15"
+            strokeLinecap="round"
+          >
+            <line x1="12" y1="3.5" x2="12" y2="8" />
+            <line x1="12" y1="16" x2="12" y2="20.5" />
+            <line x1="3.5" y1="12" x2="8" y2="12" />
+            <line x1="16" y1="12" x2="20.5" y2="12" />
+          </g>
+        </svg>
+      </div>
+
+      {/* Windows WGPU Golden PNG Reference Overlay */}
       {compareOverlayActive && windowsWgpuArtifactUrl && (
         <div
           className="absolute inset-0 pointer-events-none flex items-center justify-center"
@@ -1855,71 +3480,96 @@ export const CadViewport3D: React.FC<CadViewport3DProps> = ({
         >
           <img
             src={windowsWgpuArtifactUrl}
-            alt="Windows WGPU Golden Render"
+            alt="Эталонный рендер WGPU"
             className="w-full h-full object-contain"
           />
-          <div className="absolute top-14 left-1/2 -translate-x-1/2 px-3 py-1 rounded bg-[#0f172ae6] border border-[#f59e0b]/70 text-[11px] font-mono text-[#f59e0b] shadow-lg">
-            Эталон Windows WGPU: {windowsWgpuArtifactUrl} ({compareOpacity}% наложение)
+          <div className="absolute top-14 left-1/2 -translate-x-1/2 px-3 py-1.5 rounded-lg bg-[#121418]/90 backdrop-blur-md border border-amber-400/40 text-[11px] font-mono text-amber-300 shadow-lg">
+            Эталон WGPU ({compareOpacity}%)
           </div>
         </div>
       )}
 
-      {/* Top-Left HUD: WGPU Shader & Camera Telemetry */}
-      <div className="absolute top-3 left-3 pointer-events-none flex flex-col gap-1.5">
-        {!minimalistWindow && (
-          <>
-            <div className="px-2.5 py-1.5 rounded bg-[#12151ce6] border border-[#262b36] flex items-center gap-2">
-              <Compass className="w-3.5 h-3.5 text-[#38bdf8]" />
-              <span className="text-[11px] font-mono text-[#e2e8f0] uppercase">
-                {viewportLayout === 'quad'
-                  ? 'QUAD SPLIT (3D PERSPECTIVE / TOP / RIGHT / FRONT)'
-                  : activeView === 'perspective'
-                    ? `${projectionMode.toUpperCase()} VIEWPORT`
-                    : `${activeView.toUpperCase()} ORTHO VIEW (WIREFRAME)`}
-              </span>
-              <span className="text-[10px] font-mono text-[#f59e0b] px-1.5 py-0.5 rounded bg-[#1b202b]">
-                {viewportLayout === 'quad'
-                  ? '4-VIEW C4D'
-                  : activeView === 'perspective'
-                    ? renderMode.toUpperCase()
-                    : 'WIREFRAME'}
-              </span>
-            </div>
-
-            <div className="px-2.5 py-1 rounded bg-[#12151ce6] border border-[#262b36] text-[10px] font-mono text-[#94a3b8] flex items-center gap-3">
-              <span>AZ: {cameraHud.azDeg}°</span>
-              <span>EL: {cameraHud.elDeg}°</span>
-              <span>DIST: {cameraHud.distMm}mm</span>
-            </div>
-          </>
-        )}
-
-        {/* Diagnostic Shader Banner when in Backfaces or Boundary Edges mode */}
-        {(renderMode === 'boundary_edges' || renderMode === 'backfaces') &&
-          activePart && (
-            <div className="px-2.5 py-1.5 rounded bg-[#12151ce6] border border-[#10b981]/50 text-[10px] font-mono text-[#10b981] flex items-center gap-1.5">
-              <ShieldCheck className="w-3.5 h-3.5" />
+      {/* Top-Left Diagnostic Banner (only shown in diagnostic boundary/backface shader modes) */}
+      {(renderMode === 'boundary_edges' || renderMode === 'backfaces') &&
+        activePart && (
+          <div className="absolute top-3 left-3 pointer-events-none">
+            <div className="px-3 py-1.5 rounded-lg bg-[#121418]/85 backdrop-blur-md border border-emerald-500/30 text-[11px] font-mono text-emerald-400 flex items-center gap-2 shadow-lg">
+              <ShieldCheck className="w-3.5 h-3.5 shrink-0" />
               {renderMode === 'boundary_edges' ? (
                 <span>
-                  OPEN BOUNDARY EDGES: {activePart.mesh.boundaryEdgesCount} (
-                  {activePart.mesh.isWatertight ? 'WATERTIGHT SOLID' : 'OPEN'})
+                  Открытые края: {activePart.mesh.boundaryEdgesCount} ·{' '}
+                  {activePart.mesh.isWatertight ? 'Замкнутое тело' : 'Открытая сетка'}
                 </span>
               ) : (
                 <span>
-                  INVERTED BACKFACES:{' '}
-                  {activePart.mesh.isOutwardOriented ? 0 : activePart.mesh.triangleCount}{' '}
-                  (OUTWARD ORIENTED)
+                  Инвертированные грани:{' '}
+                  {activePart.mesh.isOutwardOriented
+                    ? 0
+                    : activePart.mesh.triangleCount}
                 </span>
               )}
             </div>
-          )}
-      </div>
+          </div>
+        )}
 
-      {/* Top-Right HUD: Windows WGPU 1:1 Overlay Comparison & Camera Presets */}
-      <div className="absolute top-3 right-3 flex items-center gap-1.5">
-        {windowsWgpuArtifactUrl && (
-          <div className="flex items-center gap-1.5 bg-[#12151ce6] px-2 py-1 rounded border border-[#2a3242]">
+      {/* Top-Right Floating Camera Orientation Dock & Reference Views Manager */}
+      <div
+        onMouseDown={(e) => e.stopPropagation()}
+        className="absolute top-3 right-3 flex items-center gap-2 z-20"
+      >
+        {referenceViews && (
+          <div className="relative">
             <button
+              type="button"
+              data-testid="viewport-reference-toggle-btn"
+              onClick={() => setIsRefPopoverOpen((v) => !v)}
+              aria-expanded={isRefPopoverOpen}
+              title="Загрузить одну картинку или несколько видов объекта (референсы для склейки слева от CAD)"
+              className={`px-2.5 py-1.5 rounded-xl text-[11px] font-medium flex items-center gap-1.5 border backdrop-blur-md shadow-lg cursor-pointer transition-colors ${
+                isRefPopoverOpen || loadedRefCount > 0
+                  ? 'bg-[#38bdf8]/20 border-[#38bdf8]/50 text-[#7dd3fc]'
+                  : 'bg-[#121418]/80 border-white/[0.08] text-zinc-300 hover:text-white hover:bg-white/[0.08]'
+              }`}
+            >
+              <ImageIcon className="w-3.5 h-3.5 shrink-0" />
+              <span>Референсы</span>
+              {loadedRefCount > 0 && (
+                <span className="px-1.5 py-0.2 rounded bg-[#38bdf8]/30 text-white font-mono text-[10px]">
+                  {loadedRefCount}
+                </span>
+              )}
+            </button>
+
+            {isRefPopoverOpen && (
+              <div
+                data-testid="viewport-reference-popover"
+                className="absolute right-0 mt-2 w-[360px] max-h-[82vh] overflow-y-auto rounded-2xl bg-[#12141a]/95 backdrop-blur-xl border border-white/[0.12] p-3.5 shadow-2xl z-30"
+              >
+                <CadReferenceViewsPanel
+                  referenceState={referenceViews.state}
+                  onChangeReferenceState={referenceViews.onChangeState}
+                  activeViewportView={activeView}
+                  onRequestCaptureView={(preset) => {
+                    if (preset === 'front' || preset === 'right' || preset === 'top') {
+                      setActiveView(preset);
+                    } else if (preset === 'isometric') {
+                      setActiveView('perspective');
+                      snapCameraView(WGPU_ISO_THETA, WGPU_ISO_PHI);
+                    }
+                    referenceViews.onRequestCaptureView?.(preset);
+                  }}
+                  lastCapturedFrame={referenceViews.lastCapturedFrame}
+                  compact
+                />
+              </div>
+            )}
+          </div>
+        )}
+
+        {windowsWgpuArtifactUrl && (!minimalistWindow || compareOverlayActive) && (
+          <div className="flex items-center gap-1.5 bg-[#121418]/80 backdrop-blur-md px-2 py-1 rounded-xl border border-white/[0.08] shadow-lg">
+            <button
+              type="button"
               onClick={() => {
                 const next = !compareOverlayActive;
                 setCompareOverlayActive(next);
@@ -1927,30 +3577,30 @@ export const CadViewport3D: React.FC<CadViewport3DProps> = ({
                   fitCameraToParts(parts);
                 }
               }}
-              title="Наложить эталонный рендер Windows WGPU (/qa/artifacts/*.png) поверх WebGL для визуального сравнения"
-              className={`px-2 py-0.5 rounded text-[10px] font-mono flex items-center gap-1 cursor-pointer transition-colors ${
+              title="Сравнить с эталонным рендером WGPU"
+              className={`px-2 py-0.5 rounded-lg text-[11px] font-medium flex items-center gap-1.5 cursor-pointer transition-colors ${
                 compareOverlayActive
-                  ? 'bg-[#f59e0b] text-[#0c0e12] font-semibold'
-                  : 'text-[#cbd5e1] hover:text-white hover:bg-[#1e2532]'
+                  ? 'bg-amber-400 text-[#0b0d12]'
+                  : 'text-zinc-300 hover:text-white hover:bg-white/[0.07]'
               }`}
             >
-              <Layers className="w-3 h-3" />
-              <span>Эталон Win WGPU {compareOverlayActive ? 'ВКЛ' : '1:1'}</span>
+              <Layers className="w-3.5 h-3.5" />
+              <span>Эталон</span>
             </button>
             {compareOverlayActive && (
-              <div className="flex items-center gap-1.5 pl-1 border-l border-[#2a3242]">
-                <Eye className="w-3 h-3 text-[#f59e0b]" />
+              <div className="flex items-center gap-1.5 pl-1.5 border-l border-white/[0.08]">
+                <Eye className="w-3 h-3 text-amber-400" />
                 <input
                   type="range"
-                  aria-label="Прозрачность наложения эталона Windows WGPU"
+                  aria-label="Прозрачность эталона"
                   min={0}
                   max={100}
                   step={5}
                   value={compareOpacity}
                   onChange={(e) => setCompareOpacity(Number(e.target.value))}
-                  className="w-16 accent-[#f59e0b] h-1 bg-[#1e2430] rounded cursor-pointer"
+                  className="w-16 accent-amber-400 h-1 bg-white/10 rounded cursor-pointer"
                 />
-                <span className="text-[10px] font-mono text-[#f59e0b] w-7">
+                <span className="text-[10px] font-mono text-amber-300 w-7">
                   {compareOpacity}%
                 </span>
               </div>
@@ -1958,129 +3608,122 @@ export const CadViewport3D: React.FC<CadViewport3DProps> = ({
           </div>
         )}
 
-        {!minimalistWindow && (
-          <div className="flex items-center gap-1 bg-[#12151ce6] p-1 rounded border border-[#262b36]">
+        <div
+          role="group"
+          aria-label="Ориентация камеры"
+          className="flex items-center gap-0.5 bg-[#121418]/80 backdrop-blur-md p-1 rounded-xl border border-white/[0.08] shadow-lg"
+        >
+          {(
+            [
+              {
+                id: 'perspective',
+                label: 'Изо',
+                action: () => {
+                  setActiveView('perspective');
+                  snapCameraView(WGPU_ISO_THETA, WGPU_ISO_PHI);
+                },
+              },
+              {
+                id: 'front',
+                label: 'Спереди',
+                action: () => setActiveView('front'),
+              },
+              {
+                id: 'right',
+                label: 'Справа',
+                action: () => setActiveView('right'),
+              },
+              {
+                id: 'top',
+                label: 'Сверху',
+                action: () => setActiveView('top'),
+              },
+            ] as const
+          ).map((btn) => (
             <button
-              onClick={() => {
-                setActiveView('perspective');
-                snapCameraView(WGPU_ISO_THETA, WGPU_ISO_PHI);
-              }}
-              className={`px-2 py-1 text-[10px] font-mono rounded cursor-pointer font-semibold ${
-                activeView === 'perspective'
-                  ? 'bg-[#1e2532] text-[#38bdf8]'
-                  : 'text-[#cbd5e1] hover:bg-[#1e2532]'
+              key={btn.id}
+              type="button"
+              onClick={btn.action}
+              className={`px-2 py-1 text-[11px] font-medium rounded-lg cursor-pointer transition-colors whitespace-nowrap ${
+                activeView === btn.id
+                  ? 'bg-white/[0.12] text-white'
+                  : 'text-zinc-400 hover:text-zinc-100 hover:bg-white/[0.05]'
               }`}
             >
-              ISO
+              {btn.label}
             </button>
-            <button
-              onClick={() => {
-                setActiveView('front');
-              }}
-              className={`px-2 py-1 text-[10px] font-mono rounded cursor-pointer ${
-                activeView === 'front'
-                  ? 'bg-[#1e2532] text-[#38bdf8] font-semibold'
-                  : 'text-[#cbd5e1] hover:bg-[#1e2532]'
-              }`}
-            >
-              FRONT
-            </button>
-            <button
-              onClick={() => {
-                setActiveView('right');
-              }}
-              className={`px-2 py-1 text-[10px] font-mono rounded cursor-pointer ${
-                activeView === 'right'
-                  ? 'bg-[#1e2532] text-[#38bdf8] font-semibold'
-                  : 'text-[#cbd5e1] hover:bg-[#1e2532]'
-              }`}
-            >
-              RIGHT
-            </button>
-            <button
-              onClick={() => {
-                setActiveView('top');
-              }}
-              className={`px-2 py-1 text-[10px] font-mono rounded cursor-pointer ${
-                activeView === 'top'
-                  ? 'bg-[#1e2532] text-[#38bdf8] font-semibold'
-                  : 'text-[#cbd5e1] hover:bg-[#1e2532]'
-              }`}
-            >
-              TOP
-            </button>
-            <button
-              onClick={() => fitCameraToParts(parts)}
-              title="Fit Camera to Active Parts (F)"
-              className="p-1 text-[#94a3b8] hover:text-[#f1f5f9] cursor-pointer"
-            >
-              <Maximize2 className="w-3 h-3" />
-            </button>
-          </div>
-        )}
+          ))}
+          <div className="w-px h-3.5 bg-white/[0.08] mx-0.5" />
+          <button
+            type="button"
+            onClick={() => fitCameraToParts(parts)}
+            aria-label="Поместить модель в кадр"
+            title="Поместить модель в кадр (F)"
+            className="p-1.5 rounded-lg text-zinc-400 hover:text-white hover:bg-white/[0.06] cursor-pointer transition-colors"
+          >
+            <Maximize2 className="w-3.5 h-3.5" />
+          </button>
+        </div>
       </div>
 
-      {/* Quad Viewport Labels Overlay (Cinema 4D layout: Top-Left Perspective 3D, others Ortho with lines) */}
+      {/* Quad Viewport Labels Overlay */}
       {viewportLayout === 'quad' && (
         <div className="absolute inset-0 pointer-events-none">
-          <div className="absolute inset-x-0 top-1/2 h-[1px] bg-[#38bdf8]/35" />
-          <div className="absolute inset-y-0 left-1/2 w-[1px] bg-[#38bdf8]/35" />
-          {/* Top-Left: 3D Perspective */}
-          <span className="absolute top-14 left-3 px-1.5 py-0.5 bg-[#0f1117]/85 text-[10px] font-mono text-[#f59e0b] rounded border border-[#262b36]">
-            3D PERSPECTIVE (ORBIT)
+          <div className="absolute inset-x-0 top-1/2 h-px bg-white/[0.12]" />
+          <div className="absolute inset-y-0 left-1/2 w-px bg-white/[0.12]" />
+          <span className="absolute top-3 left-3 px-2 py-0.5 bg-[#121418]/80 backdrop-blur-sm text-[11px] font-medium text-zinc-200 rounded-md border border-white/[0.08]">
+            Перспектива
           </span>
-          {/* Top-Right: Top View */}
-          <span className="absolute top-14 right-3 px-1.5 py-0.5 bg-[#0f1117]/85 text-[10px] font-mono text-[#38bdf8] rounded border border-[#262b36]">
-            TOP (XZ ORTHO · LINES)
+          <span className="absolute top-14 right-3 px-2 py-0.5 bg-[#121418]/80 backdrop-blur-sm text-[11px] font-medium text-zinc-300 rounded-md border border-white/[0.08]">
+            Сверху (XZ)
           </span>
-          {/* Bottom-Left: Right View */}
-          <span className="absolute bottom-3 left-3 px-1.5 py-0.5 bg-[#0f1117]/85 text-[10px] font-mono text-[#38bdf8] rounded border border-[#262b36]">
-            RIGHT (YZ ORTHO · LINES)
+          <span className="absolute bottom-3 left-3 px-2 py-0.5 bg-[#121418]/80 backdrop-blur-sm text-[11px] font-medium text-zinc-300 rounded-md border border-white/[0.08]">
+            Справа (YZ)
           </span>
-          {/* Bottom-Right: Front View */}
-          <span className="absolute bottom-3 right-3 px-1.5 py-0.5 bg-[#0f1117]/85 text-[10px] font-mono text-[#38bdf8] rounded border border-[#262b36]">
-            FRONT (XY ORTHO · LINES)
+          <span className="absolute bottom-3 right-3 px-2 py-0.5 bg-[#121418]/80 backdrop-blur-sm text-[11px] font-medium text-zinc-300 rounded-md border border-white/[0.08]">
+            Спереди (XY)
           </span>
-          <div className="absolute top-14 left-1/2 -translate-x-1/2 px-2.5 py-1 bg-[#0f1117]/90 text-[10px] font-mono text-[#38bdf8] rounded border border-[#38bdf8]/40 shadow-lg pointer-events-none">
-            Клик колесиком мыши (СКМ): развернуть выбранный вид
-          </div>
         </div>
       )}
 
-      {/* Maximized Single Orthographic View Banner */}
+      {/* Single Orthographic View Subtle Indicator */}
       {viewportLayout === 'single' && activeView !== 'perspective' && (
-        <div className="absolute top-14 left-1/2 -translate-x-1/2 px-3 py-1 bg-[#0f1117]/90 text-[11px] font-mono text-[#38bdf8] rounded border border-[#38bdf8]/40 shadow-lg pointer-events-none flex items-center gap-2">
-          <span className="font-semibold uppercase">{activeView} VIEW (WIREFRAME)</span>
-          <span className="text-[#94a3b8]">· Клик колесиком мыши (СКМ): вернуться к 4 видам</span>
+        <div className="absolute top-3 left-3 px-3 py-1 bg-[#121418]/80 backdrop-blur-md text-[11px] text-zinc-300 rounded-lg border border-white/[0.08] pointer-events-none flex items-center gap-2">
+          <span className="font-medium text-zinc-100">
+            {activeView === 'front'
+              ? 'Вид спереди'
+              : activeView === 'right'
+                ? 'Вид справа'
+                : 'Вид сверху'}
+          </span>
+          <span className="text-zinc-500">· СКМ: 4 вида</span>
         </div>
       )}
 
-      {/* Destruction / Coupled FEM Field Colormap Legend & Deformation Scale HUD */}
+      {/* Destruction / Coupled FEM Field Colormap Legend HUD */}
       {destructionCache && activeDestructionFrame && destructionLegend && (
         <div
           data-testid="destruction-field-legend"
           onMouseDown={(e) => e.stopPropagation()}
-          className="absolute top-14 right-3 z-20 w-[236px] rounded-md bg-[#12151cf2] border border-[#2b3345] p-2.5 shadow-xl text-[#f1f5f9] space-y-2"
+          className="absolute top-14 right-3 z-20 w-[236px] rounded-xl bg-[#121418]/88 backdrop-blur-md border border-white/[0.10] p-3 shadow-2xl text-zinc-100 space-y-2.5"
         >
-          {/* Header with explicit solver backend badge */}
-          <div className="flex items-center justify-between gap-1.5 border-b border-[#232938] pb-1.5">
-            <span className="text-[10px] font-mono uppercase tracking-wider text-[#cbd5e1] truncate">
+          <div className="flex items-center justify-between gap-1.5">
+            <span className="text-xs font-medium text-zinc-200 truncate">
               Поле деформаций
             </span>
             <span
               data-testid="viewport-solver-badge"
-              className={`px-1.5 py-0.5 rounded text-[9px] font-mono font-semibold border shrink-0 ${
+              className={`text-[10px] font-mono font-medium shrink-0 ${
                 destructionCache.solverBackend === 'rust_fem_f64'
-                  ? 'bg-[#052e1e] border-[#10b981]/60 text-[#34d399]'
-                  : 'bg-[#2a1d12] border-[#f59e0b]/60 text-[#fbbf24]'
+                  ? 'text-emerald-400'
+                  : 'text-amber-400'
               }`}
             >
               {destructionCache.solverLabel}
             </span>
           </div>
 
-          {/* 4-mode Field Colormap Selector */}
-          <div className="grid grid-cols-4 gap-1 bg-[#0b0e14] p-0.5 rounded border border-[#232938]">
+          <div className="grid grid-cols-4 gap-0.5 bg-white/[0.04] p-0.5 rounded-lg border border-white/[0.06]">
             {(
               [
                 { id: 'shaded', label: 'Shaded' },
@@ -2094,10 +3737,10 @@ export const CadViewport3D: React.FC<CadViewport3DProps> = ({
                 type="button"
                 data-testid={`viewport-field-${opt.id}`}
                 onClick={() => onChangeDestructionFieldMode?.(opt.id)}
-                className={`py-1 rounded text-[10px] font-mono transition-colors cursor-pointer ${
+                className={`py-1 rounded-md text-[10px] font-mono transition-colors cursor-pointer ${
                   destructionFieldMode === opt.id
-                    ? 'bg-[#f97316] text-[#0c0e12] font-semibold'
-                    : 'text-[#94a3b8] hover:text-[#f1f5f9]'
+                    ? 'bg-white/[0.14] text-white font-semibold'
+                    : 'text-zinc-400 hover:text-zinc-100'
                 }`}
               >
                 {opt.label}
@@ -2105,20 +3748,19 @@ export const CadViewport3D: React.FC<CadViewport3DProps> = ({
             ))}
           </div>
 
-          {/* Deformation Exaggeration Scale Switcher (1x / 5x / 20x) */}
-          <div className="flex items-center justify-between gap-2 text-[10px] font-mono">
-            <span className="text-[#94a3b8]">Масштаб u(t):</span>
-            <div className="flex items-center gap-1 bg-[#0b0e14] p-0.5 rounded border border-[#232938]">
+          <div className="flex items-center justify-between gap-2 text-[11px]">
+            <span className="text-zinc-400">Масштаб u(t)</span>
+            <div className="flex items-center gap-0.5 bg-white/[0.04] p-0.5 rounded-lg border border-white/[0.06]">
               {DEFORMATION_SCALE_PRESETS.map((sc) => (
                 <button
                   key={sc}
                   type="button"
                   data-testid={`viewport-scale-${sc}x`}
                   onClick={() => onChangeDestructionDeformScale?.(sc)}
-                  className={`px-1.5 py-0.5 rounded text-[10px] font-mono tabular-nums cursor-pointer ${
+                  className={`px-1.5 py-0.5 rounded-md text-[10px] font-mono tabular-nums cursor-pointer ${
                     destructionDeformScale === sc
-                      ? 'bg-[#38bdf8] text-[#0c0e12] font-semibold'
-                      : 'text-[#94a3b8] hover:text-[#f1f5f9]'
+                      ? 'bg-white/[0.14] text-white font-semibold'
+                      : 'text-zinc-400 hover:text-zinc-100'
                   }`}
                 >
                   {sc}×
@@ -2127,14 +3769,13 @@ export const CadViewport3D: React.FC<CadViewport3DProps> = ({
             </div>
           </div>
 
-          {/* Active Field Colorbar with Yield Strength σ_y Marker */}
           {destructionFieldMode !== 'shaded' && (
-            <div className="space-y-1 pt-1 border-t border-[#232938]">
-              <div className="flex items-center justify-between text-[10px] font-mono">
-                <span className="text-[#cbd5e1] truncate">
+            <div className="space-y-1 pt-2 border-t border-white/[0.07]">
+              <div className="flex items-center justify-between text-[10px]">
+                <span className="text-zinc-300 truncate">
                   {destructionLegend.titleRu}
                 </span>
-                <span className="text-[#f59e0b] shrink-0">
+                <span className="font-mono text-amber-300 shrink-0">
                   {destructionLegend.unit}
                 </span>
               </div>
@@ -2146,19 +3787,19 @@ export const CadViewport3D: React.FC<CadViewport3DProps> = ({
                     style={{ left: `${destructionLegend.yieldMarkerPct}%` }}
                     className="absolute top-0 -translate-x-1/2 flex flex-col items-center pointer-events-none"
                   >
-                    <span className="text-[9px] font-mono font-semibold text-[#fef08a] leading-none whitespace-nowrap">
+                    <span className="text-[9px] font-mono font-semibold text-amber-200 leading-none whitespace-nowrap">
                       {destructionLegend.yieldLabel}
                     </span>
-                    <div className="w-0.5 h-3.5 bg-[#fef08a] mt-0.5" />
+                    <div className="w-0.5 h-3.5 bg-amber-200 mt-0.5" />
                   </div>
                 )}
                 <div
-                  className="h-2.5 w-full rounded-sm border border-[#2d3545]"
+                  className="h-2.5 w-full rounded-sm border border-white/[0.10]"
                   style={{ background: destructionLegend.cssGradient }}
                 />
               </div>
 
-              <div className="flex justify-between text-[10px] font-mono tabular-nums text-[#94a3b8]">
+              <div className="flex justify-between text-[10px] font-mono tabular-nums text-zinc-400">
                 <span>0</span>
                 <span>
                   {destructionFieldMode === 'damage'
@@ -2167,7 +3808,7 @@ export const CadViewport3D: React.FC<CadViewport3DProps> = ({
                       ? `${destructionLegend.midValue.toFixed(1)}%`
                       : destructionLegend.midValue.toFixed(0)}
                 </span>
-                <span className="text-[#f87171] font-semibold">
+                <span className="text-rose-400 font-semibold">
                   {destructionFieldMode === 'damage'
                     ? destructionLegend.maxValue.toFixed(2)
                     : destructionFieldMode === 'plastic_strain'
@@ -2178,29 +3819,28 @@ export const CadViewport3D: React.FC<CadViewport3DProps> = ({
             </div>
           )}
 
-          {/* Compact Frame Field Readout */}
-          <div className="grid grid-cols-2 gap-1 pt-1 border-t border-[#232938] text-[10px] font-mono tabular-nums">
-            <div className="flex justify-between bg-[#0c0f15] px-1.5 py-0.5 rounded">
-              <span className="text-[#64748b]">σ_vM:</span>
-              <span className="text-[#f97316] font-semibold">
+          <div className="grid grid-cols-2 gap-1.5 pt-2 border-t border-white/[0.07] text-[10px] font-mono tabular-nums">
+            <div className="flex justify-between bg-white/[0.03] px-2 py-1 rounded-md">
+              <span className="text-zinc-500">σ_vM</span>
+              <span className="text-orange-400 font-semibold">
                 {activeDestructionFrame.metrics.peakStressMPa.toFixed(0)}
               </span>
             </div>
-            <div className="flex justify-between bg-[#0c0f15] px-1.5 py-0.5 rounded">
-              <span className="text-[#64748b]">u_max:</span>
+            <div className="flex justify-between bg-white/[0.03] px-2 py-1 rounded-md">
+              <span className="text-zinc-500">u_max</span>
               <span className="text-[#38bdf8] font-semibold">
                 {activeDestructionFrame.metrics.maxDisplacementMm.toFixed(2)} мм
               </span>
             </div>
-            <div className="flex justify-between bg-[#0c0f15] px-1.5 py-0.5 rounded">
-              <span className="text-[#64748b]">ε_p:</span>
-              <span className="text-[#e879f9] font-semibold">
+            <div className="flex justify-between bg-white/[0.03] px-2 py-1 rounded-md">
+              <span className="text-zinc-500">ε_p</span>
+              <span className="text-fuchsia-400 font-semibold">
                 {activeDestructionFrame.metrics.maxPlasticStrainPct.toFixed(1)}%
               </span>
             </div>
-            <div className="flex justify-between bg-[#0c0f15] px-1.5 py-0.5 rounded">
-              <span className="text-[#64748b]">D_max:</span>
-              <span className="text-[#f87171] font-semibold">
+            <div className="flex justify-between bg-white/[0.03] px-2 py-1 rounded-md">
+              <span className="text-zinc-500">D</span>
+              <span className="text-rose-400 font-semibold">
                 {activeDestructionFrame.metrics.maxDamage.toFixed(2)}
               </span>
             </div>
@@ -2208,32 +3848,34 @@ export const CadViewport3D: React.FC<CadViewport3DProps> = ({
         </div>
       )}
 
-      {/* FEA Von Mises Stress Colormap Legend & Deformation Scale Overlay */}
+      {/* FEA Von Mises Stress Legend */}
       {renderMode === 'fea_heatmap' && feaResult && !destructionCache && (
-        <div className="absolute bottom-4 right-4 bg-[#12151ce6] border border-[#2a3140] rounded-md p-3 w-56 shadow-xl">
-          <div className="text-[10px] font-mono uppercase tracking-wider text-[#cbd5e1] mb-1.5 flex items-center justify-between">
-            <span>Von Mises Stress</span>
-            <span className="text-[#f59e0b]">MPa</span>
+        <div className="absolute bottom-4 right-4 bg-[#121418]/88 backdrop-blur-md border border-white/[0.10] rounded-xl p-3 w-56 shadow-2xl">
+          <div className="text-[11px] font-medium text-zinc-200 mb-1.5 flex items-center justify-between">
+            <span>Напряжения Мизеса</span>
+            <span className="font-mono text-amber-300">МПа</span>
           </div>
           <div
-            className="h-3 w-full rounded-sm mb-1.5"
+            className="h-2.5 w-full rounded-sm mb-1.5"
             style={{
               background:
                 'linear-gradient(to right, #0d25f2, #0dd9f2, #10b981, #eab308, #ef4444)',
             }}
           />
-          <div className="flex justify-between text-[10px] font-mono text-[#94a3b8]">
+          <div className="flex justify-between text-[10px] font-mono text-zinc-400 tabular-nums">
             <span>{feaResult.minVonMisesMPa.toFixed(1)}</span>
             <span>{(feaResult.maxVonMisesMPa * 0.5).toFixed(1)}</span>
-            <span className="text-[#f87171] font-semibold">
+            <span className="text-rose-400 font-semibold">
               {feaResult.maxVonMisesMPa.toFixed(1)}
             </span>
           </div>
 
-          <div className="mt-2 pt-2 border-t border-[#262b36]">
-            <div className="flex justify-between text-[10px] font-mono text-[#94a3b8] mb-1">
-              <span>Deform Exaggeration:</span>
-              <span className="text-[#38bdf8]">{deformScale.toFixed(0)}x</span>
+          <div className="mt-2.5 pt-2 border-t border-white/[0.07]">
+            <div className="flex justify-between text-[11px] text-zinc-400 mb-1">
+              <span>Масштаб деформаций</span>
+              <span className="font-mono text-[#38bdf8]">
+                {deformScale.toFixed(0)}×
+              </span>
             </div>
             <input
               type="range"
@@ -2242,55 +3884,56 @@ export const CadViewport3D: React.FC<CadViewport3DProps> = ({
               step={1}
               value={deformScale}
               onChange={(e) => onChangeDeformScale(Number(e.target.value))}
-              className="w-full accent-[#f59e0b] h-1 bg-[#1e2430] rounded cursor-pointer"
+              className="w-full accent-[#38bdf8] h-1 bg-white/10 rounded cursor-pointer"
             />
           </div>
 
-          <div className="mt-2 pt-2 border-t border-[#262b36] flex flex-col gap-1 text-[10px] font-mono">
+          <div className="mt-2 pt-2 border-t border-white/[0.07] flex flex-col gap-1 text-[11px] font-mono tabular-nums">
             <div className="flex justify-between">
-              <span className="text-[#64748b]">Max Deflection:</span>
+              <span className="text-zinc-500 font-sans">Прогиб</span>
               <span className="text-[#38bdf8]">
-                {feaResult.maxDisplacementMm.toFixed(3)} mm
+                {feaResult.maxDisplacementMm.toFixed(3)} мм
               </span>
             </div>
             <div className="flex justify-between">
-              <span className="text-[#64748b]">Yield Strength:</span>
-              <span className="text-[#cbd5e1]">
-                {feaResult.yieldStrengthMPa.toFixed(0)} MPa
+              <span className="text-zinc-500 font-sans">Предел σy</span>
+              <span className="text-zinc-200">
+                {feaResult.yieldStrengthMPa.toFixed(0)} МПа
               </span>
             </div>
             <div className="flex justify-between">
-              <span className="text-[#64748b]">Safety Factor:</span>
+              <span className="text-zinc-500 font-sans">Запас (FoS)</span>
               <span
                 className={
                   feaResult.safetyFactor >= 1.5
-                    ? 'text-[#10b981] font-semibold'
+                    ? 'text-emerald-400 font-semibold'
                     : feaResult.safetyFactor >= 1.0
-                      ? 'text-[#f59e0b] font-semibold'
-                      : 'text-[#ef4444] font-semibold'
+                      ? 'text-amber-400 font-semibold'
+                      : 'text-rose-400 font-semibold'
                 }
               >
-                {feaResult.safetyFactor.toFixed(2)} ({feaResult.status})
+                {feaResult.safetyFactor.toFixed(2)}
               </span>
             </div>
           </div>
         </div>
       )}
 
-      {/* Bottom-Left Part Switcher Bar (hidden when Destruction Timeline occupies bottom center) */}
+      {/* Bottom-Left Assembly Part Switcher */}
       {parts.length > 1 && !destructionCache && !hideAssemblyBar && (
-        <div className="absolute bottom-3 left-3 flex items-center gap-1.5 bg-[#12151ce6] p-1.5 rounded border border-[#262b36]">
-          <span className="text-[10px] font-mono text-[#64748b] px-1">
-            Assembly Parts:
-          </span>
+        <div
+          onMouseDown={(e) => e.stopPropagation()}
+          className="absolute bottom-3 left-3 flex items-center gap-1 bg-[#121418]/85 backdrop-blur-md p-1 rounded-xl border border-white/[0.08] shadow-lg"
+        >
           {parts.map((p) => (
             <button
               key={p.id}
+              type="button"
               onClick={() => onSelectPart(p.id)}
-              className={`px-2 py-1 rounded text-[11px] font-mono transition-colors cursor-pointer ${
+              className={`px-2.5 py-1 rounded-lg text-[11px] font-medium transition-colors cursor-pointer ${
                 p.id === selectedPartId
-                  ? 'bg-[#38bdf8] text-[#0c0e12] font-semibold'
-                  : 'bg-[#1a1f29] text-[#cbd5e1] hover:bg-[#252c3a]'
+                  ? 'bg-white/[0.14] text-white'
+                  : 'text-zinc-400 hover:text-zinc-100 hover:bg-white/[0.06]'
               }`}
             >
               {p.name}

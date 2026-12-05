@@ -315,8 +315,8 @@ fn map_invalid_argument_error(full_message: String, msg: &str) -> ErrorBody {
             .with_hint("All radial coordinates r in revolve profile must be >= 0 because the axis of rotation is at r=0.");
     }
 
-    // 6. Revolve angle_deg out of bounds
-    if msg.contains("angle_deg") {
+    // 6. Revolve angle_deg out of bounds (avoid shadowing 'pressure_angle_deg')
+    if msg.contains("angle_deg") && !msg.contains("pressure_angle_deg") {
         return ErrorBody::new("INVALID_ARGUMENT", full_message)
             .with_param("angle_deg")
             .with_hint("Angle 'angle_deg' must be strictly positive and at most 360.0 degrees.");
@@ -463,10 +463,10 @@ fn map_invalid_argument_error(full_message: String, msg: &str) -> ErrorBody {
             .with_param("teeth_b")
             .with_hint("Provide a positive finite number (> 0) for tooth count 'teeth_b' in gear joint configuration.");
     }
-    if msg.contains("Gear 'ratio'") || msg.contains("gear ratio") {
+    if msg.contains("Gear 'ratio'") || msg.contains("gear ratio") || msg.contains("'ratio'") {
         return ErrorBody::new("INVALID_ARGUMENT", full_message)
             .with_param("ratio")
-            .with_hint("Provide a non-zero finite number for gear transmission 'ratio' (omega_a / omega_b).");
+            .with_hint("Provide a non-zero finite number for gear transmission 'ratio' (omega_b = -ratio * omega_a, i.e. -omega_b / omega_a).");
     }
     if msg.contains("'axis_a'") {
         return ErrorBody::new("INVALID_ARGUMENT", full_message)
@@ -487,6 +487,16 @@ fn map_invalid_argument_error(full_message: String, msg: &str) -> ErrorBody {
         return ErrorBody::new("INVALID_ARGUMENT", full_message)
             .with_param("length_unit")
             .with_hint("Supported values for 'length_unit' are 'mm' and 'm'.");
+    }
+    if msg.contains("Unsupported limits_unit") || msg.contains("'limits_unit'") {
+        return ErrorBody::new("INVALID_ARGUMENT", full_message)
+            .with_param("limits_unit")
+            .with_hint("Supported values for 'limits_unit' are 'deg' (default) and 'rad'.");
+    }
+    if msg.contains("FRAME_OUT_OF_RANGE") {
+        return ErrorBody::new("FRAME_OUT_OF_RANGE", full_message)
+            .with_param("frame_index")
+            .with_hint("Provide a non-negative integer 'frame_index' within the cached frame range [0..total_frames - 1], or omit 'frame_index' to retrieve the latest solved frame.");
     }
 
     // 18. Missing required argument or requires '<name>'
@@ -1014,6 +1024,13 @@ mod tests {
         let body = err.to_error_body();
         assert_eq!(body.code, "INVALID_ARGUMENT");
         assert_eq!(body.param.as_deref(), Some("angle_deg"));
+
+        let gear_err = ServerError::InvalidArgument(
+            "Parameter 'pressure_angle_deg' must be in range (0.0, 90.0) degrees".to_string(),
+        );
+        let gear_body = gear_err.to_error_body();
+        assert_eq!(gear_body.code, "INVALID_ARGUMENT");
+        assert_eq!(gear_body.param.as_deref(), Some("pressure_angle_deg"));
     }
 
     #[test]
@@ -1099,5 +1116,16 @@ mod tests {
         assert_eq!(body.code, "PROJECT_SCHEMA_MISMATCH");
         assert_eq!(body.param.as_deref(), Some("schema_version"));
         assert!(body.hint.unwrap().contains("schema_version"));
+    }
+
+    #[test]
+    fn test_p5_t51_to_error_body_frame_out_of_range() {
+        let err = ServerError::InvalidArgument(
+            "FRAME_OUT_OF_RANGE: frame_index -1 must be >= 0 (available frames [0..4])".into(),
+        );
+        let body = err.to_error_body();
+        assert_eq!(body.code, "FRAME_OUT_OF_RANGE");
+        assert_eq!(body.param.as_deref(), Some("frame_index"));
+        assert!(body.hint.unwrap().contains("frame_index"));
     }
 }

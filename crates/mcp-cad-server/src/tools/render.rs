@@ -12,13 +12,7 @@ use crate::tools::fea::parse_camera_preset;
 /// 13. `capture_viewport`: Renders the CAD scene to PNG and returns it as a Base64 string.
 pub fn capture_viewport(args: &Value, state: &EngineState) -> Result<Value, ServerError> {
     let preset = parse_camera_preset(args.get("camera_preset").and_then(|v| v.as_str()));
-    let width = args.get("width").and_then(|v| v.as_u64()).unwrap_or(800) as u32;
-    let height = args.get("height").and_then(|v| v.as_u64()).unwrap_or(600) as u32;
-    if width == 0 || height == 0 {
-        return Err(ServerError::InvalidArgument(
-            "Viewport width and height must be greater than zero".to_string(),
-        ));
-    }
+    let (width, height) = crate::path_safety::validate_render_dimensions(args, 800, 600)?;
     let debug_mode_str = args.get("debug_mode").and_then(|v| v.as_str());
     let debug_mode = mcp_cad_viewer::DebugRenderMode::parse(debug_mode_str);
 

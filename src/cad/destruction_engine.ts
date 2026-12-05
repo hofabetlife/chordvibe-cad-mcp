@@ -991,12 +991,14 @@ interface InternalSpark {
   maxLife: number;
 }
 
-interface InternalPartRuntime {
+interface PartRuntimeIdentity {
   part: CadPart;
   material: MaterialSpec;
   destructible: boolean;
   collider: GearCollider2D | null;
-  brokenTeeth: Set<number>;
+}
+
+interface PartRuntimeKinematics {
   pos: Vec3;
   rot: Vec3;
   omegaZ: number;
@@ -1004,6 +1006,10 @@ interface InternalPartRuntime {
   inertiaZ: number;
   gearDiskI: number;
   baseRpm: number;
+}
+
+interface PartRuntimeFracture {
+  brokenTeeth: Set<number>;
   stressMPa: number;
   yieldMPa: number;
   damage: number;
@@ -1011,6 +1017,9 @@ interface InternalPartRuntime {
   stage1Broken: boolean;
   stage2Broken: boolean;
   fractureThresholdScale: number;
+}
+
+interface PartRuntimeFieldBuffers {
   // Precomputed per-vertex spatial coordinates for fast O(N) field synthesis
   vertRadiusXY: Float32Array;
   vertAngle: Float32Array;
@@ -1020,6 +1029,13 @@ interface InternalPartRuntime {
   plasticDispVert: Float32Array;
   plasticEnergyJ: number;
   elasticEnergyJ: number;
+}
+
+interface InternalPartRuntime {
+  identity: PartRuntimeIdentity;
+  kinematics: PartRuntimeKinematics;
+  fracture: PartRuntimeFracture;
+  fields: PartRuntimeFieldBuffers;
 }
 
 function computeFloorY(parts: CadPart[]): number {
@@ -1076,30 +1092,32 @@ function alignInitialGearPhaseIfOverlapping(
   a: InternalPartRuntime,
   b: InternalPartRuntime
 ): void {
-  if (!a.collider || !b.collider) return;
+  const colA = a.identity.collider;
+  const colB = b.identity.collider;
+  if (!colA || !colB) return;
   const initialPen = measureGearPairMaxPenetration(
-    a.collider,
-    [a.pos[0], a.pos[1]],
-    a.rot[2],
-    b.collider,
-    [b.pos[0], b.pos[1]],
-    b.rot[2]
+    colA,
+    [a.kinematics.pos[0], a.kinematics.pos[1]],
+    a.kinematics.rot[2],
+    colB,
+    [b.kinematics.pos[0], b.kinematics.pos[1]],
+    b.kinematics.rot[2]
   );
   if (initialPen <= 1e-5) return;
 
-  const pitchAngB = (Math.PI * 2) / b.collider.teeth;
-  let bestAngle = b.rot[2];
+  const pitchAngB = (Math.PI * 2) / colB.teeth;
+  let bestAngle = b.kinematics.rot[2];
   let bestPen = initialPen;
   const samples = 48;
   for (let i = 0; i < samples; i++) {
     const offset = ((i / samples) - 0.5) * pitchAngB;
-    const cand = b.rot[2] + offset;
+    const cand = b.kinematics.rot[2] + offset;
     const pen = measureGearPairMaxPenetration(
-      a.collider,
-      [a.pos[0], a.pos[1]],
-      a.rot[2],
-      b.collider,
-      [b.pos[0], b.pos[1]],
+      colA,
+      [a.kinematics.pos[0], a.kinematics.pos[1]],
+      a.kinematics.rot[2],
+      colB,
+      [b.kinematics.pos[0], b.kinematics.pos[1]],
       cand
     );
     if (pen < bestPen) {
@@ -1108,7 +1126,7 @@ function alignInitialGearPhaseIfOverlapping(
       if (pen <= 1e-7) break;
     }
   }
-  b.rot[2] = bestAngle;
+  b.kinematics.rot[2] = bestAngle;
 }
 
 export interface DestructionStreamMeta {
@@ -1242,36 +1260,46 @@ function createGearDestructionSession(
     }
 
     return {
-      part: p,
-      material: mat,
-      destructible: isDestr,
-      collider,
-      brokenTeeth: new Set<number>(),
-      pos: [...p.position] as Vec3,
-      rot: [...p.rotation] as Vec3,
-      omegaZ: targetOmegaZ,
-      targetOmegaZ,
-      inertiaZ: gearDiskI + motorRotorI,
-      gearDiskI,
-      baseRpm: rpm,
-      stressMPa: 0,
-      yieldMPa,
-      damage: 0,
-      yieldLogged: false,
-      stage1Broken: false,
-      stage2Broken: false,
-      fractureThresholdScale: thresholdScale,
-      vertRadiusXY,
-      vertAngle,
-      plasticStrainVert: new Float32Array(isDestr ? vCount : 0),
-      damageVert: new Float32Array(isDestr ? vCount : 0),
-      plasticDispVert: new Float32Array(isDestr ? vCount * 3 : 0),
-      plasticEnergyJ: 0,
-      elasticEnergyJ: 0,
+      identity: {
+        part: p,
+        material: mat,
+        destructible: isDestr,
+        collider,
+      },
+      kinematics: {
+        pos: [...p.position] as Vec3,
+        rot: [...p.rotation] as Vec3,
+        omegaZ: targetOmegaZ,
+        targetOmegaZ,
+        inertiaZ: gearDiskI + motorRotorI,
+        gearDiskI,
+        baseRpm: rpm,
+      },
+      fracture: {
+        brokenTeeth: new Set<number>(),
+        stressMPa: 0,
+        yieldMPa,
+        damage: 0,
+        yieldLogged: false,
+        stage1Broken: false,
+        stage2Broken: false,
+        fractureThresholdScale: thresholdScale,
+      },
+      fields: {
+        vertRadiusXY,
+        vertAngle,
+        plasticStrainVert: new Float32Array(isDestr ? vCount : 0),
+        damageVert: new Float32Array(isDestr ? vCount : 0),
+        plasticDispVert: new Float32Array(isDestr ? vCount * 3 : 0),
+        plasticEnergyJ: 0,
+        elasticEnergyJ: 0,
+      },
     };
   });
 
-  const gearPair = partRuntimes.filter((pr) => pr.destructible && pr.collider);
+  const gearPair = partRuntimes.filter(
+    (pr) => pr.identity.destructible && pr.identity.collider
+  );
   const hasGearPair = gearPair.length >= 2;
   const gearA = hasGearPair ? gearPair[0] : null;
   const gearB = hasGearPair ? gearPair[1] : null;
@@ -1286,12 +1314,14 @@ function createGearDestructionSession(
   let targetCenterDist = 0;
   let approachDir: Vec2 = [1, 0];
   let approachSpeed = 0;
-  if (gearA && gearB && gearA.collider && gearB.collider) {
-    const dx0 = gearB.pos[0] - gearA.pos[0];
-    const dy0 = gearB.pos[1] - gearA.pos[1];
+  if (gearA && gearB && gearA.identity.collider && gearB.identity.collider) {
+    const dx0 = gearB.kinematics.pos[0] - gearA.kinematics.pos[0];
+    const dy0 = gearB.kinematics.pos[1] - gearA.kinematics.pos[1];
     const d0 = Math.hypot(dx0, dy0);
-    const sumOuter = gearA.collider.outerRadius + gearB.collider.outerRadius;
-    targetCenterDist = gearA.collider.pitchRadius + gearB.collider.pitchRadius;
+    const sumOuter =
+      gearA.identity.collider.outerRadius + gearB.identity.collider.outerRadius;
+    targetCenterDist =
+      gearA.identity.collider.pitchRadius + gearB.identity.collider.pitchRadius;
     if (d0 > sumOuter + 1e-4 && config.scenarioMode === 'counter_clash') {
       approachActive = true;
       approachDir = d0 > 1e-9 ? [dx0 / d0, dy0 / d0] : [1, 0];
@@ -1307,27 +1337,34 @@ function createGearDestructionSession(
 
   for (let pIdx = 0; pIdx < partRuntimes.length; pIdx++) {
     const pr = partRuntimes[pIdx];
-    if (!pr.destructible) continue;
+    if (!pr.identity.destructible) continue;
 
-    const invQ = quatFromEulerXYZ([-pr.rot[0], -pr.rot[1], -pr.rot[2]]);
-    const contactLocal = rotateVecByQuat(sub3(latestContactWorld, pr.pos), invQ);
+    const invQ = quatFromEulerXYZ([
+      -pr.kinematics.rot[0],
+      -pr.kinematics.rot[1],
+      -pr.kinematics.rot[2],
+    ]);
+    const contactLocal = rotateVecByQuat(
+      sub3(latestContactWorld, pr.kinematics.pos),
+      invQ
+    );
 
     const partShards = fracturePartIntoShards(
-      pr.part,
-      pr.material,
+      pr.identity.part,
+      pr.identity.material,
       config.shardCountPerPart,
       contactLocal,
       config.seed + pIdx * 1013
     );
 
-    const q0 = quatFromEulerXYZ(pr.rot);
+    const q0 = quatFromEulerXYZ(pr.kinematics.rot);
     for (const s of partShards) {
       const idx = allShards.length;
       allShards.push(s);
-      const wPos = add3(pr.pos, rotateVecByQuat(s.localCom, q0));
+      const wPos = add3(pr.kinematics.pos, rotateVecByQuat(s.localCom, q0));
       shardRuntimes.push({
         shardIdx: idx,
-        parentPartId: pr.part.id,
+        parentPartId: pr.identity.part.id,
         localCom: s.localCom,
         localAngle: Math.atan2(s.localCom[1], s.localCom[0]),
         localRadiusXY: Math.hypot(s.localCom[0], s.localCom[1]),
@@ -1360,7 +1397,9 @@ function createGearDestructionSession(
   let hasHadRealContact = false;
 
   const minYieldMPa = Math.min(
-    ...partRuntimes.filter((p) => p.destructible).map((p) => p.yieldMPa),
+    ...partRuntimes
+      .filter((p) => p.identity.destructible)
+      .map((p) => p.fracture.yieldMPa),
     350
   );
 
@@ -1405,22 +1444,25 @@ function createGearDestructionSession(
     contactPt: Vec3,
     hitToothIdx: number
   ) => {
-    pr.stage1Broken = true;
+    const { part, material, collider } = pr.identity;
+    const kin = pr.kinematics;
+    const frac = pr.fracture;
+    frac.stage1Broken = true;
     const toothLabel = hitToothIdx >= 0 ? ` #${hitToothIdx + 1}` : '';
     events.push({
       frameIndex: frameIdx,
       timeSec,
       type: 'tooth_shear',
-      label: `Скол зуба${toothLabel}: ${pr.part.name}`,
-      partId: pr.part.id,
-      stressMPa: Number(pr.stressMPa.toFixed(1)),
+      label: `Скол зуба${toothLabel}: ${part.name}`,
+      partId: part.id,
+      stressMPa: Number(frac.stressMPa.toFixed(1)),
     });
 
-    const partQ = quatFromEulerXYZ(pr.rot);
+    const partQ = quatFromEulerXYZ(kin.rot);
     const candidates = shardRuntimes
-      .filter((sr) => sr.parentPartId === pr.part.id && !sr.active)
+      .filter((sr) => sr.parentPartId === part.id && !sr.active)
       .map((sr) => {
-        const wPos = add3(pr.pos, rotateVecByQuat(sr.localCom, partQ));
+        const wPos = add3(kin.pos, rotateVecByQuat(sr.localCom, partQ));
         return { sr, wPos, dist: len3(sub3(wPos, contactPt)) };
       })
       .sort((u, v) => u.dist - v.dist);
@@ -1435,9 +1477,9 @@ function createGearDestructionSession(
         frameIndex: frameIdx,
         timeSec,
         type: 'fragment_detachment',
-        label: `Отделение фрагментов (${detachCount} шт., ступица цела): ${pr.part.name}`,
-        partId: pr.part.id,
-        stressMPa: Number(pr.stressMPa.toFixed(1)),
+        label: `Отделение фрагментов (${detachCount} шт., ступица цела): ${part.name}`,
+        partId: part.id,
+        stressMPa: Number(frac.stressMPa.toFixed(1)),
       });
     }
 
@@ -1447,27 +1489,29 @@ function createGearDestructionSession(
       sr.pos = wPos;
       sr.quat = partQ;
       sr.stressGlow = 1.0;
-      sr.stressMPa = pr.stressMPa;
+      sr.stressMPa = frac.stressMPa;
       sr.plasticStrain = Math.max(
         sr.plasticStrain,
-        Math.min(0.18, pr.material.fractureStrain * 0.65)
+        Math.min(0.18, material.fractureStrain * 0.65)
       );
       sr.damage = 1.0;
 
       // Mark tooth sectors belonging to this sheared rim shard as broken in SAT
-      if (pr.collider && sr.localRadiusXY > pr.collider.rootRadius * 0.65) {
-        const teeth = pr.collider.teeth;
-        const normA = ((sr.localAngle % (Math.PI * 2)) + Math.PI * 2) % (Math.PI * 2);
-        const nearestTooth = Math.round((normA / (Math.PI * 2)) * teeth) % teeth;
-        pr.brokenTeeth.add(nearestTooth);
-        pr.brokenTeeth.add((nearestTooth + 1) % teeth);
-        pr.brokenTeeth.add((nearestTooth - 1 + teeth) % teeth);
+      if (collider && sr.localRadiusXY > collider.rootRadius * 0.65) {
+        const teeth = collider.teeth;
+        const normA =
+          ((sr.localAngle % (Math.PI * 2)) + Math.PI * 2) % (Math.PI * 2);
+        const nearestTooth =
+          Math.round((normA / (Math.PI * 2)) * teeth) % teeth;
+        frac.brokenTeeth.add(nearestTooth);
+        frac.brokenTeeth.add((nearestTooth + 1) % teeth);
+        frac.brokenTeeth.add((nearestTooth - 1 + teeth) % teeth);
       }
 
-      const relFromAxis = sub3(sr.pos, pr.pos);
+      const relFromAxis = sub3(sr.pos, kin.pos);
       const vTangential: Vec3 = [
-        -pr.omegaZ * relFromAxis[1],
-        pr.omegaZ * relFromAxis[0],
+        -kin.omegaZ * relFromAxis[1],
+        kin.omegaZ * relFromAxis[0],
         0,
       ];
       const outFromContact = normalize3(
@@ -1485,19 +1529,19 @@ function createGearDestructionSession(
       sr.omega = [
         (rng() - 0.5) * 28,
         (rng() - 0.5) * 28,
-        pr.omegaZ * 1.3 + (rng() - 0.5) * 22,
+        kin.omegaZ * 1.3 + (rng() - 0.5) * 22,
       ];
       const crackAreaM2 = Math.PI * sr.boundingRadius * sr.boundingRadius * 0.35;
-      const gcJm2 = Math.max(100, pr.material.fractureEnergyJM2 || 15000);
+      const gcJm2 = Math.max(100, material.fractureEnergyJM2 || 15000);
       totalFractureEnergyJ +=
         0.5 * sr.mass * dot3(sr.vel, sr.vel) + gcJm2 * crackAreaM2 * 0.08;
     }
 
-    if (pr.collider && hitToothIdx >= 0) {
-      const teeth = pr.collider.teeth;
-      pr.brokenTeeth.add(hitToothIdx);
-      pr.brokenTeeth.add((hitToothIdx + 1) % teeth);
-      pr.brokenTeeth.add((hitToothIdx - 1 + teeth) % teeth);
+    if (collider && hitToothIdx >= 0) {
+      const teeth = collider.teeth;
+      frac.brokenTeeth.add(hitToothIdx);
+      frac.brokenTeeth.add((hitToothIdx + 1) % teeth);
+      frac.brokenTeeth.add((hitToothIdx - 1 + teeth) % teeth);
     }
 
     spawnSparks(
@@ -1514,34 +1558,37 @@ function createGearDestructionSession(
     frameIdx: number,
     timeSec: number
   ) => {
-    pr.stage2Broken = true;
+    const { part, material } = pr.identity;
+    const kin = pr.kinematics;
+    const frac = pr.fracture;
+    frac.stage2Broken = true;
     events.push({
       frameIndex: frameIdx,
       timeSec,
       type: 'body_fracture',
-      label: `Раскол корпуса: ${pr.part.name}`,
-      partId: pr.part.id,
-      stressMPa: Number(pr.stressMPa.toFixed(1)),
+      label: `Раскол корпуса: ${part.name}`,
+      partId: part.id,
+      stressMPa: Number(frac.stressMPa.toFixed(1)),
     });
 
-    const partQ = quatFromEulerXYZ(pr.rot);
+    const partQ = quatFromEulerXYZ(kin.rot);
     for (const sr of shardRuntimes) {
-      if (sr.parentPartId !== pr.part.id || sr.active) continue;
+      if (sr.parentPartId !== part.id || sr.active) continue;
       sr.active = true;
-      sr.pos = add3(pr.pos, rotateVecByQuat(sr.localCom, partQ));
+      sr.pos = add3(kin.pos, rotateVecByQuat(sr.localCom, partQ));
       sr.quat = partQ;
       sr.stressGlow = 0.92;
-      sr.stressMPa = pr.stressMPa;
+      sr.stressMPa = frac.stressMPa;
       sr.plasticStrain = Math.max(
         sr.plasticStrain,
-        Math.min(0.22, pr.material.fractureStrain * 0.85)
+        Math.min(0.22, material.fractureStrain * 0.85)
       );
       sr.damage = 1.0;
 
-      const relFromAxis = sub3(sr.pos, pr.pos);
+      const relFromAxis = sub3(sr.pos, kin.pos);
       const vTangential: Vec3 = [
-        -pr.omegaZ * relFromAxis[1],
-        pr.omegaZ * relFromAxis[0],
+        -kin.omegaZ * relFromAxis[1],
+        kin.omegaZ * relFromAxis[0],
         0,
       ];
       const radialDir = normalize3(
@@ -1562,16 +1609,16 @@ function createGearDestructionSession(
       sr.omega = [
         (rng() - 0.5) * 18,
         (rng() - 0.5) * 18,
-        pr.omegaZ + (rng() - 0.5) * 16,
+        kin.omegaZ + (rng() - 0.5) * 16,
       ];
       const crackAreaM2 = Math.PI * sr.boundingRadius * sr.boundingRadius * 0.35;
-      const gcJm2 = Math.max(100, pr.material.fractureEnergyJM2 || 15000);
+      const gcJm2 = Math.max(100, material.fractureEnergyJM2 || 15000);
       totalFractureEnergyJ +=
         0.5 * sr.mass * dot3(sr.vel, sr.vel) + gcJm2 * crackAreaM2 * 0.08;
     }
 
     spawnSparks(
-      pr.pos,
+      kin.pos,
       [0, 0.65, 0],
       22,
       0.6 + config.impactTorqueNm * 0.0016
@@ -1582,7 +1629,7 @@ function createGearDestructionSession(
   const impactCrushTimeSec = Math.min(0.28, safeDuration * 0.14);
 
   const partRtById = new Map<string, InternalPartRuntime>();
-  for (const pr of partRuntimes) partRtById.set(pr.part.id, pr);
+  for (const pr of partRuntimes) partRtById.set(pr.identity.part.id, pr);
 
   let shardGeometryBytes = 0;
   for (const s of allShards) {
@@ -1606,23 +1653,39 @@ function createGearDestructionSession(
     let lastHitToothB = -1;
 
     if (frameIdx > 0) {
-      if (hasGearPair && gearA && gearB && gearA.collider && gearB.collider) {
+      if (
+        hasGearPair &&
+        gearA &&
+        gearB &&
+        gearA.identity.collider &&
+        gearB.identity.collider
+      ) {
         // ====================================================================
         // 480 Hz SUBSTEPPED RIGID-BODY + EXACT 2D SAT GEAR-TOOTH COLLISION LOOP
         // ====================================================================
+        const colA = gearA.identity.collider;
+        const colB = gearB.identity.collider;
+        const kinA = gearA.kinematics;
+        const kinB = gearB.kinematics;
+        const fracA = gearA.fracture;
+        const fracB = gearB.fracture;
+
         let substepImpulseSum = 0;
         let maxImpactRelSpeed = 0;
-        const bothBodiesExist = !gearA.stage2Broken && !gearB.stage2Broken;
+        const bothBodiesExist = !fracA.stage2Broken && !fracB.stage2Broken;
 
         // Check if gears are commanded in proper meshing directions (opposite signs) vs opposing clash
         const sameDirectionClash =
-          gearA.targetOmegaZ * gearB.targetOmegaZ > 0 ||
+          kinA.targetOmegaZ * kinB.targetOmegaZ > 0 ||
           config.scenarioMode === 'counter_clash';
 
         // In torque_overload, resistive brake torque on driven Gear B ramps up smoothly while meshing cleanly
         const overloadRamp =
           config.scenarioMode === 'torque_overload'
-            ? Math.min(1.0, Math.max(0.15, timeSec / Math.max(0.32, safeDuration * 0.24)))
+            ? Math.min(
+                1.0,
+                Math.max(0.15, timeSec / Math.max(0.32, safeDuration * 0.24))
+              )
             : 1.0;
 
         for (let s = 0; s < substeps; s++) {
@@ -1630,116 +1693,116 @@ function createGearDestructionSession(
           const maxMotorTorque = Math.max(1, config.impactTorqueNm);
           const kp = 45.0; // Proportional servo governor gain
 
-          if (!gearA.stage2Broken) {
-            const errA = gearA.targetOmegaZ - gearA.omegaZ;
-            let tauA = errA * kp * gearA.inertiaZ;
+          if (!fracA.stage2Broken) {
+            const errA = kinA.targetOmegaZ - kinA.omegaZ;
+            let tauA = errA * kp * kinA.inertiaZ;
             if (
-              gearA.targetOmegaZ !== 0 &&
-              errA * Math.sign(gearA.targetOmegaZ) > 0.25
+              kinA.targetOmegaZ !== 0 &&
+              errA * Math.sign(kinA.targetOmegaZ) > 0.25
             ) {
               tauA =
-                Math.sign(gearA.targetOmegaZ) * maxMotorTorque * overloadRamp;
+                Math.sign(kinA.targetOmegaZ) * maxMotorTorque * overloadRamp;
             }
             tauA = Math.max(-maxMotorTorque, Math.min(maxMotorTorque, tauA));
-            gearA.omegaZ += (tauA / gearA.inertiaZ) * subDt;
+            kinA.omegaZ += (tauA / kinA.inertiaZ) * subDt;
             if (
-              gearA.targetOmegaZ > 0 &&
-              gearA.omegaZ > gearA.targetOmegaZ &&
+              kinA.targetOmegaZ > 0 &&
+              kinA.omegaZ > kinA.targetOmegaZ &&
               tauA > 0
             ) {
-              gearA.omegaZ = gearA.targetOmegaZ;
+              kinA.omegaZ = kinA.targetOmegaZ;
             } else if (
-              gearA.targetOmegaZ < 0 &&
-              gearA.omegaZ < gearA.targetOmegaZ &&
+              kinA.targetOmegaZ < 0 &&
+              kinA.omegaZ < kinA.targetOmegaZ &&
               tauA < 0
             ) {
-              gearA.omegaZ = gearA.targetOmegaZ;
+              kinA.omegaZ = kinA.targetOmegaZ;
             }
           }
 
-          if (!gearB.stage2Broken) {
+          if (!fracB.stage2Broken) {
             if (config.scenarioMode === 'torque_overload' && !sameDirectionClash) {
               // Driven wheel under progressive braking torque opposing its kinematic rotation
               const brakeDir =
-                gearB.omegaZ !== 0
-                  ? -Math.sign(gearB.omegaZ)
-                  : -Math.sign(gearB.targetOmegaZ || -1);
+                kinB.omegaZ !== 0
+                  ? -Math.sign(kinB.omegaZ)
+                  : -Math.sign(kinB.targetOmegaZ || -1);
               const tauBrake = brakeDir * maxMotorTorque * overloadRamp;
-              gearB.omegaZ += (tauBrake / gearB.inertiaZ) * subDt;
-              if (gearB.targetOmegaZ < 0 && gearB.omegaZ > 0) {
-                gearB.omegaZ = 0;
-              } else if (gearB.targetOmegaZ > 0 && gearB.omegaZ < 0) {
-                gearB.omegaZ = 0;
+              kinB.omegaZ += (tauBrake / kinB.inertiaZ) * subDt;
+              if (kinB.targetOmegaZ < 0 && kinB.omegaZ > 0) {
+                kinB.omegaZ = 0;
+              } else if (kinB.targetOmegaZ > 0 && kinB.omegaZ < 0) {
+                kinB.omegaZ = 0;
               }
             } else {
               // Independent opposing drive motor on Gear B with synchronous speed governor
-              const errB = gearB.targetOmegaZ - gearB.omegaZ;
-              let tauB = errB * kp * gearB.inertiaZ;
+              const errB = kinB.targetOmegaZ - kinB.omegaZ;
+              let tauB = errB * kp * kinB.inertiaZ;
               if (
-                gearB.targetOmegaZ !== 0 &&
-                errB * Math.sign(gearB.targetOmegaZ) > 0.25
+                kinB.targetOmegaZ !== 0 &&
+                errB * Math.sign(kinB.targetOmegaZ) > 0.25
               ) {
-                tauB = Math.sign(gearB.targetOmegaZ) * maxMotorTorque;
+                tauB = Math.sign(kinB.targetOmegaZ) * maxMotorTorque;
               }
               tauB = Math.max(-maxMotorTorque, Math.min(maxMotorTorque, tauB));
-              gearB.omegaZ += (tauB / gearB.inertiaZ) * subDt;
+              kinB.omegaZ += (tauB / kinB.inertiaZ) * subDt;
               if (
-                gearB.targetOmegaZ > 0 &&
-                gearB.omegaZ > gearB.targetOmegaZ &&
+                kinB.targetOmegaZ > 0 &&
+                kinB.omegaZ > kinB.targetOmegaZ &&
                 tauB > 0
               ) {
-                gearB.omegaZ = gearB.targetOmegaZ;
+                kinB.omegaZ = kinB.targetOmegaZ;
               } else if (
-                gearB.targetOmegaZ < 0 &&
-                gearB.omegaZ < gearB.targetOmegaZ &&
+                kinB.targetOmegaZ < 0 &&
+                kinB.omegaZ < kinB.targetOmegaZ &&
                 tauB < 0
               ) {
-                gearB.omegaZ = gearB.targetOmegaZ;
+                kinB.omegaZ = kinB.targetOmegaZ;
               }
             }
           }
 
           // 2. Smooth test-bench carriage engagement ONLY while air gap remains (stops on tooth contact!)
-          const prevPosA0 = gearA.pos[0];
-          const prevPosA1 = gearA.pos[1];
-          const prevPosB0 = gearB.pos[0];
-          const prevPosB1 = gearB.pos[1];
+          const prevPosA0 = kinA.pos[0];
+          const prevPosA1 = kinA.pos[1];
+          const prevPosB0 = kinB.pos[0];
+          const prevPosB1 = kinB.pos[1];
 
           if (approachActive && bothBodiesExist) {
             const curDist = Math.hypot(
-              gearB.pos[0] - gearA.pos[0],
-              gearB.pos[1] - gearA.pos[1]
+              kinB.pos[0] - kinA.pos[0],
+              kinB.pos[1] - kinA.pos[1]
             );
             if (curDist > targetCenterDist + 0.0004) {
               const step = Math.min(
                 approachSpeed * subDt,
                 curDist - targetCenterDist
               );
-              gearA.pos[0] += approachDir[0] * step * 0.5;
-              gearA.pos[1] += approachDir[1] * step * 0.5;
-              gearB.pos[0] -= approachDir[0] * step * 0.5;
-              gearB.pos[1] -= approachDir[1] * step * 0.5;
+              kinA.pos[0] += approachDir[0] * step * 0.5;
+              kinA.pos[1] += approachDir[1] * step * 0.5;
+              kinB.pos[0] -= approachDir[0] * step * 0.5;
+              kinB.pos[1] -= approachDir[1] * step * 0.5;
             } else {
               approachActive = false;
             }
           }
 
           // 3. Advance angular positions
-          if (!gearA.stage2Broken) gearA.rot[2] += gearA.omegaZ * subDt;
-          if (!gearB.stage2Broken) gearB.rot[2] += gearB.omegaZ * subDt;
+          if (!fracA.stage2Broken) kinA.rot[2] += kinA.omegaZ * subDt;
+          if (!fracB.stage2Broken) kinB.rot[2] += kinB.omegaZ * subDt;
 
           // 4. Exact 2D SAT tooth-polygon collision detection & hard non-penetration solver
           if (bothBodiesExist) {
             for (let iter = 0; iter < 5; iter++) {
               const hits = detectGearPairContacts(
-                gearA.collider,
-                [gearA.pos[0], gearA.pos[1]],
-                gearA.rot[2],
-                gearB.collider,
-                [gearB.pos[0], gearB.pos[1]],
-                gearB.rot[2],
-                gearA.brokenTeeth,
-                gearB.brokenTeeth
+                colA,
+                [kinA.pos[0], kinA.pos[1]],
+                kinA.rot[2],
+                colB,
+                [kinB.pos[0], kinB.pos[1]],
+                kinB.rot[2],
+                fracA.brokenTeeth,
+                fracB.brokenTeeth
               );
               if (hits.length === 0) break;
 
@@ -1748,12 +1811,12 @@ function createGearDestructionSession(
 
               // If carriage feed caused tooth-tip contact, immediately arrest radial feed so shafts never crush teeth together
               if (approachActive) {
-                gearA.pos[0] = prevPosA0;
-                gearA.pos[1] = prevPosA1;
-                gearB.pos[0] = prevPosB0;
-                gearB.pos[1] = prevPosB1;
+                kinA.pos[0] = prevPosA0;
+                kinA.pos[1] = prevPosA1;
+                kinB.pos[0] = prevPosB0;
+                kinB.pos[1] = prevPosB1;
                 // Keep carriage engaged once tooth contact starts; allow small re-approach only after Stage 1 teeth shear off
-                if (gearA.stage1Broken || gearB.stage1Broken) {
+                if (fracA.stage1Broken || fracB.stage1Broken) {
                   // Allow brief approach to bring next intact teeth into clash after Stage 1 shear
                 } else {
                   approachActive = false;
@@ -1764,14 +1827,14 @@ function createGearDestructionSession(
               const activeHits =
                 iter === 0
                   ? detectGearPairContacts(
-                      gearA.collider,
-                      [gearA.pos[0], gearA.pos[1]],
-                      gearA.rot[2],
-                      gearB.collider,
-                      [gearB.pos[0], gearB.pos[1]],
-                      gearB.rot[2],
-                      gearA.brokenTeeth,
-                      gearB.brokenTeeth
+                      colA,
+                      [kinA.pos[0], kinA.pos[1]],
+                      kinA.rot[2],
+                      colB,
+                      [kinB.pos[0], kinB.pos[1]],
+                      kinB.rot[2],
+                      fracA.brokenTeeth,
+                      fracB.brokenTeeth
                     )
                   : hits;
               if (activeHits.length === 0) break;
@@ -1780,18 +1843,18 @@ function createGearDestructionSession(
                 const c = activeHits[h];
                 const nx = c.normal[0];
                 const ny = c.normal[1];
-                const rAx = c.point[0] - gearA.pos[0];
-                const rAy = c.point[1] - gearA.pos[1];
-                const rBx = c.point[0] - gearB.pos[0];
-                const rBy = c.point[1] - gearB.pos[1];
+                const rAx = c.point[0] - kinA.pos[0];
+                const rAy = c.point[1] - kinA.pos[1];
+                const rBx = c.point[0] - kinB.pos[0];
+                const rBy = c.point[1] - kinB.pos[1];
 
                 // 2D cross product (r x n)_z = tangential lever arm along contact normal
                 const jA = rAx * ny - rAy * nx;
                 const jB = rBx * ny - rBy * nx;
                 const K =
-                  (jA * jA) / gearA.inertiaZ + (jB * jB) / gearB.inertiaZ;
+                  (jA * jA) / kinA.inertiaZ + (jB * jB) / kinB.inertiaZ;
 
-                const vRelN = gearB.omegaZ * jB - gearA.omegaZ * jA;
+                const vRelN = kinB.omegaZ * jB - kinA.omegaZ * jA;
                 if (vRelN < 0) {
                   if (-vRelN > maxImpactRelSpeed) maxImpactRelSpeed = -vRelN;
                 }
@@ -1802,31 +1865,31 @@ function createGearDestructionSession(
                     const e =
                       config.scenarioMode === 'torque_overload' ? 0.04 : 0.14;
                     const imp = (-(1 + e) * vRelN) / K;
-                    gearA.omegaZ -= (jA / gearA.inertiaZ) * imp;
-                    gearB.omegaZ += (jB / gearB.inertiaZ) * imp;
+                    kinA.omegaZ -= (jA / kinA.inertiaZ) * imp;
+                    kinB.omegaZ += (jB / kinB.inertiaZ) * imp;
                     substepImpulseSum += imp;
                   }
 
                   // Exact positional projection -> drives penetration to ~0.00 mm
                   if (c.depth > 1e-6) {
                     const dLambda = c.depth / K;
-                    gearA.rot[2] -= (jA / gearA.inertiaZ) * dLambda;
-                    gearB.rot[2] += (jB / gearB.inertiaZ) * dLambda;
+                    kinA.rot[2] -= (jA / kinA.inertiaZ) * dLambda;
+                    kinB.rot[2] += (jB / kinB.inertiaZ) * dLambda;
                   }
                 } else if (c.depth > 1e-6) {
                   // Pure radial tip-to-tip singularity (jA ~ 0 & jB ~ 0): separate shafts along normal
                   const sep = c.depth * 0.55;
-                  gearA.pos[0] -= nx * sep;
-                  gearA.pos[1] -= ny * sep;
-                  gearB.pos[0] += nx * sep;
-                  gearB.pos[1] += ny * sep;
+                  kinA.pos[0] -= nx * sep;
+                  kinA.pos[1] -= ny * sep;
+                  kinB.pos[0] += nx * sep;
+                  kinB.pos[1] += ny * sep;
                 }
 
                 if (h === 0) {
                   latestContactWorld = [
                     c.point[0],
                     c.point[1],
-                    0.5 * (gearA.pos[2] + gearB.pos[2]),
+                    0.5 * (kinA.pos[2] + kinB.pos[2]),
                   ];
                   if (c.toothIdxA >= 0) lastHitToothA = c.toothIdxA;
                   if (c.toothIdxB >= 0) lastHitToothB = c.toothIdxB;
@@ -1840,12 +1903,12 @@ function createGearDestructionSession(
         if (
           config.scenarioMode === 'counter_clash' &&
           bothBodiesExist &&
-          (gearA.stage1Broken || gearB.stage1Broken) &&
+          (fracA.stage1Broken || fracB.stage1Broken) &&
           !frameHadGearContact
         ) {
           const curDist = Math.hypot(
-            gearB.pos[0] - gearA.pos[0],
-            gearB.pos[1] - gearA.pos[1]
+            kinB.pos[0] - kinA.pos[0],
+            kinB.pos[1] - kinA.pos[1]
           );
           if (curDist > targetCenterDist + 0.0005) {
             approachActive = true;
@@ -1879,7 +1942,7 @@ function createGearDestructionSession(
         // Static jam clamping floor when teeth are locked against opposing motors
         const staticStallForceN =
           frameHadGearContact && sameDirectionClash
-            ? config.impactTorqueNm / Math.max(0.01, gearA.collider.pitchRadius)
+            ? config.impactTorqueNm / Math.max(0.01, colA.pitchRadius)
             : 0;
         frameContactForceN = Math.max(measuredImpulseForceN, staticStallForceN);
 
@@ -1896,59 +1959,61 @@ function createGearDestructionSession(
         // Evaluate ISO/Lewis tooth root bending stress (MPa) & progressive fracture damage per gear
         const impactShockFactor = 1.0 + Math.min(1.6, maxImpactRelSpeed * 2.4);
         for (const pr of [gearA, gearB]) {
-          if (pr.stage2Broken) {
-            pr.stressMPa *= 0.84;
+          const frac = pr.fracture;
+          const col = pr.identity.collider;
+          if (frac.stage2Broken) {
+            frac.stressMPa *= 0.84;
             continue;
           }
 
-          if (frameHadGearContact && pr.collider) {
+          if (frameHadGearContact && col) {
             // Real Lewis tooth bending stress: sigma = (K_v * F_n) / (b * m * Y) in Pascals -> MPa
-            const denomM2 =
-              pr.collider.faceWidthM * pr.collider.moduleM * pr.collider.lewisY;
+            const denomM2 = col.faceWidthM * col.moduleM * col.lewisY;
             const lewisMPa =
               (impactShockFactor * frameContactForceN) /
               Math.max(1e-7, denomM2) /
               1e6;
-            pr.stressMPa = Math.max(pr.stressMPa * 0.65, lewisMPa);
+            frac.stressMPa = Math.max(frac.stressMPa * 0.65, lewisMPa);
           } else {
             // Free-spinning / post-separation elastic stress relaxation
-            pr.stressMPa = Math.max(
-              pr.stressMPa * 0.78,
-              Math.min(pr.yieldMPa * 0.08, config.impactTorqueNm * 0.06)
+            frac.stressMPa = Math.max(
+              frac.stressMPa * 0.78,
+              Math.min(frac.yieldMPa * 0.08, config.impactTorqueNm * 0.06)
             );
           }
 
-          if (pr.stressMPa > framePeakStress) framePeakStress = pr.stressMPa;
-          if (pr.stressMPa > maxStressOverallMPa) {
-            maxStressOverallMPa = pr.stressMPa;
+          if (frac.stressMPa > framePeakStress) framePeakStress = frac.stressMPa;
+          if (frac.stressMPa > maxStressOverallMPa) {
+            maxStressOverallMPa = frac.stressMPa;
           }
 
-          if (!pr.yieldLogged && pr.stressMPa >= pr.yieldMPa) {
-            pr.yieldLogged = true;
+          if (!frac.yieldLogged && frac.stressMPa >= frac.yieldMPa) {
+            frac.yieldLogged = true;
             events.push({
               frameIndex: frameIdx,
               timeSec,
               type: 'yield_onset',
-              label: `Начало текучести σ_vM > σ_y: ${pr.part.name}`,
-              partId: pr.part.id,
-              stressMPa: Number(pr.stressMPa.toFixed(1)),
+              label: `Начало текучести σ_vM > σ_y: ${pr.identity.part.name}`,
+              partId: pr.identity.part.id,
+              stressMPa: Number(frac.stressMPa.toFixed(1)),
             });
           }
 
-          const stage1Limit = pr.yieldMPa * pr.fractureThresholdScale * 0.82;
-          const stage2Limit = pr.yieldMPa * pr.fractureThresholdScale * 1.1;
+          const stage1Limit =
+            frac.yieldMPa * frac.fractureThresholdScale * 0.82;
+          const stage2Limit = frac.yieldMPa * frac.fractureThresholdScale * 1.1;
 
           // Accumulate fracture damage ONLY when real stress exceeds material tooth-root yield limit
-          if (pr.stressMPa >= stage1Limit) {
-            const overloadRatio = pr.stressMPa / Math.max(1, stage1Limit);
+          if (frac.stressMPa >= stage1Limit) {
+            const overloadRatio = frac.stressMPa / Math.max(1, stage1Limit);
             const damageRate =
               (overloadRatio - 0.72) * (7.5 + 14.0 * config.brittleness);
-            pr.damage += damageRate * dt;
+            frac.damage += damageRate * dt;
           }
 
           const hitTooth = pr === gearA ? lastHitToothA : lastHitToothB;
 
-          if (!pr.stage1Broken && pr.damage >= 1.0) {
+          if (!frac.stage1Broken && frac.damage >= 1.0) {
             triggerStage1Fracture(
               pr,
               frameIdx,
@@ -1959,10 +2024,10 @@ function createGearDestructionSession(
           }
 
           if (
-            !pr.stage2Broken &&
-            pr.stage1Broken &&
-            (pr.damage >= 1.75 ||
-              (pr.stressMPa >= stage2Limit && pr.damage >= 1.45))
+            !frac.stage2Broken &&
+            frac.stage1Broken &&
+            (frac.damage >= 1.75 ||
+              (frac.stressMPa >= stage2Limit && frac.damage >= 1.45))
           ) {
             triggerStage2Fracture(pr, frameIdx, timeSec);
           }
@@ -1970,9 +2035,9 @@ function createGearDestructionSession(
 
         // Spin any extra non-pair destructible parts if present
         for (const pr of partRuntimes) {
-          if (!pr.destructible || pr === gearA || pr === gearB) continue;
-          if (!pr.stage2Broken) {
-            pr.rot[2] += pr.omegaZ * dt;
+          if (!pr.identity.destructible || pr === gearA || pr === gearB) continue;
+          if (!pr.fracture.stage2Broken) {
+            pr.kinematics.rot[2] += pr.kinematics.omegaZ * dt;
           }
         }
       } else {
@@ -1993,55 +2058,55 @@ function createGearDestructionSession(
         }
 
         for (const pr of partRuntimes) {
-          if (!pr.destructible) continue;
-          if (!pr.stage2Broken) {
-            pr.rot[2] += pr.omegaZ * dt;
+          if (!pr.identity.destructible) continue;
+          const frac = pr.fracture;
+          if (!frac.stage2Broken) {
+            pr.kinematics.rot[2] += pr.kinematics.omegaZ * dt;
           }
 
-          if (isCrushActive && !pr.stage2Broken) {
+          if (isCrushActive && !frac.stage2Broken) {
             const elapsed = timeSec - impactCrushTimeSec;
+            const bb = pr.identity.part.mesh.boundingBox;
             const pitchR = Math.max(
               0.01,
-              0.25 *
-                ((pr.part.mesh.boundingBox.max[0] -
-                  pr.part.mesh.boundingBox.min[0]) +
-                  (pr.part.mesh.boundingBox.max[1] -
-                    pr.part.mesh.boundingBox.min[1]))
+              0.25 * ((bb.max[0] - bb.min[0]) + (bb.max[1] - bb.min[1]))
             );
             const ft = config.impactTorqueNm / pitchR;
             frameContactForceN = Math.max(frameContactForceN, ft);
             const rampRate = 5.0 + config.brittleness * 3.0;
-            pr.stressMPa = ft * 0.042 * (0.55 + elapsed * rampRate);
-          } else if (pr.stage2Broken) {
-            pr.stressMPa *= 0.86;
+            frac.stressMPa = ft * 0.042 * (0.55 + elapsed * rampRate);
+          } else if (frac.stage2Broken) {
+            frac.stressMPa *= 0.86;
           } else {
-            pr.stressMPa = Math.min(
-              pr.yieldMPa * 0.15,
+            frac.stressMPa = Math.min(
+              frac.yieldMPa * 0.15,
               config.impactTorqueNm * 0.12
             );
           }
 
-          if (pr.stressMPa > framePeakStress) framePeakStress = pr.stressMPa;
-          if (pr.stressMPa > maxStressOverallMPa) {
-            maxStressOverallMPa = pr.stressMPa;
+          if (frac.stressMPa > framePeakStress) framePeakStress = frac.stressMPa;
+          if (frac.stressMPa > maxStressOverallMPa) {
+            maxStressOverallMPa = frac.stressMPa;
           }
 
-          if (!pr.yieldLogged && pr.stressMPa >= pr.yieldMPa) {
-            pr.yieldLogged = true;
+          if (!frac.yieldLogged && frac.stressMPa >= frac.yieldMPa) {
+            frac.yieldLogged = true;
             events.push({
               frameIndex: frameIdx,
               timeSec,
               type: 'yield_onset',
-              label: `Начало текучести σ_vM > σ_y: ${pr.part.name}`,
-              partId: pr.part.id,
-              stressMPa: Number(pr.stressMPa.toFixed(1)),
+              label: `Начало текучести σ_vM > σ_y: ${pr.identity.part.name}`,
+              partId: pr.identity.part.id,
+              stressMPa: Number(frac.stressMPa.toFixed(1)),
             });
           }
 
-          const stage1Limit = pr.yieldMPa * pr.fractureThresholdScale * 0.82;
-          const stage2Limit = pr.yieldMPa * pr.fractureThresholdScale * 1.08;
+          const stage1Limit =
+            frac.yieldMPa * frac.fractureThresholdScale * 0.82;
+          const stage2Limit =
+            frac.yieldMPa * frac.fractureThresholdScale * 1.08;
 
-          if (!pr.stage1Broken && pr.stressMPa >= stage1Limit) {
+          if (!frac.stage1Broken && frac.stressMPa >= stage1Limit) {
             triggerStage1Fracture(
               pr,
               frameIdx,
@@ -2050,7 +2115,7 @@ function createGearDestructionSession(
               -1
             );
           }
-          if (!pr.stage2Broken && pr.stressMPa >= stage2Limit) {
+          if (!frac.stage2Broken && frac.stressMPa >= stage2Limit) {
             triggerStage2Fracture(pr, frameIdx, timeSec);
           }
         }
@@ -2063,27 +2128,30 @@ function createGearDestructionSession(
         if (!sr.active) {
           const parent = partRtById.get(sr.parentPartId);
           if (parent) {
-            const q = quatFromEulerXYZ(parent.rot);
-            sr.pos = add3(parent.pos, rotateVecByQuat(sr.localCom, q));
+            const pKin = parent.kinematics;
+            const pFrac = parent.fracture;
+            const pMat = parent.identity.material;
+            const q = quatFromEulerXYZ(pKin.rot);
+            sr.pos = add3(pKin.pos, rotateVecByQuat(sr.localCom, q));
             sr.quat = q;
-            const ratio = parent.stressMPa / Math.max(1, parent.yieldMPa);
+            const ratio = pFrac.stressMPa / Math.max(1, pFrac.yieldMPa);
             sr.stressGlow = Math.max(0, Math.min(1, ratio * 0.85));
             // Localize stress/plasticity/damage on rim shards closest to contact point
             const distToC = len3(sub3(sr.pos, latestContactWorld));
             const locality = Math.exp(-Math.pow(distToC / 0.016, 2));
-            const localStress = parent.stressMPa * (0.18 + 0.82 * locality);
+            const localStress = pFrac.stressMPa * (0.18 + 0.82 * locality);
             sr.stressMPa = localStress;
-            if (localStress > parent.yieldMPa) {
+            if (localStress > pFrac.yieldMPa) {
               const epInc =
-                ((localStress - parent.yieldMPa) /
-                  Math.max(120, parent.material.hardeningModulusPa / 1e6 + 900)) *
+                ((localStress - pFrac.yieldMPa) /
+                  Math.max(120, pMat.hardeningModulusPa / 1e6 + 900)) *
                 dt *
                 0.8;
               sr.plasticStrain = Math.min(0.25, sr.plasticStrain + epInc);
               sr.damage = Math.min(
                 1.0,
                 sr.damage +
-                  (epInc / Math.max(0.01, parent.material.fractureStrain)) * 1.4
+                  (epInc / Math.max(0.01, pMat.fractureStrain)) * 1.4
               );
             }
           }
@@ -2264,15 +2332,20 @@ function createGearDestructionSession(
     let totalPlasticEnergyJ = 0;
 
     for (const pr of partRuntimes) {
-      const intact = !pr.stage1Broken && !pr.stage2Broken;
-      if (pr.destructible) {
+      const { part, material, destructible, collider } = pr.identity;
+      const kin = pr.kinematics;
+      const frac = pr.fracture;
+      const flds = pr.fields;
+      const intact = !frac.stage1Broken && !frac.stage2Broken;
+      if (destructible) {
         if (intact) intactPartsCount++;
         else fracturedPartsCount++;
-        if (!pr.stage2Broken) {
+        if (!frac.stage2Broken) {
           // Include coupled drive-shaft + spinning gear rotational kinetic energy
-          const intactMassFrac = pr.stage1Broken ? 0.64 : 1.0;
-          const effInertia = pr.gearDiskI + pr.inertiaZ * 0.14;
-          kineticEnergyJ += 0.5 * effInertia * intactMassFrac * pr.omegaZ * pr.omegaZ;
+          const intactMassFrac = frac.stage1Broken ? 0.64 : 1.0;
+          const effInertia = kin.gearDiskI + kin.inertiaZ * 0.14;
+          kineticEnergyJ +=
+            0.5 * effInertia * intactMassFrac * kin.omegaZ * kin.omegaZ;
         }
       }
 
@@ -2284,53 +2357,56 @@ function createGearDestructionSession(
       let partMaxPlasticPct = 0;
       let partMaxDamage = 0;
 
-      if (pr.destructible && !pr.stage2Broken && pr.part.mesh.vertexCount > 0) {
-        const vCount = pr.part.mesh.vertexCount;
+      if (destructible && !frac.stage2Broken && part.mesh.vertexCount > 0) {
+        const vCount = part.mesh.vertexCount;
         const disp = new Float32Array(vCount * 3);
         const stressArr = new Float32Array(vCount);
         const epArr = new Float32Array(vCount);
         const dmgArr = new Float32Array(vCount);
 
         // Transform world contact point into part-local XY coordinates
-        const dxW = latestContactWorld[0] - pr.pos[0];
-        const dyW = latestContactWorld[1] - pr.pos[1];
-        const cosR = Math.cos(-pr.rot[2]);
-        const sinR = Math.sin(-pr.rot[2]);
+        const dxW = latestContactWorld[0] - kin.pos[0];
+        const dyW = latestContactWorld[1] - kin.pos[1];
+        const cosR = Math.cos(-kin.rot[2]);
+        const sinR = Math.sin(-kin.rot[2]);
         const contactLocalX = dxW * cosR - dyW * sinR;
         const contactLocalY = dxW * sinR + dyW * cosR;
         const contactAngle = Math.atan2(contactLocalY, contactLocalX);
 
         const outerR =
-          pr.collider?.outerRadius ??
+          collider?.outerRadius ??
           Math.max(
             0.012,
-            0.5 * (pr.part.mesh.boundingBox.max[0] - pr.part.mesh.boundingBox.min[0])
+            0.5 * (part.mesh.boundingBox.max[0] - part.mesh.boundingBox.min[0])
           );
-        const rootR = pr.collider?.rootRadius ?? outerR * 0.78;
+        const rootR = collider?.rootRadius ?? outerR * 0.78;
         const hubR = rootR * 0.52;
-        const teeth = pr.collider?.teeth ?? 18;
-        const angularSigma = Math.max(0.22, (Math.PI * 2) / Math.max(8, teeth) * 1.15);
+        const teeth = collider?.teeth ?? 18;
+        const angularSigma = Math.max(
+          0.22,
+          ((Math.PI * 2) / Math.max(8, teeth)) * 1.15
+        );
         const invAngSigmaSq = 1 / (angularSigma * angularSigma);
 
-        const youngsMPa = Math.max(1000, pr.material.youngsModulus / 1e6);
+        const youngsMPa = Math.max(1000, material.youngsModulus / 1e6);
         const hardeningMPa = Math.max(
           150,
-          pr.material.hardeningModulusPa / 1e6 || youngsMPa * 0.02
+          material.hardeningModulusPa / 1e6 || youngsMPa * 0.02
         );
-        const epsFrac = Math.max(0.015, pr.material.fractureStrain || 0.12);
+        const epsFrac = Math.max(0.015, material.fractureStrain || 0.12);
         // Physical elastic cantilever tooth deflection amplitude (meters): u ~ (σ / E) * toothHeight * 2.2
         const toothHeightM = Math.max(0.0025, outerR - rootR);
         const elasticDeflectM =
-          (pr.stressMPa / youngsMPa) * toothHeightM * 2.4;
+          (frac.stressMPa / youngsMPa) * toothHeightM * 2.4;
         // Tangential push direction opposes gear spin into the clash contact
-        const tangSign = pr.omegaZ >= 0 ? -1 : 1;
+        const tangSign = kin.omegaZ >= 0 ? -1 : 1;
 
-        const verts = pr.part.mesh.vertices;
-        const vRadii = pr.vertRadiusXY;
-        const vAngles = pr.vertAngle;
-        const pEp = pr.plasticStrainVert;
-        const pDmg = pr.damageVert;
-        const pDisp = pr.plasticDispVert;
+        const verts = part.mesh.vertices;
+        const vRadii = flds.vertRadiusXY;
+        const vAngles = flds.vertAngle;
+        const pEp = flds.plasticStrainVert;
+        const pDmg = flds.damageVert;
+        const pDisp = flds.plasticDispVert;
 
         let partPlasticIncSum = 0;
         let stressSqSumMPa2 = 0;
@@ -2350,14 +2426,22 @@ function createGearDestructionSession(
             Math.min(1, (r - hubR) / Math.max(0.002, outerR - hubR))
           );
           const tipBendWeight = Math.pow(
-            Math.max(0, Math.min(1, (r - rootR * 0.88) / Math.max(0.002, outerR - rootR * 0.88))),
+            Math.max(
+              0,
+              Math.min(
+                1,
+                (r - rootR * 0.88) / Math.max(0.002, outerR - rootR * 0.88)
+              )
+            ),
             1.35
           );
 
           // Local von Mises stress (MPa): high in contact tooth root fillet, low & cool in hub
           const localStress =
-            pr.stressMPa *
-            (0.05 + 0.22 * rimWeight + 0.78 * angWeight * (0.45 * rimWeight + 0.55 * filletWeight));
+            frac.stressMPa *
+            (0.05 +
+              0.22 * rimWeight +
+              0.78 * angWeight * (0.45 * rimWeight + 0.55 * filletWeight));
           stressArr[vi] = localStress;
           stressSqSumMPa2 += localStress * localStress;
 
@@ -2370,14 +2454,17 @@ function createGearDestructionSession(
           const tanX = -radY * tangSign;
           const tanY = radX * tangSign;
 
-          const localBend = elasticDeflectM * angWeight * (0.25 * rimWeight + 0.75 * tipBendWeight);
+          const localBend =
+            elasticDeflectM *
+            angWeight *
+            (0.25 * rimWeight + 0.75 * tipBendWeight);
           const elDx = (tanX * 0.86 - radX * 0.34) * localBend;
           const elDy = (tanY * 0.86 - radY * 0.34) * localBend;
           const elDz = 0;
 
           // Irreversible J2 plasticity when local σ_vM > σ_y
-          if (localStress > pr.yieldMPa && frameIdx > 0) {
-            const overstress = localStress - pr.yieldMPa;
+          if (localStress > frac.yieldMPa && frameIdx > 0) {
+            const overstress = localStress - frac.yieldMPa;
             const dEp =
               (overstress / (hardeningMPa + youngsMPa * 0.04)) * dt * 2.2;
             const nextEp = Math.min(epsFrac * 1.25, pEp[vi] + dEp);
@@ -2386,7 +2473,12 @@ function createGearDestructionSession(
             partPlasticIncSum += actualInc;
 
             // Permanent plastic denting/bending stored in vertex displacement history
-            const plScale = actualInc * toothHeightM * 2.8 * angWeight * (0.2 + 0.8 * tipBendWeight);
+            const plScale =
+              actualInc *
+              toothHeightM *
+              2.8 *
+              angWeight *
+              (0.2 + 0.8 * tipBendWeight);
             pDisp[vi * 3] += (tanX * 0.82 - radX * 0.42) * plScale;
             pDisp[vi * 3 + 1] += (tanY * 0.82 - radY * 0.42) * plScale;
 
@@ -2416,21 +2508,22 @@ function createGearDestructionSession(
         }
 
         // Volume-integrated elastic strain energy: E_e = ∫ (σ_vM^2 / (2 E)) dV
-        const partVolM3 = Math.max(1e-7, pr.part.mesh.volume || 1.2e-5);
+        const partVolM3 = Math.max(1e-7, part.mesh.volume || 1.2e-5);
         const avgStressSqPa2 = (stressSqSumMPa2 / Math.max(1, vCount)) * 1e12;
-        pr.elasticEnergyJ =
-          (avgStressSqPa2 / Math.max(1e6, 2 * pr.material.youngsModulus)) *
+        flds.elasticEnergyJ =
+          (avgStressSqPa2 / Math.max(1e6, 2 * material.youngsModulus)) *
           partVolM3 *
           0.35;
 
         // Cumulative plastic dissipation work: ΔE_p = σ_y * ∫ Δε_p dV
         if (partPlasticIncSum > 0) {
           const avgInc = partPlasticIncSum / Math.max(1, vCount);
-          pr.plasticEnergyJ += pr.material.yieldStrength * avgInc * partVolM3 * 1.1;
+          flds.plasticEnergyJ +=
+            material.yieldStrength * avgInc * partVolM3 * 1.1;
         }
 
-        totalElasticEnergyJ += pr.elasticEnergyJ;
-        totalPlasticEnergyJ += pr.plasticEnergyJ;
+        totalElasticEnergyJ += flds.elasticEnergyJ;
+        totalPlasticEnergyJ += flds.plasticEnergyJ;
 
         deformedDisplacements = disp;
         nodalStressMPa = stressArr;
@@ -2442,16 +2535,16 @@ function createGearDestructionSession(
           frameMaxPlasticPct = partMaxPlasticPct;
         }
         if (partMaxDamage > frameMaxDamage) frameMaxDamage = partMaxDamage;
-      } else if (pr.destructible) {
-        totalPlasticEnergyJ += pr.plasticEnergyJ;
+      } else if (destructible) {
+        totalPlasticEnergyJ += flds.plasticEnergyJ;
       }
 
-      partStates[pr.part.id] = {
-        position: [...pr.pos] as Vec3,
-        rotation: [...pr.rot] as Vec3,
-        stressRatio: pr.stressMPa / Math.max(1, pr.yieldMPa),
+      partStates[part.id] = {
+        position: [...kin.pos] as Vec3,
+        rotation: [...kin.rot] as Vec3,
+        stressRatio: frac.stressMPa / Math.max(1, frac.yieldMPa),
         intact,
-        partiallyFractured: pr.stage1Broken && !pr.stage2Broken,
+        partiallyFractured: frac.stage1Broken && !frac.stage2Broken,
         deformedDisplacements,
         nodalStressMPa,
         nodalPlasticStrain,

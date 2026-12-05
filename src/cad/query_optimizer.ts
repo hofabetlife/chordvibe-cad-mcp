@@ -1,5 +1,7 @@
 import { DagNode, QualityPreset } from '../types/cad';
+import { cloneDagNodeParams } from './dag_inspector';
 import { evaluateFeatureTree } from './primitives';
+import { pluralizeRu } from './ui_formatters';
 
 export type CadRewriteRuleId =
   | 'R1_TRANSFORM_FUSION'
@@ -302,7 +304,8 @@ export const AI_UNOPTIMIZED_SCENARIOS: AiUnoptimizedScenario[] = [
 function cloneDag(dag: DagNode[]): DagNode[] {
   return dag.map((n) => ({
     ...n,
-    params: JSON.parse(JSON.stringify(n.params || {})),
+    ...(n.children ? { children: [...n.children] } : {}),
+    params: cloneDagNodeParams(n.params),
   }));
 }
 
@@ -566,7 +569,7 @@ function buildRuleOptimizedPlan(
       ruleId: 'R2_AABB_DEAD_OP_CULLING',
       title: 'R2: Отсечение пустых узлов по AABB (Spatial Partition Pruning)',
       sqlAnalogy: 'Partition Pruning / Dead Predicate Elimination (WHERE 1=0)',
-      description: `Удалено ${culledCount} операций, не пересекающих габаритный бокс (AABB) базового тела или отключенных в дереве.`,
+      description: `${pluralizeRu(culledCount, 'Удалена', 'Удалено', 'Удалено')} ${culledCount} ${pluralizeRu(culledCount, 'операция', 'операции', 'операций')}, не пересекающих габаритный бокс (AABB) базового тела или отключенных в дереве.`,
       nodesRemoved: culledCount,
       costSaved: Number((culledCount * 38.5).toFixed(1)),
     });
@@ -621,7 +624,7 @@ function buildRuleOptimizedPlan(
         ruleId: 'R1_TRANSFORM_FUSION',
         title: 'R1: Свертка матриц трансформации в Единичную (Identity Elimination)',
         sqlAnalogy: 'Constant Folding & Projection Collapse',
-        description: `Свернуто ${transformNodes.length} матричных трансформаций (4×4) в единичную матрицу I; лишние проходы по буферу вершин полностью исключены.`,
+        description: `${pluralizeRu(transformNodes.length, 'Свёрнута', 'Свёрнуты', 'Свёрнуто')} ${transformNodes.length} ${pluralizeRu(transformNodes.length, 'матричная трансформация', 'матричные трансформации', 'матричных трансформаций')} (4×4) в единичную матрицу I; лишние проходы по буферу вершин полностью исключены.`,
         nodesRemoved: transformNodes.length,
         costSaved: Number((transformNodes.length * 26.0).toFixed(1)),
       });
@@ -641,7 +644,7 @@ function buildRuleOptimizedPlan(
         ruleId: 'R1_TRANSFORM_FUSION',
         title: 'R1: Композиция аффинных матриц M = M_n · ... · M_1',
         sqlAnalogy: 'Constant Folding & Expression Simplification',
-        description: `Объединено ${transformNodes.length} последовательных трансформаций в один матричный проход.`,
+        description: `${pluralizeRu(transformNodes.length, 'Объединена', 'Объединены', 'Объединено')} ${transformNodes.length} ${pluralizeRu(transformNodes.length, 'последовательная трансформация', 'последовательные трансформации', 'последовательных трансформаций')} в один матричный проход.`,
         nodesRemoved: transformNodes.length - 1,
         costSaved: Number(((transformNodes.length - 1) * 24.5).toFixed(1)),
       });
@@ -696,8 +699,8 @@ function buildRuleOptimizedPlan(
       sqlAnalogy: 'Predicate Pushdown & Hash-Join Batching',
       description:
         removedByDeMorgan > 0
-          ? `Устранено ${removedByDeMorgan} дублирующих/промежуточных 3D CSG-вычитаний; ${seenHoles.size} отверстий сгруппированы в единый батч-проход без каскадного дробления сетки.`
-          : `Сгруппировано ${seenHoles.size} последовательных сверлений в единый батч-проход A \\ (B₁ ∪ B₂) вместо каскадного BSP-деления.`,
+          ? `Устранено ${removedByDeMorgan} ${pluralizeRu(removedByDeMorgan, 'дублирующее/промежуточное 3D CSG-вычитание', 'дублирующих/промежуточных 3D CSG-вычитания', 'дублирующих/промежуточных 3D CSG-вычитаний')}; ${seenHoles.size} ${pluralizeRu(seenHoles.size, 'отверстие сгруппировано', 'отверстия сгруппированы', 'отверстий сгруппированы')} в единый батч-проход без каскадного дробления сетки.`
+          : `Сгруппировано ${seenHoles.size} ${pluralizeRu(seenHoles.size, 'последовательное сверление', 'последовательных сверления', 'последовательных сверлений')} в единый батч-проход A \\ (B₁ ∪ B₂) вместо каскадного BSP-деления.`,
       nodesRemoved: removedByDeMorgan,
       costSaved: Number((removedByDeMorgan * 46.0 + seenHoles.size * 18.0).toFixed(1)),
     });

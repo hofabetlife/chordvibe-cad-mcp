@@ -7,8 +7,8 @@ import type {
   LiveSceneSnapshot,
   LiveSyncApiResponse,
   LiveSyncSourceKind,
-} from '../cad/live_sync_adapter';
-import { sanitizeLivePartId } from '../cad/live_sync_adapter';
+} from '../cad/live_sync_adapter.ts';
+import { sanitizeLivePartId } from '../cad/live_sync_adapter.ts';
 
 const SAFE_PART_ID_RE = /^[a-zA-Z0-9][a-zA-Z0-9._-]{0,127}$/;
 

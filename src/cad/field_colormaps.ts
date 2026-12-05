@@ -460,25 +460,59 @@ export function applyRigidAwareScaledDeformation(
 
   let rigidSqSum = 0;
   let strainSqSum = 0;
+  let maxDispSq = 0;
+  let maxStrainSq = 0;
+  let minBx = Infinity, minBy = Infinity, minBz = Infinity;
+  let maxBx = -Infinity, maxBy = -Infinity, maxBz = -Infinity;
   for (let i = 0; i < vCount; i++) {
     const o = i * 3;
     const bx = baseVertices[o], by = baseVertices[o + 1], bz = baseVertices[o + 2];
     const ux = displacements[o], uy = displacements[o + 1], uz = displacements[o + 2];
     if (!Number.isFinite(ux) || !Number.isFinite(uy) || !Number.isFinite(uz)) continue;
+    if (bx < minBx) minBx = bx;
+    if (by < minBy) minBy = by;
+    if (bz < minBz) minBz = bz;
+    if (bx > maxBx) maxBx = bx;
+    if (by > maxBy) maxBy = by;
+    if (bz > maxBz) maxBz = bz;
+    const dSq = ux * ux + uy * uy + uz * uz;
+    if (dSq > maxDispSq) maxDispSq = dSq;
     const px = bx - rx, py = by - ry, pz = bz - rz;
     const xRigX = dx + r00 * px + r01 * py + r02 * pz;
     const xRigY = dy + r10 * px + r11 * py + r12 * pz;
     const xRigZ = dz + r20 * px + r21 * py + r22 * pz;
     const urx = xRigX - bx, ury = xRigY - by, urz = xRigZ - bz;
     const usx = bx + ux - xRigX, usy = by + uy - xRigY, usz = bz + uz - xRigZ;
+    const sSq = usx * usx + usy * usy + usz * usz;
+    if (sSq > maxStrainSq) maxStrainSq = sSq;
     rigidSqSum += urx * urx + ury * ury + urz * urz;
-    strainSqSum += usx * usx + usy * usy + usz * usz;
+    strainSqSum += sSq;
   }
 
+  const bboxDiag = Math.hypot(
+    Math.max(0, maxBx - minBx),
+    Math.max(0, maxBy - minBy),
+    Math.max(0, maxBz - minBz)
+  );
   const useRigidDecomposition =
     fit.angleRad > 0.015 || rigidSqSum > 4.0 * strainSqSum + 1e-16;
+
+  // Macroscopic deformation guard: if structural strain/displacement is already large
+  // (>8% of bounding-box diagonal, e.g., a coil spring compressing 30-50%), prevent 5x/20x
+  // exaggeration from multiplying macroscopic compression into coil-inverting self-intersection.
+  let effectiveScale = scale;
+  if (scale > 1 && bboxDiag > 1e-6) {
+    const activeMax = Math.sqrt(useRigidDecomposition ? maxStrainSq : maxDispSq);
+    if (activeMax > 0.08 * bboxDiag) {
+      effectiveScale = Math.max(
+        1,
+        Math.min(scale, (0.18 * bboxDiag) / Math.max(1e-9, activeMax))
+      );
+    }
+  }
+
   if (!useRigidDecomposition) {
-    return applyScaledDeformation(baseVertices, displacements, scale, outVertices);
+    return applyScaledDeformation(baseVertices, displacements, effectiveScale, outVertices);
   }
 
   let moved = false;
@@ -502,9 +536,9 @@ export function applyRigidAwareScaledDeformation(
     const usx = bx + ux - xRigX;
     const usy = by + uy - xRigY;
     const usz = bz + uz - xRigZ;
-    outVertices[o] = xRigX + usx * scale;
-    outVertices[o + 1] = xRigY + usy * scale;
-    outVertices[o + 2] = xRigZ + usz * scale;
+    outVertices[o] = xRigX + usx * effectiveScale;
+    outVertices[o + 1] = xRigY + usy * effectiveScale;
+    outVertices[o + 2] = xRigZ + usz * effectiveScale;
     moved = true;
   }
   return moved;
@@ -836,24 +870,56 @@ function computeSmoothVertexNormals(
 export function gatherSurfaceScalars(
   volumeField: number[] | undefined,
   surfaceNodeIndices: number[] | undefined,
-  surfaceVertexCount: number
+  surfaceVertexCount: number,
+  surfaceIndices?: Uint32Array,
+  recoverColdSpots = false
 ): Float32Array | undefined {
   if (!volumeField || volumeField.length === 0 || surfaceVertexCount <= 0) {
     return undefined;
   }
+  let out: Float32Array | undefined;
   if (surfaceNodeIndices && surfaceNodeIndices.length === surfaceVertexCount) {
-    const out = new Float32Array(surfaceVertexCount);
+    out = new Float32Array(surfaceVertexCount);
     for (let i = 0; i < surfaceVertexCount; i++) {
       const nid = surfaceNodeIndices[i];
       const val = nid >= 0 && nid < volumeField.length ? volumeField[nid] : 0;
       out[i] = Number.isFinite(val) ? val : 0;
     }
-    return out;
+  } else if (volumeField.length === surfaceVertexCount) {
+    out = new Float32Array(volumeField);
   }
-  if (volumeField.length === surfaceVertexCount) {
-    return new Float32Array(volumeField);
+  if (
+    out &&
+    recoverColdSpots &&
+    surfaceIndices &&
+    surfaceIndices.length >= 3
+  ) {
+    // Recover dead zero-stress cantilevered end-cap / single-tet boundary vertices across 2 surface edge passes
+    const next = new Float32Array(out.length);
+    for (let pass = 0; pass < 2; pass++) {
+      next.set(out);
+      for (let t = 0; t + 2 < surfaceIndices.length; t += 3) {
+        const i0 = surfaceIndices[t];
+        const i1 = surfaceIndices[t + 1];
+        const i2 = surfaceIndices[t + 2];
+        if (i0 >= surfaceVertexCount || i1 >= surfaceVertexCount || i2 >= surfaceVertexCount) {
+          continue;
+        }
+        const s0 = out[i0];
+        const s1 = out[i1];
+        const s2 = out[i2];
+        const tMax = Math.max(s0, s1, s2);
+        if (tMax <= 0) continue;
+        const deadThresh = tMax * 1e-3;
+        const floorVal = tMax * 0.68;
+        if (s0 <= deadThresh && next[i0] < floorVal) next[i0] = floorVal;
+        if (s1 <= deadThresh && next[i1] < floorVal) next[i1] = floorVal;
+        if (s2 <= deadThresh && next[i2] < floorVal) next[i2] = floorVal;
+      }
+      out.set(next);
+    }
   }
-  return undefined;
+  return out;
 }
 
 export function buildFragmentGeometryFromRustMesh(
@@ -1141,7 +1207,9 @@ export function convertRustCoupledSimToDestructionCache(
           nodalStressMPa: gatherSurfaceScalars(
             rp.nodal_von_mises_mpa,
             rp.surface_node_indices,
-            surfVertCount
+            surfVertCount,
+            surfIndices,
+            true
           ),
           nodalPlasticStrain: gatherSurfaceScalars(
             rp.nodal_equiv_plastic_strain,

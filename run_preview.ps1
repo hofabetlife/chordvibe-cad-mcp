@@ -8,6 +8,12 @@ Write-Host ""
 
 Set-Location $PSScriptRoot
 $exePath = Join-Path $PSScriptRoot "target\release\mcp-cad-server.exe"
+if (-not (Test-Path $exePath)) {
+    $crossExePath = Join-Path $PSScriptRoot "target\x86_64-pc-windows-gnu\release\mcp-cad-server.exe"
+    if (Test-Path $crossExePath) {
+        $exePath = $crossExePath
+    }
+}
 $npm = Get-Command npm -ErrorAction SilentlyContinue
 
 if ($npm) {

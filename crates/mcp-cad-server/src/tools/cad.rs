@@ -1,6 +1,5 @@
 //! CAD part and parametric DAG modeling tools.
 
-use std::path::Path;
 use serde_json::{json, Value};
 use uuid::Uuid;
 
@@ -8,6 +7,9 @@ use mcp_cad_core::dag::{FeatureNode, FeatureOp};
 use mcp_cad_core::export_stl::{write_stl_ascii_file, write_stl_binary_file};
 use mcp_cad_core::material::Material;
 use mcp_cad_core::part::Part;
+use mcp_cad_core::sculpt::{
+    SculptBrushType, SculptDyntopoMode, SculptFalloffType, SculptStrokePoint,
+};
 use mcp_cad_core::tessellation::TessellationSettings;
 
 use crate::error::ServerError;
@@ -30,6 +32,163 @@ fn parse_vec3(val: &Value, key: &str) -> Option<[f64; 3]> {
 /// Scales a 3D vector by `factor`.
 fn scale_vec3(v: [f64; 3], factor: f64) -> [f64; 3] {
     [v[0] * factor, v[1] * factor, v[2] * factor]
+}
+
+/// Strictly parses an optional finite `f64` argument by key (`None` or `Value::Null` => `Ok(None)`).
+fn parse_opt_f64_strict(args: &Value, field: &str) -> Result<Option<f64>, ServerError> {
+    let Some(v) = args.get(field) else {
+        return Ok(None);
+    };
+    if v.is_null() {
+        return Ok(None);
+    }
+    v.as_f64()
+        .filter(|x| x.is_finite())
+        .map(Some)
+        .ok_or_else(|| {
+            ServerError::InvalidArgument(format!("Invalid '{field}': must be a finite number"))
+        })
+}
+
+/// Strictly parses an optional string argument by key (`None` or `Value::Null` => `Ok(None)`).
+fn parse_opt_str_strict<'a>(args: &'a Value, field: &str) -> Result<Option<&'a str>, ServerError> {
+    let Some(v) = args.get(field) else {
+        return Ok(None);
+    };
+    if v.is_null() {
+        return Ok(None);
+    }
+    v.as_str()
+        .map(Some)
+        .ok_or_else(|| ServerError::InvalidArgument(format!("Invalid '{field}': must be a string")))
+}
+
+/// Strictly parses an optional boolean argument by key (`None` or `Value::Null` => `Ok(None)`).
+fn parse_opt_bool_strict(args: &Value, field: &str) -> Result<Option<bool>, ServerError> {
+    let Some(v) = args.get(field) else {
+        return Ok(None);
+    };
+    if v.is_null() {
+        return Ok(None);
+    }
+    v.as_bool()
+        .map(Some)
+        .ok_or_else(|| ServerError::InvalidArgument(format!("Invalid '{field}': must be a boolean")))
+}
+
+/// Strictly parses optional `part_id` (and alias `id`), validating every supplied non-null alias
+/// against non-string, empty/whitespace-only, and reserved `"ground"`/`"world"` values.
+fn resolve_optional_part_id(args: &Value) -> Result<String, ServerError> {
+    let mut resolved: Option<String> = None;
+    for field in ["part_id", "id"] {
+        let Some(val) = args.get(field) else {
+            continue;
+        };
+        if val.is_null() {
+            continue;
+        }
+        let raw_id = val.as_str().ok_or_else(|| {
+            ServerError::InvalidArgument(
+                "Argument 'part_id' must be a non-empty string".to_string(),
+            )
+        })?;
+        let trimmed = raw_id.trim();
+        if trimmed.is_empty() {
+            return Err(ServerError::InvalidArgument(
+                "Argument 'part_id' cannot be empty".to_string(),
+            ));
+        }
+        if trimmed.eq_ignore_ascii_case("ground") || trimmed.eq_ignore_ascii_case("world") {
+            return Err(ServerError::InvalidArgument(format!(
+                "Part id '{trimmed}' is reserved ('ground' and 'world' are reserved static physics anchors)"
+            )));
+        }
+        if resolved.is_none() {
+            resolved = Some(trimmed.to_string());
+        }
+    }
+    Ok(resolved.unwrap_or_else(|| format!("part-{}", Uuid::new_v4().simple())))
+}
+
+/// Strictly parses the first present non-null finite `f64` across alias keys,
+/// while validating every supplied non-null alias so shadowed invalid values are rejected.
+fn parse_opt_f64_aliases_strict(args: &Value, fields: &[&str]) -> Result<Option<f64>, ServerError> {
+    let mut resolved = None;
+    for &field in fields {
+        if let Some(val) = parse_opt_f64_strict(args, field)? {
+            if resolved.is_none() {
+                resolved = Some(val);
+            }
+        }
+    }
+    Ok(resolved)
+}
+
+/// Strictly parses an optional non-negative integer (`u64`) argument by key (`None` or `Value::Null` => `Ok(None)`).
+fn parse_opt_u64_strict(args: &Value, field: &str) -> Result<Option<u64>, ServerError> {
+    let Some(v) = args.get(field) else {
+        return Ok(None);
+    };
+    if v.is_null() {
+        return Ok(None);
+    }
+    v.as_u64().map(Some).ok_or_else(|| {
+        ServerError::InvalidArgument(format!(
+            "Invalid '{field}': must be a non-negative integer"
+        ))
+    })
+}
+
+/// Strictly parses the first present non-null `u64` across alias keys,
+/// while validating every supplied non-null alias so shadowed invalid values are rejected.
+fn parse_opt_u64_aliases_strict(args: &Value, fields: &[&str]) -> Result<Option<u64>, ServerError> {
+    let mut resolved = None;
+    for &field in fields {
+        if let Some(val) = parse_opt_u64_strict(args, field)? {
+            if resolved.is_none() {
+                resolved = Some(val);
+            }
+        }
+    }
+    Ok(resolved)
+}
+
+/// Strictly parses the first present non-null string across alias keys,
+/// while validating every supplied non-null alias so shadowed invalid values are rejected.
+fn parse_opt_str_aliases_strict<'a>(
+    args: &'a Value,
+    fields: &[&str],
+) -> Result<Option<&'a str>, ServerError> {
+    let mut resolved = None;
+    for &field in fields {
+        if let Some(val) = parse_opt_str_strict(args, field)? {
+            if resolved.is_none() {
+                resolved = Some(val);
+            }
+        }
+    }
+    Ok(resolved)
+}
+
+/// Strictly parses a gear manufacturing method string for Barth dynamic factor Kv.
+fn parse_gear_manufacturing_method(
+    raw: &str,
+) -> Result<mcp_cad_core::gear_strength::GearManufacturingMethod, ServerError> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "commercial_cut" | "commercial" | "cut" | "milled" | "shaped" => {
+            Ok(mcp_cad_core::gear_strength::GearManufacturingMethod::CommercialCut)
+        }
+        "precision_ground" | "ground" | "hobbed" | "precision" | "shaved" => {
+            Ok(mcp_cad_core::gear_strength::GearManufacturingMethod::PrecisionGround)
+        }
+        "static" | "quasi_static" => {
+            Ok(mcp_cad_core::gear_strength::GearManufacturingMethod::Static)
+        }
+        other => Err(ServerError::InvalidArgument(format!(
+            "Unknown 'manufacturing_method' '{}'. Supported: commercial_cut, precision_ground, static",
+            other
+        ))),
+    }
 }
 
 /// Scales a `TriangleMesh` stored in internal SI meters (`m`) to the requested output `LengthUnit` (`k_from_m`).
@@ -264,6 +423,79 @@ fn scale_feature_op_from_meters(op: &FeatureOp, k_from_m: f64) -> FeatureOp {
             keyway_width: keyway_width.map(|w| w * k_from_m),
             keyway_depth: keyway_depth.map(|d| d * k_from_m),
         },
+        FeatureOp::AddSculptClaySphere {
+            radius,
+            subdivisions,
+            position,
+            rotation_deg,
+        } => FeatureOp::AddSculptClaySphere {
+            radius: radius * k_from_m,
+            subdivisions: *subdivisions,
+            position: position.map(|p| scale_vec3(p, k_from_m)),
+            rotation_deg: *rotation_deg,
+        },
+        FeatureOp::AddSculptBustBlank {
+            scale,
+            subdivisions,
+            position,
+            rotation_deg,
+        } => FeatureOp::AddSculptBustBlank {
+            scale: scale * k_from_m,
+            subdivisions: *subdivisions,
+            position: position.map(|p| scale_vec3(p, k_from_m)),
+            rotation_deg: *rotation_deg,
+        },
+        FeatureOp::SubdivideMesh {
+            iterations,
+            smooth_factor,
+        } => FeatureOp::SubdivideMesh {
+            iterations: *iterations,
+            smooth_factor: *smooth_factor,
+        },
+        FeatureOp::SculptStroke {
+            brush,
+            radius,
+            strength,
+            invert,
+            falloff,
+            symmetry_x,
+            symmetry_y,
+            symmetry_z,
+            radial_count,
+            auto_subdivide,
+            dyntopo_enabled,
+            dyntopo_mode,
+            dyntopo_detail_ratio,
+            dyntopo_constant_detail_m,
+            dyntopo_split_factor,
+            dyntopo_collapse_factor,
+            points,
+        } => FeatureOp::SculptStroke {
+            brush: *brush,
+            radius: radius * k_from_m,
+            strength: *strength,
+            invert: *invert,
+            falloff: *falloff,
+            symmetry_x: *symmetry_x,
+            symmetry_y: *symmetry_y,
+            symmetry_z: *symmetry_z,
+            radial_count: *radial_count,
+            auto_subdivide: *auto_subdivide,
+            dyntopo_enabled: *dyntopo_enabled,
+            dyntopo_mode: *dyntopo_mode,
+            dyntopo_detail_ratio: *dyntopo_detail_ratio,
+            dyntopo_constant_detail_m: dyntopo_constant_detail_m * k_from_m,
+            dyntopo_split_factor: *dyntopo_split_factor,
+            dyntopo_collapse_factor: *dyntopo_collapse_factor,
+            points: points
+                .iter()
+                .map(|pt| SculptStrokePoint {
+                    position: scale_vec3(pt.position, k_from_m),
+                    normal: pt.normal,
+                    delta: pt.delta.map(|d| scale_vec3(d, k_from_m)),
+                })
+                .collect(),
+        },
         FeatureOp::Transform {
             translation,
             rotation_deg,
@@ -333,10 +565,17 @@ pub fn set_units(args: &Value, state: &mut EngineState) -> Result<Value, ServerE
 
 /// 1. `create_part`: Creates a new empty part with assigned material.
 pub fn create_part(args: &Value, state: &mut EngineState) -> Result<Value, ServerError> {
-    let name = args
+    let raw_name = args
         .get("name")
         .and_then(|v| v.as_str())
         .ok_or_else(|| ServerError::InvalidArgument("Missing required argument 'name'".to_string()))?;
+
+    let name = raw_name.trim();
+    if name.is_empty() {
+        return Err(ServerError::InvalidArgument(
+            "Argument 'name' cannot be empty".to_string(),
+        ));
+    }
 
     let material_name = args
         .get("material")
@@ -356,24 +595,13 @@ pub fn create_part(args: &Value, state: &mut EngineState) -> Result<Value, Serve
             ))
         })?;
 
-    let part_id = args
-        .get("part_id")
-        .or_else(|| args.get("id"))
-        .and_then(|v| v.as_str())
-        .map(|s| s.to_string())
-        .unwrap_or_else(|| format!("part-{}", Uuid::new_v4().simple()));
-
-    if part_id.eq_ignore_ascii_case("ground") || part_id.eq_ignore_ascii_case("world") {
-        return Err(ServerError::InvalidArgument(format!(
-            "Part id '{part_id}' is reserved ('ground' and 'world' are reserved static physics anchors)"
-        )));
-    }
+    let part_id = resolve_optional_part_id(args)?;
 
     if state.parts.contains_key(&part_id) {
         return Err(ServerError::InvalidArgument(format!("Part with id '{}' already exists", part_id)));
     }
 
-    let is_fixed = args.get("is_fixed").and_then(|v| v.as_bool()).unwrap_or(false);
+    let is_fixed = parse_opt_bool_strict(args, "is_fixed")?.unwrap_or(false);
     let mut part = Part::new(&part_id, name, material);
     part.is_fixed = is_fixed;
 
@@ -424,10 +652,7 @@ pub fn delete_part(args: &Value, state: &mut EngineState) -> Result<Value, Serve
     }
 
     let _ = state.physics_world.remove_part(part_id);
-    state.last_fea_reports.remove(part_id);
-    state.last_fea_revisions.remove(part_id);
-    state.fea_case_reports.retain(|(pid, _), _| pid != part_id);
-    state.last_fea_meshes.remove(part_id);
+    state.fea.remove_part(part_id);
     state.requirements.part_requirements.remove(part_id);
     state.requirements.part_auto_check.remove(part_id);
 
@@ -1025,9 +1250,67 @@ pub fn add_feature_primitive(args: &Value, state: &mut EngineState) -> Result<Va
                 rotation_deg,
             }
         }
+        "sculpt_clay_sphere" => {
+            let radius = if let Some(r_val) = params.get("radius") {
+                let r = r_val
+                    .as_f64()
+                    .ok_or_else(|| ServerError::InvalidArgument("sculpt_clay_sphere 'radius' must be a number".to_string()))?;
+                if !r.is_finite() || r <= 0.0 {
+                    return Err(ServerError::InvalidArgument("sculpt_clay_sphere 'radius' must be positive".to_string()));
+                }
+                r * k_to_m
+            } else if let Some(d_val) = params.get("diameter") {
+                let d = d_val
+                    .as_f64()
+                    .ok_or_else(|| ServerError::InvalidArgument("sculpt_clay_sphere 'diameter' must be a number".to_string()))?;
+                if !d.is_finite() || d <= 0.0 {
+                    return Err(ServerError::InvalidArgument("sculpt_clay_sphere 'diameter' must be positive".to_string()));
+                }
+                0.5 * d * k_to_m
+            } else {
+                0.036
+            };
+            let subdivisions = params
+                .get("subdivisions")
+                .and_then(|v| v.as_u64())
+                .map(|s| (s as usize).clamp(1, 6))
+                .unwrap_or(4);
+            extra_dims_m.push(radius * 2.0);
+            FeatureOp::AddSculptClaySphere {
+                radius,
+                subdivisions,
+                position,
+                rotation_deg,
+            }
+        }
+        "sculpt_bust_blank" => {
+            let scale = if let Some(s_val) = params.get("scale").or_else(|| params.get("radius")) {
+                let s = s_val
+                    .as_f64()
+                    .ok_or_else(|| ServerError::InvalidArgument("sculpt_bust_blank 'scale' must be a number".to_string()))?;
+                if !s.is_finite() || s <= 0.0 {
+                    return Err(ServerError::InvalidArgument("sculpt_bust_blank 'scale' must be positive".to_string()));
+                }
+                s * k_to_m
+            } else {
+                0.036
+            };
+            let subdivisions = params
+                .get("subdivisions")
+                .and_then(|v| v.as_u64())
+                .map(|s| (s as usize).clamp(1, 6))
+                .unwrap_or(4);
+            extra_dims_m.push(scale * 2.0);
+            FeatureOp::AddSculptBustBlank {
+                scale,
+                subdivisions,
+                position,
+                rotation_deg,
+            }
+        }
         other => {
             return Err(ServerError::InvalidArgument(format!(
-                "Unknown primitive_type '{}'. Supported: box, cylinder, sphere, cone, polygon_prism, spur_gear, revolve, wheel_rim, helix (alias: coil_spring)",
+                "Unknown primitive_type '{}'. Supported: box, cylinder, sphere, cone, polygon_prism, spur_gear, revolve, wheel_rim, helix (alias: coil_spring), sculpt_clay_sphere, sculpt_bust_blank",
                 other
             )));
         }
@@ -1896,6 +2179,199 @@ pub fn modify_feature(args: &Value, state: &mut EngineState) -> Result<Value, Se
                     scale: s,
                 }
             }
+            FeatureOp::AddSculptClaySphere {
+                radius,
+                subdivisions,
+                position,
+                rotation_deg,
+            } => {
+                let new_r = params
+                    .get("radius")
+                    .and_then(|v| v.as_f64())
+                    .map(|v| v * k_to_m)
+                    .unwrap_or(*radius);
+                if !new_r.is_finite() || new_r <= 0.0 {
+                    return Err(ServerError::InvalidArgument("sculpt_clay_sphere radius must be > 0".to_string()));
+                }
+                let new_sub = params
+                    .get("subdivisions")
+                    .and_then(|v| v.as_u64())
+                    .map(|s| (s as usize).clamp(1, 6))
+                    .unwrap_or(*subdivisions);
+                let new_pos = parse_vec3(params, "position")
+                    .map(|v| scale_vec3(v, k_to_m))
+                    .or(*position);
+                let new_rot = parse_vec3(params, "rotation_deg").or(*rotation_deg);
+                extra_dims_m.push(new_r * 2.0);
+                FeatureOp::AddSculptClaySphere {
+                    radius: new_r,
+                    subdivisions: new_sub,
+                    position: new_pos,
+                    rotation_deg: new_rot,
+                }
+            }
+            FeatureOp::AddSculptBustBlank {
+                scale,
+                subdivisions,
+                position,
+                rotation_deg,
+            } => {
+                let new_s = params
+                    .get("scale")
+                    .or_else(|| params.get("radius"))
+                    .and_then(|v| v.as_f64())
+                    .map(|v| v * k_to_m)
+                    .unwrap_or(*scale);
+                if !new_s.is_finite() || new_s <= 0.0 {
+                    return Err(ServerError::InvalidArgument("sculpt_bust_blank scale must be > 0".to_string()));
+                }
+                let new_sub = params
+                    .get("subdivisions")
+                    .and_then(|v| v.as_u64())
+                    .map(|s| (s as usize).clamp(1, 6))
+                    .unwrap_or(*subdivisions);
+                let new_pos = parse_vec3(params, "position")
+                    .map(|v| scale_vec3(v, k_to_m))
+                    .or(*position);
+                let new_rot = parse_vec3(params, "rotation_deg").or(*rotation_deg);
+                extra_dims_m.push(new_s * 2.0);
+                FeatureOp::AddSculptBustBlank {
+                    scale: new_s,
+                    subdivisions: new_sub,
+                    position: new_pos,
+                    rotation_deg: new_rot,
+                }
+            }
+            FeatureOp::SubdivideMesh {
+                iterations,
+                smooth_factor,
+            } => {
+                let new_iter = params
+                    .get("iterations")
+                    .and_then(|v| v.as_u64())
+                    .map(|i| (i as usize).clamp(1, 3))
+                    .unwrap_or(*iterations);
+                let new_smooth = params
+                    .get("smooth_factor")
+                    .and_then(|v| v.as_f64())
+                    .map(|s| s.clamp(0.0, 1.0))
+                    .unwrap_or(*smooth_factor);
+                FeatureOp::SubdivideMesh {
+                    iterations: new_iter,
+                    smooth_factor: new_smooth,
+                }
+            }
+            FeatureOp::SculptStroke {
+                brush,
+                radius,
+                strength,
+                invert,
+                falloff,
+                symmetry_x,
+                symmetry_y,
+                symmetry_z,
+                radial_count,
+                auto_subdivide,
+                dyntopo_enabled,
+                dyntopo_mode,
+                dyntopo_detail_ratio,
+                dyntopo_constant_detail_m,
+                dyntopo_split_factor,
+                dyntopo_collapse_factor,
+                points,
+            } => {
+                let new_brush = if let Some(b) = params.get("brush").and_then(|v| v.as_str()) {
+                    parse_sculpt_brush_type(b)?
+                } else {
+                    *brush
+                };
+                let new_radius = if let Some(r) = params.get("radius").and_then(|v| v.as_f64()) {
+                    r * k_to_m
+                } else if let Some(r_mm) = params.get("radius_mm").and_then(|v| v.as_f64()) {
+                    r_mm * 0.001
+                } else {
+                    *radius
+                };
+                if !new_radius.is_finite() || new_radius <= 0.0 {
+                    return Err(ServerError::InvalidArgument("sculpt_stroke radius must be > 0".to_string()));
+                }
+                let new_strength = params
+                    .get("strength")
+                    .and_then(|v| v.as_f64())
+                    .map(|s| s.clamp(0.0, 2.0))
+                    .unwrap_or(*strength);
+                let new_invert = params.get("invert").and_then(|v| v.as_bool()).unwrap_or(*invert);
+                let new_falloff = if let Some(f) = params.get("falloff").and_then(|v| v.as_str()) {
+                    parse_sculpt_falloff_type(f)?
+                } else {
+                    *falloff
+                };
+                let new_sx = params.get("symmetry_x").and_then(|v| v.as_bool()).unwrap_or(*symmetry_x);
+                let new_sy = params.get("symmetry_y").and_then(|v| v.as_bool()).unwrap_or(*symmetry_y);
+                let new_sz = params.get("symmetry_z").and_then(|v| v.as_bool()).unwrap_or(*symmetry_z);
+                let new_radial = params
+                    .get("radial_count")
+                    .and_then(|v| v.as_u64())
+                    .map(|c| (c as usize).clamp(1, 32))
+                    .unwrap_or(*radial_count);
+                let new_auto_sub = params
+                    .get("auto_subdivide")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(*auto_subdivide);
+                let new_dyn_en = params
+                    .get("dyntopo_enabled")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(*dyntopo_enabled);
+                let new_dyn_mode = if let Some(m) = params.get("dyntopo_mode").and_then(|v| v.as_str()) {
+                    parse_dyntopo_mode(m)?
+                } else {
+                    *dyntopo_mode
+                };
+                let new_dyn_ratio = params
+                    .get("dyntopo_detail_ratio")
+                    .and_then(|v| v.as_f64())
+                    .map(|v| v.clamp(0.05, 2.0))
+                    .unwrap_or(*dyntopo_detail_ratio);
+                let new_dyn_const = if let Some(c) = params.get("dyntopo_constant_detail").and_then(|v| v.as_f64()) {
+                    c * k_to_m
+                } else if let Some(c_mm) = params.get("dyntopo_constant_mm").and_then(|v| v.as_f64()) {
+                    c_mm * 0.001
+                } else {
+                    *dyntopo_constant_detail_m
+                };
+                let new_split_f = params
+                    .get("dyntopo_split_factor")
+                    .and_then(|v| v.as_f64())
+                    .unwrap_or(*dyntopo_split_factor);
+                let new_col_f = params
+                    .get("dyntopo_collapse_factor")
+                    .and_then(|v| v.as_f64())
+                    .unwrap_or(*dyntopo_collapse_factor);
+                let new_points = if params.get("points").is_some() {
+                    parse_sculpt_points(params, k_to_m)?
+                } else {
+                    points.clone()
+                };
+                FeatureOp::SculptStroke {
+                    brush: new_brush,
+                    radius: new_radius,
+                    strength: new_strength,
+                    invert: new_invert,
+                    falloff: new_falloff,
+                    symmetry_x: new_sx,
+                    symmetry_y: new_sy,
+                    symmetry_z: new_sz,
+                    radial_count: new_radial,
+                    auto_subdivide: new_auto_sub,
+                    dyntopo_enabled: new_dyn_en,
+                    dyntopo_mode: new_dyn_mode,
+                    dyntopo_detail_ratio: new_dyn_ratio,
+                    dyntopo_constant_detail_m: new_dyn_const,
+                    dyntopo_split_factor: new_split_f,
+                    dyntopo_collapse_factor: new_col_f,
+                    points: new_points,
+                }
+            }
         };
 
         let prev_dag = part.dag.clone();
@@ -2316,28 +2792,49 @@ pub fn boolean_difference(args: &Value, state: &mut EngineState) -> Result<Value
 
 /// `import_stl`: Imports an external 3D STL file (ASCII or binary) as a new Part and displays it in the viewport.
 pub fn import_stl(args: &Value, state: &mut EngineState) -> Result<Value, ServerError> {
-    let filepath = args
-        .get("filepath")
-        .or_else(|| args.get("file_path"))
-        .and_then(|v| v.as_str())
-        .ok_or_else(|| ServerError::InvalidArgument("Missing required argument 'filepath'".to_string()))?;
+    let mut resolved_filepath: Option<&str> = None;
+    for field in ["filepath", "file_path"] {
+        if let Some(raw_fp) = parse_opt_str_strict(args, field)? {
+            let trimmed = raw_fp.trim();
+            if trimmed.is_empty() {
+                return Err(ServerError::InvalidArgument(format!(
+                    "Argument '{field}' cannot be empty"
+                )));
+            }
+            if resolved_filepath.is_none() {
+                resolved_filepath = Some(trimmed);
+            }
+        }
+    }
+    let filepath = resolved_filepath.ok_or_else(|| {
+        ServerError::InvalidArgument("Missing required argument 'filepath'".to_string())
+    })?;
 
-    let path = std::path::Path::new(filepath);
-    let default_name = path
-        .file_stem()
-        .map(|s| s.to_string_lossy().to_string())
-        .unwrap_or_else(|| "imported_stl".to_string());
+    let explicit_name = match parse_opt_str_strict(args, "name")? {
+        Some(raw_name) => {
+            let trimmed = raw_name.trim();
+            if trimmed.is_empty() {
+                return Err(ServerError::InvalidArgument(
+                    "Argument 'name' cannot be empty".to_string(),
+                ));
+            }
+            Some(trimmed.to_string())
+        }
+        None => None,
+    };
 
-    let part_name = args
-        .get("name")
-        .and_then(|v| v.as_str())
-        .map(|s| s.to_string())
-        .unwrap_or(default_name);
-
-    let material_name = args
-        .get("material")
-        .and_then(|v| v.as_str())
-        .unwrap_or("steel_structural_aisi1020");
+    let material_name = match parse_opt_str_strict(args, "material")? {
+        Some(raw_mat) => {
+            let trimmed = raw_mat.trim();
+            if trimmed.is_empty() {
+                return Err(ServerError::InvalidArgument(
+                    "Invalid 'material': cannot be empty".to_string(),
+                ));
+            }
+            trimmed
+        }
+        None => "steel_structural_aisi1020",
+    };
 
     let material = state
         .materials
@@ -2352,29 +2849,27 @@ pub fn import_stl(args: &Value, state: &mut EngineState) -> Result<Value, Server
             ))
         })?;
 
-    let unit = state.resolve_length_unit(args)?;
-    let k_from_m = unit.from_meters_factor();
-
-    let mesh = mcp_cad_core::import_stl_file(path)?;
-
-    let part_id = args
-        .get("part_id")
-        .or_else(|| args.get("id"))
-        .and_then(|v| v.as_str())
-        .map(|s| s.to_string())
-        .unwrap_or_else(|| format!("part-{}", Uuid::new_v4().simple()));
-
-    if part_id.eq_ignore_ascii_case("ground") || part_id.eq_ignore_ascii_case("world") {
-        return Err(ServerError::InvalidArgument(format!(
-            "Part id '{part_id}' is reserved ('ground' and 'world' are reserved static physics anchors)"
-        )));
-    }
+    let part_id = resolve_optional_part_id(args)?;
 
     if state.parts.contains_key(&part_id) {
         return Err(ServerError::InvalidArgument(format!("Part with id '{}' already exists", part_id)));
     }
 
-    let is_fixed = args.get("is_fixed").and_then(|v| v.as_bool()).unwrap_or(false);
+    let is_fixed = parse_opt_bool_strict(args, "is_fixed")?.unwrap_or(false);
+
+    let unit = state.resolve_length_unit(args)?;
+    let k_from_m = unit.from_meters_factor();
+
+    let resolved_path = crate::path_safety::resolve_workspace_path(filepath, "filepath")?;
+    let path = resolved_path.as_path();
+    let default_name = path
+        .file_stem()
+        .map(|s| s.to_string_lossy().to_string())
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or_else(|| "imported_stl".to_string());
+    let part_name = explicit_name.unwrap_or(default_name);
+
+    let mesh = mcp_cad_core::import_stl_file(path)?;
 
     let mut part = Part::new(&part_id, &part_name, material);
     part.is_fixed = is_fixed;
@@ -2569,7 +3064,16 @@ pub fn export_stl(args: &Value, state: &mut EngineState) -> Result<Value, Server
             ));
         }
 
-        let path = Path::new(filepath);
+        let resolved_path = match crate::path_safety::resolve_workspace_path(filepath, "filepath") {
+            Ok(p) => p,
+            Err(e) => {
+                part.mesh = prev_mesh;
+                part.cached_mesh = prev_cached_mesh;
+                part.cached_settings = prev_cached_settings;
+                return Err(e);
+            }
+        };
+        let path = resolved_path.as_path();
         if let Some(parent) = path.parent() {
             if !parent.as_os_str().is_empty() {
                 if let Err(e) = std::fs::create_dir_all(parent) {
@@ -3555,7 +4059,18 @@ pub fn define_material(args: &Value, state: &mut EngineState) -> Result<Value, S
         return Err(ServerError::InvalidArgument("Density must be greater than zero".to_string()));
     }
 
-    let name = args.get("name").and_then(|v| v.as_str()).map(|s| s.to_string());
+    let name = match parse_opt_str_strict(args, "name")? {
+        Some(raw_name) => {
+            let trimmed = raw_name.trim();
+            if trimmed.is_empty() {
+                return Err(ServerError::InvalidArgument(
+                    "Invalid 'name': cannot be empty".to_string(),
+                ));
+            }
+            Some(trimmed.to_string())
+        }
+        None => None,
+    };
     let desc = name.clone().unwrap_or_else(|| id.to_string());
 
     let mut material = Material::new(
@@ -3567,9 +4082,9 @@ pub fn define_material(args: &Value, state: &mut EngineState) -> Result<Value, S
         &desc,
     );
 
-    if let Some(mode_str) = args.get("failure_mode").and_then(|v| v.as_str()) {
+    if let Some(mode_str) = parse_opt_str_strict(args, "failure_mode")? {
         let parsed_mode = mcp_cad_core::FailureMode::parse(mode_str)
-            .map_err(|e| ServerError::InvalidArgument(e.to_string()))?;
+            .map_err(|e| ServerError::InvalidArgument(format!("Invalid 'failure_mode': {e}")))?;
         material.failure_mode = parsed_mode;
         if parsed_mode == mcp_cad_core::FailureMode::Brittle {
             material.ultimate_strength_pa = yield_strength_mpa * 1.0e6;
@@ -3580,22 +4095,29 @@ pub fn define_material(args: &Value, state: &mut EngineState) -> Result<Value, S
         }
     }
 
-    if let Some(uts_pa) = args.get("ultimate_strength_pa").and_then(|v| v.as_f64()) {
+    let ultimate_strength_pa = parse_opt_f64_strict(args, "ultimate_strength_pa")?;
+    let ultimate_strength_mpa = parse_opt_f64_strict(args, "ultimate_strength_mpa")?;
+    if let Some(uts_pa) = ultimate_strength_pa {
         material.ultimate_strength_pa = uts_pa;
-    } else if let Some(uts_mpa) = args.get("ultimate_strength_mpa").and_then(|v| v.as_f64()) {
+    } else if let Some(uts_mpa) = ultimate_strength_mpa {
         material.ultimate_strength_pa = uts_mpa * 1.0e6;
     }
 
-    if let Some(h_pa) = args.get("hardening_modulus_pa").and_then(|v| v.as_f64()) {
+    let hardening_modulus_pa = parse_opt_f64_strict(args, "hardening_modulus_pa")?;
+    let hardening_modulus_gpa = parse_opt_f64_strict(args, "hardening_modulus_gpa")?;
+    if let Some(h_pa) = hardening_modulus_pa {
         material.hardening_modulus_pa = h_pa;
+    } else if let Some(h_gpa) = hardening_modulus_gpa {
+        material.hardening_modulus_pa = h_gpa * 1.0e9;
     }
-    if let Some(ef) = args.get("fracture_strain").and_then(|v| v.as_f64()) {
+
+    if let Some(ef) = parse_opt_f64_strict(args, "fracture_strain")? {
         material.fracture_strain = ef;
     }
-    if let Some(gf) = args.get("fracture_energy_j_m2").and_then(|v| v.as_f64()) {
+    if let Some(gf) = parse_opt_f64_strict(args, "fracture_energy_j_m2")? {
         material.fracture_energy_j_m2 = gf;
     }
-    if let Some(mu) = args.get("friction_coeff").and_then(|v| v.as_f64()) {
+    if let Some(mu) = parse_opt_f64_strict(args, "friction_coeff")? {
         material.friction_coeff = mu;
     }
 
@@ -3636,6 +4158,7 @@ pub fn define_material(args: &Value, state: &mut EngineState) -> Result<Value, S
             "ultimate_strength_pa": ultimate_strength_pa,
             "ultimate_strength_mpa": ultimate_strength_pa / 1.0e6,
             "hardening_modulus_pa": hardening_modulus_pa,
+            "hardening_modulus_gpa": hardening_modulus_pa / 1.0e9,
             "fracture_strain": fracture_strain,
             "fracture_energy_j_m2": fracture_energy_j_m2,
             "friction_coeff": friction_coeff,
@@ -3653,16 +4176,7 @@ pub fn batch_cad_operations(args: &Value, state: &mut EngineState) -> Result<Val
         .and_then(|v| v.as_array())
         .ok_or_else(|| ServerError::InvalidArgument("Missing required array 'operations'".to_string()))?;
 
-     let prev_length_unit = state.length_unit;
-    let prev_parts = state.parts.clone();
-    let prev_materials = state.materials.clone();
-    let prev_physics_world = state.physics_world.clone();
-    let prev_last_fea_reports = state.last_fea_reports.clone();
-    let prev_last_fea_revisions = state.last_fea_revisions.clone();
-    let prev_fea_case_reports = state.fea_case_reports.clone();
-    let prev_last_fea_meshes = state.last_fea_meshes.clone();
-    let prev_last_simulation = state.last_simulation.clone();
-    let prev_requirements = state.requirements.clone();
+    let prev_snapshot = state.capture_snapshot();
 
     let mut results = Vec::with_capacity(operations.len());
 
@@ -3670,31 +4184,13 @@ pub fn batch_cad_operations(args: &Value, state: &mut EngineState) -> Result<Val
         let tool_name = match op.get("tool").or_else(|| op.get("name")).and_then(|v| v.as_str()) {
             Some(name) => name,
             None => {
-                state.length_unit = prev_length_unit;
-                state.parts = prev_parts;
-                state.materials = prev_materials;
-                state.physics_world = prev_physics_world;
-                state.last_fea_reports = prev_last_fea_reports;
-                state.last_fea_revisions = prev_last_fea_revisions;
-                state.fea_case_reports = prev_fea_case_reports;
-                state.last_fea_meshes = prev_last_fea_meshes;
-                state.last_simulation = prev_last_simulation;
-                state.requirements = prev_requirements;
+                state.restore_snapshot(prev_snapshot);
                 return Err(ServerError::InvalidArgument(format!("Operation at index {idx} missing 'tool' field")));
             }
         };
 
         if tool_name == "batch_cad_operations" {
-            state.length_unit = prev_length_unit;
-            state.parts = prev_parts;
-            state.materials = prev_materials;
-            state.physics_world = prev_physics_world;
-            state.last_fea_reports = prev_last_fea_reports;
-            state.last_fea_revisions = prev_last_fea_revisions;
-            state.fea_case_reports = prev_fea_case_reports;
-            state.last_fea_meshes = prev_last_fea_meshes;
-            state.last_simulation = prev_last_simulation;
-            state.requirements = prev_requirements;
+            state.restore_snapshot(prev_snapshot);
             return Err(ServerError::InvalidParameter(format!(
                 "Nested 'batch_cad_operations' is not permitted (at index {idx})"
             )));
@@ -3716,16 +4212,7 @@ pub fn batch_cad_operations(args: &Value, state: &mut EngineState) -> Result<Val
                 results.push(val);
             }
             Err(err) => {
-                state.length_unit = prev_length_unit;
-                state.parts = prev_parts;
-                state.materials = prev_materials;
-                state.physics_world = prev_physics_world;
-                state.last_fea_reports = prev_last_fea_reports;
-                state.last_fea_revisions = prev_last_fea_revisions;
-                state.fea_case_reports = prev_fea_case_reports;
-                state.last_fea_meshes = prev_last_fea_meshes;
-                state.last_simulation = prev_last_simulation;
-                state.requirements = prev_requirements;
+                state.restore_snapshot(prev_snapshot);
                 return Err(ServerError::InvalidArgument(format!(
                     "Batch operation at index {idx} ('{tool_name}') failed: {err}"
                 )));
@@ -3836,7 +4323,17 @@ pub fn check_gear_strength(args: &Value, state: &mut EngineState) -> Result<Valu
     let k_from_m = unit.from_meters_factor();
 
     // 1. Inspect optional part_id for default gear parameters from DAG and material
-    let part_id = args.get("part_id").and_then(|v| v.as_str());
+    let part_id = match parse_opt_str_strict(args, "part_id")? {
+        Some(pid) => {
+            if pid.trim().is_empty() {
+                return Err(ServerError::InvalidArgument(
+                    "Invalid 'part_id': cannot be empty".to_string(),
+                ));
+            }
+            Some(pid)
+        }
+        None => None,
+    };
     let mut part_module_m = None;
     let mut part_teeth = None;
     let mut part_face_width_m = None;
@@ -3851,6 +4348,9 @@ pub fn check_gear_strength(args: &Value, state: &mut EngineState) -> Result<Valu
         part_material = Some(part.material.clone());
 
         for node in &part.dag.nodes {
+            if !node.enabled {
+                continue;
+            }
             if let mcp_cad_core::dag::FeatureOp::AddSpurGear {
                 module,
                 teeth,
@@ -3869,28 +4369,29 @@ pub fn check_gear_strength(args: &Value, state: &mut EngineState) -> Result<Valu
     }
 
     // 2. Resolve gear geometric parameters (explicit arguments override part defaults)
-    let module_m = args
-        .get("module")
-        .or_else(|| args.get("m"))
-        .and_then(|v| v.as_f64())
+    let module_m = parse_opt_f64_aliases_strict(args, &["module", "m"])?
         .map(|m| m * k_to_m)
         .or(part_module_m)
-        .ok_or_else(|| ServerError::InvalidArgument("Missing required argument 'module' (or 'm')".to_string()))?;
+        .ok_or_else(|| {
+            ServerError::InvalidArgument("Missing required argument 'module' (or 'm')".to_string())
+        })?;
 
-    if module_m <= 1e-9 {
+    if !module_m.is_finite() || module_m <= 1e-9 {
         return Err(ServerError::InvalidArgument(
             "Module 'module' must be positive and non-zero".to_string(),
         ));
     }
 
-    let teeth = args
-        .get("teeth")
-        .or_else(|| args.get("z"))
-        .or_else(|| args.get("tooth_count"))
-        .and_then(|v| v.as_u64())
-        .map(|z| z as usize)
+    let teeth = parse_opt_u64_aliases_strict(args, &["teeth", "z", "tooth_count"])?
+        .map(|z| {
+            usize::try_from(z)
+                .map_err(|_| ServerError::InvalidArgument("Parameter 'teeth' is out of range".to_string()))
+        })
+        .transpose()?
         .or(part_teeth)
-        .ok_or_else(|| ServerError::InvalidArgument("Missing required argument 'teeth' (or 'z')".to_string()))?;
+        .ok_or_else(|| {
+            ServerError::InvalidArgument("Missing required argument 'teeth' (or 'z')".to_string())
+        })?;
 
     if teeth < 3 {
         return Err(ServerError::InvalidArgument(
@@ -3898,62 +4399,63 @@ pub fn check_gear_strength(args: &Value, state: &mut EngineState) -> Result<Valu
         ));
     }
 
-    let face_width_m = args
-        .get("face_width")
-        .or_else(|| args.get("b"))
-        .or_else(|| args.get("width"))
-        .and_then(|v| v.as_f64())
+    let face_width_m = parse_opt_f64_aliases_strict(args, &["face_width", "b", "width"])?
         .map(|b| b * k_to_m)
         .or(part_face_width_m)
-        .ok_or_else(|| ServerError::InvalidArgument("Missing required argument 'face_width' (or 'b')".to_string()))?;
+        .ok_or_else(|| {
+            ServerError::InvalidArgument(
+                "Missing required argument 'face_width' (or 'b')".to_string(),
+            )
+        })?;
 
-    if face_width_m <= 1e-9 {
+    if !face_width_m.is_finite() || face_width_m <= 1e-9 {
         return Err(ServerError::InvalidArgument(
             "Face width 'face_width' must be positive and non-zero".to_string(),
         ));
     }
 
-    let pressure_angle_deg = args
-        .get("pressure_angle_deg")
-        .or_else(|| args.get("pressure_angle"))
-        .or_else(|| args.get("alpha"))
-        .and_then(|v| v.as_f64())
-        .or(part_pa_deg)
-        .unwrap_or(20.0);
+    let pressure_angle_deg =
+        parse_opt_f64_aliases_strict(args, &["pressure_angle_deg", "pressure_angle", "alpha"])?
+            .or(part_pa_deg)
+            .unwrap_or(20.0);
+
+    if !pressure_angle_deg.is_finite() || pressure_angle_deg <= 0.0 || pressure_angle_deg >= 90.0 {
+        return Err(ServerError::InvalidArgument(
+            "Parameter 'pressure_angle_deg' must be in range (0.0, 90.0) degrees".to_string(),
+        ));
+    }
 
     // 3. Resolve torque T (N*m) or power & rotational speed
-    let speed_rpm = args
-        .get("speed_rpm")
-        .or_else(|| args.get("rotational_speed_rpm"))
-        .or_else(|| args.get("rpm"))
-        .or_else(|| args.get("n"))
-        .and_then(|v| v.as_f64());
+    let speed_rpm = parse_opt_f64_aliases_strict(
+        args,
+        &["speed_rpm", "rotational_speed_rpm", "rpm", "n"],
+    )?;
+    let explicit_torque = parse_opt_f64_aliases_strict(args, &["torque", "torque_nm", "t"])?;
+    let explicit_power_w =
+        parse_opt_f64_aliases_strict(args, &["power_watts", "power_w", "power"])?;
+    let explicit_power_kw = parse_opt_f64_strict(args, "power_kw")?;
 
-    let torque_nm = if let Some(t) = args
-        .get("torque")
-        .or_else(|| args.get("torque_nm"))
-        .or_else(|| args.get("t"))
-        .and_then(|v| v.as_f64())
-    {
+    let torque_nm = if let Some(t) = explicit_torque {
         t
     } else {
-        let power_w = args
-            .get("power_watts")
-            .or_else(|| args.get("power_w"))
-            .or_else(|| args.get("power"))
-            .and_then(|v| v.as_f64())
-            .or_else(|| {
-                args.get("power_kw")
-                    .and_then(|v| v.as_f64())
-                    .map(|kw| kw * 1000.0)
-            });
+        let power_w = explicit_power_w.or_else(|| explicit_power_kw.map(|kw| kw * 1000.0));
 
         match (power_w, speed_rpm) {
             (Some(p), Some(rpm)) => {
                 if rpm.abs() <= 1e-9 {
                     return Err(ServerError::InvalidArgument(
-                        "Cannot compute torque from power when speed_rpm is zero".to_string(),
+                        "Cannot compute torque from power when 'speed_rpm' is zero".to_string(),
                     ));
+                }
+                if !p.is_finite() || p <= 0.0 {
+                    let param_name = if explicit_power_w.is_some() {
+                        "power_watts"
+                    } else {
+                        "power_kw"
+                    };
+                    return Err(ServerError::InvalidArgument(format!(
+                        "Parameter '{param_name}' must be positive (> 0)"
+                    )));
                 }
                 let omega = 2.0 * std::f64::consts::PI * (rpm.abs() / 60.0);
                 p / omega
@@ -3966,21 +4468,18 @@ pub fn check_gear_strength(args: &Value, state: &mut EngineState) -> Result<Valu
         }
     };
 
-    if torque_nm.abs() <= 1e-12 {
+    if !torque_nm.is_finite() || torque_nm <= 1e-12 {
         return Err(ServerError::InvalidArgument(
-            "Torque 'torque' must be non-zero".to_string(),
+            "Torque 'torque' must be positive and non-zero (> 0)".to_string(),
         ));
     }
 
     // 4. Resolve manufacturing method
-    let manufacturing_method = if let Some(m_str) = args
-        .get("manufacturing_method")
-        .or_else(|| args.get("manufacturing_process"))
-        .or_else(|| args.get("quality"))
-        .or_else(|| args.get("finish"))
-        .and_then(|v| v.as_str())
-    {
-        mcp_cad_core::gear_strength::GearManufacturingMethod::parse(m_str)
+    let manufacturing_method = if let Some(m_str) = parse_opt_str_aliases_strict(
+        args,
+        &["manufacturing_method", "manufacturing_process", "quality", "finish"],
+    )? {
+        parse_gear_manufacturing_method(m_str)?
     } else if speed_rpm.is_some() {
         mcp_cad_core::gear_strength::GearManufacturingMethod::CommercialCut
     } else {
@@ -3988,32 +4487,39 @@ pub fn check_gear_strength(args: &Value, state: &mut EngineState) -> Result<Valu
     };
 
     // 5. Resolve material properties
-    let explicit_material = match args.get("material") {
-        Some(v) if !v.is_null() => Some(v.as_str().ok_or_else(|| {
-            ServerError::InvalidArgument(
-                "Parameter 'material' must be a string material identifier or alias".to_string(),
-            )
-        })?),
-        _ => None,
+    let explicit_material = match parse_opt_str_strict(args, "material")? {
+        Some(raw_mat) => {
+            let trimmed = raw_mat.trim();
+            if trimmed.is_empty() {
+                return Err(ServerError::InvalidArgument(
+                    "Invalid 'material': cannot be empty".to_string(),
+                ));
+            }
+            Some(trimmed)
+        }
+        None => None,
     };
 
-    let allowable_bending_mpa = args
-        .get("allowable_bending_stress_mpa")
-        .or_else(|| args.get("allowable_bending_mpa"))
-        .and_then(|v| v.as_f64());
+    let allowable_bending_mpa = parse_opt_f64_aliases_strict(
+        args,
+        &["allowable_bending_stress_mpa", "allowable_bending_mpa"],
+    )?;
 
-    let yield_strength_override = args.get("yield_strength_mpa").and_then(|v| v.as_f64());
+    let yield_strength_override = parse_opt_f64_strict(args, "yield_strength_mpa")?;
 
-    let youngs_modulus_override_gpa = args
-        .get("youngs_modulus_gpa")
-        .or_else(|| args.get("young_modulus_gpa"))
-        .and_then(|v| v.as_f64());
+    let youngs_modulus_override_gpa =
+        parse_opt_f64_aliases_strict(args, &["youngs_modulus_gpa", "young_modulus_gpa"])?;
 
-    let poissons_ratio_override = args
-        .get("poissons_ratio")
-        .or_else(|| args.get("poisson_ratio"))
-        .and_then(|v| v.as_f64());
+    let poissons_ratio_override =
+        parse_opt_f64_aliases_strict(args, &["poissons_ratio", "poisson_ratio"])?;
 
+    if let Some(ab) = allowable_bending_mpa {
+        if !ab.is_finite() || ab <= 0.0 {
+            return Err(ServerError::InvalidArgument(
+                "Parameter 'allowable_bending_stress_mpa' must be positive".to_string(),
+            ));
+        }
+    }
     if let Some(sy) = yield_strength_override {
         if !sy.is_finite() || sy <= 0.0 {
             return Err(ServerError::InvalidArgument(
@@ -4081,22 +4587,36 @@ pub fn check_gear_strength(args: &Value, state: &mut EngineState) -> Result<Valu
         .unwrap_or(0.29);
 
     // 6. Mating gear parameters for Hertz contact stress
-    let mating_teeth = args
-        .get("mating_teeth")
-        .or_else(|| args.get("mating_z"))
-        .or_else(|| args.get("pinion_teeth"))
-        .or_else(|| args.get("gear_teeth"))
-        .and_then(|v| v.as_u64())
-        .map(|z| z as usize);
+    let mating_teeth = parse_opt_u64_aliases_strict(
+        args,
+        &["mating_teeth", "mating_z", "pinion_teeth", "gear_teeth"],
+    )?
+    .map(|z| {
+        usize::try_from(z).map_err(|_| {
+            ServerError::InvalidArgument("Parameter 'mating_teeth' is out of range".to_string())
+        })
+    })
+    .transpose()?;
 
-    let explicit_mating_material = match args.get("mating_material") {
-        Some(v) if !v.is_null() => Some(v.as_str().ok_or_else(|| {
-            ServerError::InvalidArgument(
-                "Parameter 'mating_material' must be a string material identifier or alias"
-                    .to_string(),
-            )
-        })?),
-        _ => None,
+    if let Some(mz) = mating_teeth {
+        if mz < 3 {
+            return Err(ServerError::InvalidArgument(
+                "Parameter 'mating_teeth' must be an integer >= 3".to_string(),
+            ));
+        }
+    }
+
+    let explicit_mating_material = match parse_opt_str_strict(args, "mating_material")? {
+        Some(raw_mat) => {
+            let trimmed = raw_mat.trim();
+            if trimmed.is_empty() {
+                return Err(ServerError::InvalidArgument(
+                    "Invalid 'mating_material': cannot be empty".to_string(),
+                ));
+            }
+            Some(trimmed)
+        }
+        None => None,
     };
 
     let (mating_e_pa, mating_nu) = if let Some(m_mat_id) = explicit_mating_material {
@@ -4120,10 +4640,17 @@ pub fn check_gear_strength(args: &Value, state: &mut EngineState) -> Result<Valu
         (Some(youngs_modulus_pa), Some(poissons_ratio))
     };
 
-    let allowable_contact_mpa = args
-        .get("allowable_contact_stress_mpa")
-        .or_else(|| args.get("allowable_contact_mpa"))
-        .and_then(|v| v.as_f64());
+    let allowable_contact_mpa = parse_opt_f64_aliases_strict(
+        args,
+        &["allowable_contact_stress_mpa", "allowable_contact_mpa"],
+    )?;
+    if let Some(ac) = allowable_contact_mpa {
+        if !ac.is_finite() || ac <= 0.0 {
+            return Err(ServerError::InvalidArgument(
+                "Parameter 'allowable_contact_stress_mpa' must be positive".to_string(),
+            ));
+        }
+    }
 
     // 7. Perform calculation
     let calc_params = mcp_cad_core::gear_strength::GearStrengthCalculationParams {
@@ -4176,6 +4703,417 @@ pub fn check_gear_strength(args: &Value, state: &mut EngineState) -> Result<Valu
         super::requirements::attach_auto_check_if_enabled(state, Some(pid), &mut resp);
     }
 
+    Ok(resp)
+}
+
+fn parse_sculpt_brush_type(raw: &str) -> Result<SculptBrushType, ServerError> {
+    let norm = raw.trim().to_ascii_lowercase().replace('-', "_");
+    match norm.as_str() {
+        "standard" => Ok(SculptBrushType::Standard),
+        "clay" | "clay_buildup" | "claybuildup" => Ok(SculptBrushType::ClayBuildup),
+        "inflate" => Ok(SculptBrushType::Inflate),
+        "smooth" => Ok(SculptBrushType::Smooth),
+        "flatten" => Ok(SculptBrushType::Flatten),
+        "crease" | "pinch" => Ok(SculptBrushType::Crease),
+        "move" | "grab" => Ok(SculptBrushType::Move),
+        "snake_hook" | "snakehook" => Ok(SculptBrushType::SnakeHook),
+        other => Err(ServerError::InvalidArgument(format!(
+            "Unknown sculpt brush '{}'. Supported: standard, clay_buildup, inflate, smooth, flatten, crease, move, snake_hook",
+            other
+        ))),
+    }
+}
+
+fn parse_sculpt_falloff_type(raw: &str) -> Result<SculptFalloffType, ServerError> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "smooth" => Ok(SculptFalloffType::Smooth),
+        "linear" => Ok(SculptFalloffType::Linear),
+        "sharp" => Ok(SculptFalloffType::Sharp),
+        "plateau" | "sphere" => Ok(SculptFalloffType::Plateau),
+        other => Err(ServerError::InvalidArgument(format!(
+            "Unknown sculpt falloff '{}'. Supported: smooth, linear, sharp, plateau",
+            other
+        ))),
+    }
+}
+
+fn parse_dyntopo_mode(raw: &str) -> Result<SculptDyntopoMode, ServerError> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "relative" => Ok(SculptDyntopoMode::Relative),
+        "constant" => Ok(SculptDyntopoMode::Constant),
+        other => Err(ServerError::InvalidArgument(format!(
+            "Unknown dyntopo_mode '{}'. Supported: relative, constant",
+            other
+        ))),
+    }
+}
+
+fn parse_sculpt_points(args: &Value, k_to_m: f64) -> Result<Vec<SculptStrokePoint>, ServerError> {
+    let mut out = Vec::new();
+    let Some(arr) = args.get("points").and_then(|v| v.as_array()) else {
+        return Ok(out);
+    };
+    for (idx, pt) in arr.iter().enumerate() {
+        let pos_arr = pt
+            .get("position")
+            .and_then(|v| v.as_array())
+            .ok_or_else(|| {
+                ServerError::InvalidArgument(format!(
+                    "points[{idx}].position must be a 3-element array [x, y, z]"
+                ))
+            })?;
+        if pos_arr.len() < 3 {
+            return Err(ServerError::InvalidArgument(format!(
+                "points[{idx}].position must have 3 elements"
+            )));
+        }
+        let px = pos_arr[0].as_f64().ok_or_else(|| {
+            ServerError::InvalidArgument(format!("points[{idx}].position[0] must be numeric"))
+        })?;
+        let py = pos_arr[1].as_f64().ok_or_else(|| {
+            ServerError::InvalidArgument(format!("points[{idx}].position[1] must be numeric"))
+        })?;
+        let pz = pos_arr[2].as_f64().ok_or_else(|| {
+            ServerError::InvalidArgument(format!("points[{idx}].position[2] must be numeric"))
+        })?;
+        if !px.is_finite() || !py.is_finite() || !pz.is_finite() {
+            return Err(ServerError::InvalidArgument(format!(
+                "points[{idx}].position contains non-finite coordinates"
+            )));
+        }
+
+        let normal = if let Some(n_arr) = pt.get("normal").and_then(|v| v.as_array()) {
+            if n_arr.len() >= 3 {
+                let nx = n_arr[0].as_f64().unwrap_or(0.0);
+                let ny = n_arr[1].as_f64().unwrap_or(0.0);
+                let nz = n_arr[2].as_f64().unwrap_or(1.0);
+                let len = (nx * nx + ny * ny + nz * nz).sqrt();
+                if len > 1e-12 && len.is_finite() {
+                    [nx / len, ny / len, nz / len]
+                } else {
+                    [0.0, 0.0, 1.0]
+                }
+            } else {
+                [0.0, 0.0, 1.0]
+            }
+        } else {
+            [0.0, 0.0, 1.0]
+        };
+
+        let delta = if let Some(d_arr) = pt.get("delta").and_then(|v| v.as_array()) {
+            if d_arr.len() >= 3 {
+                let dx = d_arr[0].as_f64().unwrap_or(0.0);
+                let dy = d_arr[1].as_f64().unwrap_or(0.0);
+                let dz = d_arr[2].as_f64().unwrap_or(0.0);
+                if dx.is_finite() && dy.is_finite() && dz.is_finite() {
+                    Some([dx * k_to_m, dy * k_to_m, dz * k_to_m])
+                } else {
+                    None
+                }
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+
+        out.push(SculptStrokePoint {
+            position: [px * k_to_m, py * k_to_m, pz * k_to_m],
+            normal,
+            delta,
+        });
+    }
+    Ok(out)
+}
+
+/// 44. `sculpt_stroke`: Applies an organic sculpting brush stroke with optional Dyntopo remeshing to a part's DAG.
+pub fn sculpt_stroke(args: &Value, state: &mut EngineState) -> Result<Value, ServerError> {
+    let part_id = args
+        .get("part_id")
+        .and_then(|v| v.as_str())
+        .ok_or_else(|| ServerError::InvalidArgument("Missing required argument 'part_id'".to_string()))?;
+
+    let unit = state.resolve_length_unit(args)?;
+    let k_to_m = unit.to_meters_factor();
+    let k_from_m = unit.from_meters_factor();
+
+    let brush = args
+        .get("brush")
+        .and_then(|v| v.as_str())
+        .map(parse_sculpt_brush_type)
+        .transpose()?
+        .unwrap_or(SculptBrushType::Standard);
+
+    let radius = if let Some(r_val) = args.get("radius") {
+        let r = r_val
+            .as_f64()
+            .ok_or_else(|| ServerError::InvalidArgument("'radius' must be numeric".to_string()))?;
+        r * k_to_m
+    } else if let Some(r_mm_val) = args.get("radius_mm") {
+        let r_mm = r_mm_val
+            .as_f64()
+            .ok_or_else(|| ServerError::InvalidArgument("'radius_mm' must be numeric".to_string()))?;
+        r_mm * 0.001
+    } else {
+        0.012
+    };
+    if !radius.is_finite() || radius <= 0.0 {
+        return Err(ServerError::InvalidArgument("Sculpt brush radius must be finite and > 0".to_string()));
+    }
+
+    let strength = args
+        .get("strength")
+        .and_then(|v| v.as_f64())
+        .unwrap_or(0.55);
+    if !strength.is_finite() || strength < 0.0 || strength > 2.0 {
+        return Err(ServerError::InvalidArgument("Sculpt brush 'strength' must be in [0.0, 2.0]".to_string()));
+    }
+
+    let invert = args.get("invert").and_then(|v| v.as_bool()).unwrap_or(false);
+    let falloff = args
+        .get("falloff")
+        .and_then(|v| v.as_str())
+        .map(parse_sculpt_falloff_type)
+        .transpose()?
+        .unwrap_or(SculptFalloffType::Smooth);
+
+    let symmetry_x = args.get("symmetry_x").and_then(|v| v.as_bool()).unwrap_or(false);
+    let symmetry_y = args.get("symmetry_y").and_then(|v| v.as_bool()).unwrap_or(false);
+    let symmetry_z = args.get("symmetry_z").and_then(|v| v.as_bool()).unwrap_or(false);
+    let radial_count = args
+        .get("radial_count")
+        .and_then(|v| v.as_u64())
+        .map(|c| (c as usize).clamp(1, 32))
+        .unwrap_or(1);
+    let auto_subdivide = args
+        .get("auto_subdivide")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(true);
+    let dyntopo_enabled = args
+        .get("dyntopo_enabled")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(true);
+    let dyntopo_mode = args
+        .get("dyntopo_mode")
+        .and_then(|v| v.as_str())
+        .map(parse_dyntopo_mode)
+        .transpose()?
+        .unwrap_or(SculptDyntopoMode::Relative);
+    let dyntopo_detail_ratio = args
+        .get("dyntopo_detail_ratio")
+        .and_then(|v| v.as_f64())
+        .unwrap_or(0.22);
+    if !dyntopo_detail_ratio.is_finite() || dyntopo_detail_ratio <= 0.0 {
+        return Err(ServerError::InvalidArgument("'dyntopo_detail_ratio' must be finite and > 0".to_string()));
+    }
+    let dyntopo_constant_detail_m = if let Some(v) = args.get("dyntopo_constant_detail").and_then(|x| x.as_f64()) {
+        v * k_to_m
+    } else if let Some(v) = args.get("dyntopo_constant_mm").and_then(|x| x.as_f64()) {
+        v * 0.001
+    } else {
+        0.0018
+    };
+    if !dyntopo_constant_detail_m.is_finite() || dyntopo_constant_detail_m <= 0.0 {
+        return Err(ServerError::InvalidArgument("dyntopo constant detail must be finite and > 0".to_string()));
+    }
+    let dyntopo_split_factor = args
+        .get("dyntopo_split_factor")
+        .and_then(|v| v.as_f64())
+        .unwrap_or(1.48);
+    let dyntopo_collapse_factor = args
+        .get("dyntopo_collapse_factor")
+        .and_then(|v| v.as_f64())
+        .unwrap_or(0.48);
+
+    let mut points = parse_sculpt_points(args, k_to_m)?;
+
+    let (feature_id, aabb, volume_m3, mesh_clone, part_rev, tris_count, verts_count) = {
+        let part = state
+            .parts
+            .get_mut(part_id)
+            .ok_or_else(|| ServerError::PartNotFound(part_id.to_string()))?;
+
+        if points.is_empty() {
+            let bbox = part.bounding_box();
+            points.push(SculptStrokePoint {
+                position: [
+                    0.5 * (bbox.min[0] + bbox.max[0]),
+                    0.5 * (bbox.min[1] + bbox.max[1]),
+                    bbox.max[2],
+                ],
+                normal: [0.0, 0.0, 1.0],
+                delta: None,
+            });
+        }
+
+        let op = FeatureOp::SculptStroke {
+            brush,
+            radius,
+            strength,
+            invert,
+            falloff,
+            symmetry_x,
+            symmetry_y,
+            symmetry_z,
+            radial_count,
+            auto_subdivide,
+            dyntopo_enabled,
+            dyntopo_mode,
+            dyntopo_detail_ratio,
+            dyntopo_constant_detail_m,
+            dyntopo_split_factor,
+            dyntopo_collapse_factor,
+            points,
+        };
+
+        let prev_dag = part.dag.clone();
+        let prev_mesh = part.mesh.clone();
+        let prev_cached_mesh = part.cached_mesh.clone();
+        let prev_cached_settings = part.cached_settings.clone();
+        let prev_revision = part.revision;
+        part.ensure_imported_mesh_in_dag();
+        let label = format!("Z-Sculpt: {:?} ({})", brush, if invert { "ZSub" } else { "ZAdd" });
+        let feature_id = part.dag.add_feature(op, Some(label));
+        if let Err(e) = part.rebuild() {
+            part.dag = prev_dag;
+            part.mesh = prev_mesh;
+            part.cached_mesh = prev_cached_mesh;
+            part.cached_settings = prev_cached_settings;
+            part.revision = prev_revision;
+            return Err(ServerError::Cad(e));
+        }
+
+        (
+            feature_id,
+            part.bounding_box(),
+            part.volume(),
+            part.mesh.clone(),
+            part.revision,
+            part.mesh.indices.len(),
+            part.mesh.vertices.len(),
+        )
+    };
+
+    state.send_gui_mesh(&mesh_clone);
+    if state.physics_world.has_part(part_id) {
+        if let Some(part) = state.parts.get(part_id) {
+            if !part.mesh().vertices.is_empty() {
+                let _ = state.physics_world.update_part_collider(part);
+            }
+        }
+    }
+
+    let mut resp = json!({
+        "part_id": part_id,
+        "feature_id": feature_id.to_string(),
+        "revision": part_rev,
+        "triangles_count": tris_count,
+        "vertices_count": verts_count,
+        "dyntopo_enabled": dyntopo_enabled,
+        "bounding_box": {
+            "min": scale_vec3(aabb.min, k_from_m),
+            "max": scale_vec3(aabb.max, k_from_m),
+            "dimensions": scale_vec3(aabb.dimensions(), k_from_m),
+        },
+        "volume": volume_m3 * k_from_m.powi(3),
+        "volume_m3": volume_m3,
+        "length_unit": unit.as_str(),
+        "units": unit.units_metadata(),
+    });
+    super::requirements::attach_auto_check_if_enabled(state, Some(part_id), &mut resp);
+    Ok(resp)
+}
+
+/// 45. `subdivide_mesh`: Performs watertight 1-to-4 edge-midpoint subdivision with optional Taubin smoothing.
+pub fn subdivide_mesh(args: &Value, state: &mut EngineState) -> Result<Value, ServerError> {
+    let part_id = args
+        .get("part_id")
+        .and_then(|v| v.as_str())
+        .ok_or_else(|| ServerError::InvalidArgument("Missing required argument 'part_id'".to_string()))?;
+
+    let unit = state.resolve_length_unit(args)?;
+    let k_from_m = unit.from_meters_factor();
+
+    let iterations = args
+        .get("iterations")
+        .and_then(|v| v.as_u64())
+        .map(|i| (i as usize).clamp(1, 3))
+        .unwrap_or(1);
+    let smooth_factor = args
+        .get("smooth_factor")
+        .and_then(|v| v.as_f64())
+        .unwrap_or(0.12);
+    if !smooth_factor.is_finite() || !(0.0..=1.0).contains(&smooth_factor) {
+        return Err(ServerError::InvalidArgument("'smooth_factor' must be in [0.0, 1.0]".to_string()));
+    }
+
+    let (feature_id, aabb, volume_m3, mesh_clone, part_rev, tris_count, verts_count) = {
+        let part = state
+            .parts
+            .get_mut(part_id)
+            .ok_or_else(|| ServerError::PartNotFound(part_id.to_string()))?;
+
+        let prev_dag = part.dag.clone();
+        let prev_mesh = part.mesh.clone();
+        let prev_cached_mesh = part.cached_mesh.clone();
+        let prev_cached_settings = part.cached_settings.clone();
+        let prev_revision = part.revision;
+        part.ensure_imported_mesh_in_dag();
+        let feature_id = part.dag.add_feature(
+            FeatureOp::SubdivideMesh {
+                iterations,
+                smooth_factor,
+            },
+            Some(format!("Subdivide ({}x)", iterations)),
+        );
+        if let Err(e) = part.rebuild() {
+            part.dag = prev_dag;
+            part.mesh = prev_mesh;
+            part.cached_mesh = prev_cached_mesh;
+            part.cached_settings = prev_cached_settings;
+            part.revision = prev_revision;
+            return Err(ServerError::Cad(e));
+        }
+
+        (
+            feature_id,
+            part.bounding_box(),
+            part.volume(),
+            part.mesh.clone(),
+            part.revision,
+            part.mesh.indices.len(),
+            part.mesh.vertices.len(),
+        )
+    };
+
+    state.send_gui_mesh(&mesh_clone);
+    if state.physics_world.has_part(part_id) {
+        if let Some(part) = state.parts.get(part_id) {
+            if !part.mesh().vertices.is_empty() {
+                let _ = state.physics_world.update_part_collider(part);
+            }
+        }
+    }
+
+    let mut resp = json!({
+        "part_id": part_id,
+        "feature_id": feature_id.to_string(),
+        "revision": part_rev,
+        "iterations": iterations,
+        "smooth_factor": smooth_factor,
+        "triangles_count": tris_count,
+        "vertices_count": verts_count,
+        "bounding_box": {
+            "min": scale_vec3(aabb.min, k_from_m),
+            "max": scale_vec3(aabb.max, k_from_m),
+            "dimensions": scale_vec3(aabb.dimensions(), k_from_m),
+        },
+        "volume": volume_m3 * k_from_m.powi(3),
+        "volume_m3": volume_m3,
+        "length_unit": unit.as_str(),
+        "units": unit.units_metadata(),
+    });
+    super::requirements::attach_auto_check_if_enabled(state, Some(part_id), &mut resp);
     Ok(resp)
 }
 
@@ -6735,5 +7673,832 @@ mod tests {
         .unwrap();
         let val_alias = validate_mesh_tool(&json!({ "part_id": "spring_alias" }), &mut state).unwrap();
         assert_eq!(val_alias["topology"]["is_watertight"], true);
+    }
+
+    #[test]
+    fn test_p5_t24_define_material_hardening_modulus_gpa_and_ultimate_strength_mpa() {
+        let mut state = EngineState::new().unwrap();
+
+        // 1. Register custom material using hardening_modulus_gpa and ultimate_strength_mpa
+        let res = define_material(
+            &json!({
+                "id": "maraging_steel_300",
+                "name": "Maraging Steel 300",
+                "young_modulus_gpa": 190.0,
+                "poisson_ratio": 0.30,
+                "yield_strength_mpa": 1900.0,
+                "density_kg_m3": 8000.0,
+                "ultimate_strength_mpa": 2050.0,
+                "hardening_modulus_gpa": 3.25,
+                "fracture_strain": 0.08,
+                "fracture_energy_j_m2": 18000.0,
+                "friction_coeff": 0.24,
+                "failure_mode": "ductile"
+            }),
+            &mut state,
+        )
+        .expect("define_material with hardening_modulus_gpa and ultimate_strength_mpa must succeed");
+
+        assert_eq!(res["status"], "material_registered");
+        assert_eq!(res["material_id"], "maraging_steel_300");
+        assert!((res["properties"]["hardening_modulus_pa"].as_f64().unwrap() - 3.25e9).abs() < 1e-3);
+        assert!((res["properties"]["hardening_modulus_gpa"].as_f64().unwrap() - 3.25).abs() < 1e-12);
+        assert!((res["properties"]["ultimate_strength_pa"].as_f64().unwrap() - 2050e6).abs() < 1e-3);
+        assert!((res["properties"]["ultimate_strength_mpa"].as_f64().unwrap() - 2050.0).abs() < 1e-12);
+
+        let stored = state
+            .materials
+            .get("maraging_steel_300")
+            .expect("registered material must exist in registry");
+        assert!((stored.hardening_modulus_pa - 3.25e9).abs() < 1e-3);
+        assert!((stored.ultimate_strength_pa - 2050e6).abs() < 1e-3);
+
+        // 2. Explicit hardening_modulus_gpa: 0.0 overrides ductile default (0.01 * E)
+        let res_zero = define_material(
+            &json!({
+                "id": "perfect_plastic_alloy",
+                "young_modulus_gpa": 100.0,
+                "poisson_ratio": 0.30,
+                "yield_strength_mpa": 300.0,
+                "density_kg_m3": 4500.0,
+                "ultimate_strength_mpa": 300.0,
+                "hardening_modulus_gpa": 0.0
+            }),
+            &mut state,
+        )
+        .expect("hardening_modulus_gpa = 0.0 must be accepted");
+        assert_eq!(res_zero["properties"]["hardening_modulus_pa"].as_f64().unwrap(), 0.0);
+        assert_eq!(res_zero["properties"]["hardening_modulus_gpa"].as_f64().unwrap(), 0.0);
+
+        // 3. Precedence: hardening_modulus_pa wins over hardening_modulus_gpa if both are provided
+        let res_prec = define_material(
+            &json!({
+                "id": "precedence_alloy",
+                "young_modulus_gpa": 200.0,
+                "poisson_ratio": 0.29,
+                "yield_strength_mpa": 400.0,
+                "density_kg_m3": 7850.0,
+                "hardening_modulus_pa": 1.5e9,
+                "hardening_modulus_gpa": 9.0
+            }),
+            &mut state,
+        )
+        .expect("precedence call must succeed");
+        assert!((res_prec["properties"]["hardening_modulus_pa"].as_f64().unwrap() - 1.5e9).abs() < 1e-3);
+        assert!((res_prec["properties"]["hardening_modulus_gpa"].as_f64().unwrap() - 1.5).abs() < 1e-12);
+
+        // 4. Negative hardening_modulus_gpa is rejected with InvalidArgument
+        let err = define_material(
+            &json!({
+                "id": "bad_hardening_gpa",
+                "young_modulus_gpa": 200.0,
+                "poisson_ratio": 0.29,
+                "yield_strength_mpa": 400.0,
+                "density_kg_m3": 7850.0,
+                "hardening_modulus_gpa": -0.25
+            }),
+            &mut state,
+        )
+        .expect_err("negative hardening_modulus_gpa must be rejected");
+        assert!(
+            matches!(err, ServerError::InvalidArgument(_)),
+            "Expected ServerError::InvalidArgument, got {err:?}"
+        );
+    }
+
+    #[test]
+    fn test_p5_t26_create_part_rejects_empty_whitespace_name_and_part_id() {
+        let mut state = EngineState::new().expect("EngineState init");
+
+        // 1. Empty / whitespace-only `name` is rejected with INVALID_ARGUMENT (param: "name")
+        for bad_name in ["", "   ", "\t\n"] {
+            let err = create_part(
+                &json!({
+                    "name": bad_name,
+                    "material": "aluminum_6061_t6"
+                }),
+                &mut state,
+            )
+            .expect_err("create_part must reject empty or whitespace-only name");
+            let body = err.to_error_body();
+            assert_eq!(body.code, "INVALID_ARGUMENT", "bad_name={bad_name:?}");
+            assert_eq!(body.param.as_deref(), Some("name"), "bad_name={bad_name:?}");
+        }
+
+        // 2. Empty / whitespace-only / non-string `part_id` and alias `id` are rejected with INVALID_ARGUMENT (param: "part_id")
+        for bad_payload in [
+            json!({ "name": "Valid Part", "material": "aluminum_6061_t6", "part_id": "" }),
+            json!({ "name": "Valid Part", "material": "aluminum_6061_t6", "part_id": "   " }),
+            json!({ "name": "Valid Part", "material": "aluminum_6061_t6", "part_id": "\t\n" }),
+            json!({ "name": "Valid Part", "material": "aluminum_6061_t6", "id": "" }),
+            json!({ "name": "Valid Part", "material": "aluminum_6061_t6", "id": "  " }),
+            json!({ "name": "Valid Part", "material": "aluminum_6061_t6", "part_id": 123 }),
+            json!({ "name": "Valid Part", "material": "aluminum_6061_t6", "part_id": false }),
+            json!({ "name": "Valid Part", "material": "aluminum_6061_t6", "part_id": "  ground  " }),
+            json!({ "name": "Valid Part", "material": "aluminum_6061_t6", "part_id": "  WORLD  " }),
+        ] {
+            let err = create_part(&bad_payload, &mut state)
+                .expect_err("create_part must reject invalid part_id/id payload");
+            let body = err.to_error_body();
+            assert_eq!(body.code, "INVALID_ARGUMENT", "payload={bad_payload}");
+            assert_eq!(body.param.as_deref(), Some("part_id"), "payload={bad_payload}");
+        }
+
+        assert!(
+            state.parts.is_empty(),
+            "Rejected create_part calls must not insert any parts into state"
+        );
+
+        // 3. Valid trimmed `name` and `part_id` succeed
+        let res_trimmed = create_part(
+            &json!({
+                "name": "  Support Bracket  ",
+                "material": "aluminum_6061_t6",
+                "part_id": "  bracket_p5t26  "
+            }),
+            &mut state,
+        )
+        .expect("trimmed valid create_part must succeed");
+        assert_eq!(res_trimmed["part_id"], "bracket_p5t26");
+        let stored = state
+            .parts
+            .get("bracket_p5t26")
+            .expect("trimmed part_id must be stored");
+        assert_eq!(stored.name, "Support Bracket");
+
+        // 4. Omitted or null `part_id` auto-generates a `part-...` UUID
+        let res_auto = create_part(
+            &json!({
+                "name": "Auto ID Part",
+                "material": "steel_structural_aisi1020",
+                "part_id": null
+            }),
+            &mut state,
+        )
+        .expect("create_part with null part_id must auto-generate UUID");
+        let auto_id = res_auto["part_id"]
+            .as_str()
+            .expect("part_id must be a string");
+        assert!(auto_id.starts_with("part-"), "unexpected auto_id: {auto_id}");
+        assert!(state.parts.contains_key(auto_id));
+    }
+
+    #[test]
+    fn test_sculpt_clay_sphere_subdivide_and_stroke_handlers() {
+        let mut state = EngineState::new().expect("EngineState init");
+        create_part(
+            &json!({
+                "name": "Clay Head",
+                "part_id": "clay_1",
+                "material": "pla_filament_3dprint"
+            }),
+            &mut state,
+        )
+        .unwrap();
+
+        let p_res = add_feature_primitive(
+            &json!({
+                "part_id": "clay_1",
+                "primitive_type": "sculpt_clay_sphere",
+                "params": { "radius": 36.0, "subdivisions": 2 }
+            }),
+            &mut state,
+        )
+        .unwrap();
+        assert_eq!(p_res["primitive_type"], "sculpt_clay_sphere");
+
+        let sub_res = subdivide_mesh(
+            &json!({
+                "part_id": "clay_1",
+                "iterations": 1,
+                "smooth_factor": 0.12
+            }),
+            &mut state,
+        )
+        .unwrap();
+        assert_eq!(sub_res["triangles_count"], 1280);
+
+        let stroke_res = sculpt_stroke(
+            &json!({
+                "part_id": "clay_1",
+                "brush": "clay_buildup",
+                "radius_mm": 12.0,
+                "strength": 0.6,
+                "symmetry_x": true,
+                "dyntopo_enabled": true,
+                "points": [{
+                    "position": [16.0, 0.0, 31.0],
+                    "normal": [0.46, 0.0, 0.88],
+                    "delta": [1.5, 0.0, 3.0]
+                }]
+            }),
+            &mut state,
+        )
+        .unwrap();
+        assert!(stroke_res["triangles_count"].as_u64().unwrap() >= 1280);
+
+        let tree_res = get_feature_tree(&json!({ "part_id": "clay_1" }), &mut state).unwrap();
+        let features = tree_res["dag"].as_array().unwrap();
+        assert_eq!(features.len(), 3);
+    }
+
+    #[test]
+    fn test_p5_t60_define_material_strict_optional_parameter_types() {
+        let mut state = EngineState::new().expect("EngineState init");
+        let initial_count = state.materials.len();
+
+        let base_payload = || {
+            json!({
+                "id": "p5_t60_strict_mat",
+                "young_modulus_gpa": 200.0,
+                "poisson_ratio": 0.30,
+                "yield_strength_mpa": 400.0,
+                "density_kg_m3": 7850.0
+            })
+        };
+
+        // 1. Non-string or empty/whitespace-only `name` and `failure_mode` must fail with INVALID_ARGUMENT
+        for (field, bad_vals) in [
+            ("name", vec![json!(123), json!(true), json!([]), json!({}), json!(""), json!("   ")]),
+            (
+                "failure_mode",
+                vec![json!(123), json!(false), json!([]), json!({}), json!(""), json!("plastic")],
+            ),
+        ] {
+            for bad_val in bad_vals {
+                let mut args = base_payload();
+                args[field] = bad_val.clone();
+                let err = define_material(&args, &mut state)
+                    .expect_err(&format!("field={field} bad_val={bad_val} must be rejected"));
+                let body = err.to_error_body();
+                assert_eq!(body.code, "INVALID_ARGUMENT", "field={field} bad_val={bad_val}");
+                assert_eq!(
+                    body.param.as_deref(),
+                    Some(field),
+                    "field={field} bad_val={bad_val}"
+                );
+            }
+        }
+
+        // 2. Non-numeric non-null Phase 5 optional parameters must fail with INVALID_ARGUMENT
+        for field in [
+            "ultimate_strength_pa",
+            "ultimate_strength_mpa",
+            "hardening_modulus_pa",
+            "hardening_modulus_gpa",
+            "fracture_strain",
+            "fracture_energy_j_m2",
+            "friction_coeff",
+        ] {
+            for bad_val in [json!("abc"), json!(""), json!(true), json!(false), json!([]), json!({})] {
+                let mut args = base_payload();
+                args[field] = bad_val.clone();
+                let err = define_material(&args, &mut state)
+                    .expect_err(&format!("field={field} bad_val={bad_val} must be rejected"));
+                let body = err.to_error_body();
+                assert_eq!(body.code, "INVALID_ARGUMENT", "field={field} bad_val={bad_val}");
+                assert_eq!(
+                    body.param.as_deref(),
+                    Some(field),
+                    "field={field} bad_val={bad_val}"
+                );
+            }
+        }
+
+        // 3. Shadowed alias with invalid type must still be rejected (no short-circuit bypass)
+        {
+            let mut args = base_payload();
+            args["ultimate_strength_pa"] = json!(520.0e6);
+            args["ultimate_strength_mpa"] = json!("not_a_number");
+            let err = define_material(&args, &mut state)
+                .expect_err("invalid shadowed ultimate_strength_mpa must be rejected");
+            let body = err.to_error_body();
+            assert_eq!(body.code, "INVALID_ARGUMENT");
+            assert_eq!(body.param.as_deref(), Some("ultimate_strength_mpa"));
+        }
+        {
+            let mut args = base_payload();
+            args["hardening_modulus_pa"] = json!(1.5e9);
+            args["hardening_modulus_gpa"] = json!(true);
+            let err = define_material(&args, &mut state)
+                .expect_err("invalid shadowed hardening_modulus_gpa must be rejected");
+            let body = err.to_error_body();
+            assert_eq!(body.code, "INVALID_ARGUMENT");
+            assert_eq!(body.param.as_deref(), Some("hardening_modulus_gpa"));
+        }
+
+        assert_eq!(
+            state.materials.len(),
+            initial_count,
+            "Rejected define_material calls must not mutate state.materials"
+        );
+        assert!(state.materials.get("p5_t60_strict_mat").is_none());
+
+        // 4. Explicit Value::Null for all optional parameters must fall back to ductile defaults cleanly
+        let null_res = define_material(
+            &json!({
+                "id": "p5_t60_null_defaults",
+                "name": null,
+                "young_modulus_gpa": 200.0,
+                "poisson_ratio": 0.30,
+                "yield_strength_mpa": 400.0,
+                "density_kg_m3": 7850.0,
+                "ultimate_strength_pa": null,
+                "ultimate_strength_mpa": null,
+                "hardening_modulus_pa": null,
+                "hardening_modulus_gpa": null,
+                "fracture_strain": null,
+                "fracture_energy_j_m2": null,
+                "friction_coeff": null,
+                "failure_mode": null
+            }),
+            &mut state,
+        )
+        .expect("explicit null optional parameters must fall back to defaults");
+        assert_eq!(null_res["status"], "material_registered");
+        assert_eq!(null_res["properties"]["name"], "p5_t60_null_defaults");
+        assert_eq!(null_res["properties"]["failure_mode"], "ductile");
+        assert!((null_res["properties"]["ultimate_strength_mpa"].as_f64().unwrap() - 500.0).abs() < 1e-9);
+        assert!((null_res["properties"]["hardening_modulus_gpa"].as_f64().unwrap() - 2.0).abs() < 1e-9);
+    }
+
+    #[test]
+    fn test_p5_t62_check_gear_strength_strict_types_and_ranges() {
+        let mut state = EngineState::new().expect("EngineState init");
+
+        let base_payload = || {
+            json!({
+                "module": 3.0,
+                "teeth": 20,
+                "face_width": 30.0,
+                "torque": 100.0,
+                "material": "steel_structural_aisi1020"
+            })
+        };
+
+        // 1. Range violations must return INVALID_ARGUMENT with expected `param`
+        let range_cases = [
+            ("torque", json!(0.0)),
+            ("torque", json!(-100.0)),
+            ("torque", json!(1e-15)),
+            ("allowable_bending_stress_mpa", json!(0.0)),
+            ("allowable_bending_stress_mpa", json!(-50.0)),
+            ("allowable_contact_stress_mpa", json!(0.0)),
+            ("allowable_contact_stress_mpa", json!(-200.0)),
+            ("yield_strength_mpa", json!(0.0)),
+            ("yield_strength_mpa", json!(-250.0)),
+            ("youngs_modulus_gpa", json!(0.0)),
+            ("youngs_modulus_gpa", json!(-200.0)),
+            ("poissons_ratio", json!(-1.0)),
+            ("poissons_ratio", json!(0.5)),
+            ("mating_teeth", json!(0)),
+            ("mating_teeth", json!(2)),
+            ("pressure_angle_deg", json!(0.0)),
+            ("pressure_angle_deg", json!(-20.0)),
+            ("pressure_angle_deg", json!(90.0)),
+            ("pressure_angle_deg", json!(120.0)),
+            ("manufacturing_method", json!("")),
+            ("manufacturing_method", json!("   ")),
+            ("manufacturing_method", json!("laser_sintered")),
+            ("material", json!("")),
+            ("material", json!("   ")),
+            ("mating_material", json!("")),
+        ];
+
+        for (field, bad_val) in range_cases {
+            let mut args = base_payload();
+            args[field] = bad_val.clone();
+            let err = check_gear_strength(&args, &mut state)
+                .expect_err(&format!("field={field} bad_val={bad_val} must be rejected"));
+            let body = err.to_error_body();
+            assert_eq!(body.code, "INVALID_ARGUMENT", "field={field} bad_val={bad_val}");
+            assert_eq!(
+                body.param.as_deref(),
+                Some(field),
+                "field={field} bad_val={bad_val}"
+            );
+        }
+
+        // 2. Non-positive power inputs (when torque is omitted) must be rejected
+        for (p_field, p_val) in [
+            ("power_watts", json!(0.0)),
+            ("power_watts", json!(-500.0)),
+            ("power_kw", json!(0.0)),
+            ("power_kw", json!(-2.5)),
+        ] {
+            let err = check_gear_strength(
+                &json!({
+                    "module": 3.0,
+                    "teeth": 20,
+                    "face_width": 30.0,
+                    p_field: p_val,
+                    "speed_rpm": 1200.0,
+                    "material": "steel_structural_aisi1020"
+                }),
+                &mut state,
+            )
+            .expect_err("non-positive power must be rejected");
+            let body = err.to_error_body();
+            assert_eq!(body.code, "INVALID_ARGUMENT");
+            assert_eq!(body.param.as_deref(), Some(p_field));
+        }
+
+        // 3. Non-null wrong JSON types for optional numeric & string overrides must be rejected
+        for field in [
+            "module",
+            "face_width",
+            "torque",
+            "power_watts",
+            "power_kw",
+            "speed_rpm",
+            "pressure_angle_deg",
+            "allowable_bending_stress_mpa",
+            "allowable_contact_stress_mpa",
+            "yield_strength_mpa",
+            "youngs_modulus_gpa",
+            "poissons_ratio",
+        ] {
+            for bad_val in [json!("abc"), json!(""), json!(true), json!([]), json!({})] {
+                let mut args = base_payload();
+                args[field] = bad_val.clone();
+                let err = check_gear_strength(&args, &mut state)
+                    .expect_err(&format!("numeric field={field} bad_val={bad_val} must fail"));
+                let body = err.to_error_body();
+                assert_eq!(body.code, "INVALID_ARGUMENT", "field={field} bad_val={bad_val}");
+                assert_eq!(
+                    body.param.as_deref(),
+                    Some(field),
+                    "field={field} bad_val={bad_val}"
+                );
+            }
+        }
+
+        for int_field in ["teeth", "mating_teeth"] {
+            for bad_val in [json!("20"), json!(20.5), json!(-5), json!(true), json!([]), json!({})] {
+                let mut args = base_payload();
+                args[int_field] = bad_val.clone();
+                let err = check_gear_strength(&args, &mut state)
+                    .expect_err(&format!("int field={int_field} bad_val={bad_val} must fail"));
+                let body = err.to_error_body();
+                assert_eq!(
+                    body.code, "INVALID_ARGUMENT",
+                    "field={int_field} bad_val={bad_val}"
+                );
+                assert_eq!(
+                    body.param.as_deref(),
+                    Some(int_field),
+                    "field={int_field} bad_val={bad_val}"
+                );
+            }
+        }
+
+        for str_field in ["manufacturing_method", "material", "mating_material", "part_id"] {
+            for bad_val in [json!(123), json!(false), json!([]), json!({})] {
+                let mut args = base_payload();
+                args[str_field] = bad_val.clone();
+                let err = check_gear_strength(&args, &mut state)
+                    .expect_err(&format!("str field={str_field} bad_val={bad_val} must fail"));
+                let body = err.to_error_body();
+                assert_eq!(
+                    body.code, "INVALID_ARGUMENT",
+                    "field={str_field} bad_val={bad_val}"
+                );
+                assert_eq!(
+                    body.param.as_deref(),
+                    Some(str_field),
+                    "field={str_field} bad_val={bad_val}"
+                );
+            }
+        }
+
+        // 4. Shadowed invalid alias must still be rejected
+        {
+            let mut args = base_payload();
+            args["youngs_modulus_gpa"] = json!(205.0);
+            args["young_modulus_gpa"] = json!("bad");
+            let err = check_gear_strength(&args, &mut state)
+                .expect_err("invalid shadowed young_modulus_gpa must be rejected");
+            let body = err.to_error_body();
+            assert_eq!(body.code, "INVALID_ARGUMENT");
+            assert_eq!(body.param.as_deref(), Some("young_modulus_gpa"));
+        }
+
+        // 5. Explicit `null` for optional fields and valid aliases/values succeed cleanly
+        let ok_resp = check_gear_strength(
+            &json!({
+                "part_id": null,
+                "module": 3.0,
+                "teeth": 20,
+                "face_width": 30.0,
+                "torque": 100.0,
+                "pressure_angle_deg": null,
+                "speed_rpm": null,
+                "manufacturing_method": "commercial_cut",
+                "material": null,
+                "allowable_bending_stress_mpa": null,
+                "yield_strength_mpa": null,
+                "youngs_modulus_gpa": null,
+                "poissons_ratio": null,
+                "mating_teeth": null,
+                "mating_material": null,
+                "allowable_contact_stress_mpa": null
+            }),
+            &mut state,
+        )
+        .expect("explicit null optional fields with commercial_cut must succeed");
+        assert!((ok_resp["bending_stress_mpa"].as_f64().unwrap() - 115.02).abs() < 0.1);
+    }
+
+    #[test]
+    fn test_p5_t63_check_gear_strength_skips_disabled_dag_nodes_and_dynamic_kv_assumptions() {
+        let mut state = EngineState::new().unwrap();
+
+        create_part(
+            &json!({
+                "name": "MultiGearDag",
+                "part_id": "gear_disabled_test",
+                "material": "steel_high_strength_4140"
+            }),
+            &mut state,
+        )
+        .unwrap();
+
+        // Add first spur_gear (which will be disabled)
+        let first_gear = add_feature_primitive(
+            &json!({
+                "part_id": "gear_disabled_test",
+                "primitive_type": "spur_gear",
+                "params": {
+                    "module": 1.5,
+                    "teeth": 14,
+                    "face_width": 10.0,
+                    "pressure_angle_deg": 14.5
+                }
+            }),
+            &mut state,
+        )
+        .unwrap();
+        let first_id = Uuid::parse_str(first_gear["feature_id"].as_str().unwrap()).unwrap();
+
+        // Add second spur_gear (remains enabled)
+        let second_gear = add_feature_primitive(
+            &json!({
+                "part_id": "gear_disabled_test",
+                "primitive_type": "spur_gear",
+                "params": {
+                    "module": 3.0,
+                    "teeth": 24,
+                    "face_width": 28.0,
+                    "pressure_angle_deg": 20.0
+                }
+            }),
+            &mut state,
+        )
+        .unwrap();
+        let second_id = Uuid::parse_str(second_gear["feature_id"].as_str().unwrap()).unwrap();
+
+        // Disable the first AddSpurGear node
+        {
+            let part = state.parts.get_mut("gear_disabled_test").unwrap();
+            part.dag.set_feature_enabled(first_id, false).unwrap();
+        }
+
+        // 1. check_gear_strength must skip the disabled first node and pick the enabled second node
+        let resp_enabled_second = check_gear_strength(
+            &json!({
+                "part_id": "gear_disabled_test",
+                "torque": 120.0,
+                "speed_rpm": 1200.0,
+                "manufacturing_method": "precision_ground"
+            }),
+            &mut state,
+        )
+        .expect("check_gear_strength must pick the enabled AddSpurGear node");
+        assert!((resp_enabled_second["module"].as_f64().unwrap() - 3.0).abs() < 1e-6);
+        assert_eq!(resp_enabled_second["teeth"].as_u64().unwrap(), 24);
+        assert!((resp_enabled_second["face_width"].as_f64().unwrap() - 28.0).abs() < 1e-6);
+        assert!((resp_enabled_second["pressure_angle_deg"].as_f64().unwrap() - 20.0).abs() < 1e-6);
+
+        let pg_assumptions = resp_enabled_second["assumptions"].as_array().unwrap();
+        assert!(pg_assumptions.iter().any(|v| {
+            v.as_str()
+                .is_some_and(|s| s.contains("(15.2 + V) / 15.2") && !s.contains("6.1"))
+        }));
+
+        // 2. Disable the second AddSpurGear node as well -> no enabled gear nodes remain
+        {
+            let part = state.parts.get_mut("gear_disabled_test").unwrap();
+            part.dag.set_feature_enabled(second_id, false).unwrap();
+        }
+
+        let err_all_disabled = check_gear_strength(
+            &json!({
+                "part_id": "gear_disabled_test",
+                "torque": 120.0
+            }),
+            &mut state,
+        )
+        .expect_err("all AddSpurGear nodes disabled must require explicit geometry");
+        let err_body = err_all_disabled.to_error_body();
+        assert_eq!(err_body.code, "INVALID_ARGUMENT");
+        assert_eq!(err_body.param.as_deref(), Some("module"));
+
+        // 3. Explicit geometry with part_id still works using part's material, and static/commercial_cut assumptions differ
+        let resp_static = check_gear_strength(
+            &json!({
+                "part_id": "gear_disabled_test",
+                "module": 2.5,
+                "teeth": 20,
+                "face_width": 25.0,
+                "torque": 80.0,
+                "manufacturing_method": "static"
+            }),
+            &mut state,
+        )
+        .expect("explicit geometry with disabled DAG gear nodes must succeed");
+        assert_eq!(resp_static["material"], "steel_high_strength_4140");
+        let static_assumptions = resp_static["assumptions"].as_array().unwrap();
+        assert!(static_assumptions.iter().any(|v| {
+            v.as_str()
+                .is_some_and(|s| s.contains("Kv = 1.0") && !s.contains("6.1") && !s.contains("15.2"))
+        }));
+    }
+
+    #[test]
+    fn test_p5_t64_import_stl_early_strict_validation_and_create_part_is_fixed() {
+        let mut state = EngineState::new().expect("EngineState init");
+
+        // 1. create_part rejects non-boolean non-null `is_fixed` with INVALID_ARGUMENT (param: "is_fixed")
+        for bad_fixed in [json!("true"), json!("false"), json!(1), json!(0), json!([]), json!({})] {
+            let err = create_part(
+                &json!({
+                    "name": "Bracket",
+                    "material": "aluminum_6061_t6",
+                    "is_fixed": bad_fixed
+                }),
+                &mut state,
+            )
+            .expect_err("create_part must reject non-boolean is_fixed");
+            let body = err.to_error_body();
+            assert_eq!(body.code, "INVALID_ARGUMENT");
+            assert_eq!(body.param.as_deref(), Some("is_fixed"));
+        }
+        assert!(state.parts.is_empty());
+
+        // create_part with explicit `is_fixed: null` defaults to false; `is_fixed: true` sets true
+        let null_fixed = create_part(
+            &json!({
+                "part_id": "existing_p5t64",
+                "name": "Existing Part",
+                "material": "aluminum_6061_t6",
+                "is_fixed": null
+            }),
+            &mut state,
+        )
+        .expect("create_part with is_fixed: null must succeed");
+        assert_eq!(null_fixed["is_fixed"], false);
+        assert!(!state.parts.get("existing_p5t64").unwrap().is_fixed);
+
+        // Also reject shadowed invalid `id` alias in create_part
+        let shadowed_create_err = create_part(
+            &json!({
+                "part_id": "ok_p5t64",
+                "id": "  ",
+                "name": "Shadowed",
+                "material": "aluminum_6061_t6"
+            }),
+            &mut state,
+        )
+        .expect_err("create_part must reject shadowed empty id alias");
+        let shadowed_body = shadowed_create_err.to_error_body();
+        assert_eq!(shadowed_body.code, "INVALID_ARGUMENT");
+        assert_eq!(shadowed_body.param.as_deref(), Some("part_id"));
+        assert_eq!(state.parts.len(), 1);
+
+        // 2. import_stl must validate all arguments BEFORE any file I/O (using a nonexistent path)
+        let nonexistent_stl = "./output/nonexistent_p5t64_never_opened.stl";
+
+        // 2a. Missing / null / empty / whitespace / non-string `filepath` and `file_path`
+        for (expected_param, bad_payload) in [
+            ("filepath", json!({})),
+            ("filepath", json!({ "filepath": null, "file_path": null })),
+            ("filepath", json!({ "filepath": "" })),
+            ("filepath", json!({ "filepath": "   \t\n" })),
+            ("filepath", json!({ "filepath": 123 })),
+            ("filepath", json!({ "filepath": true })),
+            ("file_path", json!({ "file_path": "" })),
+            ("file_path", json!({ "file_path": "   " })),
+            ("file_path", json!({ "file_path": 42 })),
+            ("file_path", json!({ "filepath": nonexistent_stl, "file_path": "" })),
+            ("file_path", json!({ "filepath": nonexistent_stl, "file_path": false })),
+        ] {
+            let err = import_stl(&bad_payload, &mut state)
+                .expect_err(&format!("import_stl must reject payload={bad_payload}"));
+            let body = err.to_error_body();
+            assert_eq!(body.code, "INVALID_ARGUMENT", "payload={bad_payload}");
+            assert_eq!(body.param.as_deref(), Some(expected_param), "payload={bad_payload}");
+        }
+
+        // 2b. Empty / whitespace / non-string `name`, `part_id`, `id`, `material`, and non-boolean `is_fixed`
+        let invalid_cases = [
+            ("name", json!({ "filepath": nonexistent_stl, "name": "" })),
+            ("name", json!({ "filepath": nonexistent_stl, "name": "   " })),
+            ("name", json!({ "filepath": nonexistent_stl, "name": 123 })),
+            ("name", json!({ "filepath": nonexistent_stl, "name": true })),
+            ("name", json!({ "filepath": nonexistent_stl, "name": [] })),
+            ("part_id", json!({ "filepath": nonexistent_stl, "part_id": "" })),
+            ("part_id", json!({ "filepath": nonexistent_stl, "part_id": "   " })),
+            ("part_id", json!({ "filepath": nonexistent_stl, "id": "" })),
+            ("part_id", json!({ "filepath": nonexistent_stl, "id": "\t\n" })),
+            ("part_id", json!({ "filepath": nonexistent_stl, "part_id": 99 })),
+            ("part_id", json!({ "filepath": nonexistent_stl, "id": false })),
+            ("part_id", json!({ "filepath": nonexistent_stl, "part_id": "ok_id", "id": "  " })),
+            ("part_id", json!({ "filepath": nonexistent_stl, "part_id": "  ground  " })),
+            ("part_id", json!({ "filepath": nonexistent_stl, "id": "WORLD" })),
+            ("part_id", json!({ "filepath": nonexistent_stl, "part_id": "ok_id", "id": "Ground" })),
+            ("material", json!({ "filepath": nonexistent_stl, "material": "" })),
+            ("material", json!({ "filepath": nonexistent_stl, "material": "   " })),
+            ("material", json!({ "filepath": nonexistent_stl, "material": 123 })),
+            ("material", json!({ "filepath": nonexistent_stl, "material": false })),
+            ("is_fixed", json!({ "filepath": nonexistent_stl, "is_fixed": "true" })),
+            ("is_fixed", json!({ "filepath": nonexistent_stl, "is_fixed": 1 })),
+            ("is_fixed", json!({ "filepath": nonexistent_stl, "is_fixed": [] })),
+            ("is_fixed", json!({ "filepath": nonexistent_stl, "is_fixed": {} })),
+        ];
+        for (expected_param, bad_payload) in invalid_cases {
+            let err = import_stl(&bad_payload, &mut state)
+                .expect_err(&format!("import_stl must reject payload={bad_payload} before file I/O"));
+            let body = err.to_error_body();
+            assert_eq!(body.code, "INVALID_ARGUMENT", "payload={bad_payload}");
+            assert_eq!(body.param.as_deref(), Some(expected_param), "payload={bad_payload}");
+        }
+
+        // 2c. Duplicate `part_id` and unknown `material` fail BEFORE `import_stl_file` (not IO_ERROR)
+        let dup_err = import_stl(
+            &json!({
+                "filepath": nonexistent_stl,
+                "part_id": "  existing_p5t64  "
+            }),
+            &mut state,
+        )
+        .expect_err("duplicate part_id must fail before file I/O");
+        let dup_body = dup_err.to_error_body();
+        assert_eq!(dup_body.code, "PART_ALREADY_EXISTS");
+        assert_eq!(dup_body.param.as_deref(), Some("part_id"));
+
+        let mat_err = import_stl(
+            &json!({
+                "filepath": nonexistent_stl,
+                "material": "vibranium"
+            }),
+            &mut state,
+        )
+        .expect_err("unknown material must fail before file I/O");
+        let mat_body = mat_err.to_error_body();
+        assert_eq!(mat_body.code, "UNKNOWN_MATERIAL");
+        assert_eq!(mat_body.param.as_deref(), Some("material"));
+
+        assert_eq!(state.parts.len(), 1);
+
+        // 3. Valid import_stl with `filepath: null`, `file_path`, trimmed `name`/`part_id`, and `is_fixed: null`
+        add_feature_primitive(
+            &json!({
+                "part_id": "existing_p5t64",
+                "primitive_type": "box",
+                "params": { "width": 20.0, "height": 20.0, "depth": 20.0 }
+            }),
+            &mut state,
+        )
+        .unwrap();
+        let tmp_dir = std::env::temp_dir().join(format!("mcpcad_p5t64_{}", Uuid::new_v4().simple()));
+        let stl_path = tmp_dir.join("p5t64_box.stl");
+        export_stl(
+            &json!({
+                "part_id": "existing_p5t64",
+                "filepath": stl_path.to_str().unwrap(),
+                "binary": true
+            }),
+            &mut state,
+        )
+        .unwrap();
+
+        let ok_res = import_stl(
+            &json!({
+                "filepath": null,
+                "file_path": stl_path.to_str().unwrap(),
+                "part_id": "  imported_p5t64  ",
+                "name": "  Trimmed STL Part  ",
+                "material": null,
+                "is_fixed": null
+            }),
+            &mut state,
+        )
+        .expect("valid import_stl with null optional fields and file_path alias must succeed");
+        assert_eq!(ok_res["part_id"], "imported_p5t64");
+        assert_eq!(ok_res["name"], "Trimmed STL Part");
+        assert_eq!(ok_res["is_fixed"], false);
+        assert_eq!(state.parts.get("imported_p5t64").unwrap().name, "Trimmed STL Part");
+
+        let _ = std::fs::remove_dir_all(tmp_dir);
     }
 }

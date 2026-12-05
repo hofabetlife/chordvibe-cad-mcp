@@ -492,7 +492,9 @@ export class IncrementalRustSimAssembler {
           nodalStressMPa: gatherSurfaceScalars(
             rp.nodal_von_mises_mpa,
             rp.surface_node_indices,
-            surfVertCount
+            surfVertCount,
+            surfIndices,
+            true
           ),
           nodalPlasticStrain: gatherSurfaceScalars(
             rp.nodal_equiv_plastic_strain,

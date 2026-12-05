@@ -1,6 +1,7 @@
 import React, { useState, useEffect, useCallback, useRef } from 'react';
 import {
   CadPart,
+  DagNode,
   DagNodeType,
   DeformationScalePreset,
   DestructionCache,
@@ -32,6 +33,7 @@ import {
   mapRustMaterialToWebStudio,
   shouldAutoFitCamera,
   shouldAutoSimulateLiveSnapshot,
+  upsertMaterialsList,
 } from './cad/live_sync_adapter';
 import {
   convertRustCoupledSimToDestructionCache,
@@ -49,20 +51,46 @@ import {
   createLightbulbRevolveMesh,
   createPolygonPrismMesh,
   createRevolveMesh,
+  createSculptBustBlankMesh,
+  createSculptClaySphereMesh,
   createSphereMesh,
   createSpurGearMesh,
   createWheelRimMesh,
   evaluateFeatureTree,
   exportMeshToStlBinary,
   parseStlBuffer,
+  rescaleMeshForDensity,
+  applySculptStrokeToMesh,
+  subdivideMeshWatertight,
 } from './cad/primitives';
+import {
+  DEFAULT_SCULPT_BRUSH_CONFIG,
+  resolveSculptDyntopoConfig,
+  SCULPT_BRUSH_CATALOG,
+  SculptBrushConfig,
+  SculptBrushType,
+  SculptDyntopoConfig,
+  SculptStrokePoint,
+  SculptSymmetryConfig,
+} from './cad/sculpt_engine';
 import { runLinearFeaSolver } from './cad/fea_solver';
 import { stepKinematicsAssembly } from './cad/kinematics';
 import { executeMcpToolOnEngineState } from './cad/mcp_dispatcher';
 import { CadTitleBar } from './components/CadTitleBar';
 import { CadRibbonToolbar } from './components/CadRibbonToolbar';
 import { CadLeftSidebar } from './components/CadLeftSidebar';
-import { CadViewport3D } from './components/CadViewport3D';
+import {
+  CadViewport3D,
+  type CaptureViewportOptions,
+  type CaptureViewportResult,
+  type ViewportReferenceViewsBundle,
+} from './components/CadViewport3D';
+import {
+  createDefaultReferenceViewsState,
+  getReferenceSlotLabelRu,
+  type ReferenceViewsState,
+  type ReferenceViewSlot,
+} from './cad/reference_views';
 import {
   CadRightSidebar,
   RightInspectorTab,
@@ -72,6 +100,25 @@ import {
   CadDestructionTimeline,
   PlaybackSpeed,
 } from './components/CadDestructionTimeline';
+import { CutHoleModal, type CutHoleSubmitParams } from './components/CutHoleModal';
+import {
+  HelixFeatureModal,
+  type HelixFeatureSubmitParams,
+} from './components/HelixFeatureModal';
+import { ShortcutsHelpModal } from './components/ShortcutsHelpModal';
+import type {
+  DestructionActions,
+  DestructionBakeState,
+  DestructionBundle,
+  DestructionPlaybackState,
+  DestructionVisualState,
+  FeaBundle,
+  PhysicsControlBundle,
+  RustBridgeBundle,
+  SceneBundle,
+  SculptingBundle,
+  ViewportDisplayActions,
+} from './types/ui_contracts';
 import {
   bakeDestructionCacheAsync,
   bakeDestructionCacheSync,
@@ -92,6 +139,7 @@ import {
 import {
   bakeNativeCoupledSimulation,
   buildStandaloneNativeStlPart,
+  buildUploadedStlPart,
   cancelNativeCoupledSimulation,
   DEFAULT_BRIDGE_STATUS,
   executeRemoteWindowsMcpTool,
@@ -101,74 +149,38 @@ import {
   loadCachedRustStlMesh,
   NativeBridgeStatus,
   type NativeStlLoadOptions,
+  fetchInitialLiveSyncBootstrap,
   probeWindowsMcpServer,
+  resolveInitialPresetId,
   resolveNativeStlMaterialSpec,
   RustBakeCancelledError,
 } from './cad/native_bridge';
 import type { RustAccuracyLevel } from './cad/rust_scene_sync';
+import { formatBoundingBoxMm } from './cad/ui_formatters';
 import {
-  Scissors,
-  Sparkles,
-  X,
   CheckCircle2,
   AlertTriangle,
   Box,
   Play,
   Pause,
   RotateCcw,
-  Sliders,
-  Monitor,
   Camera,
   Download,
-  Cpu,
-  Link2,
   HelpCircle,
-  Compass,
-  Activity,
   Flame,
   Radio,
+  PanelRight,
+  SlidersHorizontal,
+  Brush,
 } from 'lucide-react';
 
-const NATIVE_STL_PRESET_MAP: Record<
-  string,
-  { url: string; title: string; materialId: string; density: number }
-> = {
-  raw_stl_v8_piston: {
-    url: '/output/v8_racing_piston.stl',
-    title: 'v8_racing_piston.stl (62 676 Δ)',
-    materialId: 'alu_6061',
-    density: 2700,
-  },
-  raw_stl_spur_gear: {
-    url: '/output/spur_gear.stl',
-    title: 'spur_gear.stl (23 172 Δ)',
-    materialId: 'steel_1045',
-    density: 7850,
-  },
-  raw_stl_nut_m10: {
-    url: '/output/nut_m10.stl',
-    title: 'nut_m10.stl (25 716 Δ)',
-    materialId: 'steel_4140',
-    density: 7850,
-  },
-  raw_stl_drill_bit: {
-    url: '/output/drill_bit.stl',
-    title: 'drill_bit.stl (19 991 Δ)',
-    materialId: 'ti_6al_4v',
-    density: 4430,
-  },
-  raw_stl_car_rim: {
-    url: '/output/car_rim.stl',
-    title: 'car_rim.stl (31 629 Δ)',
-    materialId: 'alu_6061',
-    density: 2700,
-  },
-  raw_stl_lightbulb: {
-    url: '/output/lightbulb_e27.stl',
-    title: 'lightbulb_e27.stl (72 028 Δ)',
-    materialId: 'borosilicate_glass',
-    density: 2500,
-  },
+const NATIVE_STL_MATERIAL_BY_URL: Record<string, string> = {
+  '/output/v8_racing_piston.stl': 'alu_6061',
+  '/output/spur_gear.stl': 'steel_1045',
+  '/output/nut_m10.stl': 'steel_4140',
+  '/output/drill_bit.stl': 'ti_6al_4v',
+  '/output/car_rim.stl': 'alu_6061',
+  '/output/lightbulb_e27.stl': 'borosilicate_glass',
 };
 
 export function App() {
@@ -187,7 +199,12 @@ export function App() {
   const [showRightPanel, setShowRightPanel] = useState<boolean>(true);
   const [externalInspectorTab, setExternalInspectorTab] =
     useState<RightInspectorTab | null>('optimizer');
-  const [activePreset, setActivePreset] = useState<string>('spur_gear');
+  const [activePreset, setActivePreset] = useState<string>(() =>
+    resolveInitialPresetId(
+      typeof window !== 'undefined' ? window.location.search : '',
+      'v8_piston'
+    )
+  );
   const [quality, setQuality] = useState<QualityPreset>('standard');
   const [renderMode, setRenderMode] = useState<RenderMode>('shaded');
   const [showCadEdges, setShowCadEdges] = useState<boolean>(false);
@@ -201,6 +218,29 @@ export function App() {
   const [bridgeStatus, setBridgeStatus] =
     useState<NativeBridgeStatus>(DEFAULT_BRIDGE_STATUS);
   const [useCompiledRustStl, setUseCompiledRustStl] = useState<boolean>(false);
+  const [previewSettingsOpen, setPreviewSettingsOpen] = useState<boolean>(false);
+  const previewSettingsRef = useRef<HTMLDivElement | null>(null);
+
+  useEffect(() => {
+    if (!previewSettingsOpen) return;
+    const handleOutside = (e: MouseEvent) => {
+      if (
+        previewSettingsRef.current &&
+        !previewSettingsRef.current.contains(e.target as Node)
+      ) {
+        setPreviewSettingsOpen(false);
+      }
+    };
+    const handleEsc = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') setPreviewSettingsOpen(false);
+    };
+    document.addEventListener('mousedown', handleOutside);
+    document.addEventListener('keydown', handleEsc);
+    return () => {
+      document.removeEventListener('mousedown', handleOutside);
+      document.removeEventListener('keydown', handleEsc);
+    };
+  }, [previewSettingsOpen]);
 
   // Real-time Cross-Process Live MCP Sync state (Antigravity / Claude Desktop / Cursor -> Web Studio)
   const [liveSyncEnabled, setLiveSyncEnabled] = useState<boolean>(() => {
@@ -231,6 +271,19 @@ export function App() {
     useState<boolean>(false);
   const [feaResult, setFeaResult] = useState<FeaSimulationResult | null>(null);
   const [fps, setFps] = useState<number>(60);
+
+  // ZBrush Sculpting State & Undo/Redo Stack
+  const [sculptConfig, setSculptConfig] = useState<SculptBrushConfig>({
+    ...DEFAULT_SCULPT_BRUSH_CONFIG,
+    autoSubdivide: true,
+  });
+  const [sculptUndoStack, setSculptUndoStack] = useState<
+    { partId: string; dag: DagNode[]; mesh: MeshGeometryData }[]
+  >([]);
+  const [sculptRedoStack, setSculptRedoStack] = useState<
+    { partId: string; dag: DagNode[]; mesh: MeshGeometryData }[]
+  >([]);
+  const [sculptStrokeCount, setSculptStrokeCount] = useState<number>(0);
 
   // Cached Destruction Simulation & Timeline State
   const [simulationSubMode, setSimulationSubMode] =
@@ -271,23 +324,7 @@ export function App() {
 
   // Modals for Cut Hole + Keyway and Cut Helical Groove / ISO Thread
   const [isHoleModalOpen, setIsHoleModalOpen] = useState<boolean>(false);
-  const [holeRadiusMm, setHoleRadiusMm] = useState<number>(5.0);
-  const [holeDepthMm, setHoleDepthMm] = useState<number>(40.0);
-  const [holePosXMm, setHolePosXMm] = useState<number>(0.0);
-  const [holePosYMm, setHolePosYMm] = useState<number>(0.0);
-  const [holeAxis, setHoleAxis] = useState<'Z' | 'Y'>('Z');
-  const [holeKeywayWidthMm, setHoleKeywayWidthMm] = useState<number>(3.0);
-  const [holeKeywayDepthMm, setHoleKeywayDepthMm] = useState<number>(1.5);
-
   const [isHelixModalOpen, setIsHelixModalOpen] = useState<boolean>(false);
-  const [helixProfileType, setHelixProfileType] = useState<
-    'metric_60' | 'circular'
-  >('metric_60');
-  const [helixRadiusMm, setHelixRadiusMm] = useState<number>(5.0);
-  const [helixGrooveRadiusMm, setHelixGrooveRadiusMm] = useState<number>(0.8);
-  const [helixPitchMm, setHelixPitchMm] = useState<number>(1.5);
-  const [helixHeightMm, setHelixHeightMm] = useState<number>(12.0);
-  const [helixStarts, setHelixStarts] = useState<number>(1);
 
   // Toast feedback banner
   const [toastBanner, setToastBanner] = useState<{
@@ -298,7 +335,23 @@ export function App() {
   // Program Help / Shortcuts Modal
   const [isHelpOpen, setIsHelpOpen] = useState<boolean>(false);
 
-  const captureFnRef = useRef<(() => string | null) | null>(null);
+  // Reference Views State (Single image or Multi-view references stitched to the LEFT of CAD captures)
+  const [referenceViewsState, setReferenceViewsState] =
+    useState<ReferenceViewsState>(() => createDefaultReferenceViewsState());
+  const [lastCapturedCadFrame, setLastCapturedCadFrame] = useState<{
+    dataUrl: string;
+    requestedSlot: ReferenceViewSlot;
+    matchedSlot: ReferenceViewSlot | 'single' | null;
+    width: number;
+    height: number;
+  } | null>(null);
+
+  const captureFnRef = useRef<
+    ((options?: CaptureViewportOptions) => string | null) | null
+  >(null);
+  const captureRichFnRef = useRef<
+    ((options?: CaptureViewportOptions) => CaptureViewportResult | null) | null
+  >(null);
 
   const [mcpHistory, setMcpHistory] = useState<McpToolExecution[]>([
     {
@@ -333,11 +386,28 @@ export function App() {
     return () => clearTimeout(t);
   }, [toastBanner]);
 
+  // Persist Reference Views to live-sync backend (.mcp_live/references.json)
+  useEffect(() => {
+    fetch('/api/live-sync/references', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ state: referenceViewsState }),
+    }).catch(() => {
+      // Non-blocking background sync
+    });
+  }, [referenceViewsState]);
+
   // Probe local Windows mcp-cad-server.exe daemon (Variant 1 Unified Hybrid Bridge)
   useEffect(() => {
+    let cancelled = false;
     probeWindowsMcpServer().then((status) => {
-      setBridgeStatus(status);
+      if (!cancelled) {
+        setBridgeStatus(status);
+      }
     });
+    return () => {
+      cancelled = true;
+    };
   }, []);
 
   const triggerDownloadBuffer = (buffer: ArrayBuffer, filename: string) => {
@@ -539,7 +609,7 @@ export function App() {
         setParts([prismPart]);
         setSelectedPartId(prismPart.id);
         setJoints([]);
-      } else if (presetId === 'v8_piston' || presetId === 'raw_stl_v8_piston') {
+      } else if (presetId === 'v8_piston') {
         const dag = [
           {
             id: 'node_1',
@@ -1378,6 +1448,60 @@ export function App() {
         ]);
         setDestructionConfig(getPresetDestructionConfig('torque_overload'));
         setSimulationSubMode('destruction');
+      } else if (presetId === 'sculpt_clay_sphere') {
+        const dag: DagNode[] = [
+          {
+            id: 'node_clay_sphere',
+            name: 'Шар глины DynaMesh (Polysphere R=36мм)',
+            type: 'sculpt_clay_sphere',
+            params: { radius: 0.036, subdivisions: 4 },
+            enabled: true,
+          },
+        ];
+        const clayMesh = createSculptClaySphereMesh(0.036, 4, 1800);
+        const clayPart: CadPart = {
+          id: 'sculpt_clay_sphere',
+          name: 'Шар глины DynaMesh',
+          materialId: 'steel_1045',
+          dag,
+          mesh: clayMesh,
+          visible: true,
+          position: [0, 0, 0],
+          rotation: [0, 0, 0],
+          scale: [1, 1, 1],
+        };
+        setParts([clayPart]);
+        setSelectedPartId(clayPart.id);
+        setJoints([]);
+        setSculptUndoStack([]);
+        setSculptRedoStack([]);
+      } else if (presetId === 'sculpt_bust_blank') {
+        const dag: DagNode[] = [
+          {
+            id: 'node_bust_blank',
+            name: 'Скульптурный бюст (Z-Bust 72мм)',
+            type: 'sculpt_bust_blank',
+            params: { scale: 0.036, subdivisions: 4 },
+            enabled: true,
+          },
+        ];
+        const bustMesh = createSculptBustBlankMesh(0.036, 4, 1800);
+        const bustPart: CadPart = {
+          id: 'sculpt_bust_blank',
+          name: 'Скульптурный бюст Z-Bust',
+          materialId: 'steel_1045',
+          dag,
+          mesh: bustMesh,
+          visible: true,
+          position: [0, 0, 0],
+          rotation: [0, 0, 0],
+          scale: [1, 1, 1],
+        };
+        setParts([bustPart]);
+        setSelectedPartId(bustPart.id);
+        setJoints([]);
+        setSculptUndoStack([]);
+        setSculptRedoStack([]);
       } else {
         const aiScen = AI_UNOPTIMIZED_SCENARIOS.find((s) => s.id === presetId);
         if (aiScen) {
@@ -1405,24 +1529,15 @@ export function App() {
 
       setFitTrigger((c) => c + 1);
 
-      // Direct binary STL load from /output/*.stl when selected or when Rust STL kernel mode is active
-      const nativeEntry = NATIVE_STL_PRESET_MAP[presetId];
-      if (nativeEntry) {
-        void handleLoadNativeStlUrl(nativeEntry.url, nativeEntry.title, {
-          materialId: nativeEntry.materialId,
-          materials,
-        });
-      } else if (preferRustStl && GOLDEN_WINDOWS_MAPPINGS[presetId]?.stlUrl) {
+      // Optional binary STL load from /output/*.stl when Rust STL kernel mode is explicitly enabled
+      if (preferRustStl && GOLDEN_WINDOWS_MAPPINGS[presetId]?.stlUrl) {
         const mapping = GOLDEN_WINDOWS_MAPPINGS[presetId];
         if (mapping.stlUrl) {
-          const matchedEntry = Object.values(NATIVE_STL_PRESET_MAP).find(
-            (entry) => entry.url === mapping.stlUrl
-          );
           void handleLoadNativeStlUrl(
             mapping.stlUrl,
             mapping.titleRu || mapping.title,
             {
-              materialId: matchedEntry?.materialId,
+              materialId: NATIVE_STL_MATERIAL_BY_URL[mapping.stlUrl],
               materials,
             }
           );
@@ -1491,8 +1606,8 @@ export function App() {
       }
 
       const seq = ++liveApplySeqRef.current;
-      const workingMaterials: MaterialSpec[] = [...materialsRef.current];
-      const addedCustomMaterials: MaterialSpec[] = [];
+      let workingMaterials: MaterialSpec[] = [...materialsRef.current];
+      const upsertedCustomMaterials: MaterialSpec[] = [];
       const hydratedParts: CadPart[] = [];
 
       for (const livePart of snapshot.parts) {
@@ -1501,8 +1616,10 @@ export function App() {
           workingMaterials
         );
         if (mappedMat.customMaterial) {
-          workingMaterials.push(mappedMat.customMaterial);
-          addedCustomMaterials.push(mappedMat.customMaterial);
+          workingMaterials = upsertMaterialsList(workingMaterials, [
+            mappedMat.customMaterial,
+          ]);
+          upsertedCustomMaterials.push(mappedMat.customMaterial);
         }
         const matSpec = getMaterialById(mappedMat.materialId, workingMaterials);
         const mappedDag = mapRustDagNodesToWebStudio(livePart.dag, livePart.name);
@@ -1512,7 +1629,9 @@ export function App() {
         let mesh: MeshGeometryData | null =
           liveStlCacheRef.current.get(stlCacheKey) ?? null;
 
-        if (!mesh) {
+        if (mesh) {
+          mesh = rescaleMeshForDensity(mesh, matSpec.density);
+        } else {
           try {
             const stlUrl = `/api/live-sync/stl/${encodeURIComponent(
               safeId
@@ -1606,14 +1725,14 @@ export function App() {
       const nextPartIds = hydratedParts.map((p) => p.id);
       const wasLiveMode = activePresetRef.current === MCP_LIVE_PRESET_ID;
 
-      if (addedCustomMaterials.length > 0) {
-        setMaterials((prev) => {
-          const existingIds = new Set(prev.map((m) => m.id));
-          const uniqueNew = addedCustomMaterials.filter(
-            (m) => !existingIds.has(m.id)
-          );
-          return uniqueNew.length > 0 ? [...prev, ...uniqueNew] : prev;
-        });
+      if (upsertedCustomMaterials.length > 0) {
+        materialsRef.current = upsertMaterialsList(
+          materialsRef.current,
+          upsertedCustomMaterials
+        );
+        setMaterials((prev) =>
+          upsertMaterialsList(prev, upsertedCustomMaterials)
+        );
       }
 
       const nextSelectedId = hydratedParts.some(
@@ -1855,36 +1974,27 @@ export function App() {
 
     (async () => {
       try {
-        const [sceneRes, progRes] = await Promise.all([
-          fetch('/api/live-sync/scene', { cache: 'no-store' }),
-          fetch('/api/live-sync/coupled-progress', { cache: 'no-store' }).catch(
-            () => null
-          ),
-        ]);
+        const { sceneData, progressData } = await fetchInitialLiveSyncBootstrap();
 
-        if (!cancelled && progRes && progRes.ok) {
-          try {
-            const progData = (await progRes.json()) as {
-              active?: boolean;
-              progress?: LiveCoupledProgressPayload | null;
-            };
-            if (progData?.active && progData.progress?.state === 'running') {
-              const status = liveProgressToSolveStatus(
-                progData.progress,
-                'live_sync'
-              );
-              setLiveFemStatus(status);
-              setBakeProgressPct(status.progressPct);
-              setBakeStageLabel(status.stageLabel);
-              setFollowLiveFrame(true);
-            }
-          } catch {
-            // Ignore malformed initial coupled progress payload
+        if (!cancelled && progressData) {
+          const progData = progressData as {
+            active?: boolean;
+            progress?: LiveCoupledProgressPayload | null;
+          };
+          if (progData?.active && progData.progress?.state === 'running') {
+            const status = liveProgressToSolveStatus(
+              progData.progress,
+              'live_sync'
+            );
+            setLiveFemStatus(status);
+            setBakeProgressPct(status.progressPct);
+            setBakeStageLabel(status.stageLabel);
+            setFollowLiveFrame(true);
           }
         }
 
-        if (!cancelled && sceneRes.ok) {
-          const data = (await sceneRes.json()) as LiveSyncApiResponse;
+        if (!cancelled && sceneData) {
+          const data = sceneData as LiveSyncApiResponse;
           if (data.active && data.snapshot && data.snapshot.parts.length > 0) {
             setLiveSnapshot(data.snapshot);
             const applied = await applyLiveSnapshot(data.snapshot, {
@@ -2745,26 +2855,7 @@ export function App() {
     try {
       const buffer = await file.arrayBuffer();
       const parsedMesh = parseStlBuffer(buffer, 7850, 1.0);
-      const partId = file.name.replace(/\.stl$/i, '') || `stl_${Date.now()}`;
-      const newPart: CadPart = {
-        id: partId,
-        name: file.name,
-        materialId: 'steel_1045',
-        dag: [
-          {
-            id: 'node_stl',
-            name: `Imported STL (${file.name})`,
-            type: 'stl_import',
-            params: { filename: file.name, triangles: parsedMesh.triangleCount },
-            enabled: true,
-          },
-        ],
-        mesh: parsedMesh,
-        visible: true,
-        position: [0, 0, 0],
-        rotation: [0, 0, 0],
-        scale: [1, 1, 1],
-      };
+      const newPart = buildUploadedStlPart(file.name, parsedMesh);
       setParts((prev) => [...prev, newPart]);
       setSelectedPartId(newPart.id);
       setFitTrigger((c) => c + 1);
@@ -2900,7 +2991,7 @@ export function App() {
     setFeaResult(result);
     setRenderMode('fea_heatmap');
     showToast(
-      `FEA Solved: Peak Stress ${result.maxVonMisesMPa.toFixed(1)} MPa, FoS = ${result.safetyFactor.toFixed(2)}`
+      `МКЭ: макс. σ = ${result.maxVonMisesMPa.toFixed(1)} МПа, запас FoS = ${result.safetyFactor.toFixed(2)}`
     );
   };
 
@@ -2920,13 +3011,27 @@ export function App() {
         physicsFrames,
         quality,
         renderMode,
+        referenceViews: referenceViewsState,
       };
       const { nextState, response, exportedStlBuffer } =
         executeMcpToolOnEngineState(
           snapshot,
           toolName,
           params,
-          () => captureFnRef.current?.() ?? null
+          (opts) => {
+            const rich = captureRichFnRef.current?.(opts);
+            if (rich) {
+              setLastCapturedCadFrame({
+                dataUrl: rich.dataUrl,
+                requestedSlot: rich.requestedSlot,
+                matchedSlot: rich.matchedSlot,
+                width: rich.width,
+                height: rich.height,
+              });
+              return rich.dataUrl;
+            }
+            return captureFnRef.current?.(opts) ?? null;
+          }
         );
 
       setParts(nextState.parts);
@@ -3073,37 +3178,35 @@ export function App() {
     );
   };
 
-  const handleCutHoleSubmit = (e: React.FormEvent) => {
-    e.preventDefault();
+  const handleCutHoleSubmit = (params: CutHoleSubmitParams) => {
     handleExecuteMcpTool('cut_hole', {
       part_id: selectedPartId || 'active',
-      position: [holePosXMm / 1000, holePosYMm / 1000, 0],
-      normal: holeAxis === 'Z' ? [0, 0, -1] : [0, -1, 0],
-      radius: Math.max(0.5, holeRadiusMm) / 1000,
-      depth: Math.max(1.0, holeDepthMm) / 1000,
-      keyway_width: Math.max(0, holeKeywayWidthMm) / 1000,
-      keyway_depth: Math.max(0, holeKeywayDepthMm) / 1000,
+      position: params.position,
+      normal: params.normal,
+      radius: params.radius,
+      depth: params.depth,
+      keyway_width: params.keywayWidth,
+      keyway_depth: params.keywayDepth,
     });
     setIsHoleModalOpen(false);
     showToast(
-      `Applied Cut Hole Ø${(holeRadiusMm * 2).toFixed(1)}mm to ${selectedPartId}`
+      `Applied Cut Hole Ø${(params.radiusMm * 2).toFixed(1)}mm to ${selectedPartId}`
     );
   };
 
-  const handleCutHelixSubmit = (e: React.FormEvent) => {
-    e.preventDefault();
+  const handleCutHelixSubmit = (params: HelixFeatureSubmitParams) => {
     handleExecuteMcpTool('cut_helical_groove', {
       part_id: selectedPartId || 'active',
-      helix_radius: Math.max(1, helixRadiusMm) / 1000,
-      groove_radius: Math.max(0.2, helixGrooveRadiusMm) / 1000,
-      pitch: Math.max(0.5, helixPitchMm) / 1000,
-      height: Math.max(2, helixHeightMm) / 1000,
-      starts: Math.max(1, Math.round(helixStarts)),
-      profile_type: helixProfileType,
+      helix_radius: params.helixRadius,
+      groove_radius: params.grooveRadius,
+      pitch: params.pitch,
+      height: params.height,
+      starts: params.starts,
+      profile_type: params.profileType,
     });
     setIsHelixModalOpen(false);
     showToast(
-      `Applied Helical ${helixProfileType === 'metric_60' ? 'ISO Thread' : 'Flute'} (P=${helixPitchMm}mm)`
+      `Applied Helical ${params.profileType === 'metric_60' ? 'ISO Thread' : 'Flute'} (P=${params.pitchMm}mm)`
     );
   };
 
@@ -3151,7 +3254,15 @@ export function App() {
   const handleSelectWorkbench = (wb: EngineeringWorkbench) => {
     setActiveWorkbench(wb);
     setUiMode('studio_ide');
-    if (wb === 'fea') {
+    if (wb === 'sculpting') {
+      if (renderMode === 'fea_heatmap') {
+        setRenderMode('shaded');
+      }
+      // If current scene is a multi-part mechanism or empty, load the high-poly ZBrush clay sphere
+      if (parts.length !== 1) {
+        loadScenePreset('sculpt_clay_sphere', quality);
+      }
+    } else if (wb === 'fea') {
       // If no FEA result is computed yet on the active part, run a default cantilever check so the user immediately sees stress telemetry
       const target = parts.find((p) => p.id === selectedPartId) || parts[0];
       if (target && !feaResult) {
@@ -3174,6 +3285,21 @@ export function App() {
       ) {
         loadScenePreset('ai_unopt_bushing', quality);
       }
+    }
+  };
+
+  const handleOpenSculptingMode = () => {
+    setUiMode('studio_ide');
+    setActiveWorkbench('sculpting');
+    if (renderMode === 'fea_heatmap') {
+      setRenderMode('shaded');
+    }
+    if (
+      activePreset !== 'sculpt_clay_sphere' &&
+      activePreset !== 'sculpt_bust_blank'
+    ) {
+      setActivePreset('sculpt_clay_sphere');
+      loadScenePreset('sculpt_clay_sphere', quality);
     }
   };
 
@@ -3200,407 +3326,681 @@ export function App() {
         ? 'Medium'
         : 'Fine';
 
-  const renderProgramHelpModal = () => {
-    if (!isHelpOpen) return null;
-    return (
-      <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/75 backdrop-blur-sm p-4">
-        <div className="bg-[#181c24] border border-[#2e3748] rounded-xl shadow-2xl max-w-2xl w-full max-h-[88vh] flex flex-col overflow-hidden text-[#e2e8f0]">
-          {/* Header */}
-          <div className="px-5 py-3.5 border-b border-[#262e3d] flex items-center justify-between bg-[#13161d]">
-            <div className="flex items-center gap-2.5">
-              <div className="w-8 h-8 rounded-lg bg-[#38bdf8]/15 border border-[#38bdf8]/40 flex items-center justify-center text-[#38bdf8]">
-                <HelpCircle className="w-5 h-5" />
-              </div>
-              <div>
-                <h2 className="text-sm font-bold text-white tracking-wide">
-                  Справка по управлению и функциям программы
-                </h2>
-                <p className="text-[11px] text-[#94a3b8] font-mono">
-                  MCP-CAD Studio · Режимы Cinema 4D, навигация и горячие клавиши
-                </p>
-              </div>
-            </div>
-            <button
-              onClick={() => setIsHelpOpen(false)}
-              className="p-1 rounded-lg hover:bg-[#252c3b] text-[#94a3b8] hover:text-white transition-colors cursor-pointer"
-            >
-              <X className="w-5 h-5" />
-            </button>
-          </div>
+  // Cohesive domain bundles shared across Preview and Studio IDE layouts
+  const sceneBundle: SceneBundle & { onSelectPart: (id: string) => void } = {
+    parts,
+    joints,
+    materials,
+    selectedPartId,
+    selectedPart,
+    onSelectPart: setSelectedPartId,
+  };
 
-          {/* Content */}
-          <div className="p-5 space-y-4 overflow-y-auto text-xs leading-relaxed">
-            {/* Mouse Navigation Section */}
-            <div className="bg-[#12151c] border border-[#262c38] rounded-lg p-3.5 space-y-2.5">
-              <h3 className="text-xs font-semibold text-[#38bdf8] uppercase tracking-wider font-mono flex items-center gap-1.5">
-                <Compass className="w-4 h-4" />
-                Управление мышью (Cinema 4D)
-              </h3>
-              <div className="grid grid-cols-1 sm:grid-cols-2 gap-2 text-[12px]">
-                <div className="bg-[#1a1f2b] p-2.5 rounded border border-[#2a3242]">
-                  <span className="font-semibold text-white block mb-0.5">
-                    🖱️ Клик колесиком (СКМ):
-                  </span>
-                  <span className="text-[#94a3b8]">
-                    В режиме 1 вида переключает в 4 вида. В режиме 4 видов клик СКМ на любом из 4 видов разворачивает именно его на весь экран.
-                  </span>
-                </div>
-                <div className="bg-[#1a1f2b] p-2.5 rounded border border-[#2a3242]">
-                  <span className="font-semibold text-white block mb-0.5">
-                    🔍 Прокрутка колесика (Зум):
-                  </span>
-                  <span className="text-[#94a3b8]">
-                    Масштабирование на каждом виде независимое — зум меняется только в том окне, над которым находится курсор мыши.
-                  </span>
-                </div>
-                <div className="bg-[#1a1f2b] p-2.5 rounded border border-[#2a3242]">
-                  <span className="font-semibold text-white block mb-0.5">
-                    🔄 ЛКМ (Вращение / Обзор):
-                  </span>
-                  <span className="text-[#94a3b8]">
-                    В 3D виде (перспектива) вращает камеру вокруг модели. В ортогональных проекциях выполняет перемещение (панорамирование).
-                  </span>
-                </div>
-                <div className="bg-[#1a1f2b] p-2.5 rounded border border-[#2a3242]">
-                  <span className="font-semibold text-white block mb-0.5">
-                    ✋ ПКМ / СКМ драг (Панорама):
-                  </span>
-                  <span className="text-[#94a3b8]">
-                    Перемещение камеры относительно объекта. Положение камеры и центр вида на каждом из 4 экранов индивидуальны.
-                  </span>
-                </div>
-              </div>
-            </div>
+  const viewportDisplayActions: ViewportDisplayActions = {
+    onChangeRenderMode: setRenderMode,
+    onToggleCadEdges: () => setShowCadEdges((v) => !v),
+    onToggleReferenceGrid: () => setShowReferenceGrid((v) => !v),
+    onToggleProjectionMode: () =>
+      setProjectionMode((p) =>
+        p === 'perspective' ? 'orthographic' : 'perspective'
+      ),
+    onChangeViewportLayout: setViewportLayout,
+    onToggleViewportLayout: () =>
+      setViewportLayout((v) => (v === 'single' ? 'quad' : 'single')),
+    onFitCamera: () => setFitTrigger((c) => c + 1),
+    onChangeQuality: handleChangeQuality,
+  };
 
-            {/* 4 Viewports Layout Section */}
-            <div className="bg-[#12151c] border border-[#262c38] rounded-lg p-3.5 space-y-2">
-              <h3 className="text-xs font-semibold text-[#f59e0b] uppercase tracking-wider font-mono flex items-center gap-1.5">
-                <Box className="w-4 h-4" />
-                Раскладка 4 видов (Cinema 4D Layout)
-              </h3>
-              <div className="grid grid-cols-1 sm:grid-cols-2 gap-2 text-[11px] font-mono">
-                <div className="p-2 rounded bg-[#1a1f2b] border border-[#262c38]">
-                  <span className="text-[#f59e0b] font-bold">Сверху слева:</span> 3D Перспектива (закрашенные полигоны, Blinn-Phong шейдер)
-                </div>
-                <div className="p-2 rounded bg-[#1a1f2b] border border-[#262c38]">
-                  <span className="text-[#38bdf8] font-bold">Сверху справа:</span> Top (XZ ортогональный вид, прозрачные тела, черные линии ребер)
-                </div>
-                <div className="p-2 rounded bg-[#1a1f2b] border border-[#262c38]">
-                  <span className="text-[#38bdf8] font-bold">Снизу слева:</span> Right (YZ ортогональный вид, прозрачные тела, черные линии)
-                </div>
-                <div className="p-2 rounded bg-[#1a1f2b] border border-[#262c38]">
-                  <span className="text-[#38bdf8] font-bold">Снизу справа:</span> Front (XY ортогональный вид, прозрачные тела, черные линии)
-                </div>
-              </div>
-            </div>
+  const viewportCallbacks = {
+    onFpsUpdate: setFps,
+    onRegisterCapture: (
+      fn: (options?: CaptureViewportOptions) => string | null,
+      richFn?: (options?: CaptureViewportOptions) => CaptureViewportResult | null
+    ) => {
+      captureFnRef.current = fn;
+      captureRichFnRef.current = richFn ?? null;
+    },
+  };
 
-            {/* Hotkeys Section */}
-            <div className="bg-[#12151c] border border-[#262c38] rounded-lg p-3.5 space-y-2">
-              <h3 className="text-xs font-semibold text-[#10b981] uppercase tracking-wider font-mono flex items-center gap-1.5">
-                <Sparkles className="w-4 h-4" />
-                Горячие клавиши
-              </h3>
-              <div className="grid grid-cols-2 sm:grid-cols-3 gap-2 text-[11px] font-mono">
-                <div className="p-1.5 bg-[#1a1f2b] rounded flex items-center justify-between border border-[#262c38]">
-                  <kbd className="px-1.5 py-0.5 bg-[#252c3b] rounded text-[#38bdf8] font-bold">Q</kbd>
-                  <span className="text-[#94a3b8]">Качество (Coarse/Fine)</span>
-                </div>
-                <div className="p-1.5 bg-[#1a1f2b] rounded flex items-center justify-between border border-[#262c38]">
-                  <kbd className="px-1.5 py-0.5 bg-[#252c3b] rounded text-[#38bdf8] font-bold">P</kbd>
-                  <span className="text-[#94a3b8]">Анимация (Пуск/Пауза)</span>
-                </div>
-                <div className="p-1.5 bg-[#1a1f2b] rounded flex items-center justify-between border border-[#262c38]">
-                  <kbd className="px-1.5 py-0.5 bg-[#252c3b] rounded text-[#38bdf8] font-bold">O</kbd>
-                  <span className="text-[#94a3b8]">Перспектива / Орто</span>
-                </div>
-                <div className="p-1.5 bg-[#1a1f2b] rounded flex items-center justify-between border border-[#262c38]">
-                  <kbd className="px-1.5 py-0.5 bg-[#252c3b] rounded text-[#38bdf8] font-bold">R / F</kbd>
-                  <span className="text-[#94a3b8]">Сброс камеры (Fit)</span>
-                </div>
-                <div className="p-1.5 bg-[#1a1f2b] rounded flex items-center justify-between border border-[#262c38]">
-                  <kbd className="px-1.5 py-0.5 bg-[#252c3b] rounded text-[#38bdf8] font-bold">1 - 7</kbd>
-                  <span className="text-[#94a3b8]">Шейдеры WGPU</span>
-                </div>
-                <div className="p-1.5 bg-[#1a1f2b] rounded flex items-center justify-between border border-[#262c38]">
-                  <kbd className="px-1.5 py-0.5 bg-[#252c3b] rounded text-[#38bdf8] font-bold">F1</kbd>
-                  <span className="text-[#94a3b8]">Справка</span>
-                </div>
-              </div>
-            </div>
-          </div>
+  const referenceViewsBundle: ViewportReferenceViewsBundle = {
+    state: referenceViewsState,
+    onChangeState: setReferenceViewsState,
+    lastCapturedFrame: lastCapturedCadFrame,
+    onNotifyPhotoDropped: (msg) => showToast(msg),
+    onRequestCaptureView: (preset?: ReferenceViewSlot) => {
+      const targetPreset = preset || 'isometric';
+      handleExecuteMcpTool('capture_viewport', {
+        width: 1280,
+        height: 720,
+        camera_preset: targetPreset,
+        debug_mode: renderMode,
+      });
+      const rich = captureRichFnRef.current?.({
+        cameraPreset: targetPreset,
+      });
+      if (rich) {
+        setLastCapturedCadFrame({
+          dataUrl: rich.dataUrl,
+          requestedSlot: rich.requestedSlot,
+          matchedSlot: rich.matchedSlot,
+          width: rich.width,
+          height: rich.height,
+        });
+        showToast(
+          rich.matchedSlot
+            ? `Кадр CAD (${getReferenceSlotLabelRu(rich.requestedSlot)}): слева приклеен вид «${getReferenceSlotLabelRu(rich.matchedSlot)}»`
+            : `Кадр CAD (${getReferenceSlotLabelRu(rich.requestedSlot)}): без референса (вид не загружен)`
+        );
+      }
+    },
+  };
 
-          {/* Footer */}
-          <div className="px-5 py-3 border-t border-[#262e3d] flex justify-end bg-[#13161d]">
-            <button
-              onClick={() => setIsHelpOpen(false)}
-              className="px-4 py-1.5 bg-[#38bdf8] hover:bg-[#0284c7] text-[#0c1322] font-semibold text-xs rounded-lg transition-colors cursor-pointer"
-            >
-              Понятно
-            </button>
-          </div>
-        </div>
-      </div>
-    );
+  const physicsBundle: PhysicsControlBundle = {
+    isSimulating: isSimulatingPhysics,
+    onToggle: () => setIsSimulatingPhysics((prev) => !prev),
+    onReset: () => loadScenePreset(activePreset, quality, renderMode),
+    onStep: handleStepPhysics,
+  };
+
+  const feaBundle: FeaBundle & {
+    onRunQuickFea: NonNullable<FeaBundle['onRunQuickFea']>;
+  } = {
+    result: feaResult,
+    deformScale,
+    onChangeDeformScale: setDeformScale,
+    onRunAnalysis: handleRunFea,
+    onRunQuickFea: (conds, label) => {
+      handleRunFea(
+        conds || [
+          { region: 'min_x', type: 'fixed' },
+          { region: 'max_x', type: 'force', forceVector: [0, -1200, 0] },
+        ]
+      );
+      if (label) {
+        showToast(`Применена нагрузка: ${label}`);
+      }
+    },
+  };
+
+  const destructionBakeState: DestructionBakeState = {
+    config: destructionConfig,
+    cache: destructionCache,
+    currentFrame: destructionFrame,
+    isBaking: isBakingDestruction,
+    bakeProgressPct,
+    bakeStageLabel,
+    liveSolveStatus: liveFemStatus,
+    isCacheStale: isDestructionCacheStale,
+    canCancelBake,
+    nativeBakeError,
+  };
+
+  const destructionVisualState: DestructionVisualState = {
+    fieldMode: destructionFieldMode,
+    deformScale: destructionDeformScale,
+    showStressGlow: showDestructionStressGlow,
+    showSparks: showDestructionSparks,
+  };
+
+  const destructionPlaybackState: DestructionPlaybackState = {
+    isPlaying: isPlayingDestruction,
+    playbackSpeed,
+    loopEnabled: loopDestruction,
+    followLiveFrame,
+  };
+
+  const destructionActions: DestructionActions = {
+    onChangeFieldMode: setDestructionFieldMode,
+    onChangeDeformScale: setDestructionDeformScale,
+    onChangeConfig: handleChangeDestructionConfig,
+    onSelectScenario: handleSelectDestructionScenario,
+    onBakeCache: handleBakeDestructionCache,
+    onCancelBake: handleCancelDestructionBake,
+    onClearCache: handleClearDestructionCache,
+    onSeekFrame: handleSeekDestructionFrame,
+    onTogglePlay: handleTogglePlayDestruction,
+    onStepFrame: handleStepDestructionFrame,
+    onChangeSpeed: setPlaybackSpeed,
+    onToggleLoop: () => setLoopDestruction((v) => !v),
+    onToggleStressGlow: () => setShowDestructionStressGlow((v) => !v),
+    onToggleSparks: () => setShowDestructionSparks((v) => !v),
+    onToggleFollowLive: handleToggleFollowLive,
+    onExportCacheJson: handleExportDestructionCacheJson,
+    onDismissNativeBakeError: () => setNativeBakeError(null),
+  };
+
+  const handleChangeSimulationSubMode = (mode: SimulationSubMode) => {
+    setSimulationSubMode(mode);
+    if (
+      mode === 'destruction' &&
+      activePreset !== MCP_LIVE_PRESET_ID &&
+      activePreset !== 'gears_clash_destruction' &&
+      activePreset !== 'gear_overload_burst' &&
+      parts.length <= 1
+    ) {
+      loadScenePreset('gears_clash_destruction', quality);
+    }
+  };
+
+  const destructionBundle: DestructionBundle = {
+    subMode: simulationSubMode,
+    onChangeSubMode: handleChangeSimulationSubMode,
+    bake: destructionBakeState,
+    visual: destructionVisualState,
+    playback: destructionPlaybackState,
+    actions: destructionActions,
+  };
+
+  const viewportDestructionProps = {
+    cache: destructionCache,
+    frameIndex: destructionFrame,
+    visual: destructionVisualState,
+    onChangeFieldMode: setDestructionFieldMode,
+    onChangeDeformScale: setDestructionDeformScale,
+  };
+
+  const rustBridgeBundle: RustBridgeBundle = {
+    connected: bridgeStatus.connectedToWindowsExe,
+    endpointUrl: bridgeStatus.endpointUrl,
+    diagnosticMessage: bridgeStatus.diagnosticMessage,
+    isProbing: isProbingRust,
+    accuracyLevel: rustAccuracyLevel,
+    onChangeAccuracyLevel: setRustAccuracyLevel,
+    onConnectServer: handleConnectRustServer,
+  };
+
+  const sculptingBundle: SculptingBundle = {
+    config: sculptConfig,
+    canUndo: sculptUndoStack.length > 0,
+    canRedo: sculptRedoStack.length > 0,
+    strokeCount: sculptStrokeCount,
+    onChangeConfig: (next) =>
+      setSculptConfig((prev) => ({ ...prev, ...next })),
+    onSelectBrush: (brush: SculptBrushType) =>
+      setSculptConfig((prev) => ({ ...prev, brush })),
+    onChangeSymmetry: (next: Partial<SculptSymmetryConfig>) =>
+      setSculptConfig((prev) => ({
+        ...prev,
+        symmetry: { ...prev.symmetry, ...next },
+      })),
+    onChangeDyntopo: (next: Partial<SculptDyntopoConfig>) =>
+      setSculptConfig((prev) => {
+        const current = resolveSculptDyntopoConfig(prev);
+        return {
+          ...prev,
+          dyntopo: resolveSculptDyntopoConfig({
+            ...prev,
+            dyntopo: { ...current, ...next },
+          }),
+        };
+      }),
+    onCreateClayPreset: (preset) => {
+      const id =
+        preset === 'clay_sphere' ? 'sculpt_clay_sphere' : 'sculpt_bust_blank';
+      setActivePreset(id);
+      loadScenePreset(id, quality);
+      if (bridgeStatus.mode === 'windows_exe_connected') {
+        const endpoint = bridgeStatus.endpointUrl;
+        void (async () => {
+          try {
+            await executeRemoteWindowsMcpTool(endpoint, 'set_units', {
+              length_unit: 'm',
+            });
+            await executeRemoteWindowsMcpTool(endpoint, 'delete_part', {
+              part_id: id,
+            }).catch(() => null);
+            await executeRemoteWindowsMcpTool(endpoint, 'create_part', {
+              part_id: id,
+              name:
+                preset === 'clay_sphere'
+                  ? 'Шар глины DynaMesh'
+                  : 'Скульптурный бюст Z-Bust',
+              material: 'steel_carbon_aisi1045',
+            });
+            await executeRemoteWindowsMcpTool(endpoint, 'add_feature_primitive', {
+              part_id: id,
+              primitive_type: id,
+              params:
+                preset === 'clay_sphere'
+                  ? { radius: 0.036, subdivisions: 4 }
+                  : { scale: 0.036, subdivisions: 4 },
+              length_unit: 'm',
+            });
+          } catch {
+            // Non-blocking sync with local Windows daemon
+          }
+        })();
+      }
+      showToast(
+        preset === 'clay_sphere'
+          ? 'Создан шар скульптурной глины DynaMesh (5120 тр.)'
+          : 'Создана скульптурная заготовка бюста Z-Bust (5120 тр.)'
+      );
+    },
+    onSubdivideMesh: (iterations = 1, smoothFactor = 0.12) => {
+      const target = parts.find((p) => p.id === selectedPartId) || parts[0];
+      if (!target) return;
+      const mat = getMaterialById(target.materialId, materials);
+      setSculptUndoStack((prev) => [
+        ...prev.slice(-19),
+        { partId: target.id, dag: target.dag, mesh: target.mesh },
+      ]);
+      setSculptRedoStack([]);
+      const nextMesh = subdivideMeshWatertight(
+        target.mesh,
+        iterations,
+        smoothFactor,
+        mat.density
+      );
+      const featureId = `subdiv_${target.dag.length + 1}`;
+      const nextDag: DagNode[] = [
+        ...target.dag,
+        {
+          id: featureId,
+          name: `DynaMesh Уплотнение ×${Math.pow(4, iterations)}`,
+          type: 'subdivide_mesh',
+          params: { iterations, smooth_factor: smoothFactor },
+          enabled: true,
+        },
+      ];
+      setParts((prev) =>
+        prev.map((p) =>
+          p.id === target.id ? { ...p, mesh: nextMesh, dag: nextDag } : p
+        )
+      );
+      if (bridgeStatus.mode === 'windows_exe_connected') {
+        executeRemoteWindowsMcpTool(bridgeStatus.endpointUrl, 'subdivide_mesh', {
+          part_id: target.id,
+          iterations,
+          smooth_factor: smoothFactor,
+          length_unit: 'm',
+        }).catch(() => {
+          // Non-blocking sync with local Windows daemon
+        });
+      }
+      showToast(
+        `DynaMesh: сетка уплотнена до ${nextMesh.triangleCount.toLocaleString('ru-RU')} треугольников`
+      );
+    },
+    onCommitStroke: (
+      points: SculptStrokePoint[],
+      effectiveCfg?: SculptBrushConfig,
+      committedMesh?: MeshGeometryData
+    ) => {
+      const target = parts.find((p) => p.id === selectedPartId) || parts[0];
+      if (!target || points.length === 0) return;
+      const cfg = effectiveCfg || sculptConfig;
+      const resolvedDyntopo = resolveSculptDyntopoConfig(cfg);
+      const mat = getMaterialById(target.materialId, materials);
+      setSculptUndoStack((prev) => [
+        ...prev.slice(-19),
+        { partId: target.id, dag: target.dag, mesh: target.mesh },
+      ]);
+      setSculptRedoStack([]);
+      const nextMesh =
+        committedMesh ??
+        applySculptStrokeToMesh(target.mesh, points, cfg, mat.density);
+      const brushMeta =
+        SCULPT_BRUSH_CATALOG.find((b) => b.id === cfg.brush) ||
+        SCULPT_BRUSH_CATALOG[0];
+      const featureId = `sculpt_${target.dag.length + 1}`;
+      const nextDag: DagNode[] = [
+        ...target.dag,
+        {
+          id: featureId,
+          name: `${brushMeta.nameRu.split(' (')[0]} (${cfg.invert ? 'ZSub' : 'ZAdd'}, R=${cfg.radiusMm}мм)`,
+          type: 'sculpt_stroke',
+          params: {
+            brush: cfg.brush,
+            radius_mm: cfg.radiusMm,
+            strength: cfg.strength,
+            invert: cfg.invert,
+            falloff: cfg.falloff,
+            symmetry_x: cfg.symmetry.x,
+            symmetry_y: cfg.symmetry.y,
+            symmetry_z: cfg.symmetry.z,
+            radial_count: cfg.symmetry.radialCount,
+            auto_subdivide: cfg.autoSubdivide,
+            dyntopo_enabled: resolvedDyntopo.enabled,
+            dyntopo_mode: resolvedDyntopo.mode,
+            dyntopo_detail_ratio: resolvedDyntopo.detailRatio,
+            dyntopo_constant_mm: resolvedDyntopo.constantDetailMm,
+            dyntopo_split_factor: resolvedDyntopo.splitFactor,
+            dyntopo_collapse_factor: resolvedDyntopo.collapseFactor,
+            points,
+          },
+          enabled: true,
+        },
+      ];
+      setParts((prev) =>
+        prev.map((p) =>
+          p.id === target.id ? { ...p, mesh: nextMesh, dag: nextDag } : p
+        )
+      );
+      if (bridgeStatus.mode === 'windows_exe_connected') {
+        executeRemoteWindowsMcpTool(bridgeStatus.endpointUrl, 'sculpt_stroke', {
+          part_id: target.id,
+          brush: cfg.brush,
+          radius_mm: cfg.radiusMm,
+          strength: cfg.strength,
+          invert: cfg.invert,
+          falloff: cfg.falloff,
+          symmetry_x: cfg.symmetry.x,
+          symmetry_y: cfg.symmetry.y,
+          symmetry_z: cfg.symmetry.z,
+          radial_count: cfg.symmetry.radialCount,
+          auto_subdivide: cfg.autoSubdivide,
+          dyntopo_enabled: resolvedDyntopo.enabled,
+          dyntopo_mode: resolvedDyntopo.mode,
+          dyntopo_detail_ratio: resolvedDyntopo.detailRatio,
+          dyntopo_constant_mm: resolvedDyntopo.constantDetailMm,
+          dyntopo_split_factor: resolvedDyntopo.splitFactor,
+          dyntopo_collapse_factor: resolvedDyntopo.collapseFactor,
+          points,
+          length_unit: 'm',
+        }).catch(() => {
+          // Non-blocking sync with local Windows daemon
+        });
+      }
+      setSculptStrokeCount((c) => c + 1);
+    },
+    onUndoStroke: () => {
+      if (sculptUndoStack.length === 0) return;
+      const last = sculptUndoStack[sculptUndoStack.length - 1];
+      const currentPart = parts.find((p) => p.id === last.partId);
+      if (currentPart) {
+        setSculptRedoStack((prev) => [
+          ...prev,
+          {
+            partId: currentPart.id,
+            dag: currentPart.dag,
+            mesh: currentPart.mesh,
+          },
+        ]);
+        setParts((prev) =>
+          prev.map((p) =>
+            p.id === last.partId ? { ...p, dag: last.dag, mesh: last.mesh } : p
+          )
+        );
+      }
+      setSculptUndoStack((prev) => prev.slice(0, -1));
+    },
+    onRedoStroke: () => {
+      if (sculptRedoStack.length === 0) return;
+      const next = sculptRedoStack[sculptRedoStack.length - 1];
+      const currentPart = parts.find((p) => p.id === next.partId);
+      if (currentPart) {
+        setSculptUndoStack((prev) => [
+          ...prev,
+          {
+            partId: currentPart.id,
+            dag: currentPart.dag,
+            mesh: currentPart.mesh,
+          },
+        ]);
+        setParts((prev) =>
+          prev.map((p) =>
+            p.id === next.partId ? { ...p, dag: next.dag, mesh: next.mesh } : p
+          )
+        );
+      }
+      setSculptRedoStack((prev) => prev.slice(0, -1));
+    },
   };
 
   // ============================================================================
-  // MODE 1 (DEFAULT): Minimalist Windows Winit + WGPU 3D Preview Window
+  // MODE 1 (DEFAULT): Clean 3D Spatial Preview Window
   // ============================================================================
   if (uiMode === 'windows_preview') {
+    const showDestructionDock =
+      Boolean(destructionCache) ||
+      isBakingDestruction ||
+      Boolean(liveFemStatus?.active) ||
+      activePreset === 'gears_clash_destruction' ||
+      activePreset === 'gear_overload_burst';
+
     return (
-      <div className="h-screen w-screen overflow-hidden flex flex-col bg-[#222730] text-[#f1f5f9] select-none">
-        {/* Native-Style Minimalist Windows Preview Header */}
-        <header className="h-10 bg-[#181c24] border-b border-[#29303d] px-3 flex items-center justify-between gap-2 shrink-0 z-20 whitespace-nowrap">
-          {/* Left: Window Title, Unified Bridge Status & Model Selector */}
-          <div className="flex items-center gap-2 min-w-0">
-            <div className="flex items-center gap-1.5 text-xs font-semibold tracking-tight text-[#e2e8f0] shrink-0">
-              <Box className="w-4 h-4 text-[#38bdf8]" />
-              <span>MCP-CAD 3D Preview (WGPU)</span>
+      <div className="h-screen w-screen overflow-hidden flex flex-col bg-[#0f1013] text-zinc-100 select-none">
+        {/* Clean 3-Zone Obsidian Preview Header */}
+        <header className="h-12 bg-[#0f1013] border-b border-white/[0.07] px-3.5 flex items-center justify-between gap-3 shrink-0 z-20 whitespace-nowrap">
+          {/* Left: Brand & Scene Selector */}
+          <div className="flex items-center gap-2.5 min-w-0 shrink">
+            <div className="flex items-center gap-2 text-[13px] font-semibold tracking-tight text-zinc-100 shrink-0">
+              <div className="w-6 h-6 rounded-md bg-[#38bdf8]/15 border border-[#38bdf8]/25 flex items-center justify-center shrink-0">
+                <Box className="w-3.5 h-3.5 text-[#38bdf8]" />
+              </div>
+              <span>MCP-CAD</span>
             </div>
 
-            <span
-              title={
-                bridgeStatus.mode === 'windows_exe_connected'
-                  ? `Нативный Rust FEM сервер ${bridgeStatus.isSameOriginProxy ? '(/api -> 127.0.0.1:8080)' : bridgeStatus.endpointUrl} (${bridgeStatus.latencyMs}ms)`
-                  : bridgeStatus.diagnosticMessage ||
-                    'Единое ядро Z-Axis WGPU + локальный TS превью (подключите Rust mcp-cad-server для HHT-α FEM)'
-              }
-              className={`hidden 2xl:inline-flex items-center gap-1 px-1.5 py-0.5 rounded text-[10px] font-mono border shrink-0 ${
-                bridgeStatus.mode === 'windows_exe_connected'
-                  ? 'bg-[#10b981]/15 border-[#10b981]/50 text-[#34d399]'
-                  : 'bg-[#38bdf8]/15 border-[#38bdf8]/40 text-[#38bdf8]'
-              }`}
-            >
-              <span>
-                {bridgeStatus.mode === 'windows_exe_connected'
-                  ? bridgeStatus.isSameOriginProxy
-                    ? 'Rust FEM /api LIVE'
-                    : 'Rust FEM :8080 LIVE'
-                  : 'Win ↔ Web 1:1 Sync'}
-              </span>
-            </span>
-
-            <div className="h-4 w-[1px] bg-[#29303d] shrink-0" />
-
-            <label className="flex items-center gap-1.5 text-[11px] text-[#94a3b8] shrink-0">
-              <span className="hidden 2xl:inline shrink-0">Модель:</span>
-              <select
-                aria-label="Выбор 3D модели предпросмотра"
-                value={activePreset}
-                onChange={(e) => void handleUserSelectPreset(e.target.value)}
-                className="w-40 2xl:w-48 bg-[#222730] hover:bg-[#282e3a] text-[#f1f5f9] text-xs font-mono px-2 py-1 rounded border border-[#333b4a] focus:outline-none focus:border-[#38bdf8] cursor-pointer truncate"
-              >
-                <option value={MCP_LIVE_PRESET_ID}>
-                  {liveSnapshot && liveSnapshot.parts.length > 0
-                    ? `⚡ Live-сцена агента (MCP · ${liveSnapshot.parts.length} дет.)`
-                    : '⚡ Live-сцена агента (MCP)'}
-                </option>
-                <optgroup label="Параметрические модели (WGPU Golden)">
-                                    <option value="v8_piston">
-                    Поршень ДВС V8 (Камера сгорания, 3 кольца)
-                  </option>
-                  <option value="spur_gear">
-                    Шестерня Z=20, m=2.0 (Шпоночный паз)
-                  </option>
-                  <option value="hex_nut_m10">
-                    Гайка М10 DIN 934 (Резьба ISO 68-1)
-                  </option>
-                  <option value="twist_drill">
-                    Спиральное сверло Ø10мм (2 канавки)
-                  </option>
-                  <option value="wheel_rim">
-                    Литой автодиск 18" (5 спиц, 5x90)
-                  </option>
-                  <option value="coil_spring">
-                    Винтовая пружина (R=17.5, r=2.5, P=12)
-                  </option>
-                  <option value="lightbulb_e27">
-                    Лампа накаливания E27 A60
-                  </option>
-                </optgroup>
-                <optgroup label="Файлы сборки Windows (/output/*.stl)">
-                  <option value="raw_stl_v8_piston">
-                    /output/v8_racing_piston.stl (62 676 Δ)
-                  </option>
-                  <option value="raw_stl_spur_gear">
-                    /output/spur_gear.stl (23 172 Δ)
-                  </option>
-                  <option value="raw_stl_nut_m10">
-                    /output/nut_m10.stl (25 716 Δ)
-                  </option>
-                  <option value="raw_stl_drill_bit">
-                    /output/drill_bit.stl (19 991 Δ)
-                  </option>
-                  <option value="raw_stl_car_rim">
-                    /output/car_rim.stl (31 629 Δ)
-                  </option>
-                  <option value="raw_stl_lightbulb">
-                    /output/lightbulb_e27.stl (72 028 Δ)
-                  </option>
-                </optgroup>
-                <optgroup label="QA Тестовые эталоны Windows WGPU">
-                  <option value="qa_hex_chamfer">
-                    polygon_prism_hex_chamfer (Призма с фаской)
-                  </option>
-                  <option value="qa_revolve_180">
-                    revolve_partial_180 (Тело вращения 180°)
-                  </option>
-                  <option value="qa_csg_two_holes">
-                    csg_chain_two_holes (Блок с 2 отв., g=2)
-                  </option>
-                </optgroup>
-                <optgroup label="Симуляция разрушения (Кэш + Таймлайн)">
-                  <option value="gears_clash_destruction">
-                    Столкновение шестерён Z1=18 / Z2=22 (Разрушение)
-                  </option>
-                  <option value="gear_overload_burst">
-                    Разрыв редуктора Z1=20 / Z2=30 (Перегрузка)
-                  </option>
-                </optgroup>
-                <optgroup label="Сборки и Инженерный анализ (FEA / Кинематика)">
-                  <option value="gear_transmission">
-                    Редуктор Z1=20 / Z2=40 (Зацепление)
-                  </option>
-                  <option value="bracket_fea">
-                    Кронштейн (Расчет МКЭ / Напряжения)
-                  </option>
-                  <option value="crank_mechanism">
-                    Кривошипно-шатунный механизм
-                  </option>
-                </optgroup>
-                <optgroup label="Цепочки ИИ до оптимизации (SQL CBO Benchmark)">
-                  <option value="ai_unopt_bushing">
-                    Втулка ИИ (5 оп.: 3D CSG → 2D Revolve)
-                  </option>
-                  <option value="ai_unopt_flange_plate">
-                    Плита ИИ (8 оп.: De Morgan + AABB Cull)
-                  </option>
-                  <option value="ai_unopt_hex_nut">
-                    Гайка М10 ИИ (5 оп.: Kernel Pushdown)
-                  </option>
-                </optgroup>
-              </select>
-            </label>
-
-            <button
-              type="button"
-              onClick={() => void handleToggleLiveSync()}
-              aria-pressed={liveSyncEnabled}
-              aria-label="Переключить Live MCP синхронизацию с агентом"
-              title={
-                liveSyncEnabled
-                  ? 'Live MCP синхронизация активна — модели агента обновляются автоматически'
-                  : 'Live MCP синхронизация на паузе — нажмите, чтобы вернуться к сцене агента'
-              }
-              className={`px-2 py-1 rounded border text-[11px] font-mono flex items-center gap-1 cursor-pointer transition-colors shrink-0 ${
-                !liveSyncEnabled
-                  ? liveSnapshot && liveSnapshot.parts.length > 0
-                    ? 'bg-[#f59e0b]/20 border-[#f59e0b]/60 text-[#fbbf24]'
-                    : 'bg-[#222730] hover:bg-[#2b313d] border-[#323946] text-[#94a3b8]'
-                  : liveSnapshot && liveSnapshot.parts.length > 0
-                    ? 'bg-[#10b981]/20 border-[#10b981]/60 text-[#34d399]'
-                    : 'bg-[#0ea5e9]/15 border-[#38bdf8]/50 text-[#38bdf8]'
-              }`}
-            >
-              <Radio className="w-3 h-3 shrink-0" />
-              <span>
-                {!liveSyncEnabled
-                  ? liveSnapshot && liveSnapshot.parts.length > 0
-                    ? `MCP (${liveSnapshot.parts.length})`
-                    : 'Live: Пауза'
-                  : liveSnapshot && liveSnapshot.parts.length > 0
-                    ? `Live MCP · ${liveSnapshot.parts.length}`
-                    : 'Live MCP'}
-              </span>
-            </button>
-
-            {hasCompiledStlMapping && (
-              <button
-                onClick={handleToggleRustStlSource}
-                title="Переключить источник геометрии между параметрическим ядром WGPU и скомпилированным бинарным файлом Rust /output/*.stl"
-                className={`px-2 py-1 rounded border text-[11px] font-mono cursor-pointer transition-colors shrink-0 ${
-                  useCompiledRustStl
-                    ? 'bg-[#f59e0b]/20 border-[#f59e0b] text-[#fbbf24] font-semibold'
-                    : 'bg-[#222730] hover:bg-[#2b313d] border-[#323946] text-[#cbd5e1]'
-                }`}
-              >
-                {useCompiledRustStl ? 'Rust STL' : 'WGPU Ядро'}
-              </button>
-            )}
-          </div>
-
-          {/* Center: Compact WGPU Window Hotkey Controls */}
-          <div className="flex items-center gap-1.5 shrink-0">
-            <button
-              onClick={cycleQualityPreset}
-              title="Переключить качество тесселяции (Клавиша Q)"
-              className="px-2 py-1 rounded bg-[#222730] hover:bg-[#2b313d] border border-[#323946] text-[11px] font-mono text-[#cbd5e1] flex items-center gap-1 cursor-pointer whitespace-nowrap"
-            >
-              <span className="text-[#94a3b8]">[Q]</span>
-              <span>Quality:</span>
-              <span className="text-[#38bdf8] font-semibold">{qualityLabel}</span>
-            </button>
-
-            <button
-              onClick={() => setIsSimulatingPhysics((prev) => !prev)}
-              title="Запуск / Пауза вращения и кинематики (Клавиша P)"
-              className={`px-2 py-1 rounded border text-[11px] font-mono flex items-center gap-1 cursor-pointer whitespace-nowrap ${
-                isSimulatingPhysics
-                  ? 'bg-[#10b981]/20 border-[#10b981]/60 text-[#34d399]'
-                  : 'bg-[#222730] hover:bg-[#2b313d] border-[#323946] text-[#cbd5e1]'
-              }`}
-            >
-              {isSimulatingPhysics ? (
-                <Pause className="w-3 h-3 shrink-0" />
-              ) : (
-                <Play className="w-3 h-3 shrink-0" />
-              )}
-              <span>[P] {isSimulatingPhysics ? 'Анимация' : 'Пауза'}</span>
-            </button>
-
-            <button
-              onClick={() =>
-                setProjectionMode((prev) =>
-                  prev === 'perspective' ? 'orthographic' : 'perspective'
-                )
-              }
-              title="Переключить проекцию Перспектива / Ортогональная (Клавиша O)"
-              className="px-2 py-1 rounded bg-[#222730] hover:bg-[#2b313d] border border-[#323946] text-[11px] font-mono text-[#cbd5e1] cursor-pointer whitespace-nowrap"
-            >
-              <span className="text-[#94a3b8]">[O]</span>{' '}
-              <span>{projectionMode === 'perspective' ? 'Персп.' : 'Орто'}</span>
-            </button>
+            <div className="h-4 w-px bg-white/[0.08] shrink-0" />
 
             <select
-              aria-label="Режим шейдера WGPU"
-              value={renderMode}
-              onChange={(e) => setRenderMode(e.target.value as RenderMode)}
-              className="bg-[#222730] hover:bg-[#2b313d] text-[#f1f5f9] text-[11px] font-mono px-2 py-1 rounded border border-[#323946] focus:outline-none focus:border-[#38bdf8] cursor-pointer"
+              aria-label="Выбор 3D модели предпросмотра"
+              value={activePreset}
+              onChange={(e) => void handleUserSelectPreset(e.target.value)}
+              className="w-[180px] lg:w-[230px] xl:w-[260px] bg-[#16181d] hover:bg-[#1c1f26] text-zinc-100 text-xs px-2.5 py-1.5 rounded-lg border border-white/[0.08] focus:outline-none focus:border-[#38bdf8] cursor-pointer truncate"
             >
-              <option value="shaded">[1] Shaded (Стандарт)</option>
-              <option value="flat_shading">[2] Flat Shading (Грани)</option>
-              <option value="wireframe">[3] Wireframe (Сетка)</option>
-              <option value="normals">[4] Normals (Нормали)</option>
-              <option value="backfaces">[5] Backfaces (Инверсия)</option>
-              <option value="boundary_edges">
-                [6] Boundary Edges (Края)
+              <option value={MCP_LIVE_PRESET_ID}>
+                {liveSnapshot && liveSnapshot.parts.length > 0
+                  ? `Live-сцена MCP (${liveSnapshot.parts.length})`
+                  : 'Live-сцена агента (MCP)'}
               </option>
-              <option value="fea_heatmap">[7] FEA Stress (МКЭ)</option>
+              <optgroup label="Параметрические модели">
+                <option value="v8_piston">Поршень ДВС V8</option>
+                <option value="spur_gear">Шестерня Z=20, m=2.0</option>
+                <option value="hex_nut_m10">Гайка М10 DIN 934</option>
+                <option value="twist_drill">Спиральное сверло Ø10 мм</option>
+                <option value="wheel_rim">Литой автодиск 18"</option>
+                <option value="coil_spring">Винтовая пружина</option>
+                <option value="lightbulb_e27">Лампа E27 A60</option>
+              </optgroup>
+              <optgroup label="Симуляция разрушения">
+                <option value="gears_clash_destruction">
+                  Столкновение шестерён (Разрушение)
+                </option>
+                <option value="gear_overload_burst">
+                  Перегрузка редуктора (Разрыв)
+                </option>
+              </optgroup>
+              <optgroup label="Сборки и расчёт МКЭ">
+                <option value="gear_transmission">Редуктор Z1=20 / Z2=40</option>
+                <option value="bracket_fea">Кронштейн (Расчёт МКЭ)</option>
+                <option value="crank_mechanism">
+                  Кривошипно-шатунный механизм
+                </option>
+              </optgroup>
+              <optgroup label="Эталоны QA и оптимизация">
+                <option value="qa_hex_chamfer">Призма с фаской (QA)</option>
+                <option value="qa_revolve_180">Тело вращения 180° (QA)</option>
+                <option value="qa_csg_two_holes">Блок с 2 отверстиями (QA)</option>
+                <option value="ai_unopt_bushing">Втулка ИИ (CBO)</option>
+                <option value="ai_unopt_flange_plate">Плита ИИ (CBO)</option>
+                <option value="ai_unopt_hex_nut">Гайка М10 ИИ (CBO)</option>
+              </optgroup>
+              <optgroup label="Скульптинг (Z-Sculpt)">
+                <option value="sculpt_clay_sphere">Глиняная сфера (Polysphere)</option>
+                <option value="sculpt_bust_blank">Скульптурная болванка (Z-Bust)</option>
+              </optgroup>
             </select>
-
-            <button
-              onClick={() => setFitTrigger((c) => c + 1)}
-              title="Сброс и центрирование камеры (Клавиша R или F)"
-              className="px-2 py-1 rounded bg-[#222730] hover:bg-[#2b313d] border border-[#323946] text-[11px] font-mono text-[#cbd5e1] flex items-center gap-1 cursor-pointer whitespace-nowrap"
-            >
-              <RotateCcw className="w-3 h-3 text-[#94a3b8] shrink-0" />
-              <span>[R]</span>
-            </button>
           </div>
 
-          {/* Right: Export / Screenshot & Toggle Full CAD Studio */}
+          {/* Center: Compact Viewport Controls + View Settings Popover */}
+          <div className="flex items-center gap-1.5 shrink-0">
+            <select
+              aria-label="Режим отображения"
+              value={renderMode}
+              onChange={(e) => setRenderMode(e.target.value as RenderMode)}
+              className="bg-[#16181d] hover:bg-[#1c1f26] text-zinc-200 text-xs px-2.5 py-1.5 rounded-lg border border-white/[0.08] focus:outline-none focus:border-[#38bdf8] cursor-pointer"
+            >
+              <option value="shaded">Тонированный</option>
+              <option value="flat_shading">Плоские грани</option>
+              <option value="wireframe">Каркас</option>
+              <option value="normals">Нормали</option>
+              <option value="backfaces">Изнанка граней</option>
+              <option value="boundary_edges">Открытые края</option>
+              <option value="fea_heatmap">Напряжения МКЭ</option>
+            </select>
+
+            <div className="flex items-center bg-white/[0.03] border border-white/[0.07] rounded-lg p-0.5">
+              <button
+                type="button"
+                onClick={() =>
+                  setProjectionMode((prev) =>
+                    prev === 'perspective' ? 'orthographic' : 'perspective'
+                  )
+                }
+                title="Переключить проекцию: Перспектива / Ортогональная (O)"
+                className="px-2 py-1 rounded-md text-xs text-zinc-300 hover:text-white hover:bg-white/[0.07] cursor-pointer transition-colors"
+              >
+                {projectionMode === 'perspective' ? 'Персп.' : 'Орто'}
+              </button>
+
+              <button
+                type="button"
+                onClick={() => setIsSimulatingPhysics((prev) => !prev)}
+                aria-label={isSimulatingPhysics ? 'Пауза анимации' : 'Запуск анимации'}
+                title="Пуск / пауза анимации (P)"
+                className={`p-1.5 rounded-md cursor-pointer transition-colors ${
+                  isSimulatingPhysics
+                    ? 'bg-emerald-500/20 text-emerald-300'
+                    : 'text-zinc-400 hover:text-white hover:bg-white/[0.07]'
+                }`}
+              >
+                {isSimulatingPhysics ? (
+                  <Pause className="w-3.5 h-3.5" />
+                ) : (
+                  <Play className="w-3.5 h-3.5" />
+                )}
+              </button>
+
+              <button
+                type="button"
+                onClick={() => setFitTrigger((c) => c + 1)}
+                aria-label="Сбросить камеру"
+                title="Центрировать камеру (R)"
+                className="p-1.5 rounded-md text-zinc-400 hover:text-white hover:bg-white/[0.07] cursor-pointer transition-colors"
+              >
+                <RotateCcw className="w-3.5 h-3.5" />
+              </button>
+            </div>
+
+            {/* View & Sync Settings Popover */}
+            <div ref={previewSettingsRef} className="relative">
+              <button
+                type="button"
+                data-testid="preview-settings-btn"
+                onClick={() => setPreviewSettingsOpen((v) => !v)}
+                aria-expanded={previewSettingsOpen}
+                aria-label="Настройки вида и синхронизации"
+                title="Настройки качества, отображения и Live MCP"
+                className={`px-2.5 py-1.5 rounded-lg border text-xs flex items-center gap-1.5 cursor-pointer transition-colors ${
+                  previewSettingsOpen
+                    ? 'bg-white/[0.10] border-white/[0.15] text-white'
+                    : 'bg-[#16181d] hover:bg-[#1c1f26] border-white/[0.08] text-zinc-300'
+                }`}
+              >
+                <SlidersHorizontal className="w-3.5 h-3.5 text-zinc-400" />
+                <span>Вид</span>
+                {liveSyncEnabled && liveSnapshot && liveSnapshot.parts.length > 0 && (
+                  <span className="w-1.5 h-1.5 rounded-full bg-emerald-400" />
+                )}
+              </button>
+
+              {previewSettingsOpen && (
+                <div
+                  data-testid="preview-settings-popover"
+                  className="absolute right-0 top-full mt-2 w-64 rounded-xl bg-[#16181d] border border-white/[0.10] shadow-2xl p-3 space-y-3 z-40 whitespace-normal"
+                >
+                  {/* Tessellation Quality */}
+                  <div className="space-y-1.5">
+                    <span className="text-[11px] font-medium text-zinc-400 block">
+                      Качество сетки
+                    </span>
+                    <div className="grid grid-cols-3 gap-1 p-0.5 rounded-lg bg-white/[0.03] border border-white/[0.06]">
+                      {(
+                        [
+                          { id: 'draft', label: 'Черн.' },
+                          { id: 'standard', label: 'Станд.' },
+                          { id: 'fine', label: 'Точно' },
+                        ] as const
+                      ).map((q) => (
+                        <button
+                          key={q.id}
+                          type="button"
+                          onClick={() => handleChangeQuality(q.id)}
+                          className={`py-1 rounded-md text-[11px] font-medium cursor-pointer transition-colors ${
+                            quality === q.id
+                              ? 'bg-white/[0.12] text-white'
+                              : 'text-zinc-400 hover:text-zinc-200'
+                          }`}
+                        >
+                          {q.label}
+                        </button>
+                      ))}
+                    </div>
+                  </div>
+
+                  {/* Display Toggles */}
+                  <div className="pt-2.5 border-t border-white/[0.07] space-y-1.5">
+                    <button
+                      type="button"
+                      onClick={() => setShowCadEdges((v) => !v)}
+                      className="w-full flex items-center justify-between px-2 py-1.5 rounded-lg hover:bg-white/[0.05] text-xs text-zinc-300 cursor-pointer transition-colors"
+                    >
+                      <span>Контуры рёбер CAD</span>
+                      <span
+                        className={`text-[11px] font-medium ${
+                          showCadEdges ? 'text-[#38bdf8]' : 'text-zinc-500'
+                        }`}
+                      >
+                        {showCadEdges ? 'Вкл' : 'Выкл'}
+                      </span>
+                    </button>
+
+                    <button
+                      type="button"
+                      onClick={() => void handleToggleLiveSync()}
+                      className="w-full flex items-center justify-between px-2 py-1.5 rounded-lg hover:bg-white/[0.05] text-xs text-zinc-300 cursor-pointer transition-colors"
+                    >
+                      <span className="flex items-center gap-1.5">
+                        <Radio className="w-3.5 h-3.5 text-zinc-400" />
+                        <span>Live MCP</span>
+                      </span>
+                      <span
+                        className={`text-[11px] font-medium ${
+                          liveSyncEnabled ? 'text-emerald-400' : 'text-zinc-500'
+                        }`}
+                      >
+                        {liveSyncEnabled
+                          ? liveSnapshot && liveSnapshot.parts.length > 0
+                            ? `Активен (${liveSnapshot.parts.length})`
+                            : 'Активен'
+                          : 'Пауза'}
+                      </span>
+                    </button>
+
+                    {hasCompiledStlMapping && (
+                      <button
+                        type="button"
+                        onClick={handleToggleRustStlSource}
+                        className="w-full flex items-center justify-between px-2 py-1.5 rounded-lg hover:bg-white/[0.05] text-xs text-zinc-300 cursor-pointer transition-colors"
+                      >
+                        <span>Источник геометрии</span>
+                        <span className="text-[11px] font-mono text-[#38bdf8]">
+                          {useCompiledRustStl ? 'Rust STL' : 'Ядро WGPU'}
+                        </span>
+                      </button>
+                    )}
+                  </div>
+                </div>
+              )}
+            </div>
+          </div>
+
+          {/* Right: Export, Help, Destruction & Studio Mode */}
           <div className="flex items-center gap-1.5 shrink-0">
             <button
+              type="button"
               onClick={() => {
                 const dataUrl = captureFnRef.current?.();
                 if (dataUrl) {
@@ -3608,16 +4008,18 @@ export function App() {
                     dataUrl,
                     `${selectedPart?.id || 'preview'}_${renderMode}.png`
                   );
-                  showToast(`Скриншот сохранен (${renderMode})`);
+                  showToast('Скриншот сохранён');
                 }
               }}
-              title="Сохранить PNG скриншот окна предпросмотра"
-              className="p-1.5 rounded bg-[#222730] hover:bg-[#2b313d] border border-[#323946] text-[#cbd5e1] cursor-pointer"
+              aria-label="Сохранить скриншот PNG"
+              title="Сохранить скриншот (PNG)"
+              className="p-1.5 rounded-lg text-zinc-400 hover:text-zinc-100 hover:bg-white/[0.07] cursor-pointer transition-colors"
             >
-              <Camera className="w-3.5 h-3.5" />
+              <Camera className="w-4 h-4" />
             </button>
 
             <button
+              type="button"
               onClick={() =>
                 handleExecuteMcpTool('export_stl', {
                   part_id: selectedPartId,
@@ -3625,259 +4027,148 @@ export function App() {
                   binary: true,
                 })
               }
-              title="Скачать бинарный STL файл текущей детали"
-              className="p-1.5 rounded bg-[#222730] hover:bg-[#2b313d] border border-[#323946] text-[#cbd5e1] cursor-pointer"
+              aria-label="Экспортировать STL"
+              title="Скачать STL"
+              className="p-1.5 rounded-lg text-zinc-400 hover:text-zinc-100 hover:bg-white/[0.07] cursor-pointer transition-colors"
             >
-              <Download className="w-3.5 h-3.5" />
+              <Download className="w-4 h-4" />
             </button>
 
-            {/* Logical Engineering Sections Quick Launcher */}
-            <div className="hidden 2xl:flex items-center gap-1 bg-[#14171f] p-0.5 rounded border border-[#2d3545]">
-              <button
-                onClick={() => handleSelectWorkbench('modeling')}
-                title="Открыть раздел 3D Моделирования (Примитивы, CSG, Дерево DAG)"
-                className="px-2 py-0.5 rounded hover:bg-[#1e2636] text-[11px] font-medium text-[#38bdf8] flex items-center gap-1 cursor-pointer whitespace-nowrap"
-              >
-                <Box className="w-3 h-3 shrink-0" />
-                <span>Моделирование</span>
-              </button>
-              <button
-                onClick={() => handleSelectWorkbench('fea')}
-                title="Открыть раздел Прочности и Нагрузок (МКЭ / FEA)"
-                className="px-2 py-0.5 rounded hover:bg-[#1e2636] text-[11px] font-medium text-[#f87171] flex items-center gap-1 cursor-pointer whitespace-nowrap"
-              >
-                <Activity className="w-3 h-3 shrink-0" />
-                <span>Нагрузки</span>
-              </button>
-              <button
-                onClick={() => handleSelectWorkbench('simulation')}
-                title="Открыть раздел Кинематики и Симуляции (Приводы, Механизмы)"
-                className="px-2 py-0.5 rounded hover:bg-[#1e2636] text-[11px] font-medium text-[#34d399] flex items-center gap-1 cursor-pointer whitespace-nowrap"
-              >
-                <Play className="w-3 h-3 shrink-0" />
-                <span>Симуляция</span>
-              </button>
-              <button
-                onClick={() => handleSelectWorkbench('optimizer')}
-                title="Открыть Cost-Based CAD Query Optimizer (CBO) и MCP консоль"
-                className="px-2 py-0.5 rounded hover:bg-[#1e2636] text-[11px] font-medium text-[#fbbf24] flex items-center gap-1 cursor-pointer whitespace-nowrap"
-              >
-                <Cpu className="w-3 h-3 shrink-0" />
-                <span>Оптимизатор</span>
-              </button>
-            </div>
+            <button
+              type="button"
+              onClick={() => setIsHelpOpen(true)}
+              aria-label="Справка по управлению"
+              title="Навигация и горячие клавиши (F1)"
+              className="p-1.5 rounded-lg text-zinc-400 hover:text-zinc-100 hover:bg-white/[0.07] cursor-pointer transition-colors"
+            >
+              <HelpCircle className="w-4 h-4" />
+            </button>
+
+            <div className="h-4 w-px bg-white/[0.08] mx-0.5 shrink-0" />
 
             <button
+              type="button"
+              onClick={handleOpenSculptingMode}
+              data-testid="open-sculpting-btn"
+              title="Открыть вкладку 3D-скульптинга (Z-Sculpt)"
+              className="px-2.5 py-1.5 rounded-lg bg-amber-500/12 hover:bg-amber-500/20 border border-amber-500/25 text-xs font-medium text-amber-300 flex items-center gap-1.5 cursor-pointer transition-colors"
+            >
+              <Brush className="w-3.5 h-3.5 shrink-0" />
+              <span>Скульптинг</span>
+            </button>
+
+            <button
+              type="button"
               onClick={handleOpenDestructionMode}
-              title="Открыть симуляцию разрушения деталей (кэш + таймлайн: встречное вращение шестерён)"
-              className="px-2.5 py-1 rounded bg-[#f97316]/15 hover:bg-[#f97316]/25 border border-[#f97316]/60 text-[11px] font-semibold text-[#fb923c] flex items-center gap-1.5 cursor-pointer whitespace-nowrap"
+              title="Симуляция разрушения и деформаций"
+              className="px-2.5 py-1.5 rounded-lg bg-orange-500/12 hover:bg-orange-500/20 border border-orange-500/25 text-xs font-medium text-orange-300 flex items-center gap-1.5 cursor-pointer transition-colors"
             >
               <Flame className="w-3.5 h-3.5 shrink-0" />
               <span>Разрушение</span>
             </button>
 
             <button
+              type="button"
               onClick={() => setUiMode('studio_ide')}
-              title="Открыть инженерную студию с разделением на Моделирование, Нагрузки, Симуляцию и Оптимизатор"
-              className="px-2.5 py-1 rounded bg-[#1e293b] hover:bg-[#334155] border border-[#38bdf8]/40 text-[11px] font-mono text-[#38bdf8] flex items-center gap-1.5 cursor-pointer whitespace-nowrap"
+              title="Открыть полную инженерную студию"
+              className="px-3 py-1.5 rounded-lg bg-[#38bdf8] hover:bg-[#7dd3fc] text-[#0b0d12] text-xs font-semibold flex items-center gap-1.5 cursor-pointer transition-colors"
             >
-              <Sliders className="w-3.5 h-3.5 shrink-0" />
-              <span>Инженерные панели</span>
-            </button>
-
-            <button
-              onClick={() => setIsHelpOpen(true)}
-              title="Справка по управлению и горячим клавишам (F1)"
-              className="px-2 py-1 rounded bg-[#222730] hover:bg-[#2b313d] border border-[#323946] text-[11px] font-mono text-[#38bdf8] hover:text-white flex items-center gap-1 cursor-pointer whitespace-nowrap"
-            >
-              <HelpCircle className="w-3.5 h-3.5 text-[#38bdf8]" />
-              <span>Справка</span>
+              <PanelRight className="w-3.5 h-3.5 shrink-0" />
+              <span>Студия</span>
             </button>
           </div>
         </header>
 
-        {/* Full-Window Clean WGPU 3D Viewport */}
+        {/* Full-Window Clean 3D Viewport */}
         <main className="flex-1 relative min-h-0 flex">
           <CadViewport3D
-            parts={parts}
-            joints={joints}
-            selectedPartId={selectedPartId}
-            onSelectPart={setSelectedPartId}
-            renderMode={renderMode}
-            showCadEdges={showCadEdges}
-            projectionMode={projectionMode}
-            viewportLayout={viewportLayout}
-            onChangeViewportLayout={setViewportLayout}
-            onToggleViewportLayout={() =>
-              setViewportLayout((v) => (v === 'single' ? 'quad' : 'single'))
-            }
-            materials={materials}
-            feaResult={feaResult}
-            deformScale={deformScale}
-            onChangeDeformScale={setDeformScale}
-            fitTrigger={fitTrigger}
-            onFpsUpdate={setFps}
-            onRegisterCapture={(fn) => {
-              captureFnRef.current = fn;
+            scene={sceneBundle}
+            display={{
+              renderMode,
+              showCadEdges,
+              projectionMode,
+              viewportLayout,
+              showReferenceGrid: false,
             }}
-            minimalistWindow={true}
-            showReferenceGrid={false}
-            windowsWgpuArtifactUrl={activeWindowsArtifactUrl}
-            destructionCache={destructionCache}
-            destructionFrameIndex={destructionFrame}
-            destructionFieldMode={destructionFieldMode}
-            destructionDeformScale={destructionDeformScale}
-            onChangeDestructionFieldMode={setDestructionFieldMode}
-            onChangeDestructionDeformScale={setDestructionDeformScale}
-            showDestructionStressGlow={showDestructionStressGlow}
-            showDestructionSparks={showDestructionSparks}
-            hideAssemblyBar={
-              destructionCache !== null ||
-              isBakingDestruction ||
-              Boolean(liveFemStatus?.active) ||
-              activePreset === 'gears_clash_destruction' ||
-              activePreset === 'gear_overload_burst'
-            }
+            displayActions={viewportDisplayActions}
+            fea={feaBundle}
+            destruction={viewportDestructionProps}
+            fitTrigger={fitTrigger}
+            callbacks={viewportCallbacks}
+            referenceViews={referenceViewsBundle}
+            options={{
+              minimalistWindow: true,
+              windowsWgpuArtifactUrl: activeWindowsArtifactUrl,
+              hideAssemblyBar: showDestructionDock,
+            }}
           />
 
-          {(destructionCache ||
-            isBakingDestruction ||
-            Boolean(liveFemStatus?.active) ||
-            activePreset === 'gears_clash_destruction' ||
-            activePreset === 'gear_overload_burst') && (
+          {showDestructionDock && (
             <CadDestructionTimeline
-              cache={destructionCache}
-              isBaking={isBakingDestruction}
-              bakeProgressPct={bakeProgressPct}
-              bakeStageLabel={bakeStageLabel}
-              liveSolveStatus={liveFemStatus}
-              followLiveFrame={followLiveFrame}
-              isCacheStale={isDestructionCacheStale}
-              currentFrame={destructionFrame}
-              isPlaying={isPlayingDestruction}
-              playbackSpeed={playbackSpeed}
-              loopEnabled={loopDestruction}
-              showStressGlow={showDestructionStressGlow}
-              showSparks={showDestructionSparks}
-              fieldMode={destructionFieldMode}
-              deformScale={destructionDeformScale}
-              onChangeFieldMode={setDestructionFieldMode}
-              onChangeDeformScale={setDestructionDeformScale}
-              onSeekFrame={handleSeekDestructionFrame}
-              onTogglePlay={handleTogglePlayDestruction}
-              onStepFrame={handleStepDestructionFrame}
-              onChangeSpeed={setPlaybackSpeed}
-              onToggleLoop={() => setLoopDestruction((v) => !v)}
-              onToggleStressGlow={() =>
-                setShowDestructionStressGlow((v) => !v)
-              }
-              onToggleSparks={() => setShowDestructionSparks((v) => !v)}
-              onToggleFollowLive={handleToggleFollowLive}
-              onBakeCache={handleBakeDestructionCache}
-              onCancelBake={handleCancelDestructionBake}
-              onClearCache={handleClearDestructionCache}
+              bake={destructionBakeState}
+              playback={destructionPlaybackState}
+              visual={destructionVisualState}
+              actions={destructionActions}
             />
           )}
 
-          {/* Subtle Bottom WGPU Status & Controls Overlay (hidden when destruction timeline dock is shown) */}
-          {!destructionCache &&
-            !isBakingDestruction &&
-            !liveFemStatus?.active &&
-            activePreset !== 'gears_clash_destruction' &&
-            activePreset !== 'gear_overload_burst' && (
-          <div className="absolute bottom-2.5 inset-x-3 pointer-events-none flex items-center justify-between gap-2 text-[11px] font-mono text-[#94a3b8] whitespace-nowrap">
-            <div className="px-2.5 py-1 rounded bg-[#14171ee0] border border-[#282e3b] flex items-center gap-3">
-              <span className="text-[#e2e8f0] font-semibold">
-                {selectedPart?.name || 'Модель'}
-              </span>
-              <span>
-                Треугольников:{' '}
-                <strong className="text-[#38bdf8]">
-                  {(selectedPart?.mesh.triangleCount ?? 0).toLocaleString()}
-                </strong>
-              </span>
-              <span>
-                Вершин:{' '}
-                <strong className="text-[#cbd5e1]">
-                  {(
-                    selectedPart?.mesh.weldedVertexCount ??
-                    selectedPart?.mesh.vertexCount ??
-                    0
-                  ).toLocaleString()}
-                </strong>
-              </span>
-              <span
-                className={
-                  selectedPart?.mesh.isWatertight
-                    ? 'text-[#10b981]'
-                    : 'text-[#f59e0b]'
-                }
-              >
-                {selectedPart?.mesh.isWatertight
-                  ? `Watertight (g=${selectedPart?.mesh.eulerGenus ?? 0})`
-                  : 'Open Surface'}
-              </span>
-              {activePreset === MCP_LIVE_PRESET_ID && parts.length > 0 && (
-                <button
-                  type="button"
-                  onClick={handleBakeDestructionCache}
-                  data-testid="live-run-sim-btn"
-                  className="pointer-events-auto ml-1 flex items-center gap-1 px-2 py-0.5 rounded bg-[#f97316] hover:bg-[#ea580c] text-[#0c0e12] font-semibold cursor-pointer transition-colors"
-                  title="Запустить визуализацию симуляции и разрушения для текущей сборки MCP"
-                >
-                  <Flame className="w-3 h-3" />
-                  <span>Запустить симуляцию</span>
-                </button>
-              )}
+          {/* Minimal Bottom-Left Model Caption (hidden when timeline dock or multi-part assembly bar is shown) */}
+          {!showDestructionDock && selectedPart && (
+            <div
+              className={`absolute left-3 pointer-events-none flex items-center gap-2 ${
+                parts.length > 1 ? 'bottom-14' : 'bottom-3'
+              }`}
+            >
+              <div className="px-3 py-1.5 rounded-xl bg-[#121418]/78 backdrop-blur-md border border-white/[0.08] flex items-center gap-2.5 text-xs text-zinc-300 shadow-lg">
+                <span className="font-medium text-zinc-100">
+                  {selectedPart.name}
+                </span>
+                <span className="text-zinc-600">·</span>
+                <span className="font-mono text-[11px] text-zinc-400 tabular-nums">
+                  {formatBoundingBoxMm(
+                    selectedPart.mesh.boundingBox.min,
+                    selectedPart.mesh.boundingBox.max
+                  )}
+                </span>
+                {activePreset === MCP_LIVE_PRESET_ID && parts.length > 0 && (
+                  <button
+                    type="button"
+                    onClick={handleBakeDestructionCache}
+                    data-testid="live-run-sim-btn"
+                    className="pointer-events-auto ml-1 flex items-center gap-1 px-2.5 py-0.5 rounded-lg bg-orange-500 hover:bg-orange-400 text-[#0b0d12] font-semibold text-[11px] cursor-pointer transition-colors"
+                    title="Запустить визуализацию симуляции и разрушения для текущей сборки MCP"
+                  >
+                    <Flame className="w-3 h-3" />
+                    <span>Запустить симуляцию</span>
+                  </button>
+                )}
+              </div>
             </div>
-
-            <div className="hidden lg:flex px-2.5 py-1 rounded bg-[#14171ee0] border border-[#282e3b] items-center gap-2 text-[#94a3b8]">
-              <span className="text-[#38bdf8] font-semibold">
-                СКМ (клик): 4 вида
-              </span>
-              <span>·</span>
-              <span>[Q] Качество</span>
-              <span>·</span>
-              <span>[P] Анимация</span>
-              <span>·</span>
-              <span>[O] Персп/Орто</span>
-              <span>·</span>
-              <span>[1-6] Шейдеры</span>
-              <span>·</span>
-              <span>[R] Сброс</span>
-              <span>·</span>
-              <button
-                onClick={() => setIsHelpOpen(true)}
-                className="pointer-events-auto flex items-center gap-1 px-1.5 py-0.5 rounded bg-[#222735] hover:bg-[#2d3446] text-[#38bdf8] hover:text-[#7dd3fc] cursor-pointer transition-colors"
-                title="Справка по управлению и горячим клавишам (F1)"
-              >
-                <HelpCircle className="w-3.5 h-3.5" />
-                <span className="font-semibold">Справка</span>
-              </button>
-            </div>
-          </div>
           )}
 
           {/* Non-Intrusive Toast Notification */}
           {toastBanner && (
             <div
-              className={`absolute top-3 left-1/2 -translate-x-1/2 z-40 px-3.5 py-1.5 rounded border shadow-lg flex items-center gap-2 text-xs font-mono ${
+              className={`absolute top-3 left-3 z-40 px-3.5 py-1.5 rounded-xl backdrop-blur-md border shadow-xl flex items-center gap-2 text-xs ${
                 toastBanner.type === 'error'
-                  ? 'bg-[#1f1215] border-[#ef4444] text-[#fca5a5]'
-                  : 'bg-[#121922] border-[#38bdf8] text-[#e2e8f0]'
+                  ? 'bg-[#1c1215]/90 border-rose-500/40 text-rose-200'
+                  : 'bg-[#121418]/90 border-white/[0.12] text-zinc-100'
               }`}
             >
               {toastBanner.type === 'error' ? (
-                <AlertTriangle className="w-4 h-4 text-[#ef4444]" />
+                <AlertTriangle className="w-3.5 h-3.5 text-rose-400 shrink-0" />
               ) : (
-                <CheckCircle2 className="w-4 h-4 text-[#10b981]" />
+                <CheckCircle2 className="w-3.5 h-3.5 text-emerald-400 shrink-0" />
               )}
               <span>{toastBanner.text}</span>
             </div>
           )}
 
           {/* Full Program Help Modal Dialog */}
-          {renderProgramHelpModal()}
+          <ShortcutsHelpModal
+            isOpen={isHelpOpen}
+            onClose={() => setIsHelpOpen(false)}
+          />
         </main>
       </div>
     );
@@ -3887,7 +4178,7 @@ export function App() {
   // MODE 2: Full Engineering Studio IDE (Organized into 4 Logical Workbenches)
   // ============================================================================
   return (
-    <div className="h-screen w-screen overflow-hidden flex flex-col bg-[#0f1117] text-[#f1f5f9]">
+    <div className="h-screen w-screen overflow-hidden flex flex-col bg-[#0f1013] text-zinc-100">
       {/* 1. Unified Top Header with 4 Logical Engineering Workbenches */}
       <CadTitleBar
         activeWorkbench={activeWorkbench}
@@ -3939,99 +4230,62 @@ export function App() {
       <CadRibbonToolbar
         activeWorkbench={activeWorkbench}
         activePreset={activePreset}
-        renderMode={renderMode}
-        onChangeRenderMode={setRenderMode}
-        showCadEdges={showCadEdges}
-        onToggleCadEdges={() => setShowCadEdges((v) => !v)}
-        showReferenceGrid={showReferenceGrid}
-        onToggleReferenceGrid={() => setShowReferenceGrid((v) => !v)}
-        projectionMode={projectionMode}
-        onToggleProjectionMode={() =>
-          setProjectionMode((p) =>
-            p === 'perspective' ? 'orthographic' : 'perspective'
-          )
-        }
-        viewportLayout={viewportLayout}
-        onChangeViewportLayout={setViewportLayout}
-        onFitCamera={() => setFitTrigger((c) => c + 1)}
-        quality={quality}
-        onChangeQuality={handleChangeQuality}
-        isSimulatingPhysics={isSimulatingPhysics}
-        onTogglePhysics={() => setIsSimulatingPhysics((prev) => !prev)}
-        onResetPhysics={() => loadScenePreset(activePreset, quality, renderMode)}
-        onStepPhysics={handleStepPhysics}
-        simulationSubMode={simulationSubMode}
-        onChangeSimulationSubMode={(mode) => {
-          setSimulationSubMode(mode);
-          if (
-            mode === 'destruction' &&
-            activePreset !== MCP_LIVE_PRESET_ID &&
-            activePreset !== 'gears_clash_destruction' &&
-            activePreset !== 'gear_overload_burst' &&
-            parts.length <= 1
-          ) {
-            loadScenePreset('gears_clash_destruction', quality);
-          }
+        viewport={{
+          renderMode,
+          showCadEdges,
+          showReferenceGrid,
+          projectionMode,
+          viewportLayout,
+          quality,
         }}
-        destructionCache={destructionCache}
-        isBakingDestruction={isBakingDestruction}
-        isPlayingDestruction={isPlayingDestruction}
-        onTogglePlayDestruction={handleTogglePlayDestruction}
-        onBakeDestructionCache={handleBakeDestructionCache}
-        onClearDestructionCache={handleClearDestructionCache}
-        onRunQuickFea={(conds, label) => {
-          handleRunFea(
-            conds || [
-              { region: 'min_x', type: 'fixed' },
-              { region: 'max_x', type: 'force', forceVector: [0, -1200, 0] },
-            ]
-          );
-          if (label) {
-            showToast(`Применена нагрузка: ${label}`);
-          }
-        }}
-        deformScale={deformScale}
-        onChangeDeformScale={setDeformScale}
-        onAddPrimitive={handleAddPrimitive}
-        onOpenCutHoleModal={() => setIsHoleModalOpen(true)}
-        onOpenHelicalModal={() => setIsHelixModalOpen(true)}
-        onApplyTwoHoleCsgChain={handleApplyTwoHoleCsgChain}
-        onSelectPreset={(id) => loadScenePreset(id, quality)}
-        onImportStlFile={handleImportStlFile}
-        onExportStl={() =>
-          handleExecuteMcpTool('export_stl', {
-            part_id: selectedPartId,
-            file_path: `output/${selectedPartId || 'part'}.stl`,
-            binary: true,
-          })
-        }
-        onCaptureViewport={() => {
-          const dataUrl = captureFnRef.current?.();
-          if (dataUrl) {
-            triggerDownloadDataUrl(
-              dataUrl,
-              `${selectedPart?.id || 'viewport'}_${renderMode}.png`
+        viewportActions={viewportDisplayActions}
+        physics={physicsBundle}
+        fea={feaBundle}
+        destruction={destructionBundle}
+        modeling={{
+          onAddPrimitive: handleAddPrimitive,
+          onOpenCutHoleModal: () => setIsHoleModalOpen(true),
+          onOpenHelicalModal: () => setIsHelixModalOpen(true),
+          onApplyTwoHoleCsgChain: handleApplyTwoHoleCsgChain,
+          onSelectPreset: (id) => loadScenePreset(id, quality),
+          onOptimizeCurrentPart: () => {
+            if (!selectedPart) return;
+            handleExecuteMcpTool('optimize_feature_tree', {
+              part_id: selectedPart.id,
+              apply_best_plan: true,
+            });
+            showToast(
+              `Оптимальный план DAG применен к детали ${selectedPart.id}`
             );
-            showToast(`Скриншот сохранен (${renderMode})`);
-          }
+          },
+          onValidateMesh: () => {
+            handleExecuteMcpTool('validate_mesh', { part_id: 'active' });
+            showToast('Топологическая проверка validate_mesh выполнена: PASS');
+          },
+          hasCompiledStlMapping,
+          useCompiledRustStl,
+          onToggleRustStlSource: handleToggleRustStlSource,
         }}
-        onOptimizeCurrentPart={() => {
-          if (!selectedPart) return;
-          handleExecuteMcpTool('optimize_feature_tree', {
-            part_id: selectedPart.id,
-            apply_best_plan: true,
-          });
-          showToast(
-            `Оптимальный план DAG применен к детали ${selectedPart.id}`
-          );
+        fileIo={{
+          onImportStlFile: handleImportStlFile,
+          onExportStl: () =>
+            handleExecuteMcpTool('export_stl', {
+              part_id: selectedPartId,
+              file_path: `output/${selectedPartId || 'part'}.stl`,
+              binary: true,
+            }),
+          onCaptureViewport: () => {
+            const dataUrl = captureFnRef.current?.();
+            if (dataUrl) {
+              triggerDownloadDataUrl(
+                dataUrl,
+                `${selectedPart?.id || 'viewport'}_${renderMode}.png`
+              );
+              showToast(`Скриншот сохранен (${renderMode})`);
+            }
+          },
         }}
-        onValidateMesh={() => {
-          handleExecuteMcpTool('validate_mesh', { part_id: 'active' });
-          showToast('Топологическая проверка validate_mesh выполнена: PASS');
-        }}
-        hasCompiledStlMapping={hasCompiledStlMapping}
-        useCompiledRustStl={useCompiledRustStl}
-        onToggleRustStlSource={handleToggleRustStlSource}
+        sculpting={sculptingBundle}
       />
 
       {/* 3. Main Workspace: Contextual Left Sidebar + 3D Viewport + Contextual Right Inspector */}
@@ -4093,50 +4347,41 @@ export function App() {
             onDeleteJoint={(jointId) =>
               setJoints((prev) => prev.filter((j) => j.id !== jointId))
             }
+            sculpting={sculptingBundle}
           />
         )}
 
         <div className="flex-1 relative min-w-0 h-full flex">
           <CadViewport3D
-            parts={parts}
-            joints={joints}
-            selectedPartId={selectedPartId}
-            onSelectPart={setSelectedPartId}
-            renderMode={renderMode}
-            showCadEdges={showCadEdges}
-            projectionMode={projectionMode}
-            viewportLayout={viewportLayout}
-            onChangeViewportLayout={setViewportLayout}
-            onToggleViewportLayout={() =>
-              setViewportLayout((v) => (v === 'single' ? 'quad' : 'single'))
-            }
-            materials={materials}
-            feaResult={feaResult}
-            deformScale={deformScale}
-            onChangeDeformScale={setDeformScale}
-            fitTrigger={fitTrigger}
-            onFpsUpdate={setFps}
-            onRegisterCapture={(fn) => {
-              captureFnRef.current = fn;
+            scene={sceneBundle}
+            display={{
+              renderMode,
+              showCadEdges,
+              projectionMode,
+              viewportLayout,
+              showReferenceGrid,
             }}
-            minimalistWindow={false}
-            showReferenceGrid={showReferenceGrid}
-            windowsWgpuArtifactUrl={activeWindowsArtifactUrl}
-            destructionCache={destructionCache}
-            destructionFrameIndex={destructionFrame}
-            destructionFieldMode={destructionFieldMode}
-            destructionDeformScale={destructionDeformScale}
-            onChangeDestructionFieldMode={setDestructionFieldMode}
-            onChangeDestructionDeformScale={setDestructionDeformScale}
-            showDestructionStressGlow={showDestructionStressGlow}
-            showDestructionSparks={showDestructionSparks}
-            hideAssemblyBar={
-              destructionCache !== null ||
-              isBakingDestruction ||
-              Boolean(liveFemStatus?.active) ||
-              (activeWorkbench === 'simulation' &&
-                simulationSubMode === 'destruction')
-            }
+            displayActions={viewportDisplayActions}
+            fea={feaBundle}
+            destruction={viewportDestructionProps}
+            fitTrigger={fitTrigger}
+            callbacks={viewportCallbacks}
+            activeWorkbench={activeWorkbench}
+            sculpting={sculptingBundle}
+            referenceViews={referenceViewsBundle}
+            options={{
+              minimalistWindow: false,
+              windowsWgpuArtifactUrl:
+                activeWorkbench === 'optimizer'
+                  ? activeWindowsArtifactUrl
+                  : undefined,
+              hideAssemblyBar:
+                destructionCache !== null ||
+                isBakingDestruction ||
+                Boolean(liveFemStatus?.active) ||
+                (activeWorkbench === 'simulation' &&
+                  simulationSubMode === 'destruction'),
+            }}
           />
 
           {(destructionCache !== null ||
@@ -4145,135 +4390,70 @@ export function App() {
             (activeWorkbench === 'simulation' &&
               simulationSubMode === 'destruction')) && (
             <CadDestructionTimeline
-              cache={destructionCache}
-              isBaking={isBakingDestruction}
-              bakeProgressPct={bakeProgressPct}
-              bakeStageLabel={bakeStageLabel}
-              liveSolveStatus={liveFemStatus}
-              followLiveFrame={followLiveFrame}
-              isCacheStale={isDestructionCacheStale}
-              currentFrame={destructionFrame}
-              isPlaying={isPlayingDestruction}
-              playbackSpeed={playbackSpeed}
-              loopEnabled={loopDestruction}
-              showStressGlow={showDestructionStressGlow}
-              showSparks={showDestructionSparks}
-              fieldMode={destructionFieldMode}
-              deformScale={destructionDeformScale}
-              onChangeFieldMode={setDestructionFieldMode}
-              onChangeDeformScale={setDestructionDeformScale}
-              onSeekFrame={handleSeekDestructionFrame}
-              onTogglePlay={handleTogglePlayDestruction}
-              onStepFrame={handleStepDestructionFrame}
-              onChangeSpeed={setPlaybackSpeed}
-              onToggleLoop={() => setLoopDestruction((v) => !v)}
-              onToggleStressGlow={() =>
-                setShowDestructionStressGlow((v) => !v)
-              }
-              onToggleSparks={() => setShowDestructionSparks((v) => !v)}
-              onToggleFollowLive={handleToggleFollowLive}
-              onBakeCache={handleBakeDestructionCache}
-              onCancelBake={handleCancelDestructionBake}
-              onClearCache={handleClearDestructionCache}
+              bake={destructionBakeState}
+              playback={destructionPlaybackState}
+              visual={destructionVisualState}
+              actions={destructionActions}
             />
+          )}
+
+          {/* Non-Intrusive Toast Notification anchored top-left of viewport */}
+          {toastBanner && (
+            <div
+              className={`absolute top-3 left-3 z-40 max-w-[420px] px-3.5 py-1.5 rounded-xl backdrop-blur-md border shadow-xl flex items-center gap-2 text-xs ${
+                toastBanner.type === 'error'
+                  ? 'bg-[#1c1215]/90 border-rose-500/40 text-rose-200'
+                  : 'bg-[#121418]/90 border-white/[0.12] text-zinc-100'
+              }`}
+            >
+              {toastBanner.type === 'error' ? (
+                <AlertTriangle className="w-3.5 h-3.5 shrink-0 text-rose-400" />
+              ) : (
+                <CheckCircle2 className="w-3.5 h-3.5 shrink-0 text-emerald-400" />
+              )}
+              <span className="truncate">{toastBanner.text}</span>
+            </div>
           )}
         </div>
 
         {showRightPanel && (
           <CadRightSidebar
             activeWorkbench={activeWorkbench}
-            selectedPart={selectedPart}
-            parts={parts}
-            joints={joints}
-            isSimulatingPhysics={isSimulatingPhysics}
-            onTogglePhysics={() => setIsSimulatingPhysics((prev) => !prev)}
-            onResetPhysics={() => loadScenePreset(activePreset, quality, renderMode)}
-            materials={materials}
+            scene={sceneBundle}
             quality={quality}
-            feaResult={feaResult}
-            onRunFeaAnalysis={handleRunFea}
-            mcpHistory={mcpHistory}
-            onExecuteMcpTool={handleExecuteMcpTool}
+            physics={physicsBundle}
+            fea={feaBundle}
+            mcp={{
+              history: mcpHistory,
+              onExecuteTool: handleExecuteMcpTool,
+            }}
+            destruction={destructionBundle}
+            rustBridge={rustBridgeBundle}
             externalActiveTab={externalInspectorTab}
-            simulationSubMode={simulationSubMode}
-            onChangeSimulationSubMode={(mode) => {
-              setSimulationSubMode(mode);
-              if (
-                mode === 'destruction' &&
-                activePreset !== 'gears_clash_destruction' &&
-                activePreset !== 'gear_overload_burst' &&
-                parts.length <= 1
-              ) {
-                loadScenePreset('gears_clash_destruction', quality);
-              }
+            referenceViews={referenceViewsBundle}
+            automation={{
+              onApplyOptimizedDag: (partId) => {
+                handleExecuteMcpTool('optimize_feature_tree', {
+                  part_id: partId,
+                  apply_best_plan: true,
+                });
+                showToast(
+                  `Оптимальный план DAG применен к детали ${partId} (топология и объем сохранены)`
+                );
+              },
+              onLoadUnoptimizedScenario: (scen: AiUnoptimizedScenario) => {
+                loadScenePreset(scen.id, quality);
+                showToast(`Загружена неоптимальная цепочка ИИ: ${scen.shortTag}`);
+              },
+              onSyncWithWindowsArtifact: (presetId, mode) => {
+                loadScenePreset(presetId, quality, mode);
+                showToast(
+                  `Synced 3D Viewport to Windows WGPU reference: ${presetId} (${mode})`
+                );
+              },
             }}
-            destructionConfig={destructionConfig}
-            destructionCache={destructionCache}
-            destructionFrame={destructionFrame}
-            isBakingDestruction={isBakingDestruction}
-            bakeProgressPct={bakeProgressPct}
-            bakeStageLabel={bakeStageLabel}
-            isDestructionCacheStale={isDestructionCacheStale}
-            destructionFieldMode={destructionFieldMode}
-            destructionDeformScale={destructionDeformScale}
-            nativeRustConnected={bridgeStatus.connectedToWindowsExe}
-            rustEndpointUrl={bridgeStatus.endpointUrl}
-            rustDiagnosticMessage={bridgeStatus.diagnosticMessage}
-            isProbingRust={isProbingRust}
-            rustAccuracyLevel={rustAccuracyLevel}
-            nativeBakeError={nativeBakeError}
-            canCancelBake={canCancelBake}
-            liveSolveStatus={liveFemStatus}
-            onChangeDestructionFieldMode={setDestructionFieldMode}
-            onChangeDestructionDeformScale={setDestructionDeformScale}
-            onChangeDestructionConfig={handleChangeDestructionConfig}
-            onSelectDestructionScenario={handleSelectDestructionScenario}
-            onBakeDestructionCache={handleBakeDestructionCache}
-            onClearDestructionCache={handleClearDestructionCache}
-            onSeekDestructionFrame={handleSeekDestructionFrame}
-            onExportDestructionCacheJson={handleExportDestructionCacheJson}
-            onChangeRustAccuracyLevel={setRustAccuracyLevel}
-            onConnectRustServer={handleConnectRustServer}
-            onCancelDestructionBake={handleCancelDestructionBake}
-            onDismissNativeBakeError={() => setNativeBakeError(null)}
-            onApplyOptimizedDag={(partId) => {
-              handleExecuteMcpTool('optimize_feature_tree', {
-                part_id: partId,
-                apply_best_plan: true,
-              });
-              showToast(
-                `Оптимальный план DAG применен к детали ${partId} (топология и объем сохранены)`
-              );
-            }}
-            onLoadUnoptimizedScenario={(scen: AiUnoptimizedScenario) => {
-              loadScenePreset(scen.id, quality);
-              showToast(`Загружена неоптимальная цепочка ИИ: ${scen.shortTag}`);
-            }}
-            onSyncWithWindowsArtifact={(presetId, mode) => {
-              loadScenePreset(presetId, quality, mode);
-              showToast(
-                `Synced 3D Viewport to Windows WGPU reference: ${presetId} (${mode})`
-              );
-            }}
+            sculpting={sculptingBundle}
           />
-        )}
-
-        {/* Non-Intrusive Toast Notification */}
-        {toastBanner && (
-          <div
-            className={`absolute top-12 left-1/2 -translate-x-1/2 z-40 max-w-[460px] px-3 py-1.5 rounded border shadow-lg flex items-center gap-2 text-[11px] font-mono ${
-              toastBanner.type === 'error'
-                ? 'bg-[#1f1215] border-[#ef4444] text-[#fca5a5]'
-                : 'bg-[#121922] border-[#38bdf8] text-[#e2e8f0]'
-            }`}
-          >
-            {toastBanner.type === 'error' ? (
-              <AlertTriangle className="w-3.5 h-3.5 shrink-0 text-[#ef4444]" />
-            ) : (
-              <CheckCircle2 className="w-3.5 h-3.5 shrink-0 text-[#10b981]" />
-            )}
-            <span className="truncate">{toastBanner.text}</span>
-          </div>
         )}
       </div>
 
@@ -4291,238 +4471,21 @@ export function App() {
         liveSolveStatus={liveFemStatus}
       />
 
-      {/* Modal 1: Cut Cylindrical Hole + DIN 6885 Keyway */}
-      {isHoleModalOpen && (
-        <div className="fixed inset-0 z-50 bg-black/65 flex items-center justify-center p-4">
-          <div className="bg-[#161a24] border border-[#2d3545] rounded-lg w-full max-w-md shadow-2xl overflow-hidden">
-            <div className="flex items-center justify-between px-4 py-3 bg-[#11141c] border-b border-[#262b36]">
-              <div className="flex items-center gap-2 text-xs font-semibold text-[#f1f5f9]">
-                <Scissors className="w-4 h-4 text-[#ef4444]" />
-                <span>Cut Bore + DIN 6885 Keyway (cut_hole)</span>
-              </div>
-              <button
-                onClick={() => setIsHoleModalOpen(false)}
-                className="text-[#94a3b8] hover:text-white cursor-pointer"
-              >
-                <X className="w-4 h-4" />
-              </button>
-            </div>
-
-            <form onSubmit={handleCutHoleSubmit} className="p-4 space-y-3 text-xs">
-              <div className="grid grid-cols-2 gap-3 font-mono">
-                <div>
-                  <label className="text-[11px] text-[#94a3b8] block mb-1">
-                    Hole Radius (mm):
-                  </label>
-                  <input
-                    type="number"
-                    step={0.5}
-                    value={holeRadiusMm}
-                    onChange={(e) => setHoleRadiusMm(Number(e.target.value))}
-                    className="w-full bg-[#0f1218] border border-[#2d3545] rounded px-2.5 py-1.5 text-[#f1f5f9]"
-                  />
-                </div>
-                <div>
-                  <label className="text-[11px] text-[#94a3b8] block mb-1">
-                    Drill Depth (mm):
-                  </label>
-                  <input
-                    type="number"
-                    step={1}
-                    value={holeDepthMm}
-                    onChange={(e) => setHoleDepthMm(Number(e.target.value))}
-                    className="w-full bg-[#0f1218] border border-[#2d3545] rounded px-2.5 py-1.5 text-[#f1f5f9]"
-                  />
-                </div>
-                <div>
-                  <label className="text-[11px] text-[#94a3b8] block mb-1">
-                    Offset X (mm):
-                  </label>
-                  <input
-                    type="number"
-                    step={1}
-                    value={holePosXMm}
-                    onChange={(e) => setHolePosXMm(Number(e.target.value))}
-                    className="w-full bg-[#0f1218] border border-[#2d3545] rounded px-2.5 py-1.5 text-[#f1f5f9]"
-                  />
-                </div>
-                <div>
-                  <label className="text-[11px] text-[#94a3b8] block mb-1">
-                    Drill Axis:
-                  </label>
-                  <select
-                    value={holeAxis}
-                    onChange={(e) => setHoleAxis(e.target.value as 'Z' | 'Y')}
-                    className="w-full bg-[#0f1218] border border-[#2d3545] rounded px-2.5 py-1.5 text-[#f1f5f9]"
-                  >
-                    <option value="Z">Z Axis (Front-to-Back)</option>
-                    <option value="Y">Y Axis (Top-to-Bottom)</option>
-                  </select>
-                </div>
-                <div>
-                  <label className="text-[11px] text-[#94a3b8] block mb-1">
-                    Keyway Width (mm):
-                  </label>
-                  <input
-                    type="number"
-                    step={0.5}
-                    value={holeKeywayWidthMm}
-                    onChange={(e) =>
-                      setHoleKeywayWidthMm(Number(e.target.value))
-                    }
-                    className="w-full bg-[#0f1218] border border-[#2d3545] rounded px-2.5 py-1.5 text-[#f1f5f9]"
-                  />
-                </div>
-                <div>
-                  <label className="text-[11px] text-[#94a3b8] block mb-1">
-                    Keyway Depth (mm):
-                  </label>
-                  <input
-                    type="number"
-                    step={0.5}
-                    value={holeKeywayDepthMm}
-                    onChange={(e) =>
-                      setHoleKeywayDepthMm(Number(e.target.value))
-                    }
-                    className="w-full bg-[#0f1218] border border-[#2d3545] rounded px-2.5 py-1.5 text-[#f1f5f9]"
-                  />
-                </div>
-              </div>
-
-              <div className="flex justify-end gap-2 pt-2 border-t border-[#262b36]">
-                <button
-                  type="button"
-                  onClick={() => setIsHoleModalOpen(false)}
-                  className="px-3 py-1.5 rounded bg-[#1d222d] text-[#cbd5e1] cursor-pointer"
-                >
-                  Cancel
-                </button>
-                <button
-                  type="submit"
-                  className="px-4 py-1.5 rounded bg-[#ef4444] hover:bg-[#dc2626] text-white font-semibold cursor-pointer"
-                >
-                  Execute cut_hole
-                </button>
-              </div>
-            </form>
-          </div>
-        </div>
-      )}
-
-      {/* Modal 2: Cut Helical Groove / ISO 68-1 Metric Thread */}
-      {isHelixModalOpen && (
-        <div className="fixed inset-0 z-50 bg-black/65 flex items-center justify-center p-4">
-          <div className="bg-[#161a24] border border-[#2d3545] rounded-lg w-full max-w-md shadow-2xl overflow-hidden">
-            <div className="flex items-center justify-between px-4 py-3 bg-[#11141c] border-b border-[#262b36]">
-              <div className="flex items-center gap-2 text-xs font-semibold text-[#f1f5f9]">
-                <Sparkles className="w-4 h-4 text-[#a855f7]" />
-                <span>Cut Helical Flute / ISO Thread (cut_helical_groove)</span>
-              </div>
-              <button
-                onClick={() => setIsHelixModalOpen(false)}
-                className="text-[#94a3b8] hover:text-white cursor-pointer"
-              >
-                <X className="w-4 h-4" />
-              </button>
-            </div>
-
-            <form onSubmit={handleCutHelixSubmit} className="p-4 space-y-3 text-xs">
-              <div className="grid grid-cols-2 gap-3 font-mono">
-                <div className="col-span-2">
-                  <label className="text-[11px] text-[#94a3b8] block mb-1">
-                    Helical Profile Type:
-                  </label>
-                  <select
-                    value={helixProfileType}
-                    onChange={(e) =>
-                      setHelixProfileType(
-                        e.target.value as 'metric_60' | 'circular'
-                      )
-                    }
-                    className="w-full bg-[#0f1218] border border-[#2d3545] rounded px-2.5 py-1.5 text-[#f1f5f9]"
-                  >
-                    <option value="metric_60">
-                      ISO 68-1 60° Metric Thread (Nut / Bolt)
-                    </option>
-                    <option value="circular">
-                      Circular Helical Flute (Twist Drill / Endmill)
-                    </option>
-                  </select>
-                </div>
-                <div>
-                  <label className="text-[11px] text-[#94a3b8] block mb-1">
-                    Helix Radius (mm):
-                  </label>
-                  <input
-                    type="number"
-                    step={0.5}
-                    value={helixRadiusMm}
-                    onChange={(e) => setHelixRadiusMm(Number(e.target.value))}
-                    className="w-full bg-[#0f1218] border border-[#2d3545] rounded px-2.5 py-1.5 text-[#f1f5f9]"
-                  />
-                </div>
-                <div>
-                  <label className="text-[11px] text-[#94a3b8] block mb-1">
-                    Groove Depth (mm):
-                  </label>
-                  <input
-                    type="number"
-                    step={0.1}
-                    value={helixGrooveRadiusMm}
-                    onChange={(e) =>
-                      setHelixGrooveRadiusMm(Number(e.target.value))
-                    }
-                    className="w-full bg-[#0f1218] border border-[#2d3545] rounded px-2.5 py-1.5 text-[#f1f5f9]"
-                  />
-                </div>
-                <div>
-                  <label className="text-[11px] text-[#94a3b8] block mb-1">
-                    Axial Pitch P (mm):
-                  </label>
-                  <input
-                    type="number"
-                    step={0.25}
-                    value={helixPitchMm}
-                    onChange={(e) => setHelixPitchMm(Number(e.target.value))}
-                    className="w-full bg-[#0f1218] border border-[#2d3545] rounded px-2.5 py-1.5 text-[#f1f5f9]"
-                  />
-                </div>
-                <div>
-                  <label className="text-[11px] text-[#94a3b8] block mb-1">
-                    Thread Starts:
-                  </label>
-                  <input
-                    type="number"
-                    min={1}
-                    max={6}
-                    value={helixStarts}
-                    onChange={(e) => setHelixStarts(Number(e.target.value))}
-                    className="w-full bg-[#0f1218] border border-[#2d3545] rounded px-2.5 py-1.5 text-[#f1f5f9]"
-                  />
-                </div>
-              </div>
-
-              <div className="flex justify-end gap-2 pt-2 border-t border-[#262b36]">
-                <button
-                  type="button"
-                  onClick={() => setIsHelixModalOpen(false)}
-                  className="px-3 py-1.5 rounded bg-[#1d222d] text-[#cbd5e1] cursor-pointer"
-                >
-                  Cancel
-                </button>
-                <button
-                  type="submit"
-                  className="px-4 py-1.5 rounded bg-[#a855f7] hover:bg-[#9333ea] text-white font-semibold cursor-pointer"
-                >
-                  Execute cut_helical_groove
-                </button>
-              </div>
-            </form>
-          </div>
-        </div>
-      )}
-      {/* Full Program Help Modal Dialog */}
-      {renderProgramHelpModal()}
+      {/* Extracted CAD Operation & Help Modals */}
+      <CutHoleModal
+        isOpen={isHoleModalOpen}
+        onClose={() => setIsHoleModalOpen(false)}
+        onSubmit={handleCutHoleSubmit}
+      />
+      <HelixFeatureModal
+        isOpen={isHelixModalOpen}
+        onClose={() => setIsHelixModalOpen(false)}
+        onSubmit={handleCutHelixSubmit}
+      />
+      <ShortcutsHelpModal
+        isOpen={isHelpOpen}
+        onClose={() => setIsHelpOpen(false)}
+      />
     </div>
   );
 }

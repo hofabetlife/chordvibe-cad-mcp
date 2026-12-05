@@ -1,4 +1,4 @@
-import { MaterialFailureMode, MaterialSpec } from '../types/cad';
+import type { MaterialFailureMode, MaterialSpec } from '../types/cad.ts';
 
 export interface MaterialValidationResult {
   valid: boolean;
@@ -434,12 +434,20 @@ export function normalizeMaterialSpec(
           ? Number(raw.ultimate_strength_mpa) * 1e6
           : defaults.ultimateStrengthPa;
 
+  const parseStrictFiniteNumber = (val: unknown): number => {
+    if (typeof val === 'number') return val;
+    if (typeof val === 'string' && val.trim().length > 0) return Number(val);
+    return Number.NaN;
+  };
+
   const hardeningModulusPa =
     raw.hardeningModulusPa != null
       ? Number(raw.hardeningModulusPa)
       : raw.hardening_modulus_pa != null
         ? Number(raw.hardening_modulus_pa)
-        : defaults.hardeningModulusPa;
+        : raw.hardening_modulus_gpa != null
+          ? parseStrictFiniteNumber(raw.hardening_modulus_gpa) * 1e9
+          : defaults.hardeningModulusPa;
 
   const fractureStrain =
     raw.fractureStrain != null

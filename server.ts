@@ -10,22 +10,34 @@ import {
   type LiveCoupledSimProgress,
   type PushLiveSnapshotPayload,
 } from './src/server/live_sync_store.ts';
+import {
+  buildUniqueTempStlPath,
+  resolveConfinedStaticFile,
+  resolveRustMcpPort,
+  resolveServerHost,
+} from './src/server/server_security.ts';
 import type { LiveSyncApiResponse } from './src/cad/live_sync_adapter.ts';
 
 const execFileAsync = promisify(execFile);
 
-const PORT = 3000;
-const RUST_MCP_PORT = 8080;
+const PORT = Number(process.env.PORT) || 3000;
+const HOST = resolveServerHost(process.env);
+const RUST_MCP_PORT = resolveRustMcpPort(process.env.RUST_MCP_PORT);
 const RUST_MCP_URL = `http://127.0.0.1:${RUST_MCP_PORT}/message`;
 const WORKSPACE_ROOT = process.cwd();
-const CARGO_TARGET_DIR = path.join(WORKSPACE_ROOT, 'target');
+const CARGO_TARGET_DIR = process.env.CARGO_TARGET_DIR || '/tmp/mcp-cad-target';
+const WORKSPACE_TARGET_DIR = path.join(WORKSPACE_ROOT, 'target');
 const RELEASE_BINARY_PATH = path.join(CARGO_TARGET_DIR, 'release', 'mcp-cad-server');
 const DEBUG_BINARY_PATH = path.join(CARGO_TARGET_DIR, 'debug', 'mcp-cad-server');
+const WORKSPACE_RELEASE_BINARY_PATH = path.join(WORKSPACE_TARGET_DIR, 'release', 'mcp-cad-server');
+const WORKSPACE_DEBUG_BINARY_PATH = path.join(WORKSPACE_TARGET_DIR, 'debug', 'mcp-cad-server');
 const CARGO_BIN = process.env.CARGO_BIN || '/root/.cargo/bin/cargo';
 
 function resolveRustBinaryPath(): string {
   if (fs.existsSync(RELEASE_BINARY_PATH)) return RELEASE_BINARY_PATH;
   if (fs.existsSync(DEBUG_BINARY_PATH)) return DEBUG_BINARY_PATH;
+  if (fs.existsSync(WORKSPACE_RELEASE_BINARY_PATH)) return WORKSPACE_RELEASE_BINARY_PATH;
+  if (fs.existsSync(WORKSPACE_DEBUG_BINARY_PATH)) return WORKSPACE_DEBUG_BINARY_PATH;
   return RELEASE_BINARY_PATH;
 }
 
@@ -149,7 +161,7 @@ async function callRustMcp(
 ) {
   const healthy = await ensureRustMcpServer();
   if (!healthy) {
-    throw new Error('Rust mcp-cad-server is not responding on port 8080');
+    throw new Error(`Rust mcp-cad-server is not responding on port ${RUST_MCP_PORT}`);
   }
   const response = await fetch(RUST_MCP_URL, {
     method: 'POST',
@@ -374,13 +386,44 @@ async function startServer() {
     }
   });
 
-  // 1. Health & Rust Engine Status
+  // 0f. Sync Reference Views (single or multi-view reference photos) for side-by-side CAD frame stitching
+  const referencesJsonPath = path.join(WORKSPACE_ROOT, '.mcp_live', 'references.json');
+  app.get('/api/live-sync/references', (_req, res) => {
+    try {
+      if (fs.existsSync(referencesJsonPath)) {
+        const raw = fs.readFileSync(referencesJsonPath, 'utf-8');
+        res.json({ ok: true, state: JSON.parse(raw) });
+        return;
+      }
+    } catch {
+      // Ignore parse errors
+    }
+    res.json({ ok: true, state: null });
+  });
+
+  app.post('/api/live-sync/references', (req, res) => {
+    try {
+      const dir = path.dirname(referencesJsonPath);
+      fs.mkdirSync(dir, { recursive: true });
+      fs.writeFileSync(
+        referencesJsonPath,
+        JSON.stringify(req.body?.state ?? null),
+        'utf-8'
+      );
+      res.json({ ok: true });
+    } catch (err) {
+      res.status(500).json({ error: String(err) });
+    }
+  });
+
+  // 1. Health & Rust Engine Status (non-blocking: never triggers a full cargo build on probe)
   app.get('/api/rust/status', async (_req, res) => {
-    const healthy = await ensureRustMcpServer();
+    const binaryExists = fs.existsSync(resolveRustBinaryPath());
+    const healthy = (await isRustServerHealthy()) || (binaryExists && (await ensureRustMcpServer()));
     res.json({
       healthy,
       rustPort: RUST_MCP_PORT,
-      binaryExists: fs.existsSync(resolveRustBinaryPath()),
+      binaryExists,
       cargoAvailable: fs.existsSync(CARGO_BIN),
       coupledSimProxy: true,
       logs: rustLogs.slice(-40),
@@ -455,7 +498,7 @@ async function startServer() {
       const healthy = await ensureRustMcpServer();
       if (!healthy) {
         res.status(503).json({
-          error: 'Rust mcp-cad-server is unavailable on port 8080',
+          error: `Rust mcp-cad-server is unavailable on port ${RUST_MCP_PORT}`,
         });
         return;
       }
@@ -557,7 +600,7 @@ async function startServer() {
     const healthy = await ensureRustMcpServer();
     if (!healthy) {
       res.status(503).json({
-        error: 'Rust mcp-cad-server is unavailable on port 8080',
+        error: `Rust mcp-cad-server is unavailable on port ${RUST_MCP_PORT}`,
       });
       return;
     }
@@ -613,10 +656,15 @@ async function startServer() {
   // 3. Export & stream binary STL buffer for any part directly from Rust engine
   app.get('/api/stl/:partId', async (req, res) => {
     const { partId } = req.params;
+    if (!isSafeId(partId)) {
+      res.status(400).json({ error: 'Invalid part_id format' });
+      return;
+    }
     const safeId = partId.replace(/[^a-zA-Z0-9_-]/g, '_');
-    const tmpStlPath = `/tmp/web_studio_${safeId}.stl`;
+    const tmpStlPath = buildUniqueTempStlPath(WORKSPACE_ROOT, partId);
 
     try {
+      fs.mkdirSync(path.dirname(tmpStlPath), { recursive: true });
       const rpcRes = await callRustMcp('tools/call', {
         name: 'export_stl',
         arguments: {
@@ -641,6 +689,14 @@ async function startServer() {
       res.send(stlBytes);
     } catch (err) {
       res.status(500).json({ error: String(err) });
+    } finally {
+      try {
+        if (fs.existsSync(tmpStlPath)) {
+          fs.unlinkSync(tmpStlPath);
+        }
+      } catch {
+        // Ignore cleanup errors for temporary export file
+      }
     }
   });
 
@@ -666,144 +722,54 @@ async function startServer() {
     res.json({ files });
   });
 
-  // 5. Run cargo test on workspace or specific crate
-  app.post('/api/rust/test', async (req, res) => {
-    const crate = typeof req.body?.crate === 'string' ? req.body.crate : 'workspace';
-    const args = crate === 'workspace' ? ['test', '--workspace'] : ['test', '-p', crate];
-
-    const start = Date.now();
-    try {
-      const { stdout, stderr } = await execFileAsync(CARGO_BIN, args, {
-        cwd: WORKSPACE_ROOT,
-        env: {
-          ...process.env,
-          CARGO_TARGET_DIR,
-          XDG_RUNTIME_DIR: '/tmp',
-          PATH: `/root/.cargo/bin:${process.env.PATH || ''}`,
-        },
-        maxBuffer: 10 * 1024 * 1024,
-      });
-      res.json({
-        success: true,
-        durationMs: Date.now() - start,
-        stdout,
-        stderr,
-      });
-    } catch (err: unknown) {
-      const e = err as { stdout?: string; stderr?: string; message?: string };
-      res.json({
-        success: false,
-        durationMs: Date.now() - start,
-        stdout: e.stdout || '',
-        stderr: e.stderr || e.message || String(err),
-      });
-    }
-  });
-
-  // 6. Git repository info & GitHub Push endpoint
-  app.get('/api/git/info', async (_req, res) => {
-    const hasEnvToken = Boolean(
-      process.env.GITHUB_TOKEN &&
-        process.env.GITHUB_TOKEN.trim() !== '' &&
-        process.env.GITHUB_TOKEN !== 'MY_GITHUB_TOKEN'
-    );
-    try {
-      const branchOut = await execFileAsync('git', ['rev-parse', '--abbrev-ref', 'HEAD'], {
-        cwd: WORKSPACE_ROOT,
-      });
-      const commitOut = await execFileAsync('git', ['log', '-1', '--oneline'], {
-        cwd: WORKSPACE_ROOT,
-      });
-      const statusOut = await execFileAsync('git', ['status', '--short'], {
-        cwd: WORKSPACE_ROOT,
-      });
-      const remoteOut = await execFileAsync('git', ['remote', 'get-url', 'origin'], {
-        cwd: WORKSPACE_ROOT,
-      });
-      res.json({
-        branch: branchOut.stdout.trim(),
-        lastCommit: commitOut.stdout.trim(),
-        status: statusOut.stdout.trim(),
-        remote: remoteOut.stdout.trim(),
-        hasEnvToken,
-      });
-    } catch (err) {
-      res.json({
-        branch: 'master',
-        lastCommit: '2fe786b feat(physics,viewer): add gear transmission kinematics',
-        status: String(err),
-        remote: 'https://github.com/hofabetlife/chordvibe-cad-mcp.git',
-        hasEnvToken,
-      });
-    }
-  });
-
-  app.post('/api/git/push', async (req, res) => {
-    const {
-      token,
-      branch = 'master',
-      commitMessage = 'chore: update from MCP-CAD Web Studio',
-      includeWebStudio = false,
-    } = req.body || {};
-
-    const effectiveToken =
-      (typeof token === 'string' && token.trim()) ||
-      (process.env.GITHUB_TOKEN && process.env.GITHUB_TOKEN !== 'MY_GITHUB_TOKEN'
-        ? process.env.GITHUB_TOKEN.trim()
-        : '');
-
-    if (!effectiveToken) {
-      res.status(400).json({
-        ok: false,
-        error:
-          'Укажите GitHub Personal Access Token (PAT) в поле ниже или добавьте GITHUB_TOKEN в Secrets панели AI Studio.',
-      });
+  // 5. Confined static asset handlers for /output/* and /qa/artifacts/* so missing files
+  // return strict HTTP 404 instead of falling through to SPA index.html (200 OK).
+  const serveConfinedAsset = (baseDir: string, req: express.Request, res: express.Response) => {
+    const subPath = req.path.replace(/^\/+/, '');
+    const resolved = resolveConfinedStaticFile(baseDir, subPath);
+    if (!resolved) {
+      res.status(400).json({ error: 'Invalid asset path' });
       return;
     }
-
-    try {
-      await execFileAsync('git', ['config', 'user.name', 'hofabetlife'], { cwd: WORKSPACE_ROOT });
-      await execFileAsync('git', ['config', 'user.email', 'hofabetlife@users.noreply.github.com'], {
-        cwd: WORKSPACE_ROOT,
-      });
-
-      if (includeWebStudio) {
-        await execFileAsync('git', ['add', '-A'], { cwd: WORKSPACE_ROOT });
-      } else {
-        await execFileAsync(
-          'git',
-          ['add', 'Cargo.toml', 'Cargo.lock', 'crates', 'examples', 'docs', 'README.md', 'PRD.md'],
-          { cwd: WORKSPACE_ROOT }
-        );
-      }
-
-      const status = await execFileAsync('git', ['status', '--porcelain'], { cwd: WORKSPACE_ROOT });
-      if (status.stdout.trim().length > 0) {
-        await execFileAsync('git', ['commit', '-m', commitMessage], { cwd: WORKSPACE_ROOT });
-      }
-
-      const authRemote = `https://x-access-token:${encodeURIComponent(effectiveToken)}@github.com/hofabetlife/chordvibe-cad-mcp.git`;
-      const pushOut = await execFileAsync('git', ['push', authRemote, `HEAD:${branch}`], {
-        cwd: WORKSPACE_ROOT,
-      });
-
-      res.json({
-        ok: true,
-        pushOut: `${pushOut.stdout}\n${pushOut.stderr}`.trim() || `Отправлено в origin/${branch}`,
-      });
-    } catch (err: unknown) {
-      const e = err as { stderr?: string; message?: string };
-      const sanitizedError = (e.stderr || e.message || String(err)).replace(
-        /x-access-token:[^@]+@/g,
-        'x-access-token:***@'
-      );
-      res.status(500).json({ ok: false, error: sanitizedError });
+    if (!fs.existsSync(resolved) || !fs.statSync(resolved).isFile()) {
+      res.status(404).json({ error: 'Asset not found' });
+      return;
     }
+    const lower = resolved.toLowerCase();
+    if (lower.endsWith('.stl')) {
+      res.setHeader('Content-Type', 'application/octet-stream');
+    } else if (lower.endsWith('.png')) {
+      res.setHeader('Content-Type', 'image/png');
+    } else if (lower.endsWith('.jpg') || lower.endsWith('.jpeg')) {
+      res.setHeader('Content-Type', 'image/jpeg');
+    } else if (lower.endsWith('.json')) {
+      res.setHeader('Content-Type', 'application/json');
+    }
+    res.sendFile(resolved);
+  };
+
+  app.use('/output', (req, res) => {
+    serveConfinedAsset(path.join(WORKSPACE_ROOT, 'output'), req, res);
+  });
+
+  app.use('/qa/artifacts', (req, res) => {
+    serveConfinedAsset(path.join(WORKSPACE_ROOT, 'qa', 'artifacts'), req, res);
+  });
+
+  // 6. Reject unknown /api/* routes with JSON 404 instead of SPA index.html fallback
+  app.use('/api', (_req, res) => {
+    res.status(404).json({ error: 'API endpoint not found' });
   });
 
   if (process.env.NODE_ENV !== 'production') {
     const vite = await createViteServer({
-      server: { middlewareMode: true },
+      server: {
+        middlewareMode: true,
+        hmr: false,
+        watch: {
+          ignored: ['**/target/**', '**/crates/**', '**/spikes/**'],
+        },
+      },
       appType: 'spa',
     });
     app.use(vite.middlewares);
@@ -815,8 +781,9 @@ async function startServer() {
     });
   }
 
-  app.listen(PORT, '0.0.0.0', () => {
-    const msg = `MCP-CAD Web Studio listening on http://localhost:${PORT}`;
+  app.listen(PORT, HOST, () => {
+    const displayHost = HOST === '0.0.0.0' ? 'localhost' : HOST;
+    const msg = `MCP-CAD Web Studio listening on http://${displayHost}:${PORT} (bind ${HOST})`;
     pushLog(msg);
     console.log(msg);
     if (fs.existsSync(resolveRustBinaryPath())) {

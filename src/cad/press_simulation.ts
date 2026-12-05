@@ -301,8 +301,8 @@ function extractHelixParams(part: CadPart, aabb: { size: Vec3 }, freeLengthM: nu
 
 /**
  * Detects a prismatic press / axial compression assembly from the current CAD parts and joints.
- * Handles assemblies built by MCP agents (e.g., `base_plate` + `spring_1` + `press_plate` + `press_slider`)
- * along any axis (X, Y, or Z).
+ * Handles assemblies built by MCP agents or users (e.g., `base_plate` + `spring_1` + `press_plate`,
+ * or a 2-part `cube` / `box` dropped onto or pressing against a helical `spring`) along any axis (X, Y, or Z).
  */
 export function detectPressAssembly(
   parts: readonly CadPart[],
@@ -321,6 +321,7 @@ export function detectPressAssembly(
   let basePart: CadPart | null = null;
   let pressPart: CadPart | null = null;
   let axisHint: Vec3 = [0, 0, 1];
+  let explicitSpecimen: CadPart | null = null;
 
   if (prismaticJoint) {
     const partA = visible.find((p) => p.id === prismaticJoint.partA) ?? null;
@@ -328,7 +329,14 @@ export function detectPressAssembly(
     axisHint = normalize3(prismaticJoint.axis);
 
     if (partA && partB) {
-      if (partA.isFixed && !partB.isFixed) {
+      if (isHelixPart(partA) && !isHelixPart(partB)) {
+        // Joint connects spring directly to cube/plate
+        explicitSpecimen = partA;
+        pressPart = partB;
+      } else if (isHelixPart(partB) && !isHelixPart(partA)) {
+        explicitSpecimen = partB;
+        pressPart = partA;
+      } else if (partA.isFixed && !partB.isFixed) {
         basePart = partA;
         pressPart = partB;
       } else if (partB.isFixed && !partA.isFixed) {
@@ -346,26 +354,64 @@ export function detectPressAssembly(
       basePart = visible.find((p) => p.isFixed && p.id !== pressPart?.id) ?? null;
     }
   } else {
-    // Fallback heuristic: fixed base + helical spring + movable press plate
+    // Fallback heuristic: helical spring + cube/plate (with or without a 3rd base_plate)
     const helix = visible.find((p) => isHelixPart(p));
-    const fixedParts = visible.filter((p) => p.isFixed);
-    const movablePlates = visible.filter(
-      (p) => !p.isFixed && p !== helix && isPlateOrBaseName(p)
-    );
-    if (helix && fixedParts.length >= 1 && movablePlates.length >= 1) {
-      basePart = fixedParts[0];
-      pressPart = movablePlates[0];
-      const delta = sub3(getWorldAabb(basePart).center, getWorldAabb(pressPart).center);
-      axisHint = normalize3(delta);
+    if (helix) {
+      const others = visible.filter((p) => p.id !== helix.id);
+      const fixedOthers = others.filter((p) => p.isFixed);
+      const movableOthers = others.filter((p) => !p.isFixed);
+
+      if (fixedOthers.length >= 1 && movableOthers.length >= 1) {
+        basePart = fixedOthers[0];
+        pressPart =
+          movableOthers.find((p) => isPlateOrBaseName(p)) ?? movableOthers[0];
+        const delta = sub3(getWorldAabb(basePart).center, getWorldAabb(pressPart).center);
+        axisHint = normalize3(delta);
+      } else if (others.length === 1) {
+        // 2-part assembly: e.g., a cube/box dropped or pressed onto a helical spring
+        pressPart = others[0];
+        explicitSpecimen = helix;
+        const delta = sub3(getWorldAabb(helix).center, getWorldAabb(pressPart).center);
+        if (len3(delta) > 1e-4) {
+          // Snap to principal axis if close, else use center-to-center vector
+          const axAbs = [Math.abs(delta[0]), Math.abs(delta[1]), Math.abs(delta[2])];
+          if (axAbs[1] >= axAbs[0] && axAbs[1] >= axAbs[2]) {
+            axisHint = [0, delta[1] >= 0 ? 1 : -1, 0];
+          } else if (axAbs[2] >= axAbs[0] && axAbs[2] >= axAbs[1]) {
+            axisHint = [0, 0, delta[2] >= 0 ? 1 : -1];
+          } else {
+            axisHint = [delta[0] >= 0 ? 1 : -1, 0, 0];
+          }
+        } else {
+          axisHint = [0, -1, 0];
+        }
+      } else if (movableOthers.length >= 2) {
+        // Sort along dominant separation axis: one acts as base, one as pressing cube/plate
+        const hCenter = getWorldAabb(helix).center;
+        const sorted = [...movableOthers].sort(
+          (a, b) =>
+            len3(sub3(getWorldAabb(a).center, hCenter)) -
+            len3(sub3(getWorldAabb(b).center, hCenter))
+        );
+        pressPart = sorted[0];
+        basePart = sorted[1];
+        const delta = sub3(getWorldAabb(basePart).center, getWorldAabb(pressPart).center);
+        axisHint = normalize3(delta);
+      }
     }
   }
 
   if (!pressPart) return null;
 
-  // Specimen parts are all other movable parts (preferring springs / parts between press and base)
-  const candidates = visible.filter(
-    (p) => p.id !== pressPart!.id && p.id !== basePart?.id && !p.isFixed
-  );
+  // Specimen parts are all other parts (preferring springs / parts between press and base)
+  const candidates = explicitSpecimen
+    ? [explicitSpecimen]
+    : visible.filter(
+        (p) =>
+          p.id !== pressPart!.id &&
+          p.id !== basePart?.id &&
+          (!p.isFixed || isHelixPart(p))
+      );
   if (candidates.length === 0) return null;
 
   const specimenParts = [...candidates].sort((a, b) => {
@@ -428,7 +474,7 @@ export function detectPressAssembly(
       Math.max(1e-12, 8 * Math.pow(meanCoilDiameterM, 3) * hp.activeCoils);
     solidHeightM = Math.max(
       freeLengthM * 0.22,
-      Math.min(freeLengthM * 0.62, hp.activeCoils * wireDiameterM)
+      Math.min(freeLengthM * 0.65, (hp.activeCoils + 1.0) * wireDiameterM * 1.02)
     );
   } else {
     const areaM2 = Math.max(1e-5, (primarySpecimen.mesh.volume || 1e-5) / freeLengthM);
@@ -437,16 +483,24 @@ export function detectPressAssembly(
   }
 
   // Respect prismatic joint travel limit if specified, otherwise compress to solid height
-  let maxStrokeM = Math.max(0.002, freeLengthM - solidHeightM);
-  if (prismaticJoint?.limits) {
+  const specimenCompLimitM = Math.max(0.002, freeLengthM - solidHeightM);
+  let maxStrokeM = specimenCompLimitM;
+  if (prismaticJoint?.limits && prismaticJoint.limits.length === 2) {
     const [l0, l1] = prismaticJoint.limits;
-    const jointSpan = Math.abs(l1 - l0);
-    if (jointSpan > 1e-4) {
-      // Joint limits are always stored in SI meters (e.g. [0, -0.036] -> 0.036 m, or [-1.5, 1.5] -> 3.0 m)
-      const limitM = jointSpan;
-      // Never let press plate penetrate past the base plate!
-      const clearanceToBase = Math.max(0.002, baseFaceS - pressMaxS - solidHeightM * 0.32);
-      maxStrokeM = Math.min(limitM, clearanceToBase);
+    if (Number.isFinite(l0) && Number.isFinite(l1)) {
+      const jointSpan = Math.abs(l1 - l0);
+      if (jointSpan > 1e-4) {
+        // Joint limits are always stored in SI meters (e.g. [0, -0.036] -> 0.036 m, or [-1.5, 1.5] -> 3.0 m).
+        // `maxStrokeM` is pure specimen compression (bakePressDestructionCache adds `initialGapM`
+        // separately), so subtract `initialGapM` from both joint travel and base clearance to avoid
+        // double-counting the air gap or penetrating past the specimen's solid height on the base.
+        const availableJointCompM = Math.max(0, jointSpan - initialGapM);
+        const clearanceToBase = Math.max(
+          0.002,
+          Math.min(specimenCompLimitM, baseFaceS - pressMaxS - initialGapM - solidHeightM)
+        );
+        maxStrokeM = Math.min(availableJointCompM, clearanceToBase);
+      }
     }
   }
 
@@ -454,9 +508,11 @@ export function detectPressAssembly(
     prismaticJoint && prismaticJoint.motorTorqueNm > 0
       ? prismaticJoint.motorTorqueNm
       : 0;
+  // Ensure default cube drop / press impact force is sufficient to reach coil bind & test material strength
+  const bindForceRefN = stiffnessNPerM * maxStrokeM * 1.35;
   const maxForceN = Math.max(
     50,
-    jointForceN > 0 ? jointForceN : fallbackForceN ?? 2000
+    jointForceN > 0 ? jointForceN : fallbackForceN ?? Math.max(2000, bindForceRefN)
   );
 
   return {
@@ -658,7 +714,7 @@ function buildSpecimenShards(
 }
 
 interface HelixKinematicsData {
-  /** Local orthonormal basis in part-local coordinates: eU x eV = eAx (eAx = pushDir) */
+  /** Local orthonormal basis in part-local coordinates: eU x eV = eAx (oriented toward base along compression) */
   eU: Vec3;
   eV: Vec3;
   eAx: Vec3;
@@ -690,7 +746,7 @@ interface HelixKinematicsData {
 /**
  * Extracts exact Kirchhoff helical rod coordinates `(u, u_rad, u_bin, u_tan)` for every vertex
  * of a helical coil spring mesh so compression deforms the 3D centerline without squashing the
- * circular wire cross-section.
+ * circular wire cross-section or jumping across coils at the ±π azimuth seam.
  */
 function buildHelixKinematicsData(
   part: CadPart,
@@ -701,7 +757,64 @@ function buildHelixKinematicsData(
   if (vCount < 16) return null;
 
   const invPartQ = quatConjugate(quatFromEulerXYZ(part.rotation));
-  const eAx = normalize3(rotateVecByQuat(press.pushDir, invPartQ));
+  const pushLocal = normalize3(rotateVecByQuat(press.pushDir, invPartQ));
+
+  // Detect the true geometric cylinder axis of the helix in part-local coordinates
+  // (evaluating pushLocal and the 3 canonical axes X, Y, Z to find the axis with the tightest annular radial band)
+  const candAxes: Vec3[] = [
+    pushLocal,
+    [0, 0, 1],
+    [0, 1, 0],
+    [1, 0, 0],
+  ];
+  let eAx: Vec3 = pushLocal;
+  let bestAxisQuality = -1;
+
+  for (const rawCand of candAxes) {
+    let cand = normalize3(rawCand);
+    if (dot3(cand, pushLocal) < -1e-4) {
+      cand = scale3(cand, -1);
+    }
+    const refV: Vec3 = Math.abs(cand[0]) < 0.8 ? [1, 0, 0] : [0, 1, 0];
+    const uAx = normalize3(cross3(refV, cand));
+    const vAx = normalize3(cross3(cand, uAx));
+
+    let uMinC = Infinity, uMaxC = -Infinity;
+    let vMinC = Infinity, vMaxC = -Infinity;
+    const stride = Math.max(1, Math.floor(vCount / 300));
+    for (let i = 0; i < vCount; i += stride) {
+      const o = i * 3;
+      const pu = verts[o] * uAx[0] + verts[o + 1] * uAx[1] + verts[o + 2] * uAx[2];
+      const pv = verts[o] * vAx[0] + verts[o + 1] * vAx[1] + verts[o + 2] * vAx[2];
+      if (pu < uMinC) uMinC = pu;
+      if (pu > uMaxC) uMaxC = pu;
+      if (pv < vMinC) vMinC = pv;
+      if (pv > vMaxC) vMaxC = pv;
+    }
+    const cuC = 0.5 * (uMinC + uMaxC);
+    const cvC = 0.5 * (vMinC + vMaxC);
+    let rMinC = Infinity, rMaxC = -Infinity;
+    for (let i = 0; i < vCount; i += stride) {
+      const o = i * 3;
+      const pu = verts[o] * uAx[0] + verts[o + 1] * uAx[1] + verts[o + 2] * uAx[2] - cuC;
+      const pv = verts[o] * vAx[0] + verts[o + 1] * vAx[1] + verts[o + 2] * vAx[2] - cvC;
+      const r = Math.hypot(pu, pv);
+      if (r < rMinC) rMinC = r;
+      if (r > rMaxC) rMaxC = r;
+    }
+    // A true helix has an open hollow core (rMinC > 0.15 * rMaxC) and roughly circular cross-section
+    const aspect =
+      Math.min(uMaxC - uMinC, vMaxC - vMinC) /
+      Math.max(1e-6, Math.max(uMaxC - uMinC, vMaxC - vMinC));
+    const hollowRatio = rMinC / Math.max(1e-6, rMaxC);
+    const alignBonus = 0.15 * Math.max(0, dot3(cand, pushLocal));
+    const quality = hollowRatio * aspect + alignBonus;
+    if (quality > bestAxisQuality) {
+      bestAxisQuality = quality;
+      eAx = cand;
+    }
+  }
+
   const refVec: Vec3 = Math.abs(eAx[0]) < 0.8 ? [1, 0, 0] : [0, 1, 0];
   const eU = normalize3(cross3(refVec, eAx));
   const eV = normalize3(cross3(eAx, eU));
@@ -753,8 +866,17 @@ function buildHelixKinematicsData(
     if (r > rMax) rMax = r;
   }
 
-  const R = 0.5 * (rMin + rMax);
-  const rW = 0.5 * (rMax - rMin);
+  let R = 0.5 * (rMin + rMax);
+  let rW = 0.5 * (rMax - rMin);
+  const helixNode = part.dag.find((n) => n.type === 'helix');
+  const hpRaw = (helixNode?.params ?? {}) as Record<string, unknown>;
+  const toMeters = (v: number) => (v > 0.5 ? v * 1e-3 : v);
+  if (typeof hpRaw.helix_radius === 'number' && hpRaw.helix_radius > 0) {
+    R = toMeters(hpRaw.helix_radius);
+  }
+  if (typeof hpRaw.wire_radius === 'number' && hpRaw.wire_radius > 0) {
+    rW = toMeters(hpRaw.wire_radius);
+  }
   if (!(R > 1e-4) || !(rW > 5e-5) || rW >= R * 0.85) return null;
 
   // Estimate pitch P by clustering outer-ridge vertices in the densest azimuthal sector
@@ -780,43 +902,45 @@ function buildHelixKinematicsData(
     }
   }
 
-  let pitchEst = press.freeLengthM / 5.5;
-  const helixNode = part.dag.find((n) => n.type === 'helix');
-  const hpRaw = (helixNode?.params ?? {}) as Record<string, unknown>;
+  let pitchEst = L0 / 5.5;
+  let hasDagPitch = false;
   if (typeof hpRaw.pitch === 'number' && hpRaw.pitch > 0) {
-    const dagP = hpRaw.pitch > 0.5 ? hpRaw.pitch * 1e-3 : hpRaw.pitch;
-    if (dagP > 2 * rW && dagP < L0 * 0.95) {
+    const dagP = toMeters(hpRaw.pitch);
+    if (dagP > 1.8 * rW && dagP < L0 * 0.95) {
       pitchEst = dagP;
+      hasDagPitch = true;
     }
   }
 
-  const secVals = sectorBuckets[bestSectorIdx];
-  if (secVals.length >= 2) {
-    secVals.sort((a, b) => a - b);
-    const clusterMeans: number[] = [];
-    let sum = secVals[0];
-    let cnt = 1;
-    const gapTol = Math.max(1.5 * rW, pitchEst * 0.35);
-    for (let i = 1; i < secVals.length; i++) {
-      if (secVals[i] - secVals[i - 1] <= gapTol) {
-        sum += secVals[i];
-        cnt++;
-      } else {
-        clusterMeans.push(sum / cnt);
-        sum = secVals[i];
-        cnt = 1;
+  if (!hasDagPitch) {
+    const secVals = sectorBuckets[bestSectorIdx];
+    if (secVals.length >= 2) {
+      secVals.sort((a, b) => a - b);
+      const clusterMeans: number[] = [];
+      let sum = secVals[0];
+      let cnt = 1;
+      const gapTol = Math.max(1.5 * rW, pitchEst * 0.35);
+      for (let i = 1; i < secVals.length; i++) {
+        if (secVals[i] - secVals[i - 1] <= gapTol) {
+          sum += secVals[i];
+          cnt++;
+        } else {
+          clusterMeans.push(sum / cnt);
+          sum = secVals[i];
+          cnt = 1;
+        }
       }
-    }
-    clusterMeans.push(sum / cnt);
-    if (clusterMeans.length >= 2) {
-      const diffs: number[] = [];
-      for (let k = 1; k < clusterMeans.length; k++) {
-        const d = clusterMeans[k] - clusterMeans[k - 1];
-        if (d > 1.8 * rW) diffs.push(d);
-      }
-      if (diffs.length > 0) {
-        diffs.sort((a, b) => a - b);
-        pitchEst = diffs[Math.floor(diffs.length / 2)];
+      clusterMeans.push(sum / cnt);
+      if (clusterMeans.length >= 2) {
+        const diffs: number[] = [];
+        for (let k = 1; k < clusterMeans.length; k++) {
+          const d = clusterMeans[k] - clusterMeans[k - 1];
+          if (d > 1.8 * rW) diffs.push(d);
+        }
+        if (diffs.length > 0) {
+          diffs.sort((a, b) => a - b);
+          pitchEst = diffs[Math.floor(diffs.length / 2)];
+        }
       }
     }
   }
@@ -871,16 +995,29 @@ function buildHelixKinematicsData(
     if (Math.abs(denom) > 1e-12) {
       const dSlope = (n * sumXY - sumX * sumY) / denom;
       const dPhi0 = (sumY - dSlope * sumX) / n;
-      kSlope += dSlope;
+      if (!hasDagPitch) {
+        kSlope += dSlope;
+      }
       phiMid = wrapAnglePi(phiMid + dPhi0);
     }
   }
 
-  const pitch0 = (2 * Math.PI) / Math.max(1e-6, Math.abs(kSlope));
+  const pitch0 = hasDagPitch
+    ? pitchEst
+    : (2 * Math.PI) / Math.max(1e-6, Math.abs(kSlope));
   const cPitch = pitch0 / (2 * Math.PI);
 
   // Closest point parameter t_i on centerline:
   // s_c(t) = sMid - cPitch * t, phi_c(t) = phiMid - bestH * t
+  // Note: since phi_c(t) = phiMid - bestH * t, dPhi = wrapAnglePi(phi_i - phiApprox) = -bestH * (t - tApprox),
+  // so t = tApprox - bestH * dPhi when bestH = +1, wait:
+  // (-bestH) * (-bestH) = +1, so t - tApprox = -bestH * dPhi ONLY when phi_c(t) = phiMid - bestH * t!
+  // Let's verify: phi_i - phiApprox = (phiMid - bestH * t) - (phiMid - bestH * tApprox) = -bestH * (t - tApprox).
+  // Multiplying both sides by (-bestH) since bestH^2 = 1 gives:
+  // (-bestH) * dPhi = (-bestH)*(-bestH)*(t - tApprox) = t - tApprox => t = tApprox - bestH * dPhi.
+  // AND to prevent any branch-cut jump when |ps - s_c(t)| > 0.45 * pitch0, we search the 3 nearest
+  // integer turns k in {-1, 0, +1} around tApprox and pick the 3D centerline point with minimum
+  // Euclidean distance to (px, py, ps)!
   const rawT = new Float32Array(vCount);
   let tMin = Infinity;
   let tMax = -Infinity;
@@ -893,8 +1030,25 @@ function buildHelixKinematicsData(
     const tApprox = (sMid - ps) / cPitch;
     const phiApprox = phiMid - bestH * tApprox;
     const dPhi = wrapAnglePi(phiArr[i] - phiApprox);
-    let t = tApprox - bestH * dPhi;
+    const tSeedBase = tApprox - bestH * dPhi;
 
+    // Evaluate k in {-1, 0, +1} turns around tSeedBase and pick the true 3D closest turn
+    let bestT = tSeedBase;
+    let bestDistSq = Infinity;
+    for (let kTurn = -1; kTurn <= 1; kTurn++) {
+      const tCand = tSeedBase + kTurn * 2 * Math.PI;
+      const phiC = phiMid - bestH * tCand;
+      const dxC = R * Math.cos(phiC) - px;
+      const dyC = R * Math.sin(phiC) - py;
+      const dsC = sMid - cPitch * tCand - ps;
+      const d2 = dxC * dxC + dyC * dyC + dsC * dsC;
+      if (d2 < bestDistSq) {
+        bestDistSq = d2;
+        bestT = tCand;
+      }
+    }
+
+    let t = bestT;
     for (let it = 0; it < 3; it++) {
       const phi = phiMid - bestH * t;
       const cosP = Math.cos(phi);
@@ -1000,7 +1154,7 @@ function buildHelixKinematicsData(
 /**
  * Evaluates true Kirchhoff helical rod compression, progressive coil-to-coil bind contact,
  * arc-length radial barreling, torsional wind-up, and plastic lateral buckling without squashing
- * the wire cross-section.
+ * the wire cross-section or allowing adjacent coils to interpenetrate.
  */
 function evaluateHelixDeformationField(
   part: CadPart,
@@ -1040,7 +1194,16 @@ function evaluateHelixDeformationField(
   const tauWahlPa =
     (press.wahlFactor * 8 * appliedForceN * press.meanCoilDiameterM) /
     Math.max(1e-12, Math.PI * Math.pow(press.wireDiameterM, 3));
-  const nominalPeakMPa = Math.min(4500, (tauWahlPa * 1.15) / 1e6);
+  const elasticDrivingMPa = Math.min(4500, (tauWahlPa * Math.sqrt(3)) / 1e6);
+  // J2 elastoplastic Cauchy stress saturation: above yieldMPa, physical Cauchy stress follows
+  // work-hardening up to ~2.15 * yieldMPa so the Von Mises legend scale stays physically calibrated
+  const nominalPeakMPa =
+    elasticDrivingMPa <= yieldMPa
+      ? elasticDrivingMPa
+      : Math.min(
+          yieldMPa * 2.15,
+          yieldMPa + (elasticDrivingMPa - yieldMPa) * 0.22
+        );
 
   // Measure previous accumulated mean plastic strain to drive continuous irreversible plastic buckling
   let meanPlasticPrev = 0;
@@ -1054,20 +1217,19 @@ function evaluateHelixDeformationField(
   const P0 = helix.pitch0;
   const N = helix.turns;
 
-  // Target compressed centerline span H_curr (anchored at u=0 base end, compressed at u=1 press end)
-  const Hcurr = Math.max(wireDiam * 1.15, H0 - Math.max(0, compressionM));
-  const Pavg = Hcurr / Math.max(0.5, N);
-  const Pbind = wireDiam * 0.992;
-  const Pfloor =
-    Pavg >= Pbind
-      ? Pbind
-      : Math.max(Pavg * 0.9, Pbind - (Pbind - Pavg) * 1.15);
+  // Strict non-penetration pitch floor: adjacent coil centerlines can NEVER come closer than
+  // Pbind = wireDiam * 1.03, guaranteeing physical clearance between adjacent coil surfaces!
+  const Pbind = wireDiam * 1.03;
+  const HsolidCenterline = N * Pbind;
+  const Hcurr = Math.max(HsolidCenterline, H0 - Math.max(0, compressionM));
+  const Pavg = Math.max(Pbind, Hcurr / Math.max(0.5, N));
+  const Pfloor = Pbind;
 
-  const bindStrokeRef = Math.max(1e-4, H0 - N * Pbind);
-  const bindRatio = clamp(compressionM / bindStrokeRef, 0, 1.25);
-  const overCrushM = Math.max(0, N * Pbind - Hcurr);
-  const overCrushRatio = clamp(overCrushM / Math.max(1e-4, N * Pbind * 0.28), 0, 1);
-  const plasticNorm = clamp(meanPlasticPrev / 0.045, 0, 1);
+  const bindStrokeRef = Math.max(1e-4, H0 - HsolidCenterline);
+  const bindRatio = clamp(compressionM / bindStrokeRef, 0, 1.35);
+  const overCrushM = Math.max(0, HsolidCenterline - (H0 - Math.max(0, compressionM)));
+  const overCrushRatio = clamp(overCrushM / Math.max(1e-4, HsolidCenterline * 0.25), 0, 1);
+  const plasticNorm = clamp(meanPlasticPrev / 0.04, 0, 1);
 
   // Solve progressive non-uniform coil pitch p[k] >= Pfloor with mean(p) = Pavg
   const M = 128;
@@ -1075,8 +1237,8 @@ function evaluateHelixDeformationField(
   const weightGrid = new Float64Array(M);
   for (let k = 0; k < M; k++) {
     const uMid = (k + 0.5) / M;
-    // Active mid-coils are ~45% more compliant than plate-seated end turns -> center coils bind first
-    weightGrid[k] = 0.8 + 0.38 * Math.sin(Math.PI * uMid);
+    // Active mid-coils are ~35% more compliant than plate-seated end turns -> center coils bind first
+    weightGrid[k] = 0.82 + 0.36 * Math.sin(Math.PI * uMid);
   }
 
   let lamLo = 0;
@@ -1098,7 +1260,7 @@ function evaluateHelixDeformationField(
     sumP += pk;
   }
   const avgSolved = sumP / M;
-  const corrScale = avgSolved > 1e-9 ? Pavg / avgSolved : 1;
+  const corrScale = avgSolved > 1e-9 ? Math.max(1.0, Pavg / avgSolved) : 1;
 
   // Build deformed centerline nodes C_def[0..M] and orthonormal frames (T, e_r, e_b)
   const cX = new Float64Array(M + 1);
@@ -1111,7 +1273,7 @@ function evaluateHelixDeformationField(
   sGrid[0] = helix.sBaseCenter;
   const dTurns = N / M;
   for (let k = 0; k < M; k++) {
-    const pk = pitchGrid[k] * corrScale;
+    const pk = Math.max(Pfloor, pitchGrid[k] * corrScale);
     pitchGrid[k] = pk;
     sGrid[k + 1] = sGrid[k] - pk * dTurns;
   }
@@ -1121,28 +1283,26 @@ function evaluateHelixDeformationField(
     const pk = k === 0 ? pitchGrid[0] : k === M ? pitchGrid[M - 1] : 0.5 * (pitchGrid[k - 1] + pitchGrid[k]);
     nodePitch[k] = pk;
 
-    // Wire arc-length conservation as local pitch drops from P0 to pk
+    // Wire arc-length conservation as local pitch drops from P0 to pk (smoothly distributed across turns)
     const rArc = Math.sqrt(
       R0 * R0 + Math.max(0, P0 * P0 - pk * pk) / (4 * Math.PI * Math.PI)
     );
     const endClamp = Math.sin(Math.PI * u);
     const barrelBoost =
       1 +
-      (0.035 * Math.min(1, bindRatio) + 0.085 * plasticNorm + 0.075 * overCrushRatio) *
+      (0.03 * Math.min(1, bindRatio) + 0.06 * plasticNorm + 0.05 * overCrushRatio) *
         Math.pow(endClamp, 0.85);
-    const coilSlipStagger =
-      overCrushM * 0.44 * endClamp * Math.cos(Math.PI * N * u);
-    const rDef = (R0 + (rArc - R0) * endClamp) * barrelBoost + coilSlipStagger;
+    const rDef = (R0 + (rArc - R0) * (0.35 + 0.65 * endClamp)) * barrelBoost;
 
-    // Clamped torsional wind-up & plastic lateral buckling bow
+    // Clamped torsional wind-up & gentle plastic lateral bow (strictly monotonic across u so coils never cross)
     const deltaTheta =
       -helix.handedness *
-      (0.12 * Math.min(1, bindRatio) + 0.16 * plasticNorm) *
+      (0.08 * Math.min(1, bindRatio) + 0.12 * plasticNorm) *
       Math.sin(Math.PI * u);
     const theta = helix.phiBase - helix.handedness * u * helix.totalSweep + deltaTheta;
     thGrid[k] = theta;
 
-    const buckleAmp = R0 * (0.11 * plasticNorm + 0.17 * overCrushRatio);
+    const buckleAmp = R0 * (0.08 * plasticNorm + 0.10 * overCrushRatio);
     const buckleEnv = Math.pow(endClamp, 1.35);
 
     cX[k] = rDef * Math.cos(theta) + buckleAmp * buckleEnv * 0.86;
@@ -1179,11 +1339,12 @@ function evaluateHelixDeformationField(
     ebX[k] = eb[0]; ebY[k] = eb[1]; ebS[k] = eb[2];
   }
 
-  // Keep cross-section circular through bind; mild Poisson contact bulge only under over-crush
-  const scaleRad = 1 + 0.07 * overCrushRatio;
-  const scaleBin = 1 - 0.05 * overCrushRatio;
-  const sPlatePress = helix.sNear + Math.max(0, compressionM);
-  const sPlateBase = helix.sFar;
+  // Keep wire cross-section circular and non-overlapping (scaleBin <= 1.0 prevents axial overlap)
+  const scaleRad = 1 + 0.03 * overCrushRatio;
+  const scaleBin = 1 - 0.03 * overCrushRatio;
+  const actualCenterlineComp = Math.max(0, helix.sBaseCenter - cS[M] - helix.freeCenterlineH);
+  const sPlatePress = Math.min(cS[M] - rW, helix.sNear + Math.min(Math.max(0, compressionM), H0 - HsolidCenterline + actualCenterlineComp));
+  const sPlateBase = Math.max(cS[0] + rW, helix.sFar);
 
   let peakStressMPa = 0;
   let maxDispMm = 0;
@@ -1251,34 +1412,46 @@ function evaluateHelixDeformationField(
     const dMm = Math.hypot(dx, dy, dz) * 1000;
     if (dMm > maxDispMm) maxDispMm = dMm;
 
-    // Physical Wahl inner-coil curvature stress concentration + local coil-bind contact loading
+    // Physical Wahl inner-coil curvature stress concentration + Hertzian end-bearing contact
+    // pressure at the pressed start/end turn (`u -> 1` and `u -> 0`) so the start of the spring
+    // on the plane pressed by the cube shows high compressive/bearing stress instead of blue (0 MPa)!
     const uRadNorm = clamp(helix.vertRad[vi] / Math.max(1e-5, rW), -1, 1);
     const innerCoilFactor = 0.5 - 0.5 * uRadNorm; // 1.0 on inner coil face, 0.0 on outer face
-    const innerCoilBoost = 0.64 + 0.36 * innerCoilFactor;
+    const pressEndContact = Math.exp(-Math.pow((1 - u) / 0.14, 2));
+    const baseEndContact = Math.exp(-Math.pow(u / 0.14, 2));
+    const endBearingFactor = Math.max(pressEndContact, 0.85 * baseEndContact);
+
+    // At the pressed end turn, the whole wire cross-section carries high Hertzian contact + bending stress
+    const innerCoilBoost =
+      0.72 + 0.28 * innerCoilFactor + 0.24 * endBearingFactor * (1 - innerCoilFactor * 0.5);
 
     const pLocal = nodePitch[k0] + (nodePitch[k1] - nodePitch[k0]) * frac;
     const localClosure = clamp((P0 - pLocal) / Math.max(1e-5, P0 - Pfloor), 0, 1);
     const midEnv = Math.sin(Math.PI * u);
-    const axialProfile = 0.58 + 0.42 * (0.3 + 0.45 * midEnv + 0.25 * localClosure);
+    const axialProfile = Math.max(
+      0.86 + 0.14 * midEnv + 0.12 * localClosure,
+      0.92 + 0.16 * pressEndContact + 0.10 * baseEndContact
+    );
 
     const localStress = nominalPeakMPa * innerCoilBoost * axialProfile;
+    const localDrivingStress = elasticDrivingMPa * innerCoilBoost * axialProfile;
     stressArr[vi] = localStress;
     stressSqSum += localStress * localStress;
     if (localStress > peakStressMPa) peakStressMPa = localStress;
 
-    if (localStress > yieldMPa && dt > 0) {
-      const overstress = localStress - yieldMPa;
+    if (localDrivingStress > yieldMPa && dt > 0) {
+      const overstress = localDrivingStress - yieldMPa;
       const dEp =
-        (overstress / (hardeningMPa + youngsMPa * 0.045)) * dt * 1.65;
-      const nextEp = Math.min(epsFrac * 1.6, accumPlastic[vi] + dEp);
+        (overstress / (hardeningMPa + youngsMPa * 0.032)) * dt * 2.15;
+      const nextEp = Math.min(epsFrac * 1.8, accumPlastic[vi] + dEp);
       const inc = nextEp - accumPlastic[vi];
       accumPlastic[vi] = nextEp;
       plasticIncSum += inc;
 
       const dmgInc =
         (inc / epsFrac) *
-        (0.75 + 0.85 * innerCoilBoost) *
-        (0.75 + 0.65 * brittleness);
+        (0.85 + 0.95 * innerCoilBoost) *
+        (0.85 + 0.65 * brittleness);
       accumDamage[vi] = Math.min(1.0, accumDamage[vi] + dmgInc);
     }
 
@@ -1716,6 +1889,15 @@ export function bakePressDestructionCache(
   let maxEnergyOverallJ = 1e-4;
   let totalFractureEnergyJ = 0;
 
+  const primaryHelix = helixByPart.get(primarySpec.id) ?? null;
+  const maxNonPenetratingCompM = primaryHelix
+    ? Math.max(
+        0.001,
+        primaryHelix.freeCenterlineH -
+          primaryHelix.turns * primaryHelix.wireRadius * 2 * 1.03
+      )
+    : maxAchievableCompressionM;
+
   let prevPressTravelM = 0;
 
   for (let frameIdx = 0; frameIdx <= totalFrames; frameIdx++) {
@@ -1724,7 +1906,8 @@ export function bakePressDestructionCache(
     // Smooth S-curve press stroke profile
     const uStroke = Math.max(0, Math.min(1, timeSec / Math.max(0.1, tCompressEnd)));
     const smoothStroke = uStroke * uStroke * (3 - 2 * uStroke);
-    const totalStrokeTarget = press.initialGapM + maxAchievableCompressionM;
+    const totalStrokeTarget =
+      press.initialGapM + Math.min(maxAchievableCompressionM, maxNonPenetratingCompM);
 
     let pressTravelM = totalStrokeTarget * smoothStroke;
     let compressionM = Math.max(0, pressTravelM - press.initialGapM);
@@ -1741,7 +1924,7 @@ export function bakePressDestructionCache(
           linearF + (effectiveMaxForceN - linearF) * bindRamp * bindRamp * 0.72
         );
       } else if (timeSec <= tOverloadEnd) {
-        // Coil bind / solid crushing phase: force surges to full F_max = 2000 N with slight extra plastic crush
+        // Coil bind / solid crushing phase: force surges to full F_max while cube stays flush on top coil
         const uOver = (timeSec - tCompressEnd) / Math.max(0.05, tOverloadEnd - tCompressEnd);
         const smoothOver = uOver * (2 - uOver);
         appliedForceN = Math.min(
@@ -1749,14 +1932,17 @@ export function bakePressDestructionCache(
           linearF + (effectiveMaxForceN - linearF) * (0.72 + 0.28 * smoothOver)
         );
         const plasticExtraCrush = reachesBind ? press.solidHeightM * 0.22 * smoothOver : 0;
-        compressionM = maxAchievableCompressionM + plasticExtraCrush;
-        pressTravelM = press.initialGapM + compressionM;
+        compressionM = Math.min(maxAchievableCompressionM, maxNonPenetratingCompM) + plasticExtraCrush;
+        pressTravelM = press.initialGapM + Math.min(compressionM, maxNonPenetratingCompM);
       } else {
-        // Post-overload phase: either shattered (force drops as press completes stop) or holding under load
+        // Post-overload phase: once shattered, cube drops smoothly through the cleared space
         const uPost = (timeSec - tOverloadEnd) / Math.max(0.05, safeDuration - tOverloadEnd);
+        const baseComp = Math.min(maxAchievableCompressionM, maxNonPenetratingCompM);
         const plasticExtraCrush = reachesBind ? press.solidHeightM * (fractured ? 0.34 : 0.22) : 0;
-        compressionM = maxAchievableCompressionM + plasticExtraCrush;
-        pressTravelM = press.initialGapM + compressionM;
+        compressionM = baseComp + plasticExtraCrush;
+        pressTravelM = fractured
+          ? press.initialGapM + baseComp + press.solidHeightM * 0.34 * Math.min(1, uPost * 1.6)
+          : press.initialGapM + baseComp;
         appliedForceN = fractured
           ? effectiveMaxForceN * Math.max(0.08, Math.exp(-uPost * 4.5))
           : effectiveMaxForceN * (1 - 0.15 * uPost);

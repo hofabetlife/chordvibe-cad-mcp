@@ -16,20 +16,20 @@ use crate::error::ServerError;
 use crate::protocol::{ToolCallResult, ToolDefinition};
 use crate::state::EngineState;
 
-/// Returns the complete registry of all 43 MCP engineering tools with strict input schemas,
+/// Returns the complete registry of all 45 MCP engineering tools with strict input schemas,
 /// explicit unit contracts, usage examples, common errors, and recommended next steps.
 pub fn list_tools() -> Vec<ToolDefinition> {
     vec![
         // 1. create_part
         ToolDefinition {
             name: "create_part".to_string(),
-            description: "Creates a new CAD part assigned with an engineering material (e.g. aluminum_6061_t6 / alu_6061 / Al6061-T6, steel_structural_aisi1020 / steel_1020, steel_carbon_aisi1045 / steel_1045, steel_high_strength_4140 / steel_4140, titanium_grade5_ti6al4v / ti_6al_4v / Ti-6Al-4V, brass_c360, pla_filament_3dprint / pla_3d, petg_filament_3dprint / petg_3d, nylon_pa12 / nylon_pa6, borosilicate_glass / pyrex / glass). Units: subsequent linear feature dimensions use active length_unit ('mm' by default, or 'm'); material density is in kg/m^3, yield strength in MPa, Young's modulus in GPa. Example: {\"name\": \"Support Bracket\", \"material\": \"aluminum_6061_t6\", \"part_id\": \"bracket_1\", \"is_fixed\": false}. Common errors: UNKNOWN_MATERIAL (material not in registry), PART_ALREADY_EXISTS (duplicate part_id), INVALID_ARGUMENT (empty name). Next step: call 'set_requirements' to declare design constraints or 'add_feature_primitive' to add 3D geometry.".to_string(),
+            description: "Creates a new CAD part assigned with an engineering material (e.g. aluminum_6061_t6 / alu_6061 / Al6061-T6, steel_structural_aisi1020 / steel_1020, steel_carbon_aisi1045 / steel_1045, steel_high_strength_4140 / steel_4140, titanium_grade5_ti6al4v / ti_6al_4v / Ti-6Al-4V, brass_c360, pla_filament_3dprint / pla_3d, petg_filament_3dprint / petg_3d, nylon_pa12 / nylon_pa6, borosilicate_glass / pyrex / glass). Units: subsequent linear feature dimensions use active length_unit ('mm' by default, or 'm'); material density is in kg/m^3, yield strength in MPa, Young's modulus in GPa. Example: {\"name\": \"Support Bracket\", \"material\": \"aluminum_6061_t6\", \"part_id\": \"bracket_1\", \"is_fixed\": false}. Common errors: UNKNOWN_MATERIAL (material not in registry), PART_ALREADY_EXISTS (duplicate part_id), INVALID_ARGUMENT (empty or whitespace-only name/part_id, or reserved 'ground'/'world' part_id). Next step: call 'set_requirements' to declare design constraints or 'add_feature_primitive' to add 3D geometry.".to_string(),
             input_schema: json!({
                 "type": "object",
                 "properties": {
                     "name": {
                         "type": "string",
-                        "description": "Human-readable label for the part"
+                        "description": "Human-readable non-empty label for the part (empty or whitespace-only strings are rejected)"
                     },
                     "material": {
                         "type": "string",
@@ -37,11 +37,11 @@ pub fn list_tools() -> Vec<ToolDefinition> {
                     },
                     "part_id": {
                         "type": "string",
-                        "description": "Optional custom part ID (default: auto-generated UUID)"
+                        "description": "Optional non-empty custom part ID (default: auto-generated UUID; empty/whitespace strings and reserved 'ground'/'world' IDs are rejected)"
                     },
                     "is_fixed": {
                         "type": "boolean",
-                        "description": "If true, fixes the part in 3D space during physics simulations (default: false)"
+                        "description": "If true, fixes the part in 3D space during physics simulations (default: false; non-boolean values are rejected with INVALID_ARGUMENT)"
                     }
                 },
                 "required": ["name", "material"]
@@ -90,8 +90,8 @@ pub fn list_tools() -> Vec<ToolDefinition> {
                     },
                     "primitive_type": {
                         "type": "string",
-                        "enum": ["box", "cylinder", "sphere", "cone", "polygon_prism", "spur_gear", "revolve", "wheel_rim", "helix", "coil_spring"],
-                        "description": "Type of 3D primitive ('coil_spring' is an ergonomic alias for 'helix')"
+                        "enum": ["box", "cylinder", "sphere", "cone", "polygon_prism", "spur_gear", "revolve", "wheel_rim", "helix", "coil_spring", "sculpt_clay_sphere", "sculpt_bust_blank"],
+                        "description": "Type of 3D primitive ('coil_spring' is an ergonomic alias for 'helix'; 'sculpt_clay_sphere' and 'sculpt_bust_blank' generate watertight organic sculpting clay blanks)"
                     },
                     "length_unit": {
                         "type": "string",
@@ -159,6 +159,8 @@ pub fn list_tools() -> Vec<ToolDefinition> {
                             "segments": { "type": "integer", "description": "Radial segments (dimensionless integer, default 32)" },
                             "sectors": { "type": "integer", "description": "Sphere sectors (dimensionless integer, default 32)" },
                             "stacks": { "type": "integer", "description": "Sphere stacks (dimensionless integer, default 16)" },
+                            "scale": { "type": "number", "description": "Nominal radius/scale for sculpt_bust_blank in active length_unit (mm by default, e.g. 36.0, or m)" },
+                            "subdivisions": { "type": "integer", "description": "Icosphere subdivision level for sculpt_clay_sphere and sculpt_bust_blank (dimensionless integer 1..=6, default 4)" },
                             "position": {
                                 "type": "array",
                                 "items": { "type": "number" },
@@ -386,7 +388,7 @@ pub fn list_tools() -> Vec<ToolDefinition> {
         // 10. create_joint
         ToolDefinition {
             name: "create_joint".to_string(),
-            description: "Establishes a kinematic or dynamic constraint between two parts in the f64 DAE physics world (revolute, prismatic, spherical, fixed, gear). Accepts an optional custom 'joint_id' (or auto-generates 'joint-<uuid>'). Units: anchor_a and anchor_b are in active length_unit ('mm' by default, or 'm'); axis vectors, ratio, teeth_a, and teeth_b are dimensionless; limits [min, max] are in active length_unit (mm or m) for prismatic joints or degrees (deg) for revolute joints. Example: {\"joint_id\": \"j_crank\", \"joint_type\": \"revolute\", \"part_a\": \"ground\", \"part_b\": \"crank_arm\", \"anchor_a\": [0.0, 0.0, 0.0], \"anchor_b\": [0.0, 0.0, 0.0], \"axis\": [0.0, 0.0, 1.0]}. Common errors: PART_NOT_FOUND, JOINT_ALREADY_EXISTS (duplicate joint_id), EMPTY_GEOMETRY (part has 0 vertices), INVALID_ARGUMENT (connecting a part to itself or empty joint_id), INVALID_JOINT_CONFIGURATION (zero axis vector or min > max limits). Next step: call 'set_joint_motor' to actuate the joint or 'run_physics_simulation'.".to_string(),
+            description: "Establishes a kinematic or dynamic constraint between two parts in the f64 DAE physics world (revolute, prismatic, spherical, fixed, gear). Accepts an optional custom 'joint_id' (or auto-generates 'joint-<uuid>'). Units: anchor_a and anchor_b are in active length_unit ('mm' by default, or 'm'); axis vectors, ratio (omega_b = -ratio * omega_a, i.e. -omega_b / omega_a), teeth_a, and teeth_b are dimensionless; limits [min, max] are in active length_unit (mm or m) for prismatic joints, or degrees (deg) by default / radians (rad) via limits_unit ('deg' or 'rad') for revolute joints. Example: {\"joint_id\": \"j_crank\", \"joint_type\": \"revolute\", \"part_a\": \"ground\", \"part_b\": \"crank_arm\", \"anchor_a\": [0.0, 0.0, 0.0], \"anchor_b\": [0.0, 0.0, 0.0], \"axis\": [0.0, 0.0, 1.0]}. Common errors: PART_NOT_FOUND, JOINT_ALREADY_EXISTS (duplicate joint_id), EMPTY_GEOMETRY (part has 0 vertices), INVALID_ARGUMENT (connecting a part to itself, empty joint_id, or unsupported limits_unit), INVALID_JOINT_CONFIGURATION (zero axis vector or min > max limits). Next step: call 'set_joint_motor' to actuate the joint or 'run_physics_simulation'.".to_string(),
             input_schema: json!({
                 "type": "object",
                 "properties": {
@@ -449,7 +451,7 @@ pub fn list_tools() -> Vec<ToolDefinition> {
                     },
                     "ratio": {
                         "type": "number",
-                        "description": "Gear transmission ratio (omega_a / omega_b, dimensionless) for gear joints"
+                        "description": "Gear transmission ratio (dimensionless, omega_b = -ratio * omega_a, i.e. -omega_b / omega_a; positive = counter-rotating external mesh; computed as teeth_a / teeth_b if omitted)"
                     },
                     "teeth_a": {
                         "type": "number",
@@ -466,7 +468,12 @@ pub fn list_tools() -> Vec<ToolDefinition> {
                         "items": { "type": "number" },
                         "minItems": 2,
                         "maxItems": 2,
-                        "description": "Lower and upper motion limits [min, max]: in active length_unit (mm or m) for prismatic joints, or degrees (deg) for revolute joints"
+                        "description": "Lower and upper motion limits [min, max]: in active length_unit (mm or m) for prismatic joints, or degrees (deg, default) / radians (rad) via 'limits_unit' for revolute joints"
+                    },
+                    "limits_unit": {
+                        "type": "string",
+                        "enum": ["deg", "rad"],
+                        "description": "Angular unit for revolute joint 'limits' ('deg' by default, or 'rad'; case-insensitive)"
                     }
                 },
                 "required": ["joint_type", "part_a", "part_b"]
@@ -499,14 +506,14 @@ pub fn list_tools() -> Vec<ToolDefinition> {
         // 12. run_physics_simulation
         ToolDefinition {
             name: "run_physics_simulation".to_string(),
-            description: "Steps the f64 DAE multi-body physics simulation forward in time, recording trajectories, joint reactions, and collisions. Units: duration_seconds in seconds (s), step_size_ms in milliseconds (ms); output positions in active length_unit (mm or m), angles in degrees (deg), linear velocities in m/s, angular velocities in rad/s, forces in N, torques in N*m. Example: {\"duration_seconds\": 1.0, \"step_size_ms\": 16.67}. Common errors: INVALID_ARGUMENT (duration_seconds <= 0 or step_size_ms <= 0), PHYSICS_SIMULATION_ERROR. Next step: call 'get_simulation_metrics_json' or 'get_scene_summary' to inspect telemetry.".to_string(),
+            description: "Steps the f64 DAE multi-body physics simulation forward in time across the full requested duration in a single call, recording multi-frame trajectories, joint reactions, and collisions. IMPORTANT: Always specify the full multi-frame duration_seconds in one call (e.g. duration_seconds: 1.0 with step_size_ms: 16.67 to simulate 60 frames at once) — NEVER call run_physics_simulation in a loop one frame/step at a time. Units: duration_seconds in seconds (s), step_size_ms in milliseconds (ms); output positions in active length_unit (mm or m), angles in degrees (deg), linear velocities in m/s, angular velocities in rad/s, forces in N, torques in N*m. Example: {\"duration_seconds\": 1.0, \"step_size_ms\": 16.67}. Common errors: INVALID_ARGUMENT (duration_seconds <= 0 or step_size_ms <= 0), PHYSICS_SIMULATION_ERROR. Next step: call 'get_simulation_metrics_json' or 'get_scene_summary' to inspect telemetry.".to_string(),
             input_schema: json!({
                 "type": "object",
                 "properties": {
                     "duration_seconds": {
                         "type": "number",
                         "exclusiveMinimum": 0.0,
-                        "description": "Duration of physical simulation in seconds (s, must be > 0)"
+                        "description": "Total physical duration to simulate in seconds (s, must be > 0; e.g. 1.0 to 5.0 s to compute all timeline frames in one run — do not step 1 frame at a time)"
                     },
                     "step_size_ms": {
                         "type": "number",
@@ -659,11 +666,15 @@ pub fn list_tools() -> Vec<ToolDefinition> {
                     },
                     "width": {
                         "type": "integer",
-                        "description": "Image width in pixels (px, default 800)"
+                        "minimum": 1,
+                        "maximum": 4096,
+                        "description": "Image width in pixels (px, 1..=4096, default 800)"
                     },
                     "height": {
                         "type": "integer",
-                        "description": "Image height in pixels (px, default 600)"
+                        "minimum": 1,
+                        "maximum": 4096,
+                        "description": "Image height in pixels (px, 1..=4096, default 600)"
                     }
                 },
                 "required": ["part_id"]
@@ -672,7 +683,7 @@ pub fn list_tools() -> Vec<ToolDefinition> {
         // 15. capture_viewport
         ToolDefinition {
             name: "capture_viewport".to_string(),
-            description: "Captures an offscreen 3D render of the current CAD assembly or a specific part into PNG/Base64. Units: width and height in pixels (px, default 800x600). Example: {\"part_id\": \"bracket_1\", \"camera_preset\": \"isometric\", \"width\": 800, \"height\": 600, \"debug_mode\": \"none\"}. Common errors: PART_NOT_FOUND, VIEWER_EMPTY_MESH (no non-empty geometry to render), INVALID_DIMENSIONS. Next step: inspect visual output or call 'export_stl' / 'save_project'.".to_string(),
+            description: "Captures an offscreen 3D render of the current CAD assembly or a specific part into PNG/Base64. Units: width and height in pixels (px, 1..=4096, default 800x600). Example: {\"part_id\": \"bracket_1\", \"camera_preset\": \"isometric\", \"width\": 800, \"height\": 600, \"debug_mode\": \"none\"}. Common errors: PART_NOT_FOUND, VIEWER_EMPTY_MESH (no non-empty geometry to render), INVALID_DIMENSIONS. Next step: inspect visual output or call 'export_stl' / 'save_project'.".to_string(),
             input_schema: json!({
                 "type": "object",
                 "properties": {
@@ -683,11 +694,15 @@ pub fn list_tools() -> Vec<ToolDefinition> {
                     },
                     "width": {
                         "type": "integer",
-                        "description": "Image width in pixels (px, default 800)"
+                        "minimum": 1,
+                        "maximum": 4096,
+                        "description": "Image width in pixels (px, 1..=4096, default 800)"
                     },
                     "height": {
                         "type": "integer",
-                        "description": "Image height in pixels (px, default 600)"
+                        "minimum": 1,
+                        "maximum": 4096,
+                        "description": "Image height in pixels (px, 1..=4096, default 600)"
                     },
                     "part_id": {
                         "type": "string",
@@ -770,33 +785,33 @@ pub fn list_tools() -> Vec<ToolDefinition> {
         // 19. import_stl
         ToolDefinition {
             name: "import_stl".to_string(),
-            description: "Imports an external 3D STL file (ASCII or binary) from disk into the CAD scene as a new Part. Units: STL file vertex coordinates on disk are interpreted in SI meters (m); returned bounding_box and volume are converted to active length_unit (mm or m), mass in kg. Example: {\"filepath\": \"./output/bracket.stl\", \"part_id\": \"bracket_1\", \"is_fixed\": false, \"material\": \"steel_structural_aisi1020\"}. Common errors: IO_ERROR (file not found), UNKNOWN_MATERIAL, CAD_EVALUATION_ERROR (malformed STL), PART_ALREADY_EXISTS. Next step: call 'validate_mesh' and 'query_part_geometry' on the imported part_id.".to_string(),
+            description: "Imports an external 3D STL file (ASCII or binary) from disk into the CAD scene as a new Part. Units: STL file vertex coordinates on disk are interpreted in SI meters (m); returned bounding_box and volume are converted to active length_unit (mm or m), mass in kg. Example: {\"filepath\": \"./output/bracket.stl\", \"part_id\": \"bracket_1\", \"is_fixed\": false, \"material\": \"steel_structural_aisi1020\"}. Common errors: INVALID_ARGUMENT (empty/whitespace/non-string filepath, name, part_id, material, non-boolean is_fixed, or reserved 'ground'/'world' part_id), UNKNOWN_MATERIAL, PART_ALREADY_EXISTS (validated before file I/O), IO_ERROR (file not found), CAD_EVALUATION_ERROR (malformed STL). Next step: call 'validate_mesh' and 'query_part_geometry' on the imported part_id.".to_string(),
             input_schema: json!({
                 "type": "object",
                 "properties": {
                     "filepath": {
                         "type": "string",
-                        "description": "Path to the .stl file on disk (or alias 'file_path')"
+                        "description": "Non-empty path to the .stl file on disk (or alias 'file_path'; empty/whitespace or non-string values are rejected)"
                     },
                     "file_path": {
                         "type": "string",
-                        "description": "Path to the .stl file on disk (alias for 'filepath')"
+                        "description": "Non-empty path to the .stl file on disk (alias for 'filepath'; empty/whitespace or non-string values are rejected)"
                     },
                     "part_id": {
                         "type": "string",
-                        "description": "Optional custom part identifier (default: auto-generated UUID)"
+                        "description": "Optional non-empty custom part identifier (alias 'id', default: auto-generated UUID; empty/whitespace strings, non-string values, reserved 'ground'/'world' IDs, and duplicates are rejected before file I/O)"
                     },
                     "name": {
                         "type": "string",
-                        "description": "Optional custom name for the part (defaults to file name without extension)"
+                        "description": "Optional non-empty custom name for the part (defaults to file name without extension; empty/whitespace or non-string values are rejected)"
                     },
                     "material": {
                         "type": "string",
-                        "description": "Optional material identifier from registry (defaults to 'steel_structural_aisi1020')"
+                        "description": "Optional non-empty material identifier from registry (defaults to 'steel_structural_aisi1020'; non-string/empty values return INVALID_ARGUMENT)"
                     },
                     "is_fixed": {
                         "type": "boolean",
-                        "description": "Whether the part is anchored/fixed in physics simulation (default: false)"
+                        "description": "Whether the part is anchored/fixed in physics simulation (default: false; non-boolean values are rejected with INVALID_ARGUMENT)"
                     },
                     "length_unit": {
                         "type": "string",
@@ -981,7 +996,7 @@ pub fn list_tools() -> Vec<ToolDefinition> {
         // 25. define_material
         ToolDefinition {
             name: "define_material".to_string(),
-            description: "Registers a custom engineering material into the session material registry for mass and FEA calculations. Units: young_modulus_gpa in Gigapascals (GPa, > 0), poisson_ratio dimensionless in (0.0, 0.5), yield_strength_mpa in Megapascals (MPa, > 0), density_kg_m3 in kilograms per cubic meter (kg/m^3, > 0). Example: {\"id\": \"carbon_fiber_t700\", \"name\": \"Carbon Fiber T700\", \"young_modulus_gpa\": 150.0, \"poisson_ratio\": 0.28, \"yield_strength_mpa\": 600.0, \"density_kg_m3\": 1550.0}. Common errors: INVALID_ARGUMENT (E <= 0, nu outside (0, 0.5), yield <= 0, or density <= 0). Next step: call 'create_part' referencing the new material 'id'.".to_string(),
+            description: "Registers a custom engineering material into the session material registry for mass, linear/nonlinear FEA, contact, and fracture calculations. Units: young_modulus_gpa in Gigapascals (GPa, > 0), poisson_ratio dimensionless in (0.0, 0.5), yield_strength_mpa in Megapascals (MPa, > 0), density_kg_m3 in kilograms per cubic meter (kg/m^3, > 0); optional Phase 5 constitutive parameters: ultimate_strength_mpa in MPa or ultimate_strength_pa in Pascals (Pa, >= yield_strength), hardening_modulus_gpa in GPa or hardening_modulus_pa in Pascals (Pa, >= 0), fracture_strain dimensionless (> 0), fracture_energy_j_m2 in J/m^2 (> 0), friction_coeff dimensionless (>= 0), failure_mode ('ductile' | 'brittle'). Example: {\"id\": \"carbon_fiber_t700\", \"name\": \"Carbon Fiber T700\", \"young_modulus_gpa\": 150.0, \"poisson_ratio\": 0.28, \"yield_strength_mpa\": 600.0, \"density_kg_m3\": 1550.0, \"ultimate_strength_mpa\": 900.0, \"hardening_modulus_gpa\": 2.5}. Common errors: INVALID_ARGUMENT (empty id, E <= 0, nu outside (0, 0.5), yield <= 0, density <= 0, ultimate < yield, hardening < 0, fracture_strain <= 0, fracture_energy_j_m2 <= 0, friction_coeff < 0, or unknown failure_mode). Next step: call 'create_part' referencing the new material 'id'.".to_string(),
             input_schema: json!({
                 "type": "object",
                 "properties": {
@@ -1019,7 +1034,11 @@ pub fn list_tools() -> Vec<ToolDefinition> {
                     },
                     "hardening_modulus_pa": {
                         "type": "number",
-                        "description": "Optional isotropic linear hardening modulus H in Pascals (Pa, must be >= 0)"
+                        "description": "Optional isotropic linear hardening modulus H in Pascals (Pa, must be >= 0; takes precedence over hardening_modulus_gpa if both are supplied)"
+                    },
+                    "hardening_modulus_gpa": {
+                        "type": "number",
+                        "description": "Optional isotropic linear hardening modulus H in Gigapascals (GPa, must be >= 0; converted to Pa via * 1e9 when hardening_modulus_pa is omitted)"
                     },
                     "fracture_strain": {
                         "type": "number",
@@ -1419,7 +1438,7 @@ pub fn list_tools() -> Vec<ToolDefinition> {
         // 37. check_gear_strength
         ToolDefinition {
             name: "check_gear_strength".to_string(),
-            description: "Performs rapid analytical verification of spur gear tooth bending strength (Lewis equation with Barth dynamic velocity factor Kv) and surface contact durability / pitting resistance (Hertzian contact theory / AGMA / ISO 6336). Units: module and face width in active length_unit ('mm' by default, or 'm'), torque in N*m, speed in RPM, power in W or kW, stresses and material strengths in MPa, Young's modulus in GPa. Can evaluate an existing spur gear in the scene via 'part_id' or standalone parametric inputs ('module', 'teeth', 'face_width', 'torque'). Returns tooth bending stress, bending safety factor, contact stress, contact safety factor, pitch diameters, pitch line velocity, and engineering warnings (undercutting z < 17, narrow or excessive face width ratio b/m). Example: {\"module\": 3.0, \"teeth\": 20, \"face_width\": 30.0, \"torque\": 100.0, \"material\": \"steel_structural_aisi1020\"}. Common errors: PART_NOT_FOUND, UNKNOWN_MATERIAL, INVALID_ARGUMENT (missing required gear parameters, non-positive module/face_width/torque, or teeth < 3). Next step: adjust module, face_width, or material if safety factor < 1.5, or run 'analyze_mechanism' and 'run_physics_simulation' on the gear assembly.".to_string(),
+            description: "Performs rapid analytical verification of spur gear tooth bending strength (Lewis equation with Barth dynamic velocity factor Kv) and surface contact durability / pitting resistance (Hertzian contact theory / AGMA / ISO 6336). Units: module and face width in active length_unit ('mm' by default, or 'm'), torque in N*m, speed in RPM, power in W or kW, stresses and material strengths in MPa, Young's modulus ('youngs_modulus_gpa') in GPa, Poisson's ratio ('poissons_ratio') dimensionless in (-1.0, 0.5), pressure angle in degrees in (0.0, 90.0). Can evaluate an existing spur gear in the scene via 'part_id' or standalone parametric inputs ('module', 'teeth', 'face_width', 'torque'). Returns tooth bending stress, bending safety factor, contact stress, contact safety factor, pitch diameters, pitch line velocity, and engineering warnings (undercutting z < 17, narrow or excessive face width ratio b/m). Example: {\"module\": 3.0, \"teeth\": 20, \"face_width\": 30.0, \"torque\": 100.0, \"material\": \"steel_structural_aisi1020\"}. Common errors: PART_NOT_FOUND, UNKNOWN_MATERIAL, INVALID_ARGUMENT (missing required gear parameters, non-positive module/face_width/torque/power/yield_strength_mpa/allowable_bending_stress_mpa/allowable_contact_stress_mpa/youngs_modulus_gpa, poissons_ratio outside (-1.0, 0.5), pressure_angle_deg outside (0.0, 90.0), teeth/mating_teeth < 3, unknown manufacturing_method, or invalid parameter types). Next step: adjust module, face_width, or material if safety factor < 1.5, or run 'analyze_mechanism' and 'run_physics_simulation' on the gear assembly.".to_string(),
             input_schema: json!({
                 "type": "object",
                 "properties": {
@@ -1441,19 +1460,19 @@ pub fn list_tools() -> Vec<ToolDefinition> {
                     },
                     "pressure_angle_deg": {
                         "type": "number",
-                        "description": "Tooth pressure angle in degrees (default: 20.0)"
+                        "description": "Tooth pressure angle in degrees in (0.0, 90.0) (default: 20.0)"
                     },
                     "torque": {
                         "type": "number",
-                        "description": "Transmitted mechanical torque in Newton-meters (N*m)"
+                        "description": "Transmitted mechanical torque in Newton-meters (N*m, > 0)"
                     },
                     "power_watts": {
                         "type": "number",
-                        "description": "Transmitted power in Watts (W, equivalent to N*m/s; used with speed_rpm to calculate torque if torque is omitted)"
+                        "description": "Transmitted power in Watts (W, > 0, equivalent to N*m/s; used with speed_rpm to calculate torque if torque is omitted)"
                     },
                     "power_kw": {
                         "type": "number",
-                        "description": "Transmitted power in Kilowatts (kW, 1000 W; alternative to power_watts)"
+                        "description": "Transmitted power in Kilowatts (kW, > 0, 1000 W; alternative to power_watts)"
                     },
                     "speed_rpm": {
                         "type": "number",
@@ -1461,15 +1480,23 @@ pub fn list_tools() -> Vec<ToolDefinition> {
                     },
                     "material": {
                         "type": "string",
-                        "description": "Gear material identifier from registry or alias (e.g. 'steel_structural_aisi1020', 'steel_high_strength_4140', 'brass_c360')"
+                        "description": "Gear material identifier from registry or alias (e.g. 'steel_structural_aisi1020', 'steel_high_strength_4140', 'brass_c360'). Unregistered custom names require explicit 'yield_strength_mpa'/'allowable_bending_stress_mpa', 'youngs_modulus_gpa', and 'poissons_ratio'"
                     },
                     "allowable_bending_stress_mpa": {
                         "type": "number",
-                        "description": "Allowable tooth bending stress in MPa (overrides material yield strength for safety factor)"
+                        "description": "Allowable tooth bending stress in MPa (> 0; overrides material yield strength for safety factor)"
                     },
                     "yield_strength_mpa": {
                         "type": "number",
-                        "description": "Material yield strength in MPa override"
+                        "description": "Material yield strength in MPa override (> 0)"
+                    },
+                    "youngs_modulus_gpa": {
+                        "type": "number",
+                        "description": "Optional material Young's modulus E override in GPa (> 0; alias 'young_modulus_gpa' also accepted). Required together with 'poissons_ratio' and 'yield_strength_mpa'/'allowable_bending_stress_mpa' when passing an unregistered custom 'material' identifier"
+                    },
+                    "poissons_ratio": {
+                        "type": "number",
+                        "description": "Optional material Poisson's ratio override (dimensionless in (-1.0, 0.5); alias 'poisson_ratio' also accepted). Required together with 'youngs_modulus_gpa' and 'yield_strength_mpa'/'allowable_bending_stress_mpa' when passing an unregistered custom 'material' identifier"
                     },
                     "manufacturing_method": {
                         "type": "string",
@@ -1478,7 +1505,7 @@ pub fn list_tools() -> Vec<ToolDefinition> {
                     },
                     "mating_teeth": {
                         "type": "integer",
-                        "description": "Number of teeth z2 of the mating gear (dimensionless integer; defaults to evaluated gear teeth if omitted)"
+                        "description": "Number of teeth z2 of the mating gear (dimensionless integer >= 3; defaults to evaluated gear teeth if omitted)"
                     },
                     "mating_material": {
                         "type": "string",
@@ -1486,7 +1513,7 @@ pub fn list_tools() -> Vec<ToolDefinition> {
                     },
                     "allowable_contact_stress_mpa": {
                         "type": "number",
-                        "description": "Allowable surface contact / pitting endurance stress in MPa"
+                        "description": "Allowable surface contact / pitting endurance stress in MPa (> 0)"
                     },
                     "length_unit": {
                         "type": "string",
@@ -1807,14 +1834,14 @@ pub fn list_tools() -> Vec<ToolDefinition> {
         // 42. bake_coupled_simulation
         ToolDefinition {
             name: "bake_coupled_simulation".to_string(),
-            description: "Runs, monitors, or cancels a server-side coupled implicit HHT-alpha (f64, unconditionally stable, CFL-free) dynamic FEA + contact + plasticity + fracture simulation bake, caching compact per-frame deformation/stress/damage/fragment/hub_reactions fields incrementally frame-by-frame as they solve and streaming real-time progress + ETA over SSE (/api/coupled-sim/events and /sse) and .mcp_live/coupled_sim_progress.json. If a bake exceeds wait_timeout_ms (default 12000 ms when async_mode is omitted), it automatically yields status='running' with job_id, progress_pct, ETA, and frames_cached instead of hanging so you can poll action='status' or stream live frames immediately with 'query_simulation_frame'. Automatically extracts active PhysicsWorld joints and motors (Revolute, Prismatic, Fixed, Gear) into dynamic RBE2 hub couplings so mechanisms and gear trains run without manual initial_velocities. Units: duration_s in seconds (s); dt_ms, dt_min_ms, dt_max_ms, wait_timeout_ms in milliseconds (ms); output_fps in frames per second (1/s); hht_alpha in [-0.3, 0.0] (dimensionless); forces in Newtons (N); initial_velocities in m/s; gravity in m/s^2; output stresses in MPa, displacements in mm, energies in J. Example: {\"action\": \"bake\", \"accuracy_level\": \"standard\", \"part_ids\": [\"beam_1\"], \"duration_s\": 0.02, \"dt_ms\": 1.0, \"fixed_faces\": [{\"part_id\": \"beam_1\", \"face\": \"min_x\"}], \"loads\": [{\"part_id\": \"beam_1\", \"face\": \"max_x\", \"force\": [0.0, -500.0, 0.0]}], \"wait_timeout_ms\": 5000}. Common errors: PART_NOT_FOUND, INVALID_ARGUMENT (invalid accuracy_level, hht_alpha outside [-0.3, 0.0], non-positive duration_s), JOB_NOT_FOUND (unknown job_id for status/cancel), FEA_ERROR. Next step: if status is 'running', call 'bake_coupled_simulation' with {\"action\": \"status\", \"job_id\": ..., \"wait_timeout_ms\": 5000} or immediately inspect already-solved frames via 'query_simulation_frame'.".to_string(),
+            description: "Runs, monitors, or cancels a server-side coupled implicit HHT-alpha (f64, unconditionally stable, CFL-free) dynamic FEA + contact + plasticity + fracture simulation bake across a full multi-frame timeline, caching compact per-frame deformation/stress/damage/fragment/hub_reactions fields incrementally and streaming real-time progress + ETA over SSE (/api/coupled-sim/events and /sse) and .mcp_live/coupled_sim_progress.json. IMPORTANT AGENT RULES: (1) Always simulate the full multi-frame event in a SINGLE 'bake' call (e.g. duration_s: 0.02..0.2 with dt_ms: 1.0..5.0 producing 10–50+ frames) — NEVER run 1-frame simulations in a loop; (2) Always use accuracy_level='standard' by default (especially with multi-body contact or gears), because 'high' and 'ultra' (TET10) can take 30–90+ seconds just for the first Newton-Raphson step; (3) At startup, Frame 0 (t=0) is cached immediately so frames_cached=1 while step_count=0 — this is normal while step 1 solves, do NOT cancel prematurely; (4) Both action='bake' and action='status' wait up to wait_timeout_ms (default 30000 ms, up to 120000 ms) for FULL simulation completion by default (not waking after 1 frame unless wait_for_new_frame=true). Automatically extracts active PhysicsWorld joints and motors (Revolute, Prismatic, Fixed, Gear) into dynamic RBE2 hub couplings. Units: duration_s in seconds (s); dt_ms, dt_min_ms, dt_max_ms, initial_overlap_ramp_ms, wait_timeout_ms in milliseconds (ms); output_fps in frames per second (1/s); hht_alpha in [-0.3, 0.0] (dimensionless); fixed_faces[].tolerance and loads[].tolerance in active length_unit ('mm' by default, or 'm'); forces in Newtons (N); initial_velocities in m/s; gravity in m/s^2; output stresses in MPa, displacements in mm, energies in J. Example: {\"action\": \"bake\", \"accuracy_level\": \"standard\", \"part_ids\": [\"beam_1\"], \"duration_s\": 0.02, \"dt_ms\": 1.0, \"fixed_faces\": [{\"part_id\": \"beam_1\", \"face\": \"min_x\"}], \"loads\": [{\"part_id\": \"beam_1\", \"face\": \"max_x\", \"force\": [0.0, -500.0, 0.0]}], \"wait_timeout_ms\": 30000}. Common errors: PART_NOT_FOUND, INVALID_ARGUMENT (invalid accuracy_level, hht_alpha outside [-0.3, 0.0], non-positive duration_s, invalid initial_overlap_mode, or non-positive initial_overlap_ramp_ms), JOB_NOT_FOUND (unknown job_id for status/cancel), FEA_ERROR. Next step: if status is 'running', call 'bake_coupled_simulation' with {\"action\": \"status\", \"job_id\": ..., \"wait_timeout_ms\": 30000} to wait until status='completed', then inspect frames via 'query_simulation_frame'.".to_string(),
             input_schema: json!({
                 "type": "object",
                 "properties": {
                     "action": {
                         "type": "string",
                         "enum": ["bake", "status", "cancel"],
-                        "description": "Operation mode: 'bake' starts a new implicit HHT-alpha coupled pre-bake (default), 'status' queries live job progress/ETA/cached frames (supports optional wait_timeout_ms long-polling), 'cancel' stops a running bake job"
+                        "description": "Operation mode: 'bake' starts a new multi-frame implicit HHT-alpha coupled pre-bake and waits up to wait_timeout_ms (default 30000 ms) for completion, 'status' waits up to wait_timeout_ms (default 30000 ms, max 120000 ms) until the job finishes (or next frame if wait_for_new_frame=true), 'cancel' stops a running bake job"
                     },
                     "job_id": {
                         "type": "string",
@@ -1822,12 +1849,16 @@ pub fn list_tools() -> Vec<ToolDefinition> {
                     },
                     "wait_timeout_ms": {
                         "type": "integer",
-                        "description": "Bounded wait window in milliseconds (ms) before returning status='running' on action='bake' (default: 12000 ms when async_mode is omitted, 0 when async_mode=true) or long-poll wait in milliseconds (ms) on action='status' until completion or next new frame"
+                        "description": "Bounded wait window in milliseconds (ms, default: 30000 ms, max: 120000 ms) to wait for full simulation completion on action='bake' (when async_mode is omitted) or on action='status' (pass 0 on status for an immediate non-blocking snapshot)"
+                    },
+                    "wait_for_new_frame": {
+                        "type": "boolean",
+                        "description": "For action='status': if false (default), waits until the entire simulation finishes or wait_timeout_ms expires; if true, returns early as soon as at least 1 new frame is cached"
                     },
                     "accuracy_level": {
                         "type": "string",
                         "enum": ["standard", "high", "ultra"],
-                        "description": "Accuracy preset controlling mesh resolution and element order: 'standard' (TET4 coarse), 'high' (boundary-snapped medium), or 'ultra' (curved TET10 high accuracy)"
+                        "description": "Accuracy preset controlling mesh resolution and element order: ALWAYS prefer 'standard' (TET4 coarse, fast convergence) for multi-body contact/mechanisms; 'high' (boundary-snapped medium) and 'ultra' (curved TET10) require 30-90+ seconds per Newton step on contact assemblies"
                     },
                     "part_ids": {
                         "type": "array",
@@ -1836,7 +1867,7 @@ pub fn list_tools() -> Vec<ToolDefinition> {
                     },
                     "duration_s": {
                         "type": "number",
-                        "description": "Total physical duration to simulate in seconds (s, default: 0.02)"
+                        "description": "Total physical duration to simulate in seconds (s, default: 0.02; configure full multi-frame duration in one call rather than running 1 frame at a time)"
                     },
                     "dt_ms": {
                         "type": "number",
@@ -1901,6 +1932,15 @@ pub fn list_tools() -> Vec<ToolDefinition> {
                         "type": "number",
                         "description": "Coulomb dry friction coefficient mu >= 0 for deformable contact pairs (dimensionless, default: 0.2)"
                     },
+                    "initial_overlap_mode": {
+                        "type": "string",
+                        "enum": ["offset", "ramp_in", "strict"],
+                        "description": "Policy for handling initial geometric contact overlap (g0 < 0) at t=0: 'offset' (default, suppresses non-physical t=0 penalty shock via monotonic initial gap offset), 'ramp_in' (smoothly resolves initial interference over initial_overlap_ramp_ms via a C2 cosine ramp for press/shrink fits), or 'strict' (unmodified t=0 penalty evaluation)"
+                    },
+                    "initial_overlap_ramp_ms": {
+                        "type": "number",
+                        "description": "Ramp-in duration in milliseconds (ms, > 0) over which initial contact overlap is smoothly resolved when initial_overlap_mode='ramp_in' (defaults to max(2*dt_ms, 0.1*duration_s*1000) ms)"
+                    },
                     "gravity": {
                         "type": "array",
                         "items": { "type": "number" },
@@ -1910,11 +1950,11 @@ pub fn list_tools() -> Vec<ToolDefinition> {
                     },
                     "fixed_faces": {
                         "type": "array",
-                        "description": "List of fixed support faces: strings like 'min_x' or objects {\"part_id\": \"...\", \"face\": \"min_x|max_x|min_y|max_y|min_z|max_z\"}"
+                        "description": "List of fixed support faces: strings like 'min_x' or objects {\"part_id\": \"...\", \"face\": \"min_x|max_x|min_y|max_y|min_z|max_z\", \"tolerance\": ...} where optional positive tolerance is in active length_unit ('mm' by default, or 'm')"
                     },
                     "loads": {
                         "type": "array",
-                        "description": "List of external force loads: objects {\"part_id\": \"...\", \"face\": \"max_x\", \"force\": [fx, fy, fz]} where force is in Newtons (N)"
+                        "description": "List of external force loads: objects {\"part_id\": \"...\", \"face\": \"max_x\", \"force\": [fx, fy, fz], \"tolerance\": ...} where force is in Newtons (N) and optional positive tolerance is in active length_unit ('mm' by default, or 'm')"
                     },
                     "initial_velocities": {
                         "description": "Optional uniform initial velocity per part in m/s as object {\"part_id\": [vx, vy, vz]} or array [{\"part_id\": \"...\", \"velocity\": [vx, vy, vz]}]"
@@ -1925,7 +1965,7 @@ pub fn list_tools() -> Vec<ToolDefinition> {
                     },
                     "async_mode": {
                         "type": "boolean",
-                        "description": "If true, runs the bake in a background worker thread and returns job_id immediately for SSE streaming and cancellation; if false, blocks until completion; if omitted, waits up to wait_timeout_ms (default 12000 ms) and returns status='running' with progress/ETA if still solving"
+                        "description": "If true, runs the bake in a background worker thread and returns job_id immediately for SSE streaming and cancellation; if false, blocks until completion; if omitted, waits up to wait_timeout_ms (default 30000 ms, max 120000 ms) for full completion and returns status='running' with progress/ETA if still solving"
                     },
                     "length_unit": {
                         "type": "string",
@@ -1972,6 +2012,160 @@ pub fn list_tools() -> Vec<ToolDefinition> {
                         "description": "Optional per-call length unit override for coordinates ('mm' or 'm'; defaults to session length_unit)"
                     }
                 }
+            }),
+        },
+        // 44. sculpt_stroke
+        ToolDefinition {
+            name: "sculpt_stroke".to_string(),
+            description: "Applies an organic digital sculpting brush stroke (standard, clay_buildup, inflate, smooth, flatten, crease, move, snake_hook) with XYZ/radial symmetry and optional Dynamic Topology (Dyntopo) local adaptive edge split/collapse/flip remeshing to a part's parametric FeatureTree. Units: brush 'radius' (or 'radius_mm'), 'dyntopo_constant_detail' (or 'dyntopo_constant_mm'), and point positions/deltas are in active length_unit ('mm' by default, or 'm'; 'radius_mm' and 'dyntopo_constant_mm' are always in mm); strength, ratios, split/collapse factors, radial_count, and surface normals are dimensionless. Example: {\"part_id\": \"clay_1\", \"brush\": \"clay_buildup\", \"radius_mm\": 12.0, \"strength\": 0.6, \"symmetry_x\": true, \"dyntopo_enabled\": true, \"points\": [{\"position\": [16.0, 0.0, 31.0], \"normal\": [0.46, 0.0, 0.88], \"delta\": [1.5, 0.0, 3.0]}]}. Common errors: PART_NOT_FOUND, INVALID_ARGUMENT (unknown brush/falloff/mode, non-positive radius), CAD_EVALUATION_ERROR. Next step: call 'validate_mesh' to verify watertight manifoldness, 'subdivide_mesh' to refine globally, or 'export_stl' to export.".to_string(),
+            input_schema: json!({
+                "type": "object",
+                "properties": {
+                    "part_id": {
+                        "type": "string",
+                        "description": "Target part ID to sculpt"
+                    },
+                    "brush": {
+                        "type": "string",
+                        "enum": ["standard", "clay_buildup", "inflate", "smooth", "flatten", "crease", "move", "snake_hook"],
+                        "description": "Organic sculpt brush mode (default 'standard')"
+                    },
+                    "radius": {
+                        "type": "number",
+                        "description": "Brush radius in active length_unit (mm by default, or m)"
+                    },
+                    "radius_mm": {
+                        "type": "number",
+                        "description": "Optional explicit brush radius always expressed in millimeters (mm, default 12.0 when neither radius nor radius_mm is given)"
+                    },
+                    "strength": {
+                        "type": "number",
+                        "description": "Normalized brush intensity in [0.0, 2.0] (dimensionless, default 0.55)"
+                    },
+                    "invert": {
+                        "type": "boolean",
+                        "description": "Inverts displacement direction (ZSub carve instead of ZAdd buildup, default false)"
+                    },
+                    "falloff": {
+                        "type": "string",
+                        "enum": ["smooth", "linear", "sharp", "plateau"],
+                        "description": "Radial brush attenuation profile (default 'smooth')"
+                    },
+                    "symmetry_x": {
+                        "type": "boolean",
+                        "description": "Mirror stroke across YZ plane (X=0, default false)"
+                    },
+                    "symmetry_y": {
+                        "type": "boolean",
+                        "description": "Mirror stroke across XZ plane (Y=0, default false)"
+                    },
+                    "symmetry_z": {
+                        "type": "boolean",
+                        "description": "Mirror stroke across XY plane (Z=0, default false)"
+                    },
+                    "radial_count": {
+                        "type": "integer",
+                        "description": "Radial symmetry sector count around axis (dimensionless integer >= 1, default 1)"
+                    },
+                    "auto_subdivide": {
+                        "type": "boolean",
+                        "description": "Pre-refine coarse triangles inside brush footprint before Dyntopo (default true)"
+                    },
+                    "dyntopo_enabled": {
+                        "type": "boolean",
+                        "description": "Enable local Dynamic Topology edge split/collapse/flip remeshing during stroke (default true)"
+                    },
+                    "dyntopo_mode": {
+                        "type": "string",
+                        "enum": ["relative", "constant"],
+                        "description": "Dyntopo detail sizing mode: 'relative' to brush radius or 'constant' world edge target (default 'relative')"
+                    },
+                    "dyntopo_detail_ratio": {
+                        "type": "number",
+                        "description": "Relative target edge length factor relative to brush radius (dimensionless > 0, default 0.22)"
+                    },
+                    "dyntopo_constant_detail": {
+                        "type": "number",
+                        "description": "Constant Dyntopo target edge length in active length_unit (mm by default, or m)"
+                    },
+                    "dyntopo_constant_mm": {
+                        "type": "number",
+                        "description": "Optional constant Dyntopo target edge length always in millimeters (mm, default 1.8)"
+                    },
+                    "dyntopo_split_factor": {
+                        "type": "number",
+                        "description": "Upper edge length split multiplier for Dyntopo remeshing (dimensionless, default 1.48)"
+                    },
+                    "dyntopo_collapse_factor": {
+                        "type": "number",
+                        "description": "Lower edge length collapse multiplier for Dyntopo remeshing (dimensionless, default 0.48)"
+                    },
+                    "points": {
+                        "type": "array",
+                        "description": "Ordered stroke samples [{position, normal, delta}]; defaults to a single top-center stamp if omitted",
+                        "items": {
+                            "type": "object",
+                            "properties": {
+                                "position": {
+                                    "type": "array",
+                                    "items": { "type": "number" },
+                                    "minItems": 3,
+                                    "maxItems": 3,
+                                    "description": "Sample hit coordinates [x, y, z] in active length_unit (mm by default, or m)"
+                                },
+                                "normal": {
+                                    "type": "array",
+                                    "items": { "type": "number" },
+                                    "minItems": 3,
+                                    "maxItems": 3,
+                                    "description": "Unit surface normal [nx, ny, nz] at sample (dimensionless)"
+                                },
+                                "delta": {
+                                    "type": "array",
+                                    "items": { "type": "number" },
+                                    "minItems": 3,
+                                    "maxItems": 3,
+                                    "description": "Optional drag displacement vector [dx, dy, dz] in active length_unit (mm by default, or m)"
+                                }
+                            },
+                            "required": ["position"]
+                        }
+                    },
+                    "length_unit": {
+                        "type": "string",
+                        "enum": ["mm", "m"],
+                        "description": "Optional per-call length unit override ('mm' or 'm'; defaults to session length_unit)"
+                    }
+                },
+                "required": ["part_id"]
+            }),
+        },
+        // 45. subdivide_mesh
+        ToolDefinition {
+            name: "subdivide_mesh".to_string(),
+            description: "Applies global watertight 1-to-4 edge-midpoint subdivision with optional Taubin volume-preserving smoothing to a CAD or sculpting part in the parametric FeatureTree. Units: linear bounding box and volume in active length_unit ('mm' by default, or 'm'); iterations and smooth_factor are dimensionless. Example: {\"part_id\": \"clay_1\", \"iterations\": 1, \"smooth_factor\": 0.12}. Common errors: PART_NOT_FOUND, INVALID_ARGUMENT (smooth_factor outside [0.0, 1.0]), CAD_EVALUATION_ERROR. Next step: apply 'sculpt_stroke' on the higher-resolution surface or 'validate_mesh' to verify topology.".to_string(),
+            input_schema: json!({
+                "type": "object",
+                "properties": {
+                    "part_id": {
+                        "type": "string",
+                        "description": "Target part ID to subdivide"
+                    },
+                    "iterations": {
+                        "type": "integer",
+                        "description": "Number of 1-to-4 subdivision passes in 1..=3 (dimensionless integer, default 1)"
+                    },
+                    "smooth_factor": {
+                        "type": "number",
+                        "description": "Taubin volume-preserving smoothing strength in [0.0, 1.0] (dimensionless, default 0.12)"
+                    },
+                    "length_unit": {
+                        "type": "string",
+                        "enum": ["mm", "m"],
+                        "description": "Optional per-call length unit override for returned bounding_box and volume ('mm' or 'm'; defaults to session length_unit)"
+                    }
+                },
+                "required": ["part_id"]
             }),
         },
     ]
@@ -2156,6 +2350,14 @@ pub fn dispatch_tool(
         }
         "query_simulation_frame" => {
             let res = coupled_sim::query_simulation_frame(args, state)?;
+            ToolCallResult::json(&res).map_err(ServerError::Json)
+        }
+        "sculpt_stroke" => {
+            let res = cad::sculpt_stroke(args, state)?;
+            ToolCallResult::json(&res).map_err(ServerError::Json)
+        }
+        "subdivide_mesh" => {
+            let res = cad::subdivide_mesh(args, state)?;
             ToolCallResult::json(&res).map_err(ServerError::Json)
         }
         other => Err(ServerError::ToolNotFound(other.to_string())),

@@ -7,7 +7,8 @@ import {
   MeshGeometryData,
   RenderMode,
 } from '../types/cad';
-import { parseStlBuffer } from './primitives';
+import { parseStlBuffer, rescaleMeshForDensity } from './primitives';
+export { rescaleMeshForDensity };
 import { getMaterialById } from './materials';
 import { MCP_TOOLS_CATALOG } from './mcp_dispatcher';
 import {
@@ -26,7 +27,7 @@ import {
   type RustSceneSyncPlan,
 } from './rust_scene_sync';
 
-export const RUST_MCP_TOOLS_COUNT = 43;
+export const RUST_MCP_TOOLS_COUNT = 45;
 export const TS_MCP_TOOLS_COUNT = MCP_TOOLS_CATALOG.length;
 
 export type EngineRuntimeMode =
@@ -177,6 +178,10 @@ export async function loadCachedRustStlMesh(
   if (!res.ok) {
     throw new Error(`HTTP ${res.status} fetching ${stlUrl}`);
   }
+  const contentType = (res.headers.get('content-type') || '').toLowerCase();
+  if (contentType.includes('text/html') || contentType.includes('application/xhtml')) {
+    throw new Error(`STL file not found at ${stlUrl} (server returned HTML)`);
+  }
   const buffer = await res.arrayBuffer();
   const mesh = parseStlBuffer(buffer, density, 1.0);
   stlMeshCache.set(cacheKey, mesh);
@@ -235,41 +240,6 @@ export function resolveNativeStlMaterialSpec(
 }
 
 /**
- * Rescales a parsed mesh's mass and principal inertia tensor to match `targetDensity` (kg/m³)
- * without mutating the input mesh object.
- */
-export function rescaleMeshForDensity(
-  mesh: MeshGeometryData,
-  targetDensity: number
-): MeshGeometryData {
-  if (
-    !Number.isFinite(targetDensity) ||
-    targetDensity <= 0 ||
-    !Number.isFinite(mesh.volume) ||
-    mesh.volume <= 0
-  ) {
-    return mesh;
-  }
-  const targetMass = mesh.volume * targetDensity;
-  if (
-    mesh.mass > 0 &&
-    Math.abs(targetMass - mesh.mass) / Math.max(mesh.mass, 1e-12) <= 1e-9
-  ) {
-    return mesh;
-  }
-  const ratio = mesh.mass > 0 ? targetMass / mesh.mass : 1;
-  return {
-    ...mesh,
-    mass: targetMass,
-    inertiaTensor: [
-      mesh.inertiaTensor[0] * ratio,
-      mesh.inertiaTensor[1] * ratio,
-      mesh.inertiaTensor[2] * ratio,
-    ],
-  };
-}
-
-/**
  * Builds a standalone `CadPart` for direct native STL inspection (`handleLoadNativeStlUrl` without `hydratePartId`).
  */
 export function buildStandaloneNativeStlPart(
@@ -309,6 +279,44 @@ export function buildStandaloneNativeStlPart(
     rotation: [0, 0, 0],
     scale: [1, 1, 1],
     nativeStlUrl: stlUrl,
+  };
+}
+
+/**
+ * Builds a `CadPart` for a user-uploaded local `.stl` file (`handleImportStlFile`),
+ * preserving the original `parsedMesh` inside `node_stl.params.mesh` so subsequent
+ * DAG evaluations (material reassignment, `transform_part`, `cut_hole`, `modify_feature`)
+ * never double-transform or lose the imported STL geometry (P5-T53).
+ */
+export function buildUploadedStlPart(
+  fileName: string,
+  parsedMesh: MeshGeometryData,
+  fallbackId?: string
+): CadPart {
+  const partId =
+    fileName.replace(/\.stl$/i, '') || fallbackId || `stl_${Date.now()}`;
+  return {
+    id: partId,
+    name: fileName,
+    materialId: 'steel_1045',
+    dag: [
+      {
+        id: 'node_stl',
+        name: `Imported STL (${fileName})`,
+        type: 'stl_import',
+        params: {
+          filename: fileName,
+          triangles: parsedMesh.triangleCount,
+          mesh: parsedMesh,
+        },
+        enabled: true,
+      },
+    ],
+    mesh: parsedMesh,
+    visible: true,
+    position: [0, 0, 0],
+    rotation: [0, 0, 0],
+    scale: [1, 1, 1],
   };
 }
 
@@ -389,6 +397,27 @@ export function getWindowsWgpuArtifactUrl(
   return `/qa/artifacts/${mapping.artifactPrefix}_${modeKey}.png`;
 }
 
+const IN_FLIGHT_PROBES = new Map<string, Promise<WindowsBridgeStatus>>();
+const RECENT_PROBE_CACHE = new Map<
+  string,
+  { expiresAt: number; status: WindowsBridgeStatus }
+>();
+const PROBE_DEDUP_WINDOW_MS = 1000;
+
+/**
+ * Resolves the initial scene preset from URL query string (`?preset=...`),
+ * defaulting to `'v8_piston'` so the UI never flashes an unrelated preset on mount.
+ */
+export function resolveInitialPresetId(
+  search: string = '',
+  defaultPreset: string = 'v8_piston'
+): string {
+  if (!search) return defaultPreset;
+  const params = new URLSearchParams(search);
+  const urlPreset = params.get('preset')?.trim();
+  return urlPreset ? urlPreset : defaultPreset;
+}
+
 /**
  * Probes whether the native Rust `mcp-cad-server` HTTP/SSE daemon is reachable.
  *
@@ -403,8 +432,21 @@ export async function probeWindowsMcpServer(
   endpointUrl: string = '',
   forceProbe: boolean = false
 ): Promise<WindowsBridgeStatus> {
-  const t0 = performance.now();
-  const resolved = resolveRustEndpoint(endpointUrl);
+  const cacheKey = `${endpointUrl.trim()}|${forceProbe ? '1' : '0'}`;
+  if (!forceProbe) {
+    const cached = RECENT_PROBE_CACHE.get(cacheKey);
+    if (cached && cached.expiresAt > Date.now()) {
+      return cached.status;
+    }
+    const existing = IN_FLIGHT_PROBES.get(cacheKey);
+    if (existing) {
+      return existing;
+    }
+  }
+
+  const runProbe = async (): Promise<WindowsBridgeStatus> => {
+    const t0 = performance.now();
+    const resolved = resolveRustEndpoint(endpointUrl);
 
   if (!resolved.ok) {
     return {
@@ -560,6 +602,92 @@ export async function probeWindowsMcpServer(
     latencyMs: Number((performance.now() - t0).toFixed(1)),
     rustStlCacheCount: stlMeshCache.size,
   };
+  };
+
+  if (forceProbe) {
+    return runProbe();
+  }
+
+  const promise = runProbe()
+    .then((status) => {
+      RECENT_PROBE_CACHE.set(cacheKey, {
+        expiresAt: Date.now() + PROBE_DEDUP_WINDOW_MS,
+        status,
+      });
+      return status;
+    })
+    .finally(() => {
+      IN_FLIGHT_PROBES.delete(cacheKey);
+    });
+
+  IN_FLIGHT_PROBES.set(cacheKey, promise);
+  return promise;
+}
+
+export interface InitialLiveSyncBootstrapResult {
+  sceneData: any | null;
+  progressData: any | null;
+}
+
+let inFlightLiveBootstrap: Promise<InitialLiveSyncBootstrapResult> | null = null;
+let recentLiveBootstrap: {
+  expiresAt: number;
+  result: InitialLiveSyncBootstrapResult;
+} | null = null;
+
+/**
+ * Deduplicates initial `/api/live-sync/scene` and `/api/live-sync/coupled-progress`
+ * startup fetches across React StrictMode double-mounts (`P5-T93`).
+ */
+export async function fetchInitialLiveSyncBootstrap(): Promise<InitialLiveSyncBootstrapResult> {
+  if (recentLiveBootstrap && recentLiveBootstrap.expiresAt > Date.now()) {
+    return recentLiveBootstrap.result;
+  }
+  if (inFlightLiveBootstrap) {
+    return inFlightLiveBootstrap;
+  }
+
+  const promise = (async (): Promise<InitialLiveSyncBootstrapResult> => {
+    const [sceneRes, progRes] = await Promise.all([
+      fetch('/api/live-sync/scene', { cache: 'no-store' }).catch(() => null),
+      fetch('/api/live-sync/coupled-progress', { cache: 'no-store' }).catch(
+        () => null
+      ),
+    ]);
+
+    let sceneData: any | null = null;
+    if (sceneRes && sceneRes.ok) {
+      try {
+        sceneData = await sceneRes.json();
+      } catch {
+        sceneData = null;
+      }
+    }
+
+    let progressData: any | null = null;
+    if (progRes && progRes.ok) {
+      try {
+        progressData = await progRes.json();
+      } catch {
+        progressData = null;
+      }
+    }
+
+    return { sceneData, progressData };
+  })()
+    .then((result) => {
+      recentLiveBootstrap = {
+        expiresAt: Date.now() + PROBE_DEDUP_WINDOW_MS,
+        result,
+      };
+      return result;
+    })
+    .finally(() => {
+      inFlightLiveBootstrap = null;
+    });
+
+  inFlightLiveBootstrap = promise;
+  return promise;
 }
 
 /**

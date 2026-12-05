@@ -15,6 +15,7 @@ export type QualityPreset = 'draft' | 'standard' | 'high' | 'fine';
 
 export type EngineeringWorkbench =
   | 'modeling'
+  | 'sculpting'
   | 'fea'
   | 'simulation'
   | 'optimizer';
@@ -35,7 +36,11 @@ export type DagNodeType =
   | 'boolean_difference'
   | 'boolean_intersection'
   | 'transform'
-  | 'stl_import';
+  | 'stl_import'
+  | 'sculpt_clay_sphere'
+  | 'sculpt_bust_blank'
+  | 'subdivide_mesh'
+  | 'sculpt_stroke';
 
 export interface DagNode {
   id: string;
@@ -198,9 +203,13 @@ export interface KinematicJoint {
   type: 'revolute' | 'prismatic' | 'fixed' | 'spherical' | 'gear';
   partA: string;
   partB: string;
+  /** Joint attachment point in partA local coordinates (SI meters) */
   anchor: [number, number, number];
+  /** Joint attachment point in partB local coordinates (SI meters) */
   anchorB?: [number, number, number];
   axis: [number, number, number];
+  /** Secondary rotation axis in partB local coordinates (dimensionless, for gear joints) */
+  axisB?: [number, number, number];
   /** Travel limits in SI units: radians for revolute joints, meters for prismatic joints */
   limits?: [number, number];
   motorSpeedRpm: number;

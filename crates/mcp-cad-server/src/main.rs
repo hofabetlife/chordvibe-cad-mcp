@@ -127,7 +127,7 @@ fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
                     if let Some(fname) = stl_path.file_name() {
                         app.title = format!("MCP-CAD Preview - {}", fname.to_string_lossy());
                     }
-                    app.mesh = Some(mesh);
+                    app.scene.mesh = Some(mesh);
                     tracing::info!("Loaded startup STL file: {:?}", stl_path);
                 }
                 Err(e) => {

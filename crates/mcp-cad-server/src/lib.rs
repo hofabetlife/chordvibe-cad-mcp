@@ -3,6 +3,7 @@
 
 pub mod error;
 pub mod live_sync;
+pub mod path_safety;
 pub mod protocol;
 pub mod sse;
 pub mod state;

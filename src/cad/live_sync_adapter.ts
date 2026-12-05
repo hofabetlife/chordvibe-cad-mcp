@@ -1,16 +1,18 @@
-import {
+import type {
   DagNode,
   DagNodeType,
   FeaSimulationResult,
   KinematicJoint,
+  MaterialFailureMode,
   MaterialSpec,
   McpToolExecution,
-} from '../types/cad';
+} from '../types/cad.ts';
 import {
   DEFAULT_MATERIALS,
   normalizeMaterialSpec,
   resolveMaterialAlias,
-} from './materials';
+  validateMaterialSpec,
+} from './materials.ts';
 
 export const MCP_LIVE_PRESET_ID = '__mcp_live__';
 
@@ -50,6 +52,11 @@ export interface LiveMaterialInfo {
   yield_strength_mpa: number;
   density_kg_m3: number;
   failure_mode: string;
+  ultimate_strength_pa?: number | null;
+  hardening_modulus_pa?: number | null;
+  fracture_strain?: number | null;
+  fracture_energy_j_m2?: number | null;
+  friction_coeff?: number | null;
 }
 
 export interface LiveScenePart {
@@ -174,6 +181,108 @@ export function sanitizeLivePartId(partId: string): string {
   return sanitized.length > 0 ? sanitized : 'part';
 }
 
+function materialNumbersMatch(a: number, b: number): boolean {
+  if (!Number.isFinite(a) || !Number.isFinite(b)) return false;
+  return Math.abs(a - b) <= 1e-12 + 1e-9 * Math.max(Math.abs(a), Math.abs(b));
+}
+
+function normalizeLiveFailureMode(rawMode: unknown): MaterialFailureMode | null {
+  if (typeof rawMode !== 'string') return null;
+  const trimmed = rawMode.trim().toLowerCase();
+  if (trimmed === 'ductile' || trimmed === 'brittle') {
+    return trimmed;
+  }
+  return null;
+}
+
+function hasMaterialPropertyDivergence(
+  info: LiveMaterialInfo,
+  existing: MaterialSpec
+): boolean {
+  const incomingDensity = Number(info.density_kg_m3);
+  const incomingE = Number(info.youngs_modulus_gpa) * 1e9;
+  const incomingNu = Number(info.poissons_ratio);
+  const incomingYield = Number(info.yield_strength_mpa) * 1e6;
+  const incomingMode = normalizeLiveFailureMode(info.failure_mode);
+
+  if (
+    !materialNumbersMatch(incomingDensity, existing.density) ||
+    !materialNumbersMatch(incomingE, existing.youngsModulus) ||
+    !materialNumbersMatch(incomingNu, existing.poissonsRatio) ||
+    !materialNumbersMatch(incomingYield, existing.yieldStrength)
+  ) {
+    return true;
+  }
+
+  if (incomingMode !== null && incomingMode !== existing.failureMode) {
+    return true;
+  }
+
+  if (
+    info.ultimate_strength_pa != null &&
+    !materialNumbersMatch(
+      Number(info.ultimate_strength_pa),
+      existing.ultimateStrengthPa
+    )
+  ) {
+    return true;
+  }
+  if (
+    info.hardening_modulus_pa != null &&
+    !materialNumbersMatch(
+      Number(info.hardening_modulus_pa),
+      existing.hardeningModulusPa
+    )
+  ) {
+    return true;
+  }
+  if (
+    info.fracture_strain != null &&
+    !materialNumbersMatch(Number(info.fracture_strain), existing.fractureStrain)
+  ) {
+    return true;
+  }
+  if (
+    info.fracture_energy_j_m2 != null &&
+    !materialNumbersMatch(
+      Number(info.fracture_energy_j_m2),
+      existing.fractureEnergyJM2
+    )
+  ) {
+    return true;
+  }
+  if (
+    info.friction_coeff != null &&
+    !materialNumbersMatch(Number(info.friction_coeff), existing.frictionCoeff)
+  ) {
+    return true;
+  }
+
+  return false;
+}
+
+export function upsertMaterialsList(
+  existing: readonly MaterialSpec[],
+  updates: readonly MaterialSpec[]
+): MaterialSpec[] {
+  if (updates.length === 0) return existing as MaterialSpec[];
+  const next = [...existing];
+  let changed = false;
+
+  for (const mat of updates) {
+    const idx = next.findIndex((m) => m.id === mat.id);
+    if (idx >= 0) {
+      next[idx] = mat;
+      changed = true;
+    } else {
+      next.push(mat);
+      changed = true;
+    }
+  }
+
+  return changed ? next : (existing as MaterialSpec[]);
+}
+
 export function mapRustMaterialToWebStudio(
   info: LiveMaterialInfo | undefined | null,
   existingMaterials: readonly MaterialSpec[] = DEFAULT_MATERIALS
@@ -183,20 +292,72 @@ export function mapRustMaterialToWebStudio(
   }
 
   const resolvedAlias = resolveMaterialAlias(info.name);
-  const exactExisting = existingMaterials.find(
-    (m) =>
-      m.id === info.name ||
-      m.id === resolvedAlias ||
-      m.name.toLowerCase() === info.name.toLowerCase()
-  );
-  if (exactExisting) {
-    return { materialId: exactExisting.id };
-  }
-
   const normalizedId = sanitizeLivePartId(info.name.toLowerCase());
-  const byNormalizedId = existingMaterials.find((m) => m.id === normalizedId);
-  if (byNormalizedId) {
-    return { materialId: byNormalizedId.id };
+  const existing =
+    existingMaterials.find(
+      (m) =>
+        m.id === info.name ||
+        m.id === resolvedAlias ||
+        m.name.toLowerCase() === info.name.toLowerCase()
+    ) ?? existingMaterials.find((m) => m.id === normalizedId);
+
+  if (existing) {
+    if (!hasMaterialPropertyDivergence(info, existing)) {
+      return { materialId: existing.id };
+    }
+
+    const incomingE = Number(info.youngs_modulus_gpa) * 1e9;
+    const incomingYield = Number(info.yield_strength_mpa) * 1e6;
+    const incomingMode =
+      normalizeLiveFailureMode(info.failure_mode) ?? existing.failureMode;
+    const preserveExistingPhase5Fallbacks =
+      incomingMode === existing.failureMode &&
+      materialNumbersMatch(incomingE, existing.youngsModulus) &&
+      materialNumbersMatch(incomingYield, existing.yieldStrength);
+
+    const updatedMaterial = normalizeMaterialSpec({
+      id: existing.id,
+      name: existing.category === 'Custom' ? info.name : existing.name,
+      category: existing.category,
+      density_kg_m3: info.density_kg_m3,
+      youngs_modulus_gpa: info.youngs_modulus_gpa,
+      poissons_ratio: info.poissons_ratio,
+      yield_strength_mpa: info.yield_strength_mpa,
+      ultimate_strength_pa:
+        info.ultimate_strength_pa ??
+        (preserveExistingPhase5Fallbacks
+          ? existing.ultimateStrengthPa
+          : undefined),
+      hardening_modulus_pa:
+        info.hardening_modulus_pa ??
+        (preserveExistingPhase5Fallbacks
+          ? existing.hardeningModulusPa
+          : undefined),
+      fracture_strain:
+        info.fracture_strain ??
+        (preserveExistingPhase5Fallbacks ? existing.fractureStrain : undefined),
+      fracture_energy_j_m2:
+        info.fracture_energy_j_m2 ??
+        (preserveExistingPhase5Fallbacks
+          ? existing.fractureEnergyJM2
+          : undefined),
+      friction_coeff:
+        info.friction_coeff ??
+        (preserveExistingPhase5Fallbacks ? existing.frictionCoeff : undefined),
+      failure_mode: info.failure_mode,
+      colorHex: existing.colorHex,
+      roughness: existing.roughness,
+      metalness: existing.metalness,
+    });
+
+    if (!validateMaterialSpec(updatedMaterial).valid) {
+      return { materialId: existing.id };
+    }
+
+    return {
+      materialId: existing.id,
+      customMaterial: updatedMaterial,
+    };
   }
 
   const customMaterial = normalizeMaterialSpec({
@@ -207,6 +368,11 @@ export function mapRustMaterialToWebStudio(
     youngs_modulus_gpa: info.youngs_modulus_gpa,
     poissons_ratio: info.poissons_ratio,
     yield_strength_mpa: info.yield_strength_mpa,
+    ultimate_strength_pa: info.ultimate_strength_pa,
+    hardening_modulus_pa: info.hardening_modulus_pa,
+    fracture_strain: info.fracture_strain,
+    fracture_energy_j_m2: info.fracture_energy_j_m2,
+    friction_coeff: info.friction_coeff,
     failure_mode: info.failure_mode,
   });
 

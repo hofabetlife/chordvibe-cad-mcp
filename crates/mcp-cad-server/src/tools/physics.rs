@@ -229,7 +229,25 @@ pub fn create_joint(args: &Value, state: &mut EngineState) -> Result<Value, Serv
             Some([l0, l1])
         }
     };
-    let limits_unit = args.get("limits_unit").and_then(|v| v.as_str()).unwrap_or("deg");
+    let limits_unit: &'static str = match args.get("limits_unit") {
+        None | Some(Value::Null) => "deg",
+        Some(v) => {
+            let raw = v.as_str().ok_or_else(|| {
+                ServerError::InvalidArgument(
+                    "Argument 'limits_unit' must be a string ('deg' or 'rad')".to_string(),
+                )
+            })?;
+            match raw.to_ascii_lowercase().as_str() {
+                "deg" => "deg",
+                "rad" => "rad",
+                _ => {
+                    return Err(ServerError::InvalidArgument(format!(
+                        "Unsupported limits_unit '{raw}'. Supported values for 'limits_unit' are 'deg' and 'rad'."
+                    )));
+                }
+            }
+        }
+    };
 
     let cad_joint = match joint_type_str.to_lowercase().as_str() {
         "revolute" => {
@@ -237,7 +255,7 @@ pub fn create_joint(args: &Value, state: &mut EngineState) -> Result<Value, Serv
             let anchor_b = scale_anchor(parse_opt_vec3("anchor_b", [0.0, 0.0, 0.0])?);
             let axis = parse_opt_vec3("axis", [0.0, 0.0, 1.0])?;
             let limits = raw_limits.map(|[l0, l1]| {
-                if limits_unit.eq_ignore_ascii_case("rad") {
+                if limits_unit == "rad" {
                     [l0, l1]
                 } else {
                     [l0.to_radians(), l1.to_radians()]

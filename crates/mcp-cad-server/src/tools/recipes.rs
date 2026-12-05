@@ -14,46 +14,15 @@ use crate::state::{EngineState, LengthUnit};
 use super::{cad, physics, requirements};
 
 /// Snapshot of mutable engine state for transactional rollback on recipe failure.
-struct StateSnapshot {
-    length_unit: LengthUnit,
-    parts: std::collections::HashMap<String, mcp_cad_core::Part>,
-    materials: mcp_cad_core::MaterialRegistry,
-    physics_world: mcp_cad_physics::PhysicsWorld,
-    last_fea_reports: std::collections::HashMap<String, mcp_cad_fea::FeaReport>,
-    last_fea_revisions: std::collections::HashMap<String, u64>,
-    fea_case_reports: std::collections::HashMap<(String, String), (mcp_cad_fea::FeaReport, u64)>,
-    last_fea_meshes: std::collections::HashMap<String, mcp_cad_fea::TetrahedralMesh>,
-    last_simulation: Option<mcp_cad_physics::SimulationSummary>,
-    requirements: crate::tools::requirements::RequirementsState,
-}
+struct StateSnapshot(crate::state::EngineSnapshot);
 
 impl StateSnapshot {
     fn capture(state: &EngineState) -> Self {
-        Self {
-            length_unit: state.length_unit,
-            parts: state.parts.clone(),
-            materials: state.materials.clone(),
-            physics_world: state.physics_world.clone(),
-            last_fea_reports: state.last_fea_reports.clone(),
-            last_fea_revisions: state.last_fea_revisions.clone(),
-            fea_case_reports: state.fea_case_reports.clone(),
-            last_fea_meshes: state.last_fea_meshes.clone(),
-            last_simulation: state.last_simulation.clone(),
-            requirements: state.requirements.clone(),
-        }
+        Self(state.capture_snapshot())
     }
 
     fn restore(self, state: &mut EngineState) {
-        state.length_unit = self.length_unit;
-        state.parts = self.parts;
-        state.materials = self.materials;
-        state.physics_world = self.physics_world;
-        state.last_fea_reports = self.last_fea_reports;
-        state.last_fea_revisions = self.last_fea_revisions;
-        state.fea_case_reports = self.fea_case_reports;
-        state.last_fea_meshes = self.last_fea_meshes;
-        state.last_simulation = self.last_simulation;
-        state.requirements = self.requirements;
+        state.restore_snapshot(self.0);
     }
 }
 
