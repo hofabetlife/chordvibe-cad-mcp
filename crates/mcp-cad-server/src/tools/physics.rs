@@ -159,7 +159,7 @@ pub fn create_joint(args: &Value, state: &mut EngineState) -> Result<Value, Serv
         return Err(ServerError::PartNotFound(raw_part_b.to_string()));
     }
 
-    // Ensure non-ground parts are registered into the f64 physics world if they have geometry
+    // Ensure non-ground parts have non-empty geometry before validating joint arguments
     for p_id in [&part_a, &part_b] {
         if !is_world_or_ground(p_id) {
             let part = &state.parts[p_id.as_str()];
@@ -167,12 +167,6 @@ pub fn create_joint(args: &Value, state: &mut EngineState) -> Result<Value, Serv
                 return Err(ServerError::InvalidArgument(format!(
                     "Part '{p_id}' has no geometry (empty mesh). Add geometric features or primitives to the part before creating joints."
                 )));
-            }
-            if let Err(err) = state.physics_world.add_part(part, !part.is_fixed) {
-                match err {
-                    PhysicsError::PartAlreadyExists(_) => {}
-                    other => return Err(ServerError::Physics(other)),
-                }
             }
         }
     }
@@ -291,7 +285,11 @@ pub fn create_joint(args: &Value, state: &mut EngineState) -> Result<Value, Serv
             CadJointType::Fixed { anchor_a, anchor_b }
         }
         "gear" => {
-            let ratio = if let Some(r_val) = args.get("ratio") {
+            let ratio_arg = args.get("ratio").filter(|v| !v.is_null());
+            let teeth_a_arg = args.get("teeth_a").filter(|v| !v.is_null());
+            let teeth_b_arg = args.get("teeth_b").filter(|v| !v.is_null());
+
+            let ratio = if let Some(r_val) = ratio_arg {
                 let r = r_val.as_f64().ok_or_else(|| {
                     ServerError::InvalidArgument("Argument 'ratio' must be a finite number".into())
                 })?;
@@ -301,9 +299,8 @@ pub fn create_joint(args: &Value, state: &mut EngineState) -> Result<Value, Serv
                     ));
                 }
                 r
-            } else if args.get("teeth_a").is_some() || args.get("teeth_b").is_some() {
-                let ta = args
-                    .get("teeth_a")
+            } else if teeth_a_arg.is_some() || teeth_b_arg.is_some() {
+                let ta = teeth_a_arg
                     .and_then(|v| v.as_f64())
                     .ok_or_else(|| {
                         ServerError::InvalidArgument(
@@ -316,8 +313,7 @@ pub fn create_joint(args: &Value, state: &mut EngineState) -> Result<Value, Serv
                     ));
                 }
 
-                let tb = args
-                    .get("teeth_b")
+                let tb = teeth_b_arg
                     .and_then(|v| v.as_f64())
                     .ok_or_else(|| {
                         ServerError::InvalidArgument(
@@ -390,9 +386,35 @@ pub fn create_joint(args: &Value, state: &mut EngineState) -> Result<Value, Serv
         }
     };
 
-    state
+    if state.physics_world.joints().contains_key(&joint_id) {
+        return Err(ServerError::Physics(PhysicsError::JointAlreadyExists(joint_id)));
+    }
+    cad_joint.build_generic_joint(None)?;
+
+    // Lazily register non-ground parts into the f64 physics world only after all arguments and joint config are valid
+    let mut newly_added_parts: Vec<&str> = Vec::with_capacity(2);
+    for p_id in [&part_a, &part_b] {
+        if !is_world_or_ground(p_id) && !state.physics_world.has_part(p_id) {
+            let part = &state.parts[p_id.as_str()];
+            if let Err(err) = state.physics_world.add_part(part, !part.is_fixed) {
+                for added_id in newly_added_parts {
+                    let _ = state.physics_world.remove_part(added_id);
+                }
+                return Err(ServerError::Physics(err));
+            }
+            newly_added_parts.push(p_id.as_str());
+        }
+    }
+
+    if let Err(err) = state
         .physics_world
-        .add_joint(joint_id.clone(), &part_a, &part_b, cad_joint, None)?;
+        .add_joint(joint_id.clone(), &part_a, &part_b, cad_joint, None)
+    {
+        for added_id in newly_added_parts {
+            let _ = state.physics_world.remove_part(added_id);
+        }
+        return Err(ServerError::Physics(err));
+    }
 
     let mut resp = json!({
         "joint_id": joint_id,
@@ -1951,6 +1973,189 @@ mod tests {
         let lims_m = rep_m["joints_at_limits"].as_array().unwrap();
         assert_eq!(lims_m[0]["unit"], "m");
         assert!((lims_m[0]["limits"][1].as_f64().unwrap() - 0.05).abs() < 1e-9);
+    }
+
+    #[test]
+    fn test_p5_t75_create_joint_null_gear_params_and_transactional_registration() {
+        let mut state = EngineState::new().expect("EngineState init");
+        for (pid, name, radius) in [
+            ("gear_a_75", "Gear A 75", 20.0),
+            ("gear_b_75", "Gear B 75", 40.0),
+            ("gear_c_75", "Gear C 75", 30.0),
+        ] {
+            cad::create_part(
+                &json!({ "name": name, "part_id": pid, "material": "steel_1045" }),
+                &mut state,
+            )
+            .unwrap();
+            cad::add_feature_primitive(
+                &json!({
+                    "part_id": pid,
+                    "primitive_type": "cylinder",
+                    "params": { "radius": radius, "height": 15.0 }
+                }),
+                &mut state,
+            )
+            .unwrap();
+        }
+        cad::create_part(
+            &json!({ "name": "Empty 75", "part_id": "empty_75", "material": "steel_1045" }),
+            &mut state,
+        )
+        .unwrap();
+
+        // 1. Failing create_joint calls must NOT register parts into state.physics_world
+        let invalid_calls = [
+            json!({
+                "joint_type": "revolute",
+                "part_a": "gear_a_75",
+                "part_b": "gear_b_75",
+                "limits_unit": "grads",
+                "limits": [-10.0, 10.0]
+            }),
+            json!({
+                "joint_type": "revolute",
+                "part_a": "gear_a_75",
+                "part_b": "gear_b_75",
+                "limits": [45.0, -45.0]
+            }),
+            json!({
+                "joint_type": "revolute",
+                "part_a": "gear_a_75",
+                "part_b": "gear_b_75",
+                "axis": [0.0, 0.0, 0.0]
+            }),
+            json!({
+                "joint_type": "prismatic",
+                "part_a": "gear_a_75",
+                "part_b": "gear_b_75",
+                "axis": [0.0, 0.0, 0.0]
+            }),
+            json!({
+                "joint_type": "revolute",
+                "part_a": "gear_a_75",
+                "part_b": "gear_b_75",
+                "anchor_a": [1.0, 2.0]
+            }),
+            json!({
+                "joint_type": "universal",
+                "part_a": "gear_a_75",
+                "part_b": "gear_b_75"
+            }),
+            json!({
+                "joint_id": "   ",
+                "joint_type": "revolute",
+                "part_a": "gear_a_75",
+                "part_b": "gear_b_75"
+            }),
+            json!({
+                "joint_type": "gear",
+                "part_a": "gear_a_75",
+                "part_b": "gear_b_75",
+                "ratio": null,
+                "teeth_a": 20,
+                "teeth_b": null
+            }),
+            json!({
+                "joint_type": "gear",
+                "part_a": "gear_a_75",
+                "part_b": "gear_b_75",
+                "ratio": null,
+                "teeth_a": null,
+                "teeth_b": 40
+            }),
+            json!({
+                "joint_type": "gear",
+                "part_a": "gear_a_75",
+                "part_b": "gear_b_75",
+                "ratio": null,
+                "teeth_a": 20
+            }),
+            json!({
+                "joint_type": "gear",
+                "part_a": "gear_a_75",
+                "part_b": "gear_b_75",
+                "axis_a": [0.0, 0.0, 0.0]
+            }),
+            json!({
+                "joint_type": "revolute",
+                "part_a": "gear_a_75",
+                "part_b": "empty_75"
+            }),
+        ];
+
+        for payload in &invalid_calls {
+            let err = create_joint(payload, &mut state)
+                .expect_err(&format!("Expected create_joint error for {payload}"));
+            let _ = err.to_error_body();
+            assert!(
+                !state.physics_world.has_part("gear_a_75"),
+                "gear_a_75 must not be registered in physics_world after failed call: {payload}"
+            );
+            assert!(
+                !state.physics_world.has_part("gear_b_75"),
+                "gear_b_75 must not be registered in physics_world after failed call: {payload}"
+            );
+            assert!(state.physics_world.joints().is_empty());
+        }
+
+        // 2. ratio: null with valid teeth_a/teeth_b calculates teeth_a / teeth_b
+        let res_teeth = create_joint(
+            &json!({
+                "joint_id": "j_gear_null_ratio",
+                "joint_type": "gear",
+                "part_a": "gear_a_75",
+                "part_b": "gear_b_75",
+                "ratio": null,
+                "teeth_a": 20,
+                "teeth_b": 40
+            }),
+            &mut state,
+        )
+        .expect("ratio: null with valid teeth_a/teeth_b should succeed");
+        assert_eq!(res_teeth["joint_id"], "j_gear_null_ratio");
+        match state.physics_world.joints()["j_gear_null_ratio"].joint_type {
+            CadJointType::Gear { ratio, .. } => assert!((ratio - 0.5).abs() < 1e-12),
+            ref other => panic!("Expected Gear joint, got {other:?}"),
+        }
+
+        // 3. Duplicate joint_id when part_a is already in physics_world and part_b is not must not register part_b
+        let dup_err = create_joint(
+            &json!({
+                "joint_id": "j_gear_null_ratio",
+                "joint_type": "gear",
+                "part_a": "gear_a_75",
+                "part_b": "gear_c_75",
+                "ratio": 2.0
+            }),
+            &mut state,
+        )
+        .unwrap_err();
+        assert_eq!(dup_err.to_error_body().code, "JOINT_ALREADY_EXISTS");
+        assert!(
+            !state.physics_world.has_part("gear_c_75"),
+            "gear_c_75 must not be registered after duplicate joint_id error"
+        );
+
+        // 4. ratio: null, teeth_a: null, teeth_b: null falls back to default ratio 1.0
+        let res_default = create_joint(
+            &json!({
+                "joint_id": "j_gear_all_null",
+                "joint_type": "gear",
+                "part_a": "gear_a_75",
+                "part_b": "gear_c_75",
+                "ratio": null,
+                "teeth_a": null,
+                "teeth_b": null
+            }),
+            &mut state,
+        )
+        .expect("all null gear ratio/teeth should default to 1.0");
+        assert_eq!(res_default["joint_id"], "j_gear_all_null");
+        match state.physics_world.joints()["j_gear_all_null"].joint_type {
+            CadJointType::Gear { ratio, .. } => assert!((ratio - 1.0).abs() < 1e-12),
+            ref other => panic!("Expected Gear joint, got {other:?}"),
+        }
     }
 }
 

@@ -13503,3 +13503,203 @@ async fn test_mcp_p5_t64_import_stl_early_validation_and_create_part_is_fixed_co
 
     let _ = std::fs::remove_dir_all(tmp_dir);
 }
+
+#[tokio::test]
+async fn test_mcp_p5_t75_create_joint_null_gear_params_and_transactional_physics_world() {
+    let state = EngineState::new()
+        .expect("EngineState initialization failed")
+        .into_shared();
+
+    for (idx, (pid, radius)) in [
+        ("p5t75_gear_a", 20.0),
+        ("p5t75_gear_b", 40.0),
+        ("p5t75_gear_c", 30.0),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let cp = rpc_call(
+            &state,
+            json!({
+                "jsonrpc": "2.0",
+                "id": 9970 + idx as i64 * 2,
+                "method": "tools/call",
+                "params": {
+                    "name": "create_part",
+                    "arguments": {
+                        "part_id": pid,
+                        "name": pid,
+                        "material": "steel_structural_aisi1020"
+                    }
+                }
+            }),
+        )
+        .await;
+        assert_ne!(cp["result"]["isError"], true);
+
+        let ap = rpc_call(
+            &state,
+            json!({
+                "jsonrpc": "2.0",
+                "id": 9971 + idx as i64 * 2,
+                "method": "tools/call",
+                "params": {
+                    "name": "add_feature_primitive",
+                    "arguments": {
+                        "part_id": pid,
+                        "primitive_type": "cylinder",
+                        "params": { "radius": radius, "height": 15.0 }
+                    }
+                }
+            }),
+        )
+        .await;
+        assert_ne!(ap["result"]["isError"], true);
+    }
+
+    // 1. Invalid arguments (ratio: null + only teeth_a, zero axis, inverted limits) must fail
+    //    without leaving parts registered in state.physics_world.
+    for (idx, (args, expected_code, expected_param)) in [
+        (
+            json!({
+                "joint_type": "gear",
+                "part_a": "p5t75_gear_a",
+                "part_b": "p5t75_gear_b",
+                "ratio": null,
+                "teeth_a": 20,
+                "teeth_b": null
+            }),
+            "INVALID_ARGUMENT",
+            "teeth_b",
+        ),
+        (
+            json!({
+                "joint_type": "gear",
+                "part_a": "p5t75_gear_a",
+                "part_b": "p5t75_gear_b",
+                "ratio": null,
+                "teeth_a": null,
+                "teeth_b": 40
+            }),
+            "INVALID_ARGUMENT",
+            "teeth_a",
+        ),
+        (
+            json!({
+                "joint_type": "revolute",
+                "part_a": "p5t75_gear_a",
+                "part_b": "p5t75_gear_b",
+                "axis": [0.0, 0.0, 0.0]
+            }),
+            "INVALID_JOINT_CONFIGURATION",
+            "axis",
+        ),
+        (
+            json!({
+                "joint_type": "revolute",
+                "part_a": "p5t75_gear_a",
+                "part_b": "p5t75_gear_b",
+                "limits": [30.0, -30.0]
+            }),
+            "INVALID_JOINT_CONFIGURATION",
+            "limits",
+        ),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let err_resp = rpc_call(
+            &state,
+            json!({
+                "jsonrpc": "2.0",
+                "id": 9980 + idx as i64,
+                "method": "tools/call",
+                "params": {
+                    "name": "create_joint",
+                    "arguments": args
+                }
+            }),
+        )
+        .await;
+        assert_eq!(err_resp["result"]["isError"], true);
+        let env: Value = serde_json::from_str(
+            err_resp["result"]["content"][0]["text"]
+                .as_str()
+                .expect("error text"),
+        )
+        .expect("ErrorEnvelope JSON");
+        assert_eq!(env["error"]["code"], expected_code);
+        assert_eq!(env["error"]["param"], expected_param);
+
+        let guard = state.read();
+        assert!(!guard.physics_world.has_part("p5t75_gear_a"));
+        assert!(!guard.physics_world.has_part("p5t75_gear_b"));
+        assert!(guard.physics_world.joints().is_empty());
+    }
+
+    // 2. ratio: null with valid teeth_a/teeth_b -> computes teeth_a / teeth_b
+    let teeth_resp = rpc_call(
+        &state,
+        json!({
+            "jsonrpc": "2.0",
+            "id": 9990,
+            "method": "tools/call",
+            "params": {
+                "name": "create_joint",
+                "arguments": {
+                    "joint_id": "j_p5t75_teeth",
+                    "joint_type": "gear",
+                    "part_a": "p5t75_gear_a",
+                    "part_b": "p5t75_gear_b",
+                    "ratio": null,
+                    "teeth_a": 24,
+                    "teeth_b": 48
+                }
+            }
+        }),
+    )
+    .await;
+    assert_ne!(teeth_resp["result"]["isError"], true);
+    {
+        let guard = state.read();
+        match guard.physics_world.joints()["j_p5t75_teeth"].joint_type {
+            mcp_cad_physics::joint::CadJointType::Gear { ratio, .. } => {
+                assert!((ratio - 0.5).abs() < 1e-12);
+            }
+            ref other => panic!("Expected Gear joint, got {other:?}"),
+        }
+    }
+
+    // 3. ratio: null, teeth_a: null, teeth_b: null -> defaults to 1.0
+    let default_resp = rpc_call(
+        &state,
+        json!({
+            "jsonrpc": "2.0",
+            "id": 9991,
+            "method": "tools/call",
+            "params": {
+                "name": "create_joint",
+                "arguments": {
+                    "joint_id": "j_p5t75_default",
+                    "joint_type": "gear",
+                    "part_a": "p5t75_gear_a",
+                    "part_b": "p5t75_gear_c",
+                    "ratio": null,
+                    "teeth_a": null,
+                    "teeth_b": null
+                }
+            }
+        }),
+    )
+    .await;
+    assert_ne!(default_resp["result"]["isError"], true);
+    {
+        let guard = state.read();
+        match guard.physics_world.joints()["j_p5t75_default"].joint_type {
+            mcp_cad_physics::joint::CadJointType::Gear { ratio, .. } => {
+                assert!((ratio - 1.0).abs() < 1e-12);
+            }
+            ref other => panic!("Expected Gear joint, got {other:?}"),
+        }
+    }
+}
