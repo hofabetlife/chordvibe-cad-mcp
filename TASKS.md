@@ -1,12 +1,12 @@
 # MCP-CAD: План работ и реестр задач (Backlog)
 
 > **Единый источник правды по архитектуре и принятым решениям:** Все фундаментальные архитектурные решения, таблицы систем координат примитивов, семантика Solid DAG и контракты 43 инструментов MCP перенесены и подробно описаны в **[`PROJECT_CONTEXT.md`](PROJECT_CONTEXT.md)** (разделы 4, 5 и 8).  
-> **Пошаговые отчёты о выполненных задачах (`P0-T1..T12`, `P1-T1..T4`, `P2-T1..T40`, `P3-T1..T24`, `P4-T0..T10`, `P5-T1..T67`):** хранятся в [`docs/agent_tasks/`](docs/agent_tasks/) и сведены в [Разделе 3](#3-архивный-реестр-выполненных-задач-completed-tasks-p0p5).  
-> **Текущий статус верификации (03.12.2026):**  
-> - **Последняя выполненная задача — `P5-T67`** (вынос общего helper `cloneDagNodeParams` в `src/cad/dag_inspector.ts`, замена `JSON.parse(JSON.stringify(...))` в `cloneDag` в `src/cad/query_optimizer.ts` и дедупликация в `src/cad/mcp_dispatcher.ts` с сохранением `Float32Array`/`Uint32Array` в `params.mesh` и `params.tool_mesh`, плюс тесты в `src/cad/__tests__/dag_inspector.test.ts` и `src/cad/cad_engine.test.ts`):  
->   - `npx --yes tsx --test src/cad/__tests__/dag_inspector.test.ts`: **7/7 PASS** (`0 failed`); `npx --yes tsx --test --test-name-pattern="verifies P5-T67|verifies P5-T41|verifies P5-T54|verifies P5-T66" src/cad/cad_engine.test.ts`: **4/4 PASS** (`0 failed`); `npm run build` (`vite build`): **PASS** (`0` ошибок); `npm run lint` (`tsc --noEmit`): **0** ошибок в изменённых файлах;  
+> **Пошаговые отчёты о выполненных задачах (`P0-T1..T12`, `P1-T1..T4`, `P2-T1..T40`, `P3-T1..T24`, `P4-T0..T10`, `P5-T1..T68`):** хранятся в [`docs/agent_tasks/`](docs/agent_tasks/) и сведены в [Разделе 3](#3-архивный-реестр-выполненных-задач-completed-tasks-p0p5).  
+> **Текущий статус верификации (06.12.2026):**  
+> - **Последняя выполненная задача — `P5-T68`** (обработка отсутствующих `/qa/artifacts/*.png` через `imgError` + `useEffect` сброс при смене `artifactImgUrl` и компонент `QaArtifactPreview` в `src/components/CadRightSidebar.tsx`, плюс render/contract-тест в `src/cad/__tests__/ui_formatters.test.ts` и живая браузерная проверка `http://localhost:3000/?view=studio`):  
+>   - `npx --yes tsx --test src/cad/__tests__/ui_formatters.test.ts src/cad/__tests__/dag_inspector.test.ts`: **17/17 PASS** (`0 failed`); `npm run build` (`vite build`): **PASS** (`0` ошибок); `npm run lint` (`tsc --noEmit`): **0** ошибок в изменённых файлах;  
 >   - Rust-слой (актуален по `P5-T64`): `cargo test -p mcp-cad-server --lib --no-fail-fast`: **95/95 PASS**, `mcp_contract_tests`: **69/69 PASS** (`cargo clippy`: `0` новых предупреждений; сохраняются 2 предсуществующих в `cad.rs` — `P5-T107`, и 1 в `sculpt_dyntopo.rs:1219` — `P5-T109`); `mcp-cad-core`: **146/146 PASS** (`P5-T63`); `mcp-cad-fea`: **78/78** (`--lib` **35/35**, `dynamic_hht_tests` **11/11**, `local_fracture_tests` **10/10**, `fea_tests` **14/14**, `deformable_contact_tests` **5/5**, `nonlinear_elastoplastic_tests` **4/4**, `phase5_verification_suite` **6/6**, `fea_benchmarks` **3/3**), `mcp-cad-physics`: **47/47**, `mcp-cad-viewer`: **14/14**;  
->   - Общий прогон `npm test`: **169/173 PASS** (4 предсуществующих падения счётчиков инструментов/воркбенчей после добавления скульптинга в `cad_engine.test.ts` — заведены как `P5-T105`; `2` ошибки `tsc --noEmit` в `src/cad/__tests__/rust_scene_sync.test.ts:1239,1302` — заведены как `P5-T106`).
+>   - Общий прогон `npm test`: **170/174 PASS** (4 предсуществующих падения счётчиков инструментов/воркбенчей после добавления скульптинга в `cad_engine.test.ts` — заведены как `P5-T105`; `2` ошибки `tsc --noEmit` в `src/cad/__tests__/rust_scene_sync.test.ts:1239,1302` — заведены как `P5-T106`).
 
 ---
 
@@ -22,7 +22,7 @@
 | **P5-T65** | P5 Live Sync | Обновление изменённых свойств существующих пользовательских материалов при Live Sync (`src/cad/live_sync_adapter.ts`, `src/App.tsx`) | P5-T38 | S | `src/cad/`, `src/App.tsx` | ✅ DONE |
 | **P5-T66** | P5 Web UI / Docs | Динамическая интерполяция `${RUST_MCP_TOOLS_COUNT} Rust / ${TS_MCP_TOOLS_COUNT} TS` в `ENGINEERING_WORKBENCHES[optimizer].subtitle` (`src/cad/workbenches.ts`) и усиление проверки в `BUG-021` (`src/cad/cad_engine.test.ts:1222`) | P5-T42 | S | `src/cad/` | ✅ DONE |
 | **P5-T67** | P5 TS Core | Сохранение бинарных `TypedArray`-буферов (`params.mesh`, `params.tool_mesh`) в `cloneDag` (`src/cad/query_optimizer.ts`) через общий `cloneDagNodeParams` (`src/cad/dag_inspector.ts`) | P5-T42 | S | `src/cad/` | ✅ DONE |
-| **P5-T68** | P5 Web UI | Обработка отсутствующих файлов `/qa/artifacts/*.png` (`onError`-фолбэк вместо битой иконки `<img>`) в карточке «Эталонные рендеры Windows WGPU» (`src/components/CadRightSidebar.tsx:1122`) | P5-T42 | S | `src/components/` | 📋 TODO |
+| **P5-T68** | P5 Web UI | Обработка отсутствующих файлов `/qa/artifacts/*.png` (`onError`-фолбэк вместо битой иконки `<img>`) в карточке «Эталонные рендеры Windows WGPU» (`src/components/CadRightSidebar.tsx`) | P5-T42 | S | `src/components/` | ✅ DONE |
 | **P5-T69** | P5 Live Sync | Проброс второй оси `axis_b` зубчатого шарнира (`CadJointType::Gear`) в `LiveSceneJoint` (`crates/mcp-cad-server/src/live_sync.rs:118-137, 722-727`) и `src/cad/live_sync_adapter.ts:77-89, 306` (`axisB`) | P5-T44 | S | `mcp-cad-server`, `src/cad/` | 📋 TODO |
 | **P5-T70** | P5 TS Kinematics | Учёт фактических осей `joint.axis` и `joint.axisB` зубчатых шарниров (`joint.type === 'gear'`) в `stepKinematicsAssembly` (`src/cad/kinematics.ts:116-134`) вместо зашитой оси `Z` | P5-T44 | S | `src/cad/` | 📋 TODO |
 | **P5-T71** | P5 Rust Scene Sync | Корректный порядок создания и обработка отсутствующих/статических `tool_part_id` для булевых узлов `boolean_union` / `boolean_difference` / `boolean_intersection` в `buildRustSceneSyncPlan` (`src/cad/rust_scene_sync.ts:457-470, 560-588`) | P5-T45 | S | `src/cad/` | 📋 TODO |
@@ -85,18 +85,6 @@
 
 > **Инженерный принцип Фазы 5 (приоритет точности над скоростью):**  
 > Расчёт нагрузок, контакта, деформаций и разрушения опирается на единый высокоточный `f64` нелинейный упруго-пластический МКЭ-конвейер (`Co-Rotated TET10 + fe_snap + J2 Radial Return + Augmented Lagrangian Contact + Local Damage / Element Erosion / FaceSplitting + HHT-α`) с офлайн-запеканием в кэш, покадровым воспроизведением на таймлайне и строгим паритетом контрактов между Rust-сервером, документацией и TypeScript-слоем Web Studio.
-
----
-
-#### P5-T68 [S]: Обработка отсутствующих файлов `/qa/artifacts/*.png` (`onError`-фолбэк) в карточке «Эталонные рендеры Windows WGPU» (`src/components/CadRightSidebar.tsx:1122`)
-- **Проблема**:
-  Выявлено при визуальной браузерной проверке `P5-T42` (`Playwright Chromium 1440×900`, вкладка `Оптимизатор и MCP` → `Эталоны QA`): в карточке «Эталонные рендеры Windows WGPU» (`src/components/CadRightSidebar.tsx:1121-1132`) тег `<img src="/qa/artifacts/spur_gear_hub_keyway_shaded.png">` рендерит системную иконку сломанного изображения, когда локальный каталог `qa/artifacts/` отсутствует (как в веб-контейнере без предварительного локального прогона Windows WGPU QA).
-- **Что сделать**:
-  1. Добавить состояние ошибки загрузки `imgError` (сброс при смене `artifactImgUrl`) и обработчик `onError` в `src/components/CadRightSidebar.tsx:1121-1132`, отображающий аккуратную инженерную заглушку с путём файла и подсказкой генерации эталонов вместо сломанной иконки браузера.
-  2. Проверить рендер вкладки `Эталоны QA` в живом браузере (`Playwright Chromium`) на отсутствие битых `<img>`.
-- **Критерии приёмки**:
-  - [ ] При отсутствии `/qa/artifacts/*.png` карточка «Эталонные рендеры Windows WGPU» отображает чистый fallback-блок без сломанной иконки изображения, а при наличии файла продолжает показывать PNG-эталон.
-- **Компонент**: `src/components/CadRightSidebar.tsx`
 
 ---
 
@@ -984,4 +972,5 @@
 | **P5-T65** | P5 Live Sync | Сравнение линейных и нелинейных параметров Фазы 5 в `mapRustMaterialToWebStudio`, upsert-обновление `workingMaterials`/`materials` через `upsertMaterialsList` и пересчёт плотности кэшированных STL через `rescaleMeshForDensity` в `applyLiveSnapshot` (`src/cad/live_sync_adapter.ts`, `src/App.tsx`, `src/cad/__tests__/live_sync_adapter.test.ts`: `11/11` Live Sync тестов PASS, `npm run build` PASS, живой браузерный тест Playwright `POST /api/live-sync/push` PASS) | §3, §7 | [`P5-T65-report.md`](docs/agent_tasks/P5-T65-report.md) |
 | **P5-T66** | P5 Web UI / Docs | Динамическая интерполяция `${RUST_MCP_TOOLS_COUNT} Rust / ${TS_MCP_TOOLS_COUNT} TS` в `ENGINEERING_WORKBENCHES[optimizer].subtitle` (`src/cad/workbenches.ts`, устранение зашитого счётчика), усиление проверки `BUG-021` (`src/cad/cad_engine.test.ts:1222`) и unit-тесты `P5-T66` в `cad_engine.test.ts` и `ui_formatters.test.ts` (`15/15` + `1/1` целевых PASS, `vite build` PASS, живой браузер Playwright `1440×900` PASS) | §7, §8 | [`P5-T66-report.md`](docs/agent_tasks/P5-T66-report.md) |
 | **P5-T67** | P5 TS Core | Вынос общего безопасного helper `cloneDagNodeParams` в `src/cad/dag_inspector.ts` (с сохранением `ArrayBuffer.isView` и `MeshGeometryData` и глубоким клонированием обычных массивов/объектов), замена `JSON.parse(JSON.stringify(...))` в `cloneDag` (`src/cad/query_optimizer.ts`), дедупликация в `src/cad/mcp_dispatcher.ts` и unit-тесты в `dag_inspector.test.ts` (`7/7` PASS) и `cad_engine.test.ts` (`4/4` целевых PASS, `npm test` `169/173`, `npm run build` PASS); заведены выявленные задачи `P5-T112` и `P5-T113` | §4.2, §7 | [`P5-T67-report.md`](docs/agent_tasks/P5-T67-report.md) |
+| **P5-T68** | P5 Web UI | Вынос `QaArtifactPreview` и добавление состояния `imgError` (со сбросом по `artifactImgUrl`) + обработчика `onError` в `src/components/CadRightSidebar.tsx` для отображения инженерной заглушки с путём `/qa/artifacts/*.png` и командой `qa_wide_scan` вместо сломанной иконки `<img>`, render-/contract-тест в `src/cad/__tests__/ui_formatters.test.ts` (`17/17` целевых PASS, `npm test` `170/174`, `npm run build` PASS) и живая браузерная верификация `http://localhost:3000/?view=studio` | §7 | [`P5-T68-report.md`](docs/agent_tasks/P5-T68-report.md) |
 | **TS-FIX-01** | TS Suite | Синхронизация числа пресетов МКЭ (5) и импортов типов в `src/cad/{cad_engine.test.ts, primitives.ts}` | §7 | — |

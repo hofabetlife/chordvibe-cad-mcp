@@ -2,6 +2,9 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import path from 'node:path';
+import React from 'react';
+import { renderToStaticMarkup } from 'react-dom/server';
+import { QaArtifactPreview } from '../../components/CadRightSidebar';
 import {
   dagDisplayToRawValue,
   dagRawToDisplayValue,
@@ -204,4 +207,47 @@ test('P5-T66: optimizer workbench subtitle dynamically reflects RUST_MCP_TOOLS_C
   );
   assert.doesNotMatch(optimizerWb.subtitle, /\b(28|41|43)\s*Rust\b/);
   assert.doesNotMatch(optimizerWb.subtitle, /\b31\s*TS\b/);
+});
+
+test('P5-T68: QaArtifactPreview renders <img> when available and clean fallback without broken img on error', () => {
+  const imgUrl = '/qa/artifacts/spur_gear_hub_keyway_shaded.png';
+  const okHtml = renderToStaticMarkup(
+    React.createElement(QaArtifactPreview, {
+      artifactImgUrl: imgUrl,
+      title: 'Шестерня со ступицей и пазом DIN 6885',
+      shaderMode: 'shaded',
+      imgError: false,
+      onImageError: () => {},
+    })
+  );
+  assert.match(okHtml, /<img\b/);
+  assert.match(okHtml, /src="\/qa\/artifacts\/spur_gear_hub_keyway_shaded\.png"/);
+  assert.doesNotMatch(okHtml, /data-testid="qa-artifact-fallback"/);
+
+  const fallbackHtml = renderToStaticMarkup(
+    React.createElement(QaArtifactPreview, {
+      artifactImgUrl: imgUrl,
+      title: 'Шестерня со ступицей и пазом DIN 6885',
+      shaderMode: 'shaded',
+      imgError: true,
+      onImageError: () => {},
+    })
+  );
+  assert.doesNotMatch(fallbackHtml, /<img\b/);
+  assert.match(fallbackHtml, /data-testid="qa-artifact-fallback"/);
+  assert.match(fallbackHtml, /Эталонный PNG не найден/);
+  assert.match(fallbackHtml, /\/qa\/artifacts\/spur_gear_hub_keyway_shaded\.png/);
+  assert.match(fallbackHtml, /qa_wide_scan/);
+
+  const sidebarSrc = fs.readFileSync(
+    path.join(process.cwd(), 'src', 'components', 'CadRightSidebar.tsx'),
+    'utf-8'
+  );
+  assert.match(sidebarSrc, /const \[imgError, setImgError\] = useState\(false\);/);
+  assert.match(
+    sidebarSrc,
+    /useEffect\(\(\) => \{\s*setImgError\(false\);\s*\}, \[artifactImgUrl\]\);/
+  );
+  assert.match(sidebarSrc, /onImageError=\{\(\) => setImgError\(true\)\}/);
+  assert.match(sidebarSrc, /onError=\{onImageError\}/);
 });

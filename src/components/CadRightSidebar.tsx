@@ -112,6 +112,68 @@ const WINDOWS_WGPU_ARTIFACTS = [
   },
 ];
 
+export interface QaArtifactPreviewProps {
+  artifactImgUrl: string;
+  title: string;
+  shaderMode: string;
+  imgError: boolean;
+  onImageError: () => void;
+  onImageLoad?: () => void;
+}
+
+/**
+ * Renders either the Windows WGPU golden PNG or a clean engineering fallback
+ * when `/qa/artifacts/*.png` is absent on disk (P5-T68).
+ */
+export const QaArtifactPreview: React.FC<QaArtifactPreviewProps> = ({
+  artifactImgUrl,
+  title,
+  shaderMode,
+  imgError,
+  onImageError,
+  onImageLoad,
+}) => (
+  <div
+    className={`relative rounded-lg overflow-hidden border border-white/[0.08] bg-[#181b21] flex items-center justify-center ${
+      imgError ? 'min-h-[162px]' : 'aspect-video'
+    }`}
+  >
+    {imgError ? (
+      <div
+        data-testid="qa-artifact-fallback"
+        className="w-full h-full p-3 flex flex-col items-center justify-center text-center gap-1.5"
+      >
+        <ImageIcon className="w-4 h-4 text-zinc-500 shrink-0" />
+        <div className="text-[11px] font-medium text-zinc-300">
+          Эталонный PNG не найден
+        </div>
+        <code
+          title={artifactImgUrl}
+          className="max-w-full truncate px-1.5 py-0.5 rounded bg-black/30 border border-white/[0.06] text-[10px] font-mono text-zinc-400"
+        >
+          {artifactImgUrl}
+        </code>
+        <p className="text-[10px] text-zinc-500 leading-snug max-w-[260px]">
+          Сгенерируйте локальные рендеры Windows WGPU:{' '}
+          <code className="font-mono text-zinc-400">
+            MCP_CAD_QA_WRITE_REPO=1 cargo test -p mcp-cad-server --test qa_wide_scan
+          </code>
+        </p>
+      </div>
+    ) : (
+      <img
+        key={artifactImgUrl}
+        src={artifactImgUrl}
+        alt={`${title} (${shaderMode})`}
+        referrerPolicy="no-referrer"
+        onError={onImageError}
+        onLoad={onImageLoad}
+        className="w-full h-full object-contain"
+      />
+    )}
+  </div>
+);
+
 export const CadRightSidebar: React.FC<CadRightSidebarProps> = ({
   activeWorkbench,
   scene,
@@ -176,6 +238,7 @@ export const CadRightSidebar: React.FC<CadRightSidebarProps> = ({
   const [selectedArtifactShader, setSelectedArtifactShader] = useState<
     'shaded' | 'wireframe' | 'normals' | 'backfaces' | 'boundary_edges'
   >('shaded');
+  const [imgError, setImgError] = useState(false);
 
   const filteredTools =
     selectedCategory === 'All'
@@ -207,6 +270,10 @@ export const CadRightSidebar: React.FC<CadRightSidebarProps> = ({
 
   const currentArtifact = WINDOWS_WGPU_ARTIFACTS[selectedArtifactIdx];
   const artifactImgUrl = `/qa/artifacts/${currentArtifact.id}_${selectedArtifactShader}.png`;
+
+  useEffect(() => {
+    setImgError(false);
+  }, [artifactImgUrl]);
 
   return (
     <aside className="w-[320px] bg-[#131519] border-l border-white/[0.07] flex flex-col select-none shrink-0">
@@ -1632,14 +1699,14 @@ export const CadRightSidebar: React.FC<CadRightSidebarProps> = ({
                     ))}
                   </div>
 
-                  <div className="relative rounded-lg overflow-hidden border border-white/[0.08] bg-[#181b21] aspect-video flex items-center justify-center">
-                    <img
-                      src={artifactImgUrl}
-                      alt={`${currentArtifact.title} (${selectedArtifactShader})`}
-                      referrerPolicy="no-referrer"
-                      className="w-full h-full object-contain"
-                    />
-                  </div>
+                  <QaArtifactPreview
+                    artifactImgUrl={artifactImgUrl}
+                    title={currentArtifact.title}
+                    shaderMode={selectedArtifactShader}
+                    imgError={imgError}
+                    onImageError={() => setImgError(true)}
+                    onImageLoad={() => setImgError(false)}
+                  />
 
                   {onSyncWithWindowsArtifact && (
                     <button

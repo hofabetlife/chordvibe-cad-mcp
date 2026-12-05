@@ -5,6 +5,9 @@ All notable changes to `chordvibe-cad-mcp` are documented in this file.
 ## [Unreleased] - 2026-12-02
 
 ### Added & Changed
+- **Handle Missing `/qa/artifacts/*.png` with Clean `onError` Fallback in `CadRightSidebar` (`P5-T68`)**:
+  - Extracted `QaArtifactPreview` in [`src/components/CadRightSidebar.tsx`](src/components/CadRightSidebar.tsx) with `imgError` state (reset via `useEffect` whenever `artifactImgUrl` changes) and `onError`/`onLoad` handlers to render an engineering fallback card showing the expected `/qa/artifacts/*.png` path and `qa_wide_scan` command instead of a broken browser `<img>` icon when local golden PNGs are absent.
+  - Added render/contract coverage in [`src/cad/__tests__/ui_formatters.test.ts`](src/cad/__tests__/ui_formatters.test.ts) (`17/17` targeted PASS, `npm test` `170/174` with zero new failures, `npm run build` PASS) and verified live in Chromium on `http://localhost:3000/?view=studio` (`Эталоны` tab).
 - **Preserve Binary `TypedArray` Buffers (`params.mesh`, `params.tool_mesh`) in `cloneDag` (`P5-T67`)**:
   - Exported shared `cloneDagNodeParams` from [`src/cad/dag_inspector.ts`](src/cad/dag_inspector.ts) to deep-clone plain objects/arrays while preserving `ArrayBuffer.isView` (`Float32Array`, `Uint32Array`) and `MeshGeometryData` instances without `JSON.parse(JSON.stringify(...))`.
   - Updated `cloneDag` in [`src/cad/query_optimizer.ts`](src/cad/query_optimizer.ts) and deduplicated [`src/cad/mcp_dispatcher.ts`](src/cad/mcp_dispatcher.ts) to use `cloneDagNodeParams`.
