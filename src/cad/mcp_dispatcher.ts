@@ -1695,9 +1695,20 @@ export function executeMcpToolOnEngineState(
         jointId = `joint_${nextIdx}`;
       }
 
-      const rawUnit = String(params.length_unit ?? 'mm').toLowerCase();
-      if (rawUnit !== 'mm' && rawUnit !== 'm') {
-        throw new Error(`Unsupported length_unit '${rawUnit}'. Supported: mm, m`);
+      let rawUnit: 'mm' | 'm' = 'mm';
+      if (params.length_unit !== undefined && params.length_unit !== null) {
+        if (typeof params.length_unit !== 'string') {
+          throw new Error(
+            `create_joint 'length_unit' must be a string ('mm' or 'm'), got ${typeof params.length_unit}`
+          );
+        }
+        const normalizedUnit = params.length_unit.toLowerCase();
+        if (normalizedUnit !== 'mm' && normalizedUnit !== 'm') {
+          throw new Error(
+            `Unsupported length_unit '${params.length_unit}'. Supported: mm, m`
+          );
+        }
+        rawUnit = normalizedUnit;
       }
       const kToM = rawUnit === 'm' ? 1.0 : 0.001;
 
@@ -1722,9 +1733,15 @@ export function executeMcpToolOnEngineState(
         if (!Array.isArray(params.limits) || params.limits.length !== 2) {
           throw new Error("create_joint 'limits' must be a 2-element array [min, max]");
         }
-        const l0 = Number(params.limits[0]);
-        const l1 = Number(params.limits[1]);
-        if (!Number.isFinite(l0) || !Number.isFinite(l1) || l0 > l1) {
+        const l0 = params.limits[0];
+        const l1 = params.limits[1];
+        if (typeof l0 !== 'number' || !Number.isFinite(l0)) {
+          throw new Error("create_joint 'limits[0]' must be a finite number");
+        }
+        if (typeof l1 !== 'number' || !Number.isFinite(l1)) {
+          throw new Error("create_joint 'limits[1]' must be a finite number");
+        }
+        if (l0 > l1) {
           throw new Error(`create_joint 'limits' [min, max] invalid: [${l0}, ${l1}]`);
         }
         if (jointType === 'revolute') {
@@ -1795,6 +1812,12 @@ export function executeMcpToolOnEngineState(
       const defaultAxisVec: [number, number, number] =
         jointType === 'prismatic' ? [1, 0, 0] : [0, 0, 1];
       const baseAxis = parseOptVec3('axis', params.axis, defaultAxisVec);
+      if (jointType === 'revolute' || jointType === 'prismatic') {
+        const axisNorm = Math.hypot(baseAxis[0], baseAxis[1], baseAxis[2]);
+        if (!Number.isFinite(axisNorm) || axisNorm < 1e-7) {
+          throw new Error(`create_joint ${jointType} 'axis' cannot be a zero vector`);
+        }
+      }
 
       let jointAxis: [number, number, number] = baseAxis;
       let jointAxisB: [number, number, number] | undefined;

@@ -5,6 +5,10 @@ All notable changes to `chordvibe-cad-mcp` are documented in this file.
 ## [Unreleased] - 2026-12-02
 
 ### Added & Changed
+- **Strict Validation of `limits`, `length_unit`, and Non-Zero `axis` in TS `create_joint` (`P5-T76`)**:
+  - Updated `case 'create_joint'` in [`src/cad/mcp_dispatcher.ts`](src/cad/mcp_dispatcher.ts) to enforce `typeof === 'number' && Number.isFinite(...)` on `limits[0]`/`limits[1]` instead of coercing via `Number(...)` (rejecting `null`, booleans, numeric strings, and arrays in parity with Rust `physics.rs`).
+  - Added strict `typeof === 'string'` validation for non-null `length_unit` (rejecting `['mm']`, numbers, booleans, and objects while keeping `undefined`/`null` defaulting to `'mm'`) and rejected zero-norm `axis` vectors (`Math.hypot(...) < 1e-7` or non-finite) for `revolute` and `prismatic` joints.
+  - Added regression test `verifies P5-T76` in [`src/cad/cad_engine.test.ts`](src/cad/cad_engine.test.ts) (`4/4` targeted PASS, `npm test` `176/180` with zero new failures, `npm run build` PASS).
 - **Handle `Value::Null` Gear Params & Defer `physics_world` Body Registration in Rust `create_joint` (`P5-T75`)**:
   - Updated `joint_type == "gear"` handling in [`crates/mcp-cad-server/src/tools/physics.rs`](crates/mcp-cad-server/src/tools/physics.rs) to treat JSON `null` (`Value::Null`) for `ratio`, `teeth_a`, and `teeth_b` as omitted (computing `teeth_a / teeth_b` when `"ratio": null` with valid `teeth_a`/`teeth_b`, falling back to `1.0` when all three are omitted/`null`, and still rejecting half-specified non-null `teeth_a`/`teeth_b` with `INVALID_ARGUMENT`).
   - Moved lazy `state.physics_world.add_part(...)` registration in `create_joint` to execute only after all argument parsing, `joint_id` duplicate checking, and `CadJointType::build_generic_joint(None)` validation succeed, rolling back newly added parts on `add_part`/`add_joint` errors so rejected calls leave zero side effects in `state.physics_world`.

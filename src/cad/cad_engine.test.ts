@@ -8028,5 +8028,168 @@ describe('MCP-CAD Core Geometry & Topological Verification Suite', () => {
     assert.ok(Math.abs(stepMalformed.updatedJoints[0].currentAngleRad - 0.2) < 1e-9);
     assert.deepEqual(stepMalformed.linearVelocities['slider_y_neg_p5_t73'], [0.4, 0, 0]);
   });
+
+  it('verifies P5-T76: create_joint strictly validates limits element types, string length_unit, and non-zero axis for revolute/prismatic in parity with Rust physics.rs', () => {
+    const makeWorkspace = (): EngineStateSnapshot => {
+      let state: EngineStateSnapshot = {
+        parts: [],
+        selectedPartId: '',
+        joints: [],
+        materials: [...DEFAULT_MATERIALS],
+        feaResult: null,
+        physicsFrames: [],
+        quality: 'standard',
+        renderMode: 'shaded',
+      };
+      state = executeMcpToolOnEngineState(state, 'add_feature_primitive', {
+        part_id: 'arm_t76',
+        primitive_type: 'box',
+        params: { width: 0.1, height: 0.04, depth: 0.04 },
+      }).nextState;
+      state = executeMcpToolOnEngineState(state, 'add_feature_primitive', {
+        part_id: 'link_t76',
+        primitive_type: 'box',
+        params: { width: 0.1, height: 0.04, depth: 0.04 },
+      }).nextState;
+      return state;
+    };
+
+    // 1. Strict typeof === 'number' && Number.isFinite validation on limits elements
+    const badLimitsList: unknown[] = [
+      [null, 90],
+      [0, null],
+      ['0', 90],
+      [0, '90'],
+      ['', 10],
+      [false, true],
+      [true, 10],
+      [[0], 10],
+      [{}, 10],
+      [Number.NaN, 10],
+      [0, Number.POSITIVE_INFINITY],
+      [Number.NEGATIVE_INFINITY, 0],
+      [90, -90],
+      [0],
+      [0, 1, 2],
+      '[-45, 45]',
+    ];
+    for (const jointType of ['revolute', 'prismatic'] as const) {
+      for (const badLimits of badLimitsList) {
+        assert.throws(
+          () =>
+            executeMcpToolOnEngineState(makeWorkspace(), 'create_joint', {
+              joint_type: jointType,
+              part_a: 'ground',
+              part_b: 'arm_t76',
+              limits: badLimits,
+            }),
+          /limits/,
+          `Expected ${jointType} create_joint to reject limits=${JSON.stringify(badLimits)}`
+        );
+      }
+    }
+
+    // Valid limits (including null/omitted and zero-span [c, c])
+    const revZeroSpan = executeMcpToolOnEngineState(makeWorkspace(), 'create_joint', {
+      joint_id: 'j_rev_zero_span',
+      joint_type: 'revolute',
+      part_a: 'ground',
+      part_b: 'arm_t76',
+      limits: [45, 45],
+      limits_unit: 'deg',
+    }).nextState.joints[0];
+    assert.ok(revZeroSpan.limits);
+    assert.ok(Math.abs(revZeroSpan.limits[0] - Math.PI / 4) < 1e-12);
+    assert.ok(Math.abs(revZeroSpan.limits[1] - Math.PI / 4) < 1e-12);
+
+    const revNullLimits = executeMcpToolOnEngineState(makeWorkspace(), 'create_joint', {
+      joint_id: 'j_rev_null_limits',
+      joint_type: 'revolute',
+      part_a: 'ground',
+      part_b: 'arm_t76',
+      limits: null,
+    }).nextState.joints[0];
+    assert.equal(revNullLimits.limits, undefined);
+
+    // 2. Strict string validation on non-null length_unit
+    for (const badLengthUnit of [['mm'], ['m'], 123, true, false, {}, '', '   ', ' mm ', 'inch']) {
+      assert.throws(
+        () =>
+          executeMcpToolOnEngineState(makeWorkspace(), 'create_joint', {
+            joint_type: 'prismatic',
+            part_a: 'ground',
+            part_b: 'arm_t76',
+            length_unit: badLengthUnit,
+          }),
+        /length_unit/,
+        `Expected create_joint to reject length_unit=${JSON.stringify(badLengthUnit)}`
+      );
+    }
+
+    // Valid length_unit values (omitted, null, case-insensitive 'mm'/'m')
+    assert.equal(
+      executeMcpToolOnEngineState(makeWorkspace(), 'create_joint', {
+        joint_type: 'prismatic',
+        part_a: 'ground',
+        part_b: 'arm_t76',
+        length_unit: null,
+      }).response.length_unit,
+      'mm'
+    );
+    assert.equal(
+      executeMcpToolOnEngineState(makeWorkspace(), 'create_joint', {
+        joint_type: 'prismatic',
+        part_a: 'ground',
+        part_b: 'arm_t76',
+        length_unit: 'M',
+      }).response.length_unit,
+      'm'
+    );
+
+    // 3. Non-zero axis validation (||axis|| >= 1e-7) for revolute and prismatic
+    for (const jointType of ['revolute', 'prismatic'] as const) {
+      for (const zeroAxis of [
+        [0, 0, 0],
+        [-0, 0, 0],
+        [1e-8, 0, 0],
+        [1e-8, -1e-8, 1e-8],
+      ]) {
+        assert.throws(
+          () =>
+            executeMcpToolOnEngineState(makeWorkspace(), 'create_joint', {
+              joint_type: jointType,
+              part_a: 'ground',
+              part_b: 'arm_t76',
+              axis: zeroAxis,
+            }),
+          /zero vector/,
+          `Expected ${jointType} create_joint to reject zero-norm axis=${JSON.stringify(zeroAxis)}`
+        );
+      }
+    }
+
+    // Non-zero axis (including small valid vector >= 1e-7 and null default) succeeds
+    const validSmallAxis = executeMcpToolOnEngineState(makeWorkspace(), 'create_joint', {
+      joint_id: 'j_rev_small_axis',
+      joint_type: 'revolute',
+      part_a: 'ground',
+      part_b: 'arm_t76',
+      axis: [1e-6, 0, 0],
+    }).nextState.joints[0];
+    assert.deepEqual(validSmallAxis.axis, [1e-6, 0, 0]);
+
+    // Gear with zero fallback axis but valid explicit axis_a/axis_b remains supported (parity with physics.rs)
+    const validGearExplicitAxes = executeMcpToolOnEngineState(makeWorkspace(), 'create_joint', {
+      joint_id: 'j_gear_explicit_axes',
+      joint_type: 'gear',
+      part_a: 'arm_t76',
+      part_b: 'link_t76',
+      axis: [0, 0, 0],
+      axis_a: [0, 0, 1],
+      axis_b: [0, 1, 0],
+    }).nextState.joints[0];
+    assert.deepEqual(validGearExplicitAxes.axis, [0, 0, 1]);
+    assert.deepEqual(validGearExplicitAxes.axisB, [0, 1, 0]);
+  });
 });
 

@@ -1,12 +1,12 @@
 # MCP-CAD: План работ и реестр задач (Backlog)
 
 > **Единый источник правды по архитектуре и принятым решениям:** Все фундаментальные архитектурные решения, таблицы систем координат примитивов, семантика Solid DAG и контракты 43 инструментов MCP перенесены и подробно описаны в **[`PROJECT_CONTEXT.md`](PROJECT_CONTEXT.md)** (разделы 4, 5 и 8).  
-> **Пошаговые отчёты о выполненных задачах (`P0-T1..T12`, `P1-T1..T4`, `P2-T1..T40`, `P3-T1..T24`, `P4-T0..T10`, `P5-T1..T71`, `P5-T73..T75`):** хранятся в [`docs/agent_tasks/`](docs/agent_tasks/) и сведены в [Разделе 3](#3-архивный-реестр-выполненных-задач-completed-tasks-p0p5).  
+> **Пошаговые отчёты о выполненных задачах (`P0-T1..T12`, `P1-T1..T4`, `P2-T1..T40`, `P3-T1..T24`, `P4-T0..T10`, `P5-T1..T71`, `P5-T73..T76`):** хранятся в [`docs/agent_tasks/`](docs/agent_tasks/) и сведены в [Разделе 3](#3-архивный-реестр-выполненных-задач-completed-tasks-p0p5).  
 > **Текущий статус верификации (06.12.2026):**  
-> - **Последняя выполненная задача — `P5-T75`** (обработка `Value::Null` для `ratio`/`teeth_a`/`teeth_b` и отложенная транзакционная регистрация тел в `state.physics_world` с откатом после полной валидации аргументов и `build_generic_joint` в Rust `create_joint` — `crates/mcp-cad-server/src/tools/physics.rs` + unit- и JSON-RPC контрактные тесты):  
+> - **Последняя выполненная задача — `P5-T76`** (строгая валидация типов элементов `limits`, строкового `length_unit` и ненулевой оси `axis` для `revolute`/`prismatic` в TS `create_joint` — `src/cad/mcp_dispatcher.ts` + unit-тест `verifies P5-T76` в `src/cad/cad_engine.test.ts`):  
 >   - Rust-слой (по `P5-T75`): `cargo test -p mcp-cad-server --lib --no-fail-fast`: **97/97 PASS** (`0 failed`), `cargo test -p mcp-cad-server --test mcp_contract_tests`: **70/70 PASS** (`0 failed`), `cargo clippy -p mcp-cad-server --all-targets`: **0** новых предупреждений (сохраняются 2 предсуществующих в `cad.rs:4868,7900` — `P5-T107`, и 1 в `sculpt_dyntopo.rs:1219` — `P5-T109`); смежные крейты (по `P5-T63`): `mcp-cad-core`: **146/146 PASS**, `mcp-cad-fea`: **78/78**, `mcp-cad-physics`: **47/47**, `mcp-cad-viewer`: **14/14**;  
->   - TS/Frontend-слой (по `P5-T74`): целевой прогон `npx --yes tsx --test src/cad/__tests__/press_simulation.test.ts`: **8/8 PASS** (`0 failed`); `npx --yes tsx --test --test-name-pattern="verifies P5-T35|verifies P5-T47" src/cad/cad_engine.test.ts`: **2/2 PASS** (`0 failed`); `npm run build` (`vite build`): **PASS** (`0` ошибок); `npm run lint` (`tsc --noEmit`): **0** ошибок в изменённом коде (`2` предсуществующих ошибки в `src/cad/__tests__/rust_scene_sync.test.ts:1239,1302` — заведены как `P5-T106`);  
->   - Общий прогон `npm test` (по `P5-T74`): **175/179 PASS** (4 предсуществующих падения счётчиков инструментов/воркбенчей после добавления скульптинга в `cad_engine.test.ts` — заведены как `P5-T105`).
+>   - TS/Frontend-слой (по `P5-T76`): целевой прогон `npx --yes tsx --test --test-name-pattern="verifies P5-T30|verifies P5-T44|verifies P5-T48|verifies P5-T76" src/cad/cad_engine.test.ts`: **4/4 PASS** (`0 failed`); `npm run build` (`vite build`): **PASS** (`0` ошибок); `npm run lint` (`tsc --noEmit`): **0** ошибок в изменённом коде (`2` предсуществующих ошибки в `src/cad/__tests__/rust_scene_sync.test.ts:1239,1302` — заведены как `P5-T106`);  
+>   - Общий прогон `npm test` (по `P5-T76`): **176/180 PASS** (4 предсуществующих падения счётчиков инструментов/воркбенчей после добавления скульптинга в `cad_engine.test.ts` — заведены как `P5-T105`).
 
 ---
 
@@ -30,7 +30,7 @@
 | **P5-T73** | P5 TS Kinematics | Обнуление `linearVelocities` на упорах `joint.limits` и валидация конечности `joint.limits` / нулевого хода `[c, c]` для призматических шарниров в `stepKinematicsAssembly` (`src/cad/kinematics.ts:119-144`) | P5-T46 | S | `src/cad/` | ✅ DONE |
 | **P5-T74** | P5 TS Press | Устранение эвристики `v > 0.5 ? v * 1e-3 : v` в `extractHelixParams` / `buildHelixKinematicsData` (`src/cad/press_simulation.ts:280, 865`) и ограничение `totalStrokeTarget <= jointSpan` при `jointSpan < initialGapM` (`press_simulation.ts:1901`) | P5-T47 | S | `src/cad/` | ✅ DONE |
 | **P5-T75** | P5 Contract / Rust | Обработка `Value::Null` для `ratio`/`teeth_a`/`teeth_b` и отложенная регистрация тел в `state.physics_world` до полной валидации аргументов в Rust `create_joint` (`crates/mcp-cad-server/src/tools/physics.rs:163-178, 294-331`) | P5-T43 | S | `mcp-cad-server` | ✅ DONE |
-| **P5-T76** | P5 TS Dispatcher | Строгая валидация типов элементов `limits` (`typeof === 'number'`), строкового типа `length_unit` и ненулевой оси `axis` (`||axis|| >= 1e-7`) для `revolute`/`prismatic` в TS `create_joint` (`src/cad/mcp_dispatcher.ts`) | P5-T48 | S | `src/cad/` | 📋 TODO |
+| **P5-T76** | P5 TS Dispatcher | Строгая валидация типов элементов `limits` (`typeof === 'number'`), строкового типа `length_unit` и ненулевой оси `axis` (`||axis|| >= 1e-7`) для `revolute`/`prismatic` в TS `create_joint` (`src/cad/mcp_dispatcher.ts`) | P5-T48 | S | `src/cad/` | ✅ DONE |
 | **P5-T77** | P5 Web UI | Запрет самосоединения (`partA === partB`) и бесколлизионная генерация `joint.id` в UI-форме создания шарнира `handleCreateJointSubmit` (`src/components/CadLeftSidebar.tsx:117-142, 740-769`) | P5-T48 | S | `src/components/` | 📋 TODO |
 | **P5-T78** | P5 Rust Scene Sync | Поворот локальных осей шарниров (`joint.axis`, `joint.axisB`) в запечённую мировую СК деталей с ненулевым `part.rotation` в `buildRustSceneSyncPlan` (`src/cad/rust_scene_sync.ts:839-849`) | P5-T49 | S | `src/cad/` | 📋 TODO |
 | **P5-T79** | P5 Rust Scene Sync | Исключение принудительной перезаписи моторов (`set_joint_motor`) для пассивных межзвенных и вторичных шарниров в `buildRustSceneSyncPlan` (`src/cad/rust_scene_sync.ts:866-909`) | P5-T49 | S | `src/cad/` | 📋 TODO |
@@ -69,6 +69,7 @@
 | **P5-T112** | P5 TS Core | Защита узлов `boolean_difference` с реальным `params.tool_mesh` от безусловного удаления в `R3` при наличии `cut_hole` и расчёт реального AABB для `stl_import`/`cone`/`revolve`/`spur_gear` в `getBaseBoundingHalfExtents` (`src/cad/query_optimizer.ts:310-337, 659-665`) | P5-T67 | S | `src/cad/` | 📋 TODO |
 | **P5-T113** | P5 TS Core | Сравнение `meshAfter.isWatertight` с `meshBefore.isWatertight` (вместо требования `meshAfter.isWatertight === true` при негерметичной исходной BSP-сетке) в `optimizeCadFeatureTree` (`src/cad/query_optimizer.ts:924-927`) | P5-T67 | S | `src/cad/` | 📋 TODO |
 | **P5-T114** | P5 TS Kinematics | Учёт `motorLinearSpeedMs` для призматических шарниров и валидация конечности/порядка `limits` в `evaluateJointLimitStatusTS` (`src/cad/kinematics.ts:543-625`) | P5-T73 | S | `src/cad/` | 📋 TODO |
+| **P5-T115** | P5 Contract Hygiene | Строгая проверка строкового типа ненулевого `length_unit` в Rust `EngineState::resolve_length_unit` (`state.rs:292-298`) и оставшихся обработчиках TS `mcp_dispatcher.ts` | P5-T76 | S | `mcp-cad-server`, `src/cad/` | 📋 TODO |
 | **P6-T1** | P6 Single Engine | Расширение HTTP/Binary/SSE API в `crates/mcp-cad-server` (`GET /api/state`, `GET /api/events`, `GET /api/parts/:id/mesh`, `GET /api/parts/:id/fea-field`, `POST /api/physics/step`, `GET /api/physics/trajectory`, `POST /api/parts/import-stl-bytes`) и проксирование в `server.ts` | P5-T90 | M | `mcp-cad-server`, `server.ts` | 📋 TODO |
 | **P6-T2** | P6 Single Engine | Перевод моделирования, DAG, CSG, параметрических пресетов и STL I/O в Web Studio на Rust API (отказ от `src/cad/primitives.ts` и `src/cad/csg_bsp.ts`) | P6-T1 | M | `src/App.tsx`, `src/cad/`, `src/components/` | 📋 TODO |
 | **P6-T3** | P6 Single Engine | Перевод линейного/нелинейного МКЭ и тепловой карты напряжений во вьюпорте на Rust API (`run_fea_analysis` + `/api/parts/:id/fea-field`, отказ от `src/cad/fea_solver.ts`) | P6-T1 | M | `src/App.tsx`, `src/cad/`, `src/components/` | 📋 TODO |
@@ -98,21 +99,6 @@
 - **Критерии приёмки**:
   - [ ] `npm test` и CI покрывают все 12 TS тестовых файлов в репозитории без «молча пропущенных» сьютов.
 - **Компонент**: `package.json`
-
----
-
-#### P5-T76 [S]: Строгая валидация типов элементов `limits`, строкового `length_unit` и ненулевой оси `axis` для `revolute`/`prismatic` в TS `create_joint` (`src/cad/mcp_dispatcher.ts`)
-- **Проблема**:
-  Выявлено при аудите `case 'create_joint'` в ходе `P5-T48`:
-  1. При разборе `limits` используется `Number(params.limits[0])` / `Number(params.limits[1])`, из-за чего нечисловые значения `null`, `""`, `false`, `true` или числовые строки молча приводятся к числам вместо отклонения по `typeof === 'number'` (в отличие от Rust `physics.rs:218-223`).
-  2. Проверка `length_unit` выполняет `String(params.length_unit ?? 'mm')`, что пропускает нестроковые значения вроде `['mm']` без явной проверки `typeof === 'string'`.
-  3. Для `revolute` и `prismatic` не проверяется ненулевая норма направляющего вектора `axis` (`Math.hypot(...) >= 1e-7`), позволяя создать шарнир с `axis: [0, 0, 0]`, тогда как для `gear` проверка уже выполняется и Rust `CadJointType::build_generic_joint` отклоняет нулевую ось с `INVALID_JOINT_CONFIGURATION`.
-- **Что сделать**:
-  1. Заменить `Number(...)` в разборе `limits` на строгую проверку `typeof === 'number' && Number.isFinite(...)`, проверять строковый тип ненулевого `length_unit` и отклонять нулевой вектор `axis` (`norm < 1e-7`) для `revolute` и `prismatic` в `src/cad/mcp_dispatcher.ts`.
-  2. Добавить unit-тест в `src/cad/cad_engine.test.ts`.
-- **Критерии приёмки**:
-  - [ ] TS `create_joint` отклоняет нечисловые элементы `limits` (`null`, `boolean`, строки), нестроковый `length_unit` и нулевой вектор `axis` для `revolute`/`prismatic` в паритете с Rust `physics.rs`.
-- **Компонент**: `src/cad/mcp_dispatcher.ts`, `src/cad/cad_engine.test.ts`
 
 ---
 
@@ -617,6 +603,21 @@
 
 ---
 
+#### P5-T115 [S]: Строгая проверка строкового типа ненулевого `length_unit` в Rust `EngineState::resolve_length_unit` (`state.rs:292-298`) и оставшихся обработчиках TS `mcp_dispatcher.ts`
+- **Проблема**:
+  Выявлено при аудите разбора `length_unit` в ходе `P5-T76`:
+  1. В Rust `EngineState::resolve_length_unit` (`crates/mcp-cad-server/src/state.rs:292-298`) используется `args.get("length_unit").and_then(|v| v.as_str())`, из-за чего ненулевые нестроковые значения (`["mm"]`, `123`, `true`, `{}`) молча игнорируются с откатом на `self.length_unit` вместо возврата `ServerError::InvalidArgument`.
+  2. В `src/cad/mcp_dispatcher.ts` за пределами `create_joint` (обработчики `list_parts`, `get_feature_tree`, `boolean_*`, `validate_mesh`, `analyze_mechanism`, `check_interference`, `sweep_joint`, `optimize_feature_tree`, `get_simulation_metrics_json`) сохраняется приведение `String(params.length_unit)` без предварительной проверки `typeof params.length_unit === 'string'`, что пропускает значения вроде `['mm']`.
+- **Что сделать**:
+  1. В `EngineState::resolve_length_unit` (`crates/mcp-cad-server/src/state.rs`) различать `None | Some(Value::Null)` и ненулевые нестроковые значения, возвращая `InvalidArgument` для нестроковых `length_unit`.
+  2. Вынести единый helper разбора `length_unit` в `src/cad/mcp_dispatcher.ts` с проверкой `typeof === 'string'` и переиспользовать во всех обработчиках.
+  3. Добавить unit- и контрактные тесты в Rust (`state.rs` / `mcp_contract_tests.rs`) и TS (`src/cad/cad_engine.test.ts`).
+- **Критерии приёмки**:
+  - [ ] Ненулевые нестроковые значения `length_unit` (`["mm"]`, `123`, `true`, `{}`) отклоняются с ошибкой в Rust `resolve_length_unit` и во всех обработчиках TS `mcp_dispatcher.ts`.
+- **Компонент**: `crates/mcp-cad-server/src/state.rs`, `src/cad/mcp_dispatcher.ts`
+
+---
+
 ### Фаза 6: Устранение двойного движка TS → Rust (Single Source of Truth)
 
 > **Цель Фазы 6 (реализация ADR-001):**  
@@ -914,4 +915,5 @@
 | **P5-T73** | P5 TS Kinematics | Вынос общего зажима пределов `hasFiniteJointLimits` / `clampJointStepWithLimits` в `src/cad/kinematics.ts` (переиспользован в `revolute` и `prismatic`), валидация конечности 2-элементного кортежа `joint.limits`, нулевого хода `[c, c]`, обнуление `linearVelocities` на упорах и при `[c, c]` без `-0` с сохранением скорости при реверсе от упора + unit-тест `verifies P5-T73` в `src/cad/cad_engine.test.ts` (`4/4` целевых, `npm test` `174/178`, `npm run build` PASS); заведена задача `P5-T114` | §4.3, §7 | [`P5-T73-report.md`](docs/agent_tasks/P5-T73-report.md) |
 | **P5-T74** | P5 TS Press | Замена эвристики `v > 0.5 ? v * 1e-3 : v` на единое чтение `readHelixDagParamsInMeters` против геометрии сетки в `extractHelixParams` и `buildHelixKinematicsData`, общий `getFinitePrismaticJointSpanM`, ограничение `totalStrokeTarget <= jointSpan` и защита `reachesBind` при `jointSpan <= initialGapM` в `bakePressDestructionCache` (`src/cad/press_simulation.ts`) + unit-тест в `src/cad/__tests__/press_simulation.test.ts` (`8/8` целевых, `2/2` `P5-T35\|P5-T47`, `npm test` `175/179`, `npm run build` PASS) | §4.3, §7 | [`P5-T74-report.md`](docs/agent_tasks/P5-T74-report.md) |
 | **P5-T75** | P5 Contract / Rust | Обработка `Value::Null` для `ratio`/`teeth_a`/`teeth_b` (фильтр `!v.is_null()` с расчётом `teeth_a / teeth_b` и фолбэком `1.0`) и отложенная транзакционная регистрация тел `state.physics_world.add_part` (с откатом при сбое `add_part`/`add_joint`) после полной валидации аргументов, дубликата `joint_id` и `CadJointType::build_generic_joint` в Rust `create_joint` (`crates/mcp-cad-server/src/tools/physics.rs`) + unit- и JSON-RPC контрактные тесты (`--lib`: `97/97 PASS`, `mcp_contract_tests`: `70/70 PASS`, `clippy`: `0` новых предупреждений) | §5.3, §7, §8 | [`P5-T75-report.md`](docs/agent_tasks/P5-T75-report.md) |
+| **P5-T76** | P5 TS Dispatcher | Строгая валидация типов элементов `limits` (`typeof === 'number' && Number.isFinite`), строкового типа ненулевого `length_unit` и ненулевой оси `axis` ($\lVert v \rVert \ge 10^{-7}$) для `revolute`/`prismatic` в TS `create_joint` (`src/cad/mcp_dispatcher.ts`) в паритете с Rust `physics.rs` + unit-тест `verifies P5-T76` в `src/cad/cad_engine.test.ts` (`4/4` целевых, `npm test` `176/180`, `npm run build` PASS); заведена задача `P5-T115` | §5.3, §7, §8 | [`P5-T76-report.md`](docs/agent_tasks/P5-T76-report.md) |
 | **TS-FIX-01** | TS Suite | Синхронизация числа пресетов МКЭ (5) и импортов типов в `src/cad/{cad_engine.test.ts, primitives.ts}` | §7 | — |
