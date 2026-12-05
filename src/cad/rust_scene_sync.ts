@@ -552,12 +552,14 @@ export function mapDagNodeToRustOperation(
     case 'boolean_union':
     case 'boolean_difference':
     case 'boolean_intersection': {
-      if (typeof p.tool_part_id === 'string' && p.tool_part_id) {
+      const toolPartId =
+        typeof p.tool_part_id === 'string' ? p.tool_part_id.trim() : '';
+      if (toolPartId.length > 0) {
         return {
           tool: node.type,
           args: {
             target_part_id: partId,
-            tool_part_id: p.tool_part_id,
+            tool_part_id: toolPartId,
           },
         };
       }
@@ -633,6 +635,131 @@ export function mapDagNodeToRustOperation(
     default:
       return null;
   }
+}
+
+const BOOLEAN_DAG_TYPES = new Set<DagNode['type']>([
+  'boolean_union',
+  'boolean_difference',
+  'boolean_intersection',
+]);
+
+interface DeferredBooleanOp {
+  part: CadPart;
+  node: DagNode;
+  op: RustMcpOperation;
+}
+
+/**
+ * Validates and orders deferred `boolean_*` DAG operations so they run only after all
+ * synced parts (including `tool_part_id`) have been created and transformed, skipping
+ * self-references or unavailable tools (hidden, deleted, or static benches) with warnings.
+ */
+function scheduleDeferredBooleanOperations(
+  deferred: readonly DeferredBooleanOp[],
+  parts: readonly CadPart[],
+  syncedPartIdSet: ReadonlySet<string>,
+  warnings: string[]
+): RustMcpOperation[] {
+  const valid: DeferredBooleanOp[] = [];
+  for (const item of deferred) {
+    const toolPartId = String(item.op.args.tool_part_id ?? '').trim();
+    if (!toolPartId) {
+      warnings.push(
+        `Булева операция "${item.node.type}" для детали "${item.part.name}" (${item.part.id}) пропущена: не указан tool_part_id.`
+      );
+      continue;
+    }
+    if (toolPartId === item.part.id) {
+      warnings.push(
+        `Булева операция "${item.node.type}" для детали "${item.part.name}" (${item.part.id}) пропущена: target_part_id и tool_part_id совпадают.`
+      );
+      continue;
+    }
+    if (!syncedPartIdSet.has(toolPartId)) {
+      const rawTool = parts.find((p) => p.id === toolPartId);
+      if (!rawTool) {
+        warnings.push(
+          `Булева операция "${item.node.type}" для детали "${item.part.name}" (${item.part.id}) пропущена: деталь-инструмент "${toolPartId}" отсутствует в сцене.`
+        );
+      } else if (!rawTool.visible) {
+        warnings.push(
+          `Булева операция "${item.node.type}" для детали "${item.part.name}" (${item.part.id}) пропущена: деталь-инструмент "${rawTool.name}" (${toolPartId}) скрыта и не синхронизирована с Rust.`
+        );
+      } else {
+        warnings.push(
+          `Булева операция "${item.node.type}" для детали "${item.part.name}" (${item.part.id}) пропущена: статическая или несинхронизированная деталь-инструмент "${rawTool.name}" (${toolPartId}) отсутствует среди syncedPartIds.`
+        );
+      }
+      continue;
+    }
+    valid.push(item);
+  }
+
+  const n = valid.length;
+  if (n <= 1) {
+    return valid.map((item) => item.op);
+  }
+
+  const adj: number[][] = Array.from({ length: n }, () => []);
+  const inDegree = new Array<number>(n).fill(0);
+  const opsByTarget = new Map<string, number[]>();
+
+  for (let i = 0; i < n; i++) {
+    const targetId = valid[i].part.id;
+    let list = opsByTarget.get(targetId);
+    if (!list) {
+      list = [];
+      opsByTarget.set(targetId, list);
+    }
+    if (list.length > 0) {
+      const prev = list[list.length - 1];
+      adj[prev].push(i);
+      inDegree[i]++;
+    }
+    list.push(i);
+  }
+
+  for (let i = 0; i < n; i++) {
+    const toolId = String(valid[i].op.args.tool_part_id);
+    const toolOps = opsByTarget.get(toolId);
+    if (toolOps) {
+      for (const j of toolOps) {
+        if (j !== i) {
+          adj[j].push(i);
+          inDegree[i]++;
+        }
+      }
+    }
+  }
+
+  const done = new Array<boolean>(n).fill(false);
+  const ordered: RustMcpOperation[] = [];
+  for (let step = 0; step < n; step++) {
+    let pick = -1;
+    for (let i = 0; i < n; i++) {
+      if (!done[i] && inDegree[i] === 0) {
+        pick = i;
+        break;
+      }
+    }
+    if (pick === -1) {
+      for (let i = 0; i < n; i++) {
+        if (!done[i]) {
+          pick = i;
+          break;
+        }
+      }
+    }
+    done[pick] = true;
+    ordered.push(valid[pick].op);
+    for (const next of adj[pick]) {
+      if (!done[next]) {
+        inDegree[next]--;
+      }
+    }
+  }
+
+  return ordered;
 }
 
 /**
@@ -717,8 +844,10 @@ export function buildRustSceneSyncPlan(
     }
   }
 
-  // 2. Create every active part, replay its DAG features, and apply world transform
+  // 2. Create every active part, replay its non-boolean DAG features, and apply world transform;
+  // defer boolean_* operations until all synced parts (including tool_part_id) exist and are transformed.
   const syncedPartIds: string[] = [];
+  const deferredBooleanOps: DeferredBooleanOp[] = [];
   for (const part of activeParts) {
     const rustMatId = rustMatByPart.get(part.id) ?? 'steel_carbon_aisi1045';
     operations.push({
@@ -735,7 +864,15 @@ export function buildRustSceneSyncPlan(
     let addedGeometry = false;
     for (const node of part.dag) {
       const op = mapDagNodeToRustOperation(part.id, node);
-      if (op) {
+      if (node.enabled && BOOLEAN_DAG_TYPES.has(node.type)) {
+        if (op) {
+          deferredBooleanOps.push({ part, node, op });
+        } else {
+          warnings.push(
+            `Булева операция "${node.type}" для детали "${part.name}" (${part.id}) пропущена: не указан tool_part_id.`
+          );
+        }
+      } else if (op) {
         operations.push(op);
         if (op.tool === 'add_feature_primitive') {
           addedGeometry = true;
@@ -789,6 +926,19 @@ export function buildRustSceneSyncPlan(
         args: transformArgs,
       });
     }
+  }
+
+  // 2b. Apply deferred boolean_* CSG operations after all parts are created and transformed
+  const syncedPartIdSet = new Set(syncedPartIds);
+  if (deferredBooleanOps.length > 0) {
+    operations.push(
+      ...scheduleDeferredBooleanOperations(
+        deferredBooleanOps,
+        parts,
+        syncedPartIdSet,
+        warnings
+      )
+    );
   }
 
   // 3. Sync kinematic joints and motors (mapping static bench references to "ground")

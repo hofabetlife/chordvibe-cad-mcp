@@ -5,6 +5,10 @@ All notable changes to `chordvibe-cad-mcp` are documented in this file.
 ## [Unreleased] - 2026-12-02
 
 ### Added & Changed
+- **Defer & Guard `boolean_*` Operations in `buildRustSceneSyncPlan` (`P5-T71`)**:
+  - Updated [`src/cad/rust_scene_sync.ts`](src/cad/rust_scene_sync.ts) (`mapDagNodeToRustOperation` + `scheduleDeferredBooleanOperations` in `buildRustSceneSyncPlan`) so `boolean_union`, `boolean_difference`, and `boolean_intersection` operations are emitted strictly after all synced parts are created (`create_part`) and transformed (`transform_part`) and before `create_joint`, ordered topologically across `tool_part_id -> target_part_id` chains while preserving per-part DAG order.
+  - Added clear `plan.warnings` skipping instead of failing with `PART_NOT_FOUND`/`INVALID_ARGUMENT` whenever an enabled boolean node references an empty, self-referencing, deleted/missing, hidden (`visible: false`), or static (`isStaticSupportBench`) `tool_part_id` absent from `syncedPartIds`.
+  - Added unit test `P5-T71` in [`src/cad/__tests__/rust_scene_sync.test.ts`](src/cad/__tests__/rust_scene_sync.test.ts) (`12/12` targeted PASS, `npm test` `173/177` with zero new failures, `npm run build` PASS).
 - **Respect `joint.axis` and `joint.axisB` for Gear Joints in `stepKinematicsAssembly` (`P5-T70`)**:
   - Updated `stepKinematicsAssembly` in [`src/cad/kinematics.ts`](src/cad/kinematics.ts) (with `getPrincipalAxisInfo` and finite-vector checks in `normalizeOrDefault3`) to read driving angle/angular velocity along `joint.axis` and drive `gearB.rotation` and `angularVelocities[gearB.id]` around `joint.axisB ?? joint.axis` with `-ratio` across X/Y/Z, signed, orthogonal bevel, and arbitrary 3D axes while preserving `Math.PI / z2` tooth-valley phase offset for parallel cylindrical `spur_gear` pairs.
   - Added regression and end-to-end MCP simulation test `verifies P5-T70` in [`src/cad/cad_engine.test.ts`](src/cad/cad_engine.test.ts) (`5/5` targeted PASS, `npm test` `172/176` with zero new failures, `npm run build` PASS).

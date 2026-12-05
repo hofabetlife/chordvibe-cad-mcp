@@ -1324,5 +1324,206 @@ test('buildRustSceneSyncPlan maps sculpt clay blanks, subdivide_mesh, and sculpt
   assert.equal(strokeOp.args.length_unit, 'm');
 });
 
+test('P5-T71: buildRustSceneSyncPlan defers boolean_* after all create_part/transform_part ops and skips unavailable tools with warnings', () => {
+  const config: DestructionSimConfig = {
+    scenarioMode: 'impact_crush',
+    durationSec: 1.0,
+    fps: 60,
+    motorRpmLeft: 0,
+    motorRpmRight: 0,
+    impactTorqueNm: 150,
+    brittleness: 0.5,
+    shardCountPerPart: 12,
+    gravityY: -9.81,
+    restitution: 0.3,
+    seed: 42,
+  };
+
+  // Reverse order + chained dependency:
+  // target_a (index 0) uses tool_b (index 1) and tool_c (index 2);
+  // tool_b (index 1) itself uses tool_c (index 2).
+  // Also target_a has a disabled boolean referencing missing tool (should emit no warning).
+  const partA: CadPart = {
+    id: 'target_a',
+    name: 'Target A',
+    materialId: 'steel_1045',
+    visible: true,
+    isFixed: false,
+    position: [0.02, 0, 0],
+    rotation: [0, 0, 0],
+    scale: [1, 1, 1],
+    dag: [
+      { id: 'a_box', name: 'Box', type: 'box', enabled: true, params: { width: 0.05, height: 0.05, depth: 0.05 } },
+      { id: 'a_diff_b', name: 'Diff B', type: 'boolean_difference', enabled: true, params: { tool_part_id: 'tool_b' } },
+      { id: 'a_inter_c', name: 'Inter C', type: 'boolean_intersection', enabled: true, params: { tool_part_id: 'tool_c' } },
+      { id: 'a_disabled', name: 'Disabled', type: 'boolean_union', enabled: false, params: { tool_part_id: 'deleted_ghost' } },
+    ],
+    mesh: makeDummyMesh(0.05),
+  };
+
+  const partB: CadPart = {
+    id: 'tool_b',
+    name: 'Tool B',
+    materialId: 'alu_6061',
+    visible: true,
+    isFixed: false,
+    position: [0.03, 0, 0],
+    rotation: [0, 0, 0],
+    scale: [1, 1, 1],
+    dag: [
+      { id: 'b_cyl', name: 'Cyl', type: 'cylinder', enabled: true, params: { radius: 0.01, height: 0.06 } },
+      { id: 'b_union_c', name: 'Union C', type: 'boolean_union', enabled: true, params: { tool_part_id: 'tool_c' } },
+    ],
+    mesh: makeDummyMesh(0.06),
+  };
+
+  const partC: CadPart = {
+    id: 'tool_c',
+    name: 'Tool C',
+    materialId: 'steel_1020',
+    visible: true,
+    isFixed: false,
+    position: [0.01, 0.01, 0],
+    rotation: [0, 0, 0],
+    scale: [1, 1, 1],
+    dag: [
+      { id: 'c_sph', name: 'Sphere', type: 'sphere', enabled: true, params: { radius: 0.02 } },
+    ],
+    mesh: makeDummyMesh(0.04),
+  };
+
+  // Forward order: target_d (index 3) references already-created tool_c (index 2)
+  const partD: CadPart = {
+    id: 'target_d',
+    name: 'Target D (bool-only)',
+    materialId: 'steel_1045',
+    visible: true,
+    isFixed: false,
+    position: [0.1, 0, 0],
+    rotation: [0, 0, 0],
+    scale: [1, 1, 1],
+    dag: [
+      { id: 'd_union_c', name: 'Union C', type: 'boolean_union', enabled: true, params: { tool_part_id: 'tool_c' } },
+    ],
+    mesh: makeDummyMesh(0.03),
+  };
+
+  const joint: KinematicJoint = {
+    id: 'j_ab',
+    name: 'Pin',
+    type: 'revolute',
+    partA: 'target_a',
+    partB: 'tool_b',
+    anchor: [0, 0, 0],
+    axis: [0, 0, 1],
+    motorSpeedRpm: 0,
+    motorTorqueNm: 0,
+    motorEnabled: false,
+    currentAngleRad: 0,
+  };
+
+  const plan = buildRustSceneSyncPlan(
+    [partA, partB, partC, partD],
+    [joint],
+    DEFAULT_MATERIALS,
+    config,
+    'standard'
+  );
+
+  assert.equal(plan.warnings.length, 0, `Unexpected warnings: ${plan.warnings.join('; ')}`);
+
+  const boolTools = new Set(['boolean_union', 'boolean_difference', 'boolean_intersection']);
+  const firstBoolIdx = plan.operations.findIndex((o) => boolTools.has(o.tool));
+  const lastTransformIdx = plan.operations.reduce(
+    (acc, o, idx) => (o.tool === 'transform_part' ? idx : acc),
+    -1
+  );
+  const lastCreateIdx = plan.operations.reduce(
+    (acc, o, idx) => (o.tool === 'create_part' ? idx : acc),
+    -1
+  );
+  const firstJointIdx = plan.operations.findIndex((o) => o.tool === 'create_joint');
+
+  assert.ok(firstBoolIdx > lastCreateIdx, 'All create_part ops must precede any boolean_* op');
+  assert.ok(firstBoolIdx > lastTransformIdx, 'All transform_part ops must precede any boolean_* op');
+  assert.ok(firstJointIdx > firstBoolIdx, 'All boolean_* ops must precede create_joint ops');
+
+  // Verify fallback box was emitted for bool-only partD before its boolean_union
+  const partDBoxIdx = plan.operations.findIndex(
+    (o) => o.tool === 'add_feature_primitive' && o.args.part_id === 'target_d'
+  );
+  assert.ok(partDBoxIdx >= 0 && partDBoxIdx < firstBoolIdx);
+
+  // Verify chained order: tool_b's boolean_union(tool_c) runs before target_a's boolean_difference(tool_b),
+  // and target_a preserves its DAG order (boolean_difference before boolean_intersection).
+  const boolOps = plan.operations.filter((o) => boolTools.has(o.tool));
+  assert.deepEqual(
+    boolOps.map((o) => [o.tool, o.args.target_part_id, o.args.tool_part_id]),
+    [
+      ['boolean_union', 'tool_b', 'tool_c'],
+      ['boolean_difference', 'target_a', 'tool_b'],
+      ['boolean_intersection', 'target_a', 'tool_c'],
+      ['boolean_union', 'target_d', 'tool_c'],
+    ]
+  );
+
+  // Now test missing/deleted, hidden, static bench, self-reference, and empty tool_part_id
+  const hiddenTool: CadPart = { ...partC, id: 'hidden_tool', name: 'Hidden Tool', visible: false };
+  const staticBench: CadPart = {
+    id: 'static_bench',
+    name: 'Static Support Bench',
+    materialId: 'steel_1020',
+    visible: true,
+    isFixed: true,
+    position: [0, -0.05, 0],
+    rotation: [0, 0, 0],
+    scale: [1, 1, 1],
+    dag: [{ id: 'sb', name: 'Bench', type: 'box', enabled: true, params: { width: 0.2, height: 0.01, depth: 0.2 } }],
+    mesh: makeDummyMesh(0.2),
+  };
+  const partWithBadTools: CadPart = {
+    id: 'part_bad_tools',
+    name: 'Part With Bad Tools',
+    materialId: 'steel_1045',
+    visible: true,
+    isFixed: false,
+    position: [0, 0, 0],
+    rotation: [0, 0, 0],
+    scale: [1, 1, 1],
+    dag: [
+      { id: 'bt_box', name: 'Box', type: 'box', enabled: true, params: { width: 0.04, height: 0.04, depth: 0.04 } },
+      { id: 'bt_missing', name: 'Missing', type: 'boolean_difference', enabled: true, params: { tool_part_id: 'deleted_tool' } },
+      { id: 'bt_hidden', name: 'Hidden', type: 'boolean_union', enabled: true, params: { tool_part_id: 'hidden_tool' } },
+      { id: 'bt_static', name: 'Static', type: 'boolean_intersection', enabled: true, params: { tool_part_id: 'static_bench' } },
+      { id: 'bt_self', name: 'Self', type: 'boolean_difference', enabled: true, params: { tool_part_id: 'part_bad_tools' } },
+      { id: 'bt_empty', name: 'Empty', type: 'boolean_union', enabled: true, params: { tool_part_id: '   ' } },
+      { id: 'bt_valid', name: 'Valid', type: 'boolean_difference', enabled: true, params: { tool_part_id: 'tool_c' } },
+    ],
+    mesh: makeDummyMesh(0.04),
+  };
+
+  const safePlan = buildRustSceneSyncPlan(
+    [partWithBadTools, hiddenTool, staticBench, partC],
+    [],
+    DEFAULT_MATERIALS,
+    config,
+    'standard'
+  );
+
+  assert.deepEqual(safePlan.syncedPartIds, ['part_bad_tools', 'tool_c']);
+  const safeBoolOps = safePlan.operations.filter((o) => boolTools.has(o.tool));
+  assert.equal(safeBoolOps.length, 1);
+  assert.deepEqual(safeBoolOps[0], {
+    tool: 'boolean_difference',
+    args: { target_part_id: 'part_bad_tools', tool_part_id: 'tool_c' },
+  });
+  assert.equal(safePlan.warnings.length, 5);
+  assert.ok(safePlan.warnings.some((w) => w.includes('deleted_tool')));
+  assert.ok(safePlan.warnings.some((w) => w.includes('hidden_tool')));
+  assert.ok(safePlan.warnings.some((w) => w.includes('static_bench')));
+  assert.ok(safePlan.warnings.some((w) => w.includes('совпадают')));
+  assert.ok(safePlan.warnings.some((w) => w.includes('не указан tool_part_id')));
+});
+
 
 
