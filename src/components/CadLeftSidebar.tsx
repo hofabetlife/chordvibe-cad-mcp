@@ -64,6 +64,265 @@ interface CadLeftSidebarProps {
   onDeleteJoint: (jointId: string) => void;
 }
 
+function isWorldOrGroundEndpoint(id: string): boolean {
+  const lower = id.trim().toLowerCase();
+  return lower === 'world' || lower === 'ground';
+}
+
+/**
+ * Checks whether two joint endpoint IDs refer to the same body (including world/ground aliases).
+ */
+export function areSameJointEndpoints(partA: string, partB: string): boolean {
+  const trimmedA = partA.trim();
+  const trimmedB = partB.trim();
+  if (!trimmedA || !trimmedB) return false;
+  if (isWorldOrGroundEndpoint(trimmedA) && isWorldOrGroundEndpoint(trimmedB)) {
+    return true;
+  }
+  return trimmedA.toLowerCase() === trimmedB.toLowerCase();
+}
+
+/**
+ * Generates a collision-free joint ID (`joint_1`, `joint_2`, ...) checked against existing joints.
+ */
+export function generateUniqueJointId(
+  existingJoints: readonly Pick<KinematicJoint, 'id'>[]
+): string {
+  const existingIds = new Set(existingJoints.map((j) => j.id));
+  let nextIdx = existingJoints.length + 1;
+  while (existingIds.has(`joint_${nextIdx}`)) {
+    nextIdx += 1;
+  }
+  return `joint_${nextIdx}`;
+}
+
+/**
+ * Validates joint endpoints in the UI form, blocking empty scenes, missing parts, and self-connections.
+ */
+export function validateNewJointEndpoints(
+  partA: string,
+  partB: string,
+  parts: readonly Pick<CadPart, 'id'>[]
+): string | null {
+  if (parts.length === 0) {
+    return 'Добавьте хотя бы одну деталь для создания шарнира.';
+  }
+  const trimmedA = partA.trim();
+  const trimmedB = partB.trim();
+  if (!trimmedA || !trimmedB) {
+    return 'Выберите оба звена для создания шарнира.';
+  }
+  if (!isWorldOrGroundEndpoint(trimmedA) && !parts.some((p) => p.id === trimmedA)) {
+    return 'Выбранное звено A отсутствует в сцене.';
+  }
+  if (!parts.some((p) => p.id === trimmedB)) {
+    return 'Выбранное звено B отсутствует в сцене.';
+  }
+  if (areSameJointEndpoints(trimmedA, trimmedB)) {
+    return 'Нельзя соединить звено с самим собой: выберите разные звенья.';
+  }
+  return null;
+}
+
+export interface CreateJointDraft {
+  jointType: KinematicJoint['type'];
+  partA: string;
+  partB: string;
+  axis: 'X' | 'Y' | 'Z';
+  rpm: number;
+  parts: readonly CadPart[];
+  existingJoints: readonly Pick<KinematicJoint, 'id'>[];
+}
+
+export type BuildJointSpecResult =
+  | { ok: true; joint: KinematicJoint }
+  | { ok: false; error: string };
+
+/**
+ * Validates a UI joint creation draft and builds a KinematicJoint with a collision-free ID.
+ */
+export function buildValidatedJointSpec(
+  draft: CreateJointDraft
+): BuildJointSpecResult {
+  const validationError = validateNewJointEndpoints(
+    draft.partA,
+    draft.partB,
+    draft.parts
+  );
+  if (validationError) {
+    return { ok: false, error: validationError };
+  }
+  const targetPartA = isWorldOrGroundEndpoint(draft.partA)
+    ? 'world'
+    : draft.partA.trim();
+  const targetPartB = draft.partB.trim();
+  const axisVec: [number, number, number] =
+    draft.axis === 'X'
+      ? [1, 0, 0]
+      : draft.axis === 'Y'
+        ? [0, 1, 0]
+        : [0, 0, 1];
+  const targetPartObj = draft.parts.find((p) => p.id === targetPartB);
+  const safeRpm = Number.isFinite(draft.rpm) ? draft.rpm : 0;
+  return {
+    ok: true,
+    joint: {
+      id: generateUniqueJointId(draft.existingJoints),
+      name: `${draft.jointType.toUpperCase()} (${targetPartB})`,
+      type: draft.jointType,
+      partA: targetPartA,
+      partB: targetPartB,
+      anchor: targetPartObj ? [...targetPartObj.position] : [0, 0, 0],
+      axis: axisVec,
+      motorSpeedRpm: safeRpm,
+      motorTorqueNm: 45,
+      motorEnabled:
+        draft.jointType === 'revolute' || draft.jointType === 'prismatic',
+      currentAngleRad: 0,
+    },
+  };
+}
+
+export interface CreateJointFormProps {
+  parts: readonly CadPart[];
+  jointType: KinematicJoint['type'];
+  partA: string;
+  partB: string;
+  axis: 'X' | 'Y' | 'Z';
+  rpm: number;
+  validationError: string | null;
+  onChangeJointType: (type: KinematicJoint['type']) => void;
+  onChangePartA: (partA: string) => void;
+  onChangePartB: (partB: string) => void;
+  onChangeAxis: (axis: 'X' | 'Y' | 'Z') => void;
+  onChangeRpm: (rpm: number) => void;
+  onSubmit: (e: React.FormEvent) => void;
+}
+
+export const CreateJointForm: React.FC<CreateJointFormProps> = ({
+  parts,
+  jointType,
+  partA,
+  partB,
+  axis,
+  rpm,
+  validationError,
+  onChangeJointType,
+  onChangePartA,
+  onChangePartB,
+  onChangeAxis,
+  onChangeRpm,
+  onSubmit,
+}) => (
+  <form
+    onSubmit={onSubmit}
+    className="bg-white/[0.03] border border-white/[0.10] rounded-lg p-3 space-y-2.5 text-xs"
+  >
+    <div className="font-medium text-zinc-100">Новый шарнир</div>
+
+    <div className="flex items-center justify-between gap-2">
+      <span className="text-zinc-400">Тип</span>
+      <select
+        value={jointType}
+        onChange={(e) => onChangeJointType(e.target.value as KinematicJoint['type'])}
+        className="bg-[#0f1013] border border-white/[0.09] rounded-md px-2 py-1 text-xs text-zinc-100"
+      >
+        <option value="revolute">Вращательный</option>
+        <option value="prismatic">Поступательный</option>
+        <option value="gear">Зубчатый</option>
+        <option value="fixed">Жёсткий</option>
+        <option value="spherical">Шаровой</option>
+      </select>
+    </div>
+
+    <div className="flex items-center justify-between gap-2">
+      <span className="text-zinc-400">Звено A</span>
+      <select
+        aria-label="Звено A"
+        value={partA}
+        onChange={(e) => onChangePartA(e.target.value)}
+        className="bg-[#0f1013] border border-white/[0.09] rounded-md px-2 py-1 text-xs text-zinc-100 max-w-[140px]"
+      >
+        <option value="world">Станина</option>
+        {parts.map((p) => (
+          <option key={p.id} value={p.id}>
+            {p.name}
+          </option>
+        ))}
+      </select>
+    </div>
+
+    <div className="flex items-center justify-between gap-2">
+      <span className="text-zinc-400">Звено B</span>
+      <select
+        aria-label="Звено B"
+        value={partB}
+        onChange={(e) => onChangePartB(e.target.value)}
+        className="bg-[#0f1013] border border-white/[0.09] rounded-md px-2 py-1 text-xs text-zinc-100 max-w-[140px]"
+      >
+        {parts.length === 0 ? (
+          <option value="">Нет деталей</option>
+        ) : (
+          parts.map((p) => (
+            <option
+              key={p.id}
+              value={p.id}
+              disabled={areSameJointEndpoints(partA, p.id)}
+            >
+              {p.name}
+            </option>
+          ))
+        )}
+      </select>
+    </div>
+
+    <div className="flex items-center justify-between gap-2">
+      <span className="text-zinc-400">Ось и об/мин</span>
+      <div className="flex items-center gap-1">
+        {(['X', 'Y', 'Z'] as const).map((ax) => (
+          <button
+            type="button"
+            key={ax}
+            onClick={() => onChangeAxis(ax)}
+            className={`px-2 py-0.5 rounded text-[11px] font-mono cursor-pointer ${
+              axis === ax
+                ? 'bg-[#38bdf8] text-[#0b0d12] font-semibold'
+                : 'bg-[#0f1013] text-zinc-400'
+            }`}
+          >
+            {ax}
+          </button>
+        ))}
+        <input
+          type="number"
+          value={rpm}
+          onChange={(e) => onChangeRpm(Number(e.target.value))}
+          className="w-14 bg-[#0f1013] border border-white/[0.09] rounded-md px-1.5 py-0.5 text-right font-mono text-[11px] text-zinc-100"
+        />
+      </div>
+    </div>
+
+    {validationError && (
+      <div
+        role="alert"
+        data-testid="create-joint-error"
+        className="rounded-md bg-rose-500/10 border border-rose-500/30 px-2.5 py-1.5 text-[11px] text-rose-300 leading-snug"
+      >
+        {validationError}
+      </div>
+    )}
+
+    <button
+      type="submit"
+      disabled={Boolean(validationError)}
+      className="w-full py-1.5 rounded-lg bg-[#38bdf8] hover:bg-[#7dd3fc] text-[#0b0d12] font-semibold text-xs flex items-center justify-center gap-1 cursor-pointer transition-colors disabled:opacity-40 disabled:cursor-not-allowed disabled:hover:bg-[#38bdf8]"
+    >
+      <Check className="w-3.5 h-3.5" />
+      <span>Создать</span>
+    </button>
+  </form>
+);
+
 export const CadLeftSidebar: React.FC<CadLeftSidebarProps> = ({
   activeWorkbench,
   parts,
@@ -126,30 +385,54 @@ export const CadLeftSidebar: React.FC<CadLeftSidebarProps> = ({
     setExpandedNodes((prev) => ({ ...prev, [nodeId]: !prev[nodeId] }));
   };
 
+  const resolvedJointPartA =
+    newJointPartA === 'world' || parts.some((p) => p.id === newJointPartA)
+      ? newJointPartA
+      : 'world';
+
+  const resolvedJointPartB =
+    newJointPartB && parts.some((p) => p.id === newJointPartB)
+      ? newJointPartB
+      : (selectedPart && !areSameJointEndpoints(resolvedJointPartA, selectedPart.id)
+          ? selectedPart.id
+          : parts.find((p) => !areSameJointEndpoints(resolvedJointPartA, p.id))?.id) ||
+        selectedPart?.id ||
+        parts[0]?.id ||
+        '';
+
+  const jointFormError = validateNewJointEndpoints(
+    resolvedJointPartA,
+    resolvedJointPartB,
+    parts
+  );
+
+  const handleNewJointPartAChange = (nextPartA: string) => {
+    setNewJointPartA(nextPartA);
+    if (areSameJointEndpoints(nextPartA, resolvedJointPartB)) {
+      const alternative = parts.find(
+        (p) => !areSameJointEndpoints(nextPartA, p.id)
+      );
+      if (alternative) {
+        setNewJointPartB(alternative.id);
+      }
+    }
+  };
+
   const handleCreateJointSubmit = (e: React.FormEvent) => {
     e.preventDefault();
-    const targetB =
-      newJointPartB || selectedPart?.id || parts[0]?.id || 'part_1';
-    const axisVec: [number, number, number] =
-      newJointAxis === 'X'
-        ? [1, 0, 0]
-        : newJointAxis === 'Y'
-          ? [0, 1, 0]
-          : [0, 0, 1];
-    const targetPartObj = parts.find((p) => p.id === targetB);
-    onAddJoint({
-      id: `joint_${Date.now().toString().slice(-4)}`,
-      name: `${newJointType.toUpperCase()} (${targetB})`,
-      type: newJointType,
-      partA: newJointPartA,
-      partB: targetB,
-      anchor: targetPartObj ? [...targetPartObj.position] : [0, 0, 0],
-      axis: axisVec,
-      motorSpeedRpm: newJointRpm,
-      motorTorqueNm: 45,
-      motorEnabled: newJointType === 'revolute' || newJointType === 'prismatic',
-      currentAngleRad: 0,
+    const result = buildValidatedJointSpec({
+      jointType: newJointType,
+      partA: resolvedJointPartA,
+      partB: resolvedJointPartB,
+      axis: newJointAxis,
+      rpm: newJointRpm,
+      parts,
+      existingJoints: joints,
     });
+    if (!result.ok) {
+      return;
+    }
+    onAddJoint(result.joint);
     setShowNewJointForm(false);
   };
 
@@ -858,96 +1141,21 @@ export const CadLeftSidebar: React.FC<CadLeftSidebarProps> = ({
             </div>
 
             {showNewJointForm && (
-              <form
+              <CreateJointForm
+                parts={parts}
+                jointType={newJointType}
+                partA={resolvedJointPartA}
+                partB={resolvedJointPartB}
+                axis={newJointAxis}
+                rpm={newJointRpm}
+                validationError={jointFormError}
+                onChangeJointType={setNewJointType}
+                onChangePartA={handleNewJointPartAChange}
+                onChangePartB={setNewJointPartB}
+                onChangeAxis={setNewJointAxis}
+                onChangeRpm={setNewJointRpm}
                 onSubmit={handleCreateJointSubmit}
-                className="bg-white/[0.03] border border-white/[0.10] rounded-lg p-3 space-y-2.5 text-xs"
-              >
-                <div className="font-medium text-zinc-100">
-                  Новый шарнир
-                </div>
-
-                <div className="flex items-center justify-between gap-2">
-                  <span className="text-zinc-400">Тип</span>
-                  <select
-                    value={newJointType}
-                    onChange={(e) =>
-                      setNewJointType(e.target.value as KinematicJoint['type'])
-                    }
-                    className="bg-[#0f1013] border border-white/[0.09] rounded-md px-2 py-1 text-xs text-zinc-100"
-                  >
-                    <option value="revolute">Вращательный</option>
-                    <option value="prismatic">Поступательный</option>
-                    <option value="gear">Зубчатый</option>
-                    <option value="fixed">Жёсткий</option>
-                    <option value="spherical">Шаровой</option>
-                  </select>
-                </div>
-
-                <div className="flex items-center justify-between gap-2">
-                  <span className="text-zinc-400">Звено A</span>
-                  <select
-                    value={newJointPartA}
-                    onChange={(e) => setNewJointPartA(e.target.value)}
-                    className="bg-[#0f1013] border border-white/[0.09] rounded-md px-2 py-1 text-xs text-zinc-100 max-w-[140px]"
-                  >
-                    <option value="world">Станина</option>
-                    {parts.map((p) => (
-                      <option key={p.id} value={p.id}>
-                        {p.name}
-                      </option>
-                    ))}
-                  </select>
-                </div>
-
-                <div className="flex items-center justify-between gap-2">
-                  <span className="text-zinc-400">Звено B</span>
-                  <select
-                    value={newJointPartB || selectedPart?.id || ''}
-                    onChange={(e) => setNewJointPartB(e.target.value)}
-                    className="bg-[#0f1013] border border-white/[0.09] rounded-md px-2 py-1 text-xs text-zinc-100 max-w-[140px]"
-                  >
-                    {parts.map((p) => (
-                      <option key={p.id} value={p.id}>
-                        {p.name}
-                      </option>
-                    ))}
-                  </select>
-                </div>
-
-                <div className="flex items-center justify-between gap-2">
-                  <span className="text-zinc-400">Ось и об/мин</span>
-                  <div className="flex items-center gap-1">
-                    {(['X', 'Y', 'Z'] as const).map((ax) => (
-                      <button
-                        type="button"
-                        key={ax}
-                        onClick={() => setNewJointAxis(ax)}
-                        className={`px-2 py-0.5 rounded text-[11px] font-mono cursor-pointer ${
-                          newJointAxis === ax
-                            ? 'bg-[#38bdf8] text-[#0b0d12] font-semibold'
-                            : 'bg-[#0f1013] text-zinc-400'
-                        }`}
-                      >
-                        {ax}
-                      </button>
-                    ))}
-                    <input
-                      type="number"
-                      value={newJointRpm}
-                      onChange={(e) => setNewJointRpm(Number(e.target.value))}
-                      className="w-14 bg-[#0f1013] border border-white/[0.09] rounded-md px-1.5 py-0.5 text-right font-mono text-[11px] text-zinc-100"
-                    />
-                  </div>
-                </div>
-
-                <button
-                  type="submit"
-                  className="w-full py-1.5 rounded-lg bg-[#38bdf8] hover:bg-[#7dd3fc] text-[#0b0d12] font-semibold text-xs flex items-center justify-center gap-1 cursor-pointer transition-colors"
-                >
-                  <Check className="w-3.5 h-3.5" />
-                  <span>Создать</span>
-                </button>
-              </form>
+              />
             )}
 
             {joints.length === 0 && (

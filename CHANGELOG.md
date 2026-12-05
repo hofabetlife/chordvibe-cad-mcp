@@ -5,6 +5,10 @@ All notable changes to `chordvibe-cad-mcp` are documented in this file.
 ## [Unreleased] - 2026-12-02
 
 ### Added & Changed
+- **Prevent Self-Connecting Joints & Guarantee Unique Joint IDs in `CadLeftSidebar` (`P5-T77`)**:
+  - Extracted pure validation and ID-generation helpers (`areSameJointEndpoints`, `generateUniqueJointId`, `validateNewJointEndpoints`, `buildValidatedJointSpec`) and `CreateJointForm` in [`src/components/CadLeftSidebar.tsx`](src/components/CadLeftSidebar.tsx), disabling matching options in `Звено B`, auto-switching `Звено B` when an alternative part exists, showing an inline alert (`data-testid="create-joint-error"`) and disabling submit on self-connection (`partA === partB`, including `world`/`ground` aliases) or empty scenes, and blocking invalid submissions in `handleCreateJointSubmit`.
+  - Replaced collision-prone `joint_${Date.now().toString().slice(-4)}` generation with `generateUniqueJointId(joints)` checked against existing `joints`.
+  - Added unit and `renderToStaticMarkup` SSR tests for `P5-T77` in [`src/cad/__tests__/ui_formatters.test.ts`](src/cad/__tests__/ui_formatters.test.ts) (`11/11` targeted PASS, `npm test` `177/181` with zero new failures, `npm run build` PASS).
 - **Strict Validation of `limits`, `length_unit`, and Non-Zero `axis` in TS `create_joint` (`P5-T76`)**:
   - Updated `case 'create_joint'` in [`src/cad/mcp_dispatcher.ts`](src/cad/mcp_dispatcher.ts) to enforce `typeof === 'number' && Number.isFinite(...)` on `limits[0]`/`limits[1]` instead of coercing via `Number(...)` (rejecting `null`, booleans, numeric strings, and arrays in parity with Rust `physics.rs`).
   - Added strict `typeof === 'string'` validation for non-null `length_unit` (rejecting `['mm']`, numbers, booleans, and objects while keeping `undefined`/`null` defaulting to `'mm'`) and rejected zero-norm `axis` vectors (`Math.hypot(...) < 1e-7` or non-finite) for `revolute` and `prismatic` joints.

@@ -1,12 +1,12 @@
 # MCP-CAD: План работ и реестр задач (Backlog)
 
 > **Единый источник правды по архитектуре и принятым решениям:** Все фундаментальные архитектурные решения, таблицы систем координат примитивов, семантика Solid DAG и контракты 43 инструментов MCP перенесены и подробно описаны в **[`PROJECT_CONTEXT.md`](PROJECT_CONTEXT.md)** (разделы 4, 5 и 8).  
-> **Пошаговые отчёты о выполненных задачах (`P0-T1..T12`, `P1-T1..T4`, `P2-T1..T40`, `P3-T1..T24`, `P4-T0..T10`, `P5-T1..T71`, `P5-T73..T76`):** хранятся в [`docs/agent_tasks/`](docs/agent_tasks/) и сведены в [Разделе 3](#3-архивный-реестр-выполненных-задач-completed-tasks-p0p5).  
+> **Пошаговые отчёты о выполненных задачах (`P0-T1..T12`, `P1-T1..T4`, `P2-T1..T40`, `P3-T1..T24`, `P4-T0..T10`, `P5-T1..T71`, `P5-T73..T77`):** хранятся в [`docs/agent_tasks/`](docs/agent_tasks/) и сведены в [Разделе 3](#3-архивный-реестр-выполненных-задач-completed-tasks-p0p5).  
 > **Текущий статус верификации (06.12.2026):**  
-> - **Последняя выполненная задача — `P5-T76`** (строгая валидация типов элементов `limits`, строкового `length_unit` и ненулевой оси `axis` для `revolute`/`prismatic` в TS `create_joint` — `src/cad/mcp_dispatcher.ts` + unit-тест `verifies P5-T76` в `src/cad/cad_engine.test.ts`):  
+> - **Последняя выполненная задача — `P5-T77`** (запрет самосоединения `partA === partB` и бесколлизионная генерация `joint.id` в UI-форме создания шарнира — `src/components/CadLeftSidebar.tsx` + тест `P5-T77` в `src/cad/__tests__/ui_formatters.test.ts`):  
 >   - Rust-слой (по `P5-T75`): `cargo test -p mcp-cad-server --lib --no-fail-fast`: **97/97 PASS** (`0 failed`), `cargo test -p mcp-cad-server --test mcp_contract_tests`: **70/70 PASS** (`0 failed`), `cargo clippy -p mcp-cad-server --all-targets`: **0** новых предупреждений (сохраняются 2 предсуществующих в `cad.rs:4868,7900` — `P5-T107`, и 1 в `sculpt_dyntopo.rs:1219` — `P5-T109`); смежные крейты (по `P5-T63`): `mcp-cad-core`: **146/146 PASS**, `mcp-cad-fea`: **78/78**, `mcp-cad-physics`: **47/47**, `mcp-cad-viewer`: **14/14**;  
->   - TS/Frontend-слой (по `P5-T76`): целевой прогон `npx --yes tsx --test --test-name-pattern="verifies P5-T30|verifies P5-T44|verifies P5-T48|verifies P5-T76" src/cad/cad_engine.test.ts`: **4/4 PASS** (`0 failed`); `npm run build` (`vite build`): **PASS** (`0` ошибок); `npm run lint` (`tsc --noEmit`): **0** ошибок в изменённом коде (`2` предсуществующих ошибки в `src/cad/__tests__/rust_scene_sync.test.ts:1239,1302` — заведены как `P5-T106`);  
->   - Общий прогон `npm test` (по `P5-T76`): **176/180 PASS** (4 предсуществующих падения счётчиков инструментов/воркбенчей после добавления скульптинга в `cad_engine.test.ts` — заведены как `P5-T105`).
+>   - TS/Frontend-слой (по `P5-T77`): целевой прогон `npx --yes tsx --test src/cad/__tests__/ui_formatters.test.ts`: **11/11 PASS** (`0 failed`); `npm run build` (`vite build`): **PASS** (`0` ошибок); `npm run lint` (`tsc --noEmit`): **0** ошибок в изменённом коде (`2` предсуществующих ошибки в `src/cad/__tests__/rust_scene_sync.test.ts:1239,1302` — заведены как `P5-T106`);  
+>   - Общий прогон `npm test` (по `P5-T77`): **177/181 PASS** (4 предсуществующих падения счётчиков инструментов/воркбенчей после добавления скульптинга в `cad_engine.test.ts` — заведены как `P5-T105`).
 
 ---
 
@@ -31,7 +31,7 @@
 | **P5-T74** | P5 TS Press | Устранение эвристики `v > 0.5 ? v * 1e-3 : v` в `extractHelixParams` / `buildHelixKinematicsData` (`src/cad/press_simulation.ts:280, 865`) и ограничение `totalStrokeTarget <= jointSpan` при `jointSpan < initialGapM` (`press_simulation.ts:1901`) | P5-T47 | S | `src/cad/` | ✅ DONE |
 | **P5-T75** | P5 Contract / Rust | Обработка `Value::Null` для `ratio`/`teeth_a`/`teeth_b` и отложенная регистрация тел в `state.physics_world` до полной валидации аргументов в Rust `create_joint` (`crates/mcp-cad-server/src/tools/physics.rs:163-178, 294-331`) | P5-T43 | S | `mcp-cad-server` | ✅ DONE |
 | **P5-T76** | P5 TS Dispatcher | Строгая валидация типов элементов `limits` (`typeof === 'number'`), строкового типа `length_unit` и ненулевой оси `axis` (`||axis|| >= 1e-7`) для `revolute`/`prismatic` в TS `create_joint` (`src/cad/mcp_dispatcher.ts`) | P5-T48 | S | `src/cad/` | ✅ DONE |
-| **P5-T77** | P5 Web UI | Запрет самосоединения (`partA === partB`) и бесколлизионная генерация `joint.id` в UI-форме создания шарнира `handleCreateJointSubmit` (`src/components/CadLeftSidebar.tsx:117-142, 740-769`) | P5-T48 | S | `src/components/` | 📋 TODO |
+| **P5-T77** | P5 Web UI | Запрет самосоединения (`partA === partB`) и бесколлизионная генерация `joint.id` в UI-форме создания шарнира `handleCreateJointSubmit` (`src/components/CadLeftSidebar.tsx`) | P5-T48 | S | `src/components/` | ✅ DONE |
 | **P5-T78** | P5 Rust Scene Sync | Поворот локальных осей шарниров (`joint.axis`, `joint.axisB`) в запечённую мировую СК деталей с ненулевым `part.rotation` в `buildRustSceneSyncPlan` (`src/cad/rust_scene_sync.ts:839-849`) | P5-T49 | S | `src/cad/` | 📋 TODO |
 | **P5-T79** | P5 Rust Scene Sync | Исключение принудительной перезаписи моторов (`set_joint_motor`) для пассивных межзвенных и вторичных шарниров в `buildRustSceneSyncPlan` (`src/cad/rust_scene_sync.ts:866-909`) | P5-T49 | S | `src/cad/` | 📋 TODO |
 | **P5-T80** | P5 TS Dispatcher | Проброс `is_fixed`, отклонение дублирующего `part_id` (и бесколлизионный авто-ID) в TS `create_part` / `import_stl` и строгая валидация явного пустого/нестрокового `file_path`/`filepath` в TS `import_stl` (`src/cad/mcp_dispatcher.ts`) | P5-T50 | S | `src/cad/` | 📋 TODO |
@@ -70,6 +70,7 @@
 | **P5-T113** | P5 TS Core | Сравнение `meshAfter.isWatertight` с `meshBefore.isWatertight` (вместо требования `meshAfter.isWatertight === true` при негерметичной исходной BSP-сетке) в `optimizeCadFeatureTree` (`src/cad/query_optimizer.ts:924-927`) | P5-T67 | S | `src/cad/` | 📋 TODO |
 | **P5-T114** | P5 TS Kinematics | Учёт `motorLinearSpeedMs` для призматических шарниров и валидация конечности/порядка `limits` в `evaluateJointLimitStatusTS` (`src/cad/kinematics.ts:543-625`) | P5-T73 | S | `src/cad/` | 📋 TODO |
 | **P5-T115** | P5 Contract Hygiene | Строгая проверка строкового типа ненулевого `length_unit` в Rust `EngineState::resolve_length_unit` (`state.rs:292-298`) и оставшихся обработчиках TS `mcp_dispatcher.ts` | P5-T76 | S | `mcp-cad-server`, `src/cad/` | 📋 TODO |
+| **P5-T116** | P5 Web UI | Бесколлизионная генерация `id` пользовательского материала с проверкой `materials` и транслитерацией/фолбэком для не-ASCII имён в `handleDefineMaterialSubmit` (`src/components/CadLeftSidebar.tsx:439-443`) | — | S | `src/components/` | 📋 TODO |
 | **P6-T1** | P6 Single Engine | Расширение HTTP/Binary/SSE API в `crates/mcp-cad-server` (`GET /api/state`, `GET /api/events`, `GET /api/parts/:id/mesh`, `GET /api/parts/:id/fea-field`, `POST /api/physics/step`, `GET /api/physics/trajectory`, `POST /api/parts/import-stl-bytes`) и проксирование в `server.ts` | P5-T90 | M | `mcp-cad-server`, `server.ts` | 📋 TODO |
 | **P6-T2** | P6 Single Engine | Перевод моделирования, DAG, CSG, параметрических пресетов и STL I/O в Web Studio на Rust API (отказ от `src/cad/primitives.ts` и `src/cad/csg_bsp.ts`) | P6-T1 | M | `src/App.tsx`, `src/cad/`, `src/components/` | 📋 TODO |
 | **P6-T3** | P6 Single Engine | Перевод линейного/нелинейного МКЭ и тепловой карты напряжений во вьюпорте на Rust API (`run_fea_analysis` + `/api/parts/:id/fea-field`, отказ от `src/cad/fea_solver.ts`) | P6-T1 | M | `src/App.tsx`, `src/cad/`, `src/components/` | 📋 TODO |
@@ -99,18 +100,6 @@
 - **Критерии приёмки**:
   - [ ] `npm test` и CI покрывают все 12 TS тестовых файлов в репозитории без «молча пропущенных» сьютов.
 - **Компонент**: `package.json`
-
----
-
-#### P5-T77 [S]: Запрет самосоединения (`partA === partB`) и бесколлизионная генерация `joint.id` в UI-форме создания шарнира `handleCreateJointSubmit` (`src/components/CadLeftSidebar.tsx`)
-- **Проблема**:
-  Выявлено при аудите потребителей `create_joint` в ходе `P5-T48`: в форме «Новая кинематическая пара (`create_joint`)» в `src/components/CadLeftSidebar.tsx:117-142, 740-769` пользователь может выбрать одну и ту же деталь для `Звено A` (`newJointPartA`) и `Звено B` (`newJointPartB`), создавая невалидный шарнир с `partA === partB` в обход диспетчера, а идентификатор `joint_${Date.now().toString().slice(-4)}` подвержен коллизиям при быстром создании нескольких шарниров.
-- **Что сделать**:
-  1. В `CadLeftSidebar.tsx` блокировать выбор `partA === partB` (валидация/подсказка в форме и отсев в `handleCreateJointSubmit`) и генерировать гарантированно уникальный `joint.id` с проверкой существующих `joints`.
-  2. Проверить поведение формы в браузере или через выделенный helper + unit-тест.
-- **Критерии приёмки**:
-  - [ ] UI-форма создания шарнира не допускает создания самосоединения `partA === partB` и гарантирует уникальность `joint.id`.
-- **Компонент**: `src/components/CadLeftSidebar.tsx`
 
 ---
 
@@ -618,6 +607,18 @@
 
 ---
 
+#### P5-T116 [S]: Бесколлизионная генерация `id` пользовательского материала в `handleDefineMaterialSubmit` (`src/components/CadLeftSidebar.tsx:439-443`)
+- **Проблема**:
+  Выявлено при работе над `CadLeftSidebar.tsx` в ходе `P5-T77`: обработчик `handleDefineMaterialSubmit` (`src/components/CadLeftSidebar.tsx:439-443`) формирует идентификатор материала как ``custom_${newMatName.toLowerCase().replace(/[^a-z0-9]+/g, '_')}_${Date.now().toString().slice(-3)}``, что не проверяет существующий список `materials`, подвержено коллизиям по 3 последним цифрам миллисекунд при быстром создании материалов и схлопывает не-ASCII названия (например, `"Свой сплав"`) в `custom___123`.
+- **Что сделать**:
+  1. Заменить генерацию ID в `handleDefineMaterialSubmit` на бесколлизионный helper с проверкой существующих `materials` и корректным фолбэком slug для не-ASCII имён.
+  2. Добавить unit-тест в `src/cad/__tests__/ui_formatters.test.ts`.
+- **Критерии приёмки**:
+  - [ ] `handleDefineMaterialSubmit` гарантирует уникальность `MaterialSpec.id` среди существующих `materials` даже при быстром повторном создании и не-ASCII названиях.
+- **Компонент**: `src/components/CadLeftSidebar.tsx`, `src/cad/__tests__/ui_formatters.test.ts`
+
+---
+
 ### Фаза 6: Устранение двойного движка TS → Rust (Single Source of Truth)
 
 > **Цель Фазы 6 (реализация ADR-001):**  
@@ -916,4 +917,5 @@
 | **P5-T74** | P5 TS Press | Замена эвристики `v > 0.5 ? v * 1e-3 : v` на единое чтение `readHelixDagParamsInMeters` против геометрии сетки в `extractHelixParams` и `buildHelixKinematicsData`, общий `getFinitePrismaticJointSpanM`, ограничение `totalStrokeTarget <= jointSpan` и защита `reachesBind` при `jointSpan <= initialGapM` в `bakePressDestructionCache` (`src/cad/press_simulation.ts`) + unit-тест в `src/cad/__tests__/press_simulation.test.ts` (`8/8` целевых, `2/2` `P5-T35\|P5-T47`, `npm test` `175/179`, `npm run build` PASS) | §4.3, §7 | [`P5-T74-report.md`](docs/agent_tasks/P5-T74-report.md) |
 | **P5-T75** | P5 Contract / Rust | Обработка `Value::Null` для `ratio`/`teeth_a`/`teeth_b` (фильтр `!v.is_null()` с расчётом `teeth_a / teeth_b` и фолбэком `1.0`) и отложенная транзакционная регистрация тел `state.physics_world.add_part` (с откатом при сбое `add_part`/`add_joint`) после полной валидации аргументов, дубликата `joint_id` и `CadJointType::build_generic_joint` в Rust `create_joint` (`crates/mcp-cad-server/src/tools/physics.rs`) + unit- и JSON-RPC контрактные тесты (`--lib`: `97/97 PASS`, `mcp_contract_tests`: `70/70 PASS`, `clippy`: `0` новых предупреждений) | §5.3, §7, §8 | [`P5-T75-report.md`](docs/agent_tasks/P5-T75-report.md) |
 | **P5-T76** | P5 TS Dispatcher | Строгая валидация типов элементов `limits` (`typeof === 'number' && Number.isFinite`), строкового типа ненулевого `length_unit` и ненулевой оси `axis` ($\lVert v \rVert \ge 10^{-7}$) для `revolute`/`prismatic` в TS `create_joint` (`src/cad/mcp_dispatcher.ts`) в паритете с Rust `physics.rs` + unit-тест `verifies P5-T76` в `src/cad/cad_engine.test.ts` (`4/4` целевых, `npm test` `176/180`, `npm run build` PASS); заведена задача `P5-T115` | §5.3, §7, §8 | [`P5-T76-report.md`](docs/agent_tasks/P5-T76-report.md) |
+| **P5-T77** | P5 Web UI | Запрет самосоединения (`partA === partB`, включая `world`/`ground` и пустую сцену) через `areSameJointEndpoints`/`validateNewJointEndpoints`/`buildValidatedJointSpec`/`CreateJointForm` (`disabled` опции и кнопки, алерт ошибки) и бесколлизионная генерация `joint.id` (`generateUniqueJointId`) в `src/components/CadLeftSidebar.tsx` + unit-/SSR-тест `P5-T77` в `src/cad/__tests__/ui_formatters.test.ts` (`11/11` целевых, `npm test` `177/181`, `npm run build` PASS); заведена задача `P5-T116` | §5.5, §7 | [`P5-T77-report.md`](docs/agent_tasks/P5-T77-report.md) |
 | **TS-FIX-01** | TS Suite | Синхронизация числа пресетов МКЭ (5) и импортов типов в `src/cad/{cad_engine.test.ts, primitives.ts}` | §7 | — |

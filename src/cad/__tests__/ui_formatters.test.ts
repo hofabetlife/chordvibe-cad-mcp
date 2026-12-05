@@ -6,6 +6,15 @@ import React from 'react';
 import { renderToStaticMarkup } from 'react-dom/server';
 import { QaArtifactPreview } from '../../components/CadRightSidebar';
 import {
+  areSameJointEndpoints,
+  buildValidatedJointSpec,
+  CreateJointForm,
+  generateUniqueJointId,
+  validateNewJointEndpoints,
+} from '../../components/CadLeftSidebar';
+import { createBoxMesh } from '../primitives';
+import type { CadPart, KinematicJoint } from '../../types/cad';
+import {
   dagDisplayToRawValue,
   dagRawToDisplayValue,
   formatBoundingBoxMm,
@@ -250,4 +259,159 @@ test('P5-T68: QaArtifactPreview renders <img> when available and clean fallback 
   );
   assert.match(sidebarSrc, /onImageError=\{\(\) => setImgError\(true\)\}/);
   assert.match(sidebarSrc, /onError=\{onImageError\}/);
+});
+
+test('P5-T77: CadLeftSidebar joint creation form blocks self-connection (partA === partB) and generates collision-free joint IDs', () => {
+  const makePart = (id: string, name: string, position: [number, number, number]): CadPart => ({
+    id,
+    name,
+    materialId: 'steel_carbon_aisi1045',
+    dag: [],
+    mesh: createBoxMesh(0.05, 0.05, 0.05, 7850),
+    visible: true,
+    position,
+    rotation: [0, 0, 0],
+    scale: [1, 1, 1],
+  });
+
+  const part1 = makePart('part_shaft', 'Вал привода', [0.01, 0.02, 0.03]);
+  const part2 = makePart('part_gear', 'Шестерня', [0.08, 0, 0]);
+  const parts = [part1, part2];
+
+  // 1. Self-connection detection (exact, case-insensitive, world/ground aliases)
+  assert.equal(areSameJointEndpoints('part_shaft', 'part_shaft'), true);
+  assert.equal(areSameJointEndpoints('part_shaft', 'PART_SHAFT'), true);
+  assert.equal(areSameJointEndpoints('world', 'ground'), true);
+  assert.equal(areSameJointEndpoints('world', 'part_shaft'), false);
+  assert.equal(areSameJointEndpoints('part_shaft', 'part_gear'), false);
+
+  // 2. Endpoint validation rejects self-connection, missing parts, and empty scenes
+  assert.match(
+    validateNewJointEndpoints('part_shaft', 'part_shaft', parts) ?? '',
+    /Нельзя соединить звено с самим собой/
+  );
+  assert.match(
+    validateNewJointEndpoints('part_shaft', 'part_shaft', [part1]) ?? '',
+    /Нельзя соединить звено с самим собой/
+  );
+  assert.match(
+    validateNewJointEndpoints('world', 'part_shaft', []) ?? '',
+    /Добавьте хотя бы одну деталь/
+  );
+  assert.match(
+    validateNewJointEndpoints('missing_part', 'part_shaft', parts) ?? '',
+    /звено A отсутствует/
+  );
+  assert.match(
+    validateNewJointEndpoints('world', 'missing_part', parts) ?? '',
+    /звено B отсутствует/
+  );
+  assert.equal(validateNewJointEndpoints('world', 'part_shaft', parts), null);
+  assert.equal(validateNewJointEndpoints('part_shaft', 'part_gear', parts), null);
+
+  // 3. Collision-free joint.id generation across rapid sequential creations and pre-existing IDs
+  const accumulated: KinematicJoint[] = [
+    {
+      id: 'joint_2',
+      name: 'Existing',
+      type: 'revolute',
+      partA: 'world',
+      partB: 'part_shaft',
+      anchor: [0, 0, 0],
+      axis: [0, 0, 1],
+      motorSpeedRpm: 30,
+      motorTorqueNm: 45,
+      motorEnabled: true,
+      currentAngleRad: 0,
+    },
+  ];
+  assert.equal(generateUniqueJointId(accumulated), 'joint_3');
+
+  const seenIds = new Set<string>(accumulated.map((j) => j.id));
+  for (let i = 0; i < 50; i += 1) {
+    const built = buildValidatedJointSpec({
+      jointType: 'revolute',
+      partA: i % 2 === 0 ? 'ground' : 'part_shaft',
+      partB: i % 2 === 0 ? 'part_shaft' : 'part_gear',
+      axis: 'Z',
+      rpm: 45,
+      parts,
+      existingJoints: accumulated,
+    });
+    assert.equal(built.ok, true);
+    if (built.ok) {
+      assert.equal(seenIds.has(built.joint.id), false, `Duplicate joint ID: ${built.joint.id}`);
+      seenIds.add(built.joint.id);
+      accumulated.push(built.joint);
+      if (i % 2 === 0) {
+        assert.equal(built.joint.partA, 'world');
+        assert.deepEqual(built.joint.anchor, [0.01, 0.02, 0.03]);
+      }
+    }
+  }
+  assert.equal(seenIds.size, 51);
+
+  // 4. buildValidatedJointSpec rejects self-connection
+  const rejected = buildValidatedJointSpec({
+    jointType: 'fixed',
+    partA: 'part_shaft',
+    partB: 'part_shaft',
+    axis: 'X',
+    rpm: 0,
+    parts,
+    existingJoints: accumulated,
+  });
+  assert.equal(rejected.ok, false);
+
+  // 5. CreateJointForm SSR rendering: blocks submit and disables matching option in Звено B
+  const selfConnError = validateNewJointEndpoints('part_shaft', 'part_shaft', [part1]);
+  const blockedHtml = renderToStaticMarkup(
+    React.createElement(CreateJointForm, {
+      parts: [part1],
+      jointType: 'revolute',
+      partA: 'part_shaft',
+      partB: 'part_shaft',
+      axis: 'Z',
+      rpm: 45,
+      validationError: selfConnError,
+      onChangeJointType: () => {},
+      onChangePartA: () => {},
+      onChangePartB: () => {},
+      onChangeAxis: () => {},
+      onChangeRpm: () => {},
+      onSubmit: () => {},
+    })
+  );
+  assert.match(blockedHtml, /data-testid="create-joint-error"/);
+  assert.match(blockedHtml, /Нельзя соединить звено с самим собой/);
+  assert.match(blockedHtml, /<button type="submit"[^>]*disabled=""/);
+  assert.match(blockedHtml, /<option value="part_shaft"[^>]*disabled=""/);
+
+  const validHtml = renderToStaticMarkup(
+    React.createElement(CreateJointForm, {
+      parts,
+      jointType: 'revolute',
+      partA: 'part_shaft',
+      partB: 'part_gear',
+      axis: 'Z',
+      rpm: 45,
+      validationError: null,
+      onChangeJointType: () => {},
+      onChangePartA: () => {},
+      onChangePartB: () => {},
+      onChangeAxis: () => {},
+      onChangeRpm: () => {},
+      onSubmit: () => {},
+    })
+  );
+  assert.doesNotMatch(validHtml, /data-testid="create-joint-error"/);
+  assert.doesNotMatch(validHtml, /<button type="submit"[^>]*disabled=""/);
+  assert.match(validHtml, /<option value="part_shaft" disabled=""/);
+  assert.doesNotMatch(validHtml, /<option value="part_gear"[^>]*disabled=""/);
+
+  const leftSidebarSrc = fs.readFileSync(
+    path.join(process.cwd(), 'src', 'components', 'CadLeftSidebar.tsx'),
+    'utf-8'
+  );
+  assert.doesNotMatch(leftSidebarSrc, /joint_\$\{Date\.now\(\)/);
 });
