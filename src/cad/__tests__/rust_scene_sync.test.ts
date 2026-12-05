@@ -1525,5 +1525,276 @@ test('P5-T71: buildRustSceneSyncPlan defers boolean_* after all create_part/tran
   assert.ok(safePlan.warnings.some((w) => w.includes('не указан tool_part_id')));
 });
 
+test('P5-T78: buildRustSceneSyncPlan rotates local joint.axis and joint.axisB into baked world frame while preserving world grounded axes', () => {
+  const assertVec3Close = (
+    actual: unknown,
+    expected: [number, number, number],
+    label: string,
+    tol = 1e-12
+  ) => {
+    assert.ok(Array.isArray(actual) && actual.length === 3, `${label}: expected Vec3`);
+    for (let i = 0; i < 3; i++) {
+      assert.ok(
+        Math.abs(Number(actual[i]) - expected[i]) <= tol,
+        `${label}[${i}]: expected ${expected[i]}, got ${actual[i]}`
+      );
+    }
+  };
+
+  const baseConfig: DestructionSimConfig = {
+    scenarioMode: 'impact_crush',
+    durationSec: 1.0,
+    fps: 60,
+    motorRpmLeft: 0,
+    motorRpmRight: 0,
+    impactTorqueNm: 150,
+    brittleness: 0.5,
+    shardCountPerPart: 12,
+    gravityY: -9.81,
+    restitution: 0.3,
+    seed: 11,
+  };
+
+  // partA: +90 deg Z + non-uniform scale [2, 3, 1] -> local +X=[1,0,0] maps to world +Y=[0,1,0] (unscaled),
+  // local +Y=[0,1,0] maps to world -X=[-1,0,0], local +Z=[0,0,1] maps to world +Z=[0,0,1].
+  const armA: CadPart = {
+    id: 'arm_a',
+    name: 'Arm A',
+    materialId: 'steel_1045',
+    visible: true,
+    isFixed: false,
+    position: [0.05, 0, 0],
+    rotation: [0, 0, Math.PI / 2],
+    scale: [2, 3, 1],
+    dag: [{ id: 'na', name: 'Box A', type: 'box', enabled: true, params: { width: 0.08, height: 0.02, depth: 0.02 } }],
+    mesh: makeDummyMesh(0.08),
+  };
+
+  // partB: +90 deg X -> R_x(pi/2): [0,1,0]->[0,0,1], [0,0,1]->[0,-1,0], [1,0,0]->[1,0,0].
+  const armB: CadPart = {
+    id: 'arm_b',
+    name: 'Arm B',
+    materialId: 'alu_6061',
+    visible: true,
+    isFixed: false,
+    position: [0.05, 0.08, 0],
+    rotation: [Math.PI / 2, 0, 0],
+    scale: [1, 2, 1],
+    dag: [{ id: 'nb', name: 'Box B', type: 'box', enabled: true, params: { width: 0.08, height: 0.02, depth: 0.02 } }],
+    mesh: makeDummyMesh(0.08),
+  };
+
+  // partC: combined RPY [pi/2, 0, pi/2] -> R_z(pi/2)*R_x(pi/2):
+  // [1,0,0] -> [0,1,0], [0,1,0] -> [0,0,1], [0,0,1] -> [1,0,0].
+  const armC: CadPart = {
+    id: 'arm_c',
+    name: 'Arm C',
+    materialId: 'steel_1045',
+    visible: true,
+    isFixed: false,
+    position: [0.1, 0.08, 0],
+    rotation: [Math.PI / 2, 0, Math.PI / 2],
+    scale: [1, 1, 1],
+    dag: [{ id: 'nc', name: 'Box C', type: 'box', enabled: true, params: { width: 0.06, height: 0.02, depth: 0.02 } }],
+    mesh: makeDummyMesh(0.06),
+  };
+
+  // Rotated static bench (+90 deg Y -> R_y(pi/2): [0,0,1]->[1,0,0], [1,0,0]->[0,0,-1])
+  const tiltedBench: CadPart = {
+    id: 'tilted_rig_bench',
+    name: 'Tilted Bench',
+    materialId: 'steel_1020',
+    visible: true,
+    isFixed: true,
+    position: [0, -0.05, 0],
+    rotation: [0, Math.PI / 2, 0],
+    scale: [1, 1, 1],
+    dag: [{ id: 'nb_bench', name: 'Bench', type: 'box', enabled: true, params: { width: 0.2, height: 0.02, depth: 0.1 } }],
+    mesh: makeDummyMesh(0.2),
+  };
+
+  const rawPrismAxis: [number, number, number] = [1, 0, 0];
+  const rawGearAxisA: [number, number, number] = [0, 1, 0];
+  const rawGearAxisB: [number, number, number] = [0, 0, 1];
+
+  const joints: KinematicJoint[] = [
+    {
+      id: 'j_non_ground_prism',
+      name: 'Rotated Prismatic',
+      type: 'prismatic',
+      partA: 'arm_a',
+      partB: 'arm_b',
+      anchor: [0.02, 0, 0],
+      anchorB: [0, 0, 0],
+      axis: rawPrismAxis,
+      motorSpeedRpm: 0,
+      motorLinearSpeedMs: 0.01,
+      motorTorqueNm: 50,
+      motorEnabled: false,
+      currentAngleRad: 0,
+    },
+    {
+      id: 'j_non_ground_rev',
+      name: 'Rotated Revolute',
+      type: 'revolute',
+      partA: 'arm_c',
+      partB: 'arm_b',
+      anchor: [0, 0, 0],
+      axis: [0, 1, 0],
+      motorSpeedRpm: 0,
+      motorTorqueNm: 0,
+      motorEnabled: false,
+      currentAngleRad: 0,
+    },
+    {
+      id: 'j_gear_explicit',
+      name: 'Rotated Gear Explicit',
+      type: 'gear',
+      partA: 'arm_a',
+      partB: 'arm_b',
+      anchor: [0, 0, 0],
+      axis: rawGearAxisA,
+      axisB: rawGearAxisB,
+      gearRatio: 0.5,
+      motorSpeedRpm: 0,
+      motorTorqueNm: 0,
+      motorEnabled: false,
+      currentAngleRad: 0,
+    },
+    {
+      id: 'j_gear_fallback_b',
+      name: 'Rotated Gear Fallback B',
+      type: 'gear',
+      partA: 'arm_b',
+      partB: 'arm_c',
+      anchor: [0, 0, 0],
+      axis: [0, 0, 1],
+      gearRatio: 1.0,
+      motorSpeedRpm: 0,
+      motorTorqueNm: 0,
+      motorEnabled: false,
+      currentAngleRad: 0,
+    },
+    {
+      id: 'j_ground_world_axis',
+      name: 'Grounded World Axis on Rotated Part',
+      type: 'revolute',
+      partA: 'ground',
+      partB: 'arm_b',
+      anchor: [0, 0, 0],
+      axis: [0, 1, 0],
+      motorSpeedRpm: 0,
+      motorTorqueNm: 0,
+      motorEnabled: false,
+      currentAngleRad: 0,
+    },
+    {
+      id: 'j_tilted_bench_axis',
+      name: 'Tilted Bench Axis',
+      type: 'prismatic',
+      partA: 'tilted_rig_bench',
+      partB: 'arm_b',
+      anchor: [0, 0, 0],
+      axis: [0, 0, 1],
+      motorSpeedRpm: 0,
+      motorTorqueNm: 0,
+      motorEnabled: false,
+      currentAngleRad: 0,
+    },
+    {
+      id: 'j_reversed_ground',
+      name: 'Reversed Ground on Rotated Part A',
+      type: 'revolute',
+      partA: 'arm_b',
+      partB: 'WORLD',
+      anchor: [0, 0, 0],
+      axis: [0, 0, 1],
+      motorSpeedRpm: 0,
+      motorTorqueNm: 0,
+      motorEnabled: false,
+      currentAngleRad: 0,
+    },
+  ];
+
+  const plan = buildRustSceneSyncPlan(
+    [armA, armB, armC, tiltedBench],
+    joints,
+    DEFAULT_MATERIALS,
+    baseConfig,
+    'standard'
+  );
+
+  const findJoint = (id: string) => {
+    const op = plan.operations.find((o) => o.tool === 'create_joint' && o.args.joint_id === id);
+    assert.ok(op, `Expected create_joint op for ${id}`);
+    return op.args;
+  };
+
+  // 1. Non-grounded prismatic: arm_a local +X rotated +90deg Z -> world +Y (not scaled by scale=[2,3,1])
+  const prismOp = findJoint('j_non_ground_prism');
+  assertVec3Close(prismOp.axis, [0, 1, 0], 'j_non_ground_prism.axis');
+  assert.notEqual(prismOp.axis, rawPrismAxis, 'Expected defensive copy for axis');
+
+  // 2. Non-grounded revolute: arm_c local +Y rotated [pi/2, 0, pi/2] -> world +Z
+  const revOp = findJoint('j_non_ground_rev');
+  assertVec3Close(revOp.axis, [0, 0, 1], 'j_non_ground_rev.axis');
+
+  // 3. Gear explicit: axis_a rotated by arm_a ([0,1,0] -> [-1,0,0]), axis_b rotated by arm_b ([0,0,1] -> [0,-1,0])
+  const gearExplicit = findJoint('j_gear_explicit');
+  assertVec3Close(gearExplicit.axis_a, [-1, 0, 0], 'j_gear_explicit.axis_a');
+  assertVec3Close(gearExplicit.axis_b, [0, -1, 0], 'j_gear_explicit.axis_b');
+  assertVec3Close(gearExplicit.axis, [-1, 0, 0], 'j_gear_explicit.axis');
+  assert.notEqual(gearExplicit.axis_a, rawGearAxisA);
+  assert.notEqual(gearExplicit.axis_b, rawGearAxisB);
+  assert.notEqual(gearExplicit.axis, gearExplicit.axis_a);
+
+  // 4. Gear without explicit axisB: axis_a rotated by arm_b ([0,0,1] -> [0,-1,0]), axis_b rotated by arm_c ([0,0,1] -> [1,0,0])
+  const gearFallback = findJoint('j_gear_fallback_b');
+  assertVec3Close(gearFallback.axis_a, [0, -1, 0], 'j_gear_fallback_b.axis_a');
+  assertVec3Close(gearFallback.axis_b, [1, 0, 0], 'j_gear_fallback_b.axis_b');
+
+  // 5. World-grounded joint preserves world axis [0,1,0] regardless of arm_b rotation
+  const groundWorld = findJoint('j_ground_world_axis');
+  assertVec3Close(groundWorld.axis, [0, 1, 0], 'j_ground_world_axis.axis');
+
+  // 6. Tilted static bench mapped to ground transforms its local [0,0,1] by bench R_y(pi/2) -> [1,0,0]
+  const tiltedBenchOp = findJoint('j_tilted_bench_axis');
+  assert.equal(tiltedBenchOp.part_a, 'ground');
+  assertVec3Close(tiltedBenchOp.axis, [1, 0, 0], 'j_tilted_bench_axis.axis');
+
+  // 7. Reversed grounded joint (partA = arm_b, partB = 'WORLD') rotates arm_b local [0,0,1] -> [0,-1,0]
+  const revGround = findJoint('j_reversed_ground');
+  assert.equal(revGround.part_b, 'ground');
+  assertVec3Close(revGround.axis, [0, -1, 0], 'j_reversed_ground.axis');
+
+  // 8. Auto-synthesized shaft & gear joints on tilted spur gears without explicit joints
+  const { parts: rawGearParts, config: clashConfig } = makeDualGearClashScene();
+  const tiltedGearA: CadPart = { ...rawGearParts[0], rotation: [Math.PI / 2, 0, 0] };
+  const zRotatedGearB: CadPart = { ...rawGearParts[1], rotation: [0, 0, Math.PI / 22] };
+  const autoPlan = buildRustSceneSyncPlan(
+    [tiltedGearA, zRotatedGearB],
+    [],
+    DEFAULT_MATERIALS,
+    clashConfig,
+    'standard'
+  );
+  const autoRevA = autoPlan.operations.find(
+    (o) => o.tool === 'create_joint' && o.args.joint_id === `auto_rev_${tiltedGearA.id}`
+  );
+  const autoRevB = autoPlan.operations.find(
+    (o) => o.tool === 'create_joint' && o.args.joint_id === `auto_rev_${zRotatedGearB.id}`
+  );
+  const autoGear = autoPlan.operations.find(
+    (o) =>
+      o.tool === 'create_joint' &&
+      o.args.joint_id === `auto_gear_${tiltedGearA.id}_${zRotatedGearB.id}`
+  );
+  assert.ok(autoRevA && autoRevB && autoGear, 'Expected auto-synthesized gear joints');
+  assertVec3Close(autoRevA.args.axis, [0, -1, 0], 'auto_rev tiltedGearA axis');
+  assertVec3Close(autoRevB.args.axis, [0, 0, 1], 'auto_rev zRotatedGearB axis');
+  assertVec3Close(autoGear.args.axis_a, [0, -1, 0], 'auto_gear axis_a');
+  assertVec3Close(autoGear.args.axis_b, [0, 0, 1], 'auto_gear axis_b');
+});
+
 
 

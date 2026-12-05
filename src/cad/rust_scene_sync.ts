@@ -274,6 +274,21 @@ function transformPartLocalPointToWorld(
 }
 
 /**
+ * Transforms a joint axis direction from a part's local coordinate frame into Rust's
+ * baked world coordinates using `part.rotation` (leaving world/ground axes unchanged).
+ * Non-uniform `part.scale` is intentionally not applied because joint axes are directions.
+ */
+function transformPartLocalAxisToWorld(
+  part: CadPart | undefined,
+  localAxis: readonly [number, number, number]
+): [number, number, number] {
+  if (!part) {
+    return [cleanZero(localAxis[0]), cleanZero(localAxis[1]), cleanZero(localAxis[2])];
+  }
+  return rotateVec3RpyRad(localAxis, part.rotation);
+}
+
+/**
  * Shifts a world-space ground anchor by any air-gap translation delta (`syncedPartPos - origPartPos`)
  * applied to the attached active part while avoiding floating-point ULP drift when unchanged or centered.
  */
@@ -1045,6 +1060,20 @@ export function buildRustSceneSyncPlan(
       anchorBWorld = [...localAnchorB];
     }
 
+    const axisSourcePartA = partAObj ?? rawPartAObj;
+    const axisSourcePartB = partBObj ?? rawPartBObj;
+    const fallbackAxis: [number, number, number] =
+      joint.type === 'prismatic' ? [1, 0, 0] : [0, 0, 1];
+    const rawAxisA: [number, number, number] = isFiniteVec3(joint.axis)
+      ? joint.axis
+      : fallbackAxis;
+    const rawAxisB: [number, number, number] = isFiniteVec3(joint.axisB)
+      ? joint.axisB
+      : rawAxisA;
+
+    const axisAWorld = transformPartLocalAxisToWorld(axisSourcePartA, rawAxisA);
+    const axisBWorld = transformPartLocalAxisToWorld(axisSourcePartB, rawAxisB);
+
     const createArgs: Record<string, unknown> = {
       joint_id: jointId,
       joint_type: joint.type,
@@ -1053,7 +1082,7 @@ export function buildRustSceneSyncPlan(
       length_unit: 'm',
       anchor_a: anchorAWorld,
       anchor_b: anchorBWorld,
-      axis: joint.axis,
+      axis: axisAWorld,
     };
 
     if (joint.type === 'gear') {
@@ -1061,8 +1090,8 @@ export function buildRustSceneSyncPlan(
       if (joint.gearRatio !== undefined && Number.isFinite(joint.gearRatio)) {
         createArgs.ratio = joint.gearRatio;
       }
-      createArgs.axis_a = joint.axis;
-      createArgs.axis_b = joint.axisB ?? joint.axis;
+      createArgs.axis_a = [...axisAWorld];
+      createArgs.axis_b = axisBWorld;
     }
     if (
       joint.limits &&
@@ -1144,7 +1173,7 @@ export function buildRustSceneSyncPlan(
             length_unit: 'm',
             anchor_a: [cleanZero(pos[0]), cleanZero(pos[1]), cleanZero(pos[2])],
             anchor_b: [cleanZero(pos[0]), cleanZero(pos[1]), cleanZero(pos[2])],
-            axis: [0, 0, 1],
+            axis: transformPartLocalAxisToWorld(gEntry.part, [0, 0, 1]),
           },
         });
         partsWithJoints.add(gEntry.part.id);
@@ -1178,8 +1207,8 @@ export function buildRustSceneSyncPlan(
           joint_type: 'gear',
           part_a: gA.part.id,
           part_b: gB.part.id,
-          axis_a: [0, 0, 1],
-          axis_b: [0, 0, 1],
+          axis_a: transformPartLocalAxisToWorld(gA.part, [0, 0, 1]),
+          axis_b: transformPartLocalAxisToWorld(gB.part, [0, 0, 1]),
           teeth_a: gA.gear.teeth,
           teeth_b: gB.gear.teeth,
         },
