@@ -145,22 +145,61 @@ export function stepKinematicsAssembly(
     }
   }
 
-  // 2. Enforce exact gear mesh ratios: w2 = -w1 * (z1 / z2)
+  // 2. Enforce exact gear mesh ratios: w_b · u_b = -ratio * (w_a · u_a)
   for (const joint of updatedJoints) {
     if (joint.type === 'gear') {
       const gearA = partMap.get(joint.partA);
       const gearB = partMap.get(joint.partB);
       if (gearA && gearB) {
-        const z1 = gearA.dag.find((d) => d.type === 'spur_gear')?.params?.teeth || 20;
-        const z2 = gearB.dag.find((d) => d.type === 'spur_gear')?.params?.teeth || 40;
-        const ratio = joint.gearRatio ?? z1 / z2;
+        const z1Node = gearA.dag.find(
+          (d) => d.enabled !== false && d.type === 'spur_gear'
+        );
+        const z2Node = gearB.dag.find(
+          (d) => d.enabled !== false && d.type === 'spur_gear'
+        );
+        const z1 = z1Node?.params?.teeth || 20;
+        const z2 = z2Node?.params?.teeth || 40;
+        const ratio =
+          typeof joint.gearRatio === 'number' && Number.isFinite(joint.gearRatio)
+            ? joint.gearRatio
+            : z1 / z2;
 
-        // Phase offset pi / z2 aligns driving tooth into driven tooth valley (4.5 deg for z2=40)
-        const meshPhaseOffset = Math.PI / z2;
-        gearB.rotation[2] = -gearA.rotation[2] * ratio + meshPhaseOffset;
+        const uA = normalizeOrDefault3(joint.axis ?? [0, 0, 1], [0, 0, 1]);
+        const uB = normalizeOrDefault3(joint.axisB ?? joint.axis ?? [0, 0, 1], uA);
+        const principalA = getPrincipalAxisInfo(uA);
+        const principalB = getPrincipalAxisInfo(uB);
 
-        const wA = angularVelocities[gearA.id]?.[2] ?? 0;
-        angularVelocities[gearB.id] = [0, 0, -wA * ratio];
+        const thetaA = principalA
+          ? gearA.rotation[principalA.index] * principalA.sign
+          : dot3(mat3ToScaledAxisTS(eulerToMat3(gearA.rotation)), uA);
+        const wVecA = angularVelocities[gearA.id] ?? [0, 0, 0];
+        const wA = principalA
+          ? wVecA[principalA.index] * principalA.sign
+          : dot3(wVecA, uA);
+
+        // Phase offset pi / z2 aligns driving tooth into driven tooth valley for parallel cylindrical spur gears
+        const isParallelCylindrical = Math.abs(dot3(uA, uB)) > 0.99;
+        const hasSpurGear = Boolean(z1Node || z2Node);
+        const meshPhaseOffset = isParallelCylindrical && hasSpurGear ? Math.PI / z2 : 0;
+
+        const thetaB = -thetaA * ratio + meshPhaseOffset;
+        const wB = wA === 0 ? 0 : -wA * ratio;
+
+        if (principalB) {
+          const rawAngleB = thetaB * principalB.sign;
+          gearB.rotation[principalB.index] = rawAngleB === 0 ? 0 : rawAngleB;
+          const wVecB: [number, number, number] = [0, 0, 0];
+          const signedWB = wB * principalB.sign;
+          wVecB[principalB.index] = signedWB === 0 ? 0 : signedWB;
+          angularVelocities[gearB.id] = wVecB;
+        } else {
+          gearB.rotation = mat3ToEulerXYZ(axisAngleToMat3(uB, thetaB));
+          angularVelocities[gearB.id] = [
+            uB[0] * wB === 0 ? 0 : uB[0] * wB,
+            uB[1] * wB === 0 ? 0 : uB[1] * wB,
+            uB[2] * wB === 0 ? 0 : uB[2] * wB,
+          ];
+        }
       }
     }
   }
@@ -430,8 +469,23 @@ function transpose3(m: Mat3): Mat3 {
 }
 
 function normalizeOrDefault3(a: Vec3, fallback: Vec3): Vec3 {
+  if (!Number.isFinite(a[0]) || !Number.isFinite(a[1]) || !Number.isFinite(a[2])) {
+    return fallback;
+  }
   const n = norm3(a);
   return n > 1e-12 ? [a[0] / n, a[1] / n, a[2] / n] : fallback;
+}
+
+function getPrincipalAxisInfo(u: Vec3): { index: 0 | 1 | 2; sign: 1 | -1 } | null {
+  for (let i = 0; i < 3; i++) {
+    if (Math.abs(u[i]) >= 1 - 1e-6) {
+      return {
+        index: i as 0 | 1 | 2,
+        sign: u[i] >= 0 ? 1 : -1,
+      };
+    }
+  }
+  return null;
 }
 
 function orthonormalBasis(u: Vec3): [Vec3, Vec3, Vec3] {

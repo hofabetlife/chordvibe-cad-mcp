@@ -5,6 +5,9 @@ All notable changes to `chordvibe-cad-mcp` are documented in this file.
 ## [Unreleased] - 2026-12-02
 
 ### Added & Changed
+- **Respect `joint.axis` and `joint.axisB` for Gear Joints in `stepKinematicsAssembly` (`P5-T70`)**:
+  - Updated `stepKinematicsAssembly` in [`src/cad/kinematics.ts`](src/cad/kinematics.ts) (with `getPrincipalAxisInfo` and finite-vector checks in `normalizeOrDefault3`) to read driving angle/angular velocity along `joint.axis` and drive `gearB.rotation` and `angularVelocities[gearB.id]` around `joint.axisB ?? joint.axis` with `-ratio` across X/Y/Z, signed, orthogonal bevel, and arbitrary 3D axes while preserving `Math.PI / z2` tooth-valley phase offset for parallel cylindrical `spur_gear` pairs.
+  - Added regression and end-to-end MCP simulation test `verifies P5-T70` in [`src/cad/cad_engine.test.ts`](src/cad/cad_engine.test.ts) (`5/5` targeted PASS, `npm test` `172/176` with zero new failures, `npm run build` PASS).
 - **Forward Gear Joint Secondary Axis `axis_b` in Live Sync (`P5-T69`)**:
   - Added backward-compatible `axis_b: Option<[f64; 3]>` (`#[serde(default, skip_serializing_if = "Option::is_none")]`) to `LiveSceneJoint` and populated it from `CadJointType::Gear { axis_b, .. }` in `serialize_live_joint` ([`crates/mcp-cad-server/src/live_sync.rs`](crates/mcp-cad-server/src/live_sync.rs)).
   - Added `axis_b?: [number, number, number] | null` to TS `LiveSceneJoint` and mapped it to `KinematicJoint.axisB` in `mapRustJointsToWebStudio` ([`src/cad/live_sync_adapter.ts`](src/cad/live_sync_adapter.ts)).

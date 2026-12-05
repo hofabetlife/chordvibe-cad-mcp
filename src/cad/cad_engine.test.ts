@@ -7552,5 +7552,303 @@ describe('MCP-CAD Core Geometry & Topological Verification Suite', () => {
     assert.ok(optBoolNode.params.tool_mesh.normals instanceof Float32Array);
     assert.ok(optBoolNode.params.tool_mesh.indices instanceof Uint32Array);
   });
+
+  it('verifies P5-T70: stepKinematicsAssembly respects joint.axis and joint.axisB for gear joints across X/Y/Z and orthogonal bevel pairs', () => {
+    const steelDensity = 7850;
+    const approx = (actual: number, expected: number, msg: string) => {
+      assert.ok(
+        Math.abs(actual - expected) < 1e-9,
+        `${msg}: expected ${expected}, got ${actual}`
+      );
+    };
+    const approxVec3 = (
+      actual: [number, number, number],
+      expected: [number, number, number],
+      msg: string
+    ) => {
+      approx(actual[0], expected[0], `${msg}[0]`);
+      approx(actual[1], expected[1], `${msg}[1]`);
+      approx(actual[2], expected[2], `${msg}[2]`);
+      for (let i = 0; i < 3; i++) {
+        assert.ok(!Object.is(actual[i], -0), `${msg}[${i}] must not be -0`);
+      }
+    };
+
+    // 1. Standard Z-axis cylindrical spur gears preserve phase offset pi / z2 and -ratio
+    const zSpurA = {
+      id: 'p70_z_a',
+      name: 'Z Pinion',
+      materialId: 'steel_1045',
+      dag: [
+        {
+          id: 'g_a',
+          name: 'Spur A',
+          type: 'spur_gear' as const,
+          params: { teeth: 20 },
+          enabled: true,
+        },
+      ],
+      mesh: createSpurGearMesh(20, 2.0),
+      visible: true,
+      position: [0, 0, 0] as [number, number, number],
+      rotation: [0, 0, 0] as [number, number, number],
+      scale: [1, 1, 1] as [number, number, number],
+    };
+    const zSpurB = {
+      ...zSpurA,
+      id: 'p70_z_b',
+      name: 'Z Wheel',
+      dag: [
+        {
+          id: 'g_b',
+          name: 'Spur B',
+          type: 'spur_gear' as const,
+          params: { teeth: 40 },
+          enabled: true,
+        },
+      ],
+      mesh: createSpurGearMesh(40, 2.0),
+      position: [0.06, 0, 0] as [number, number, number],
+    };
+    const zDriveJoint = {
+      id: 'j_p70_z_drive',
+      name: 'Z Drive',
+      type: 'revolute' as const,
+      partA: 'ground',
+      partB: 'p70_z_a',
+      anchor: [0, 0, 0] as [number, number, number],
+      axis: [0, 0, 1] as [number, number, number],
+      motorSpeedRpm: 4.0, // rad/s
+      motorTorqueNm: 20,
+      motorEnabled: true,
+      currentAngleRad: 0,
+    };
+    const zGearJoint = {
+      id: 'j_p70_z_gear',
+      name: 'Z Spur Mesh',
+      type: 'gear' as const,
+      partA: 'p70_z_a',
+      partB: 'p70_z_b',
+      anchor: [0.02, 0, 0] as [number, number, number],
+      axis: [0, 0, 1] as [number, number, number],
+      motorSpeedRpm: 0,
+      motorTorqueNm: 0,
+      motorEnabled: false,
+      currentAngleRad: 0,
+      gearRatio: 0.5,
+    };
+    const stepZ = stepKinematicsAssembly([zSpurA, zSpurB], [zDriveJoint, zGearJoint], 0.5);
+    const zBOut = stepZ.updatedParts.find((p) => p.id === 'p70_z_b')!;
+    approxVec3(zBOut.rotation, [0, 0, -2.0 * 0.5 + Math.PI / 40], 'Z cylindrical spur rotation');
+    approxVec3(stepZ.angularVelocities['p70_z_b'], [0, 0, -2.0], 'Z cylindrical spur omega');
+
+    // 2. Parallel Y-axis cylindrical spur gears use Y component and preserve phase offset pi / z2
+    const ySpurA = {
+      ...zSpurA,
+      id: 'p70_y_a',
+      dag: [
+        {
+          id: 'g_ya',
+          name: 'Spur YA',
+          type: 'spur_gear' as const,
+          params: { teeth: 16 },
+          enabled: true,
+        },
+      ],
+    };
+    const ySpurB = {
+      ...zSpurB,
+      id: 'p70_y_b',
+      dag: [
+        {
+          id: 'g_yb',
+          name: 'Spur YB',
+          type: 'spur_gear' as const,
+          params: { teeth: 32 },
+          enabled: true,
+        },
+      ],
+    };
+    const yDriveJoint = {
+      ...zDriveJoint,
+      id: 'j_p70_y_drive',
+      partB: 'p70_y_a',
+      axis: [0, 1, 0] as [number, number, number],
+      motorSpeedRpm: 6.0,
+    };
+    const yGearJoint = {
+      ...zGearJoint,
+      id: 'j_p70_y_gear',
+      partA: 'p70_y_a',
+      partB: 'p70_y_b',
+      axis: [0, 1, 0] as [number, number, number],
+      axisB: [0, 1, 0] as [number, number, number],
+      gearRatio: undefined, // derive 16 / 32 = 0.5
+    };
+    const stepY = stepKinematicsAssembly([ySpurA, ySpurB], [yDriveJoint, yGearJoint], 0.25);
+    const yBOut = stepY.updatedParts.find((p) => p.id === 'p70_y_b')!;
+    approxVec3(yBOut.rotation, [0, -1.5 * 0.5 + Math.PI / 32, 0], 'Y cylindrical spur rotation');
+    approxVec3(stepY.angularVelocities['p70_y_b'], [0, -3.0, 0], 'Y cylindrical spur omega');
+
+    // 3. Orthogonal bevel gear pair (axis = [0, 0, 1], axisB = [1, 0, 0]) rotates around X without spur phase offset
+    const bevelA = {
+      id: 'p70_bevel_a',
+      name: 'Bevel Pinion',
+      materialId: 'steel_1045',
+      dag: [
+        {
+          id: 'c_a',
+          name: 'Cyl A',
+          type: 'cylinder' as const,
+          params: { radius: 0.02, height: 0.02 },
+          enabled: true,
+        },
+      ],
+      mesh: createCylinderMesh(0.02, 0.02, 'standard', steelDensity),
+      visible: true,
+      position: [0, 0, 0] as [number, number, number],
+      rotation: [0, 0, 0] as [number, number, number],
+      scale: [1, 1, 1] as [number, number, number],
+    };
+    const bevelB = {
+      ...bevelA,
+      id: 'p70_bevel_b',
+      name: 'Bevel Crown',
+      position: [0.04, 0, 0] as [number, number, number],
+      rotation: [0, Math.PI / 6, 0] as [number, number, number], // static alignment on orthogonal axis must be preserved
+    };
+    const bevelDrive = {
+      ...zDriveJoint,
+      id: 'j_p70_bevel_drive',
+      partB: 'p70_bevel_a',
+      axis: [0, 0, 1] as [number, number, number],
+      motorSpeedRpm: 10.0,
+    };
+    const bevelGear = {
+      ...zGearJoint,
+      id: 'j_p70_bevel_gear',
+      partA: 'p70_bevel_a',
+      partB: 'p70_bevel_b',
+      axis: [0, 0, 1] as [number, number, number],
+      axisB: [1, 0, 0] as [number, number, number],
+      gearRatio: 0.5,
+    };
+    const stepBevel = stepKinematicsAssembly([bevelA, bevelB], [bevelDrive, bevelGear], 0.2);
+    const bevelBOut = stepBevel.updatedParts.find((p) => p.id === 'p70_bevel_b')!;
+    approxVec3(bevelBOut.rotation, [-1.0, Math.PI / 6, 0], 'Orthogonal bevel rotation');
+    approxVec3(stepBevel.angularVelocities['p70_bevel_b'], [-5.0, 0, 0], 'Orthogonal bevel omega');
+
+    // 4. Negative axis signs: axis = [0, -1, 0] driving axisB = [0, -1, 0] vs [0, 1, 0]
+    const negDrive = {
+      ...zDriveJoint,
+      id: 'j_p70_neg_drive',
+      partB: 'p70_bevel_a',
+      axis: [0, -1, 0] as [number, number, number],
+      motorSpeedRpm: 6.0,
+    };
+    const negGearSame = {
+      ...zGearJoint,
+      id: 'j_p70_neg_same',
+      partA: 'p70_bevel_a',
+      partB: 'p70_bevel_b',
+      axis: [0, -1, 0] as [number, number, number],
+      axisB: [0, -1, 0] as [number, number, number],
+      gearRatio: 0.5,
+    };
+    const bevelBReset = { ...bevelB, rotation: [0, 0, 0] as [number, number, number] };
+    const stepNegSame = stepKinematicsAssembly([bevelA, bevelBReset], [negDrive, negGearSame], 0.1);
+    const negSameOut = stepNegSame.updatedParts.find((p) => p.id === 'p70_bevel_b')!;
+    approxVec3(negSameOut.rotation, [0, 0.3, 0], 'Anti-parallel/neg-Y same-axis rotation');
+    approxVec3(stepNegSame.angularVelocities['p70_bevel_b'], [0, 3.0, 0], 'Neg-Y same-axis omega');
+
+    const negGearOpp = {
+      ...negGearSame,
+      id: 'j_p70_neg_opp',
+      axisB: [0, 1, 0] as [number, number, number],
+    };
+    const stepNegOpp = stepKinematicsAssembly([bevelA, bevelBReset], [negDrive, negGearOpp], 0.1);
+    const negOppOut = stepNegOpp.updatedParts.find((p) => p.id === 'p70_bevel_b')!;
+    approxVec3(negOppOut.rotation, [0, -0.3, 0], 'Neg-Y vs Pos-Y rotation');
+    approxVec3(stepNegOpp.angularVelocities['p70_bevel_b'], [0, -3.0, 0], 'Neg-Y vs Pos-Y omega');
+
+    // 5. Arbitrary non-principal axisB = [0.6, 0.8, 0] & zero-velocity dt=0 has no -0
+    const arbGear = {
+      ...bevelGear,
+      id: 'j_p70_arb',
+      axis: [0, 0, 1] as [number, number, number],
+      axisB: [0.6, 0.8, 0] as [number, number, number],
+      gearRatio: 0.5,
+    };
+    const stepArb = stepKinematicsAssembly([bevelA, bevelBReset], [bevelDrive, arbGear], 0.1);
+    approxVec3(stepArb.angularVelocities['p70_bevel_b'], [-3.0, -4.0, 0], 'Non-principal axisB omega');
+
+    const stoppedDrive = { ...bevelDrive, motorEnabled: false };
+    const stepStopped = stepKinematicsAssembly([bevelA, bevelBReset], [stoppedDrive, bevelGear], 0);
+    approxVec3(stepStopped.angularVelocities['p70_bevel_b'], [0, 0, 0], 'Stopped gear omega (no -0)');
+
+    // 6. End-to-end MCP create_joint (axis_a=[0,0,1], axis_b=[1,0,0]) + run_physics_simulation
+    let mcpState: EngineStateSnapshot = {
+      parts: [],
+      selectedPartId: '',
+      joints: [],
+      materials: [...DEFAULT_MATERIALS],
+      feaResult: null,
+      physicsFrames: [],
+      quality: 'standard',
+      renderMode: 'shaded',
+    };
+    mcpState = executeMcpToolOnEngineState(mcpState, 'add_feature_primitive', {
+      part_id: 'bevel_driver_p70',
+      primitive_type: 'cylinder',
+      params: { radius: 0.02, height: 0.02 },
+    }).nextState;
+    mcpState = executeMcpToolOnEngineState(mcpState, 'add_feature_primitive', {
+      part_id: 'bevel_driven_p70',
+      primitive_type: 'cylinder',
+      params: { radius: 0.04, height: 0.02 },
+    }).nextState;
+    mcpState = executeMcpToolOnEngineState(mcpState, 'create_joint', {
+      joint_id: 'j_bevel_drv_p70',
+      joint_type: 'revolute',
+      part_a: 'ground',
+      part_b: 'bevel_driver_p70',
+      axis: [0, 0, 1],
+    }).nextState;
+    mcpState = executeMcpToolOnEngineState(mcpState, 'set_joint_motor', {
+      joint_id: 'j_bevel_drv_p70',
+      target_velocity: 4.0,
+      max_torque: 50,
+    }).nextState;
+    mcpState = executeMcpToolOnEngineState(mcpState, 'create_joint', {
+      joint_id: 'j_bevel_mesh_p70',
+      joint_type: 'gear',
+      part_a: 'bevel_driver_p70',
+      part_b: 'bevel_driven_p70',
+      axis_a: [0, 0, 1],
+      axis_b: [1, 0, 0],
+      teeth_a: 20,
+      teeth_b: 40,
+    }).nextState;
+    const simRes = executeMcpToolOnEngineState(mcpState, 'run_physics_simulation', {
+      duration_seconds: 0.5,
+      dt: 0.05,
+    });
+    const lastFrame = simRes.nextState.physicsFrames[simRes.nextState.physicsFrames.length - 1];
+    approxVec3(
+      lastFrame.partTransforms['bevel_driver_p70'].rotation,
+      [0, 0, 2.0],
+      'MCP bevel driver rotation'
+    );
+    approxVec3(
+      lastFrame.partTransforms['bevel_driven_p70'].rotation,
+      [-1.0, 0, 0],
+      'MCP bevel driven rotation'
+    );
+    approxVec3(
+      lastFrame.partTransforms['bevel_driven_p70'].angularVelocity,
+      [-2.0, 0, 0],
+      'MCP bevel driven angularVelocity'
+    );
+  });
 });
 
