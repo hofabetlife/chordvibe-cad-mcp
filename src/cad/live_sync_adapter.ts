@@ -84,6 +84,7 @@ export interface LiveSceneJoint {
   anchor_a_m?: [number, number, number] | null;
   anchor_b_m?: [number, number, number] | null;
   axis?: [number, number, number] | null;
+  axis_b?: [number, number, number] | null;
   limits?: [number, number] | null;
   ratio?: number | null;
   motor_target_velocity?: number | null;
@@ -460,6 +461,7 @@ export function mapRustJointsToWebStudio(
       anchor: joint.anchor_a_m ? [...joint.anchor_a_m] : [0, 0, 0],
       anchorB: joint.anchor_b_m ? [...joint.anchor_b_m] : undefined,
       axis: joint.axis ? [...joint.axis] : [0, 0, 1],
+      axisB: joint.axis_b ? [...joint.axis_b] : undefined,
       limits: joint.limits ? [...joint.limits] : undefined,
       motorSpeedRpm,
       motorLinearSpeedMs,

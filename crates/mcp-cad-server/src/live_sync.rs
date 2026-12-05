@@ -127,6 +127,8 @@ pub struct LiveSceneJoint {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub axis: Option<[f64; 3]>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub axis_b: Option<[f64; 3]>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub limits: Option<[f64; 2]>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ratio: Option<f64>,
@@ -767,7 +769,7 @@ fn serialize_live_dag_node(node: &FeatureNode) -> LiveDagNode {
 }
 
 fn serialize_live_joint(j: &CadJointRecord) -> LiveSceneJoint {
-    let (joint_type, anchor_a_m, anchor_b_m, axis, limits, ratio) = match &j.joint_type {
+    let (joint_type, anchor_a_m, anchor_b_m, axis, axis_b, limits, ratio) = match &j.joint_type {
         CadJointType::Revolute {
             anchor_a,
             anchor_b,
@@ -778,6 +780,7 @@ fn serialize_live_joint(j: &CadJointRecord) -> LiveSceneJoint {
             Some(*anchor_a),
             Some(*anchor_b),
             Some(*axis),
+            None,
             *limits,
             None,
         ),
@@ -791,20 +794,21 @@ fn serialize_live_joint(j: &CadJointRecord) -> LiveSceneJoint {
             Some(*anchor_a),
             Some(*anchor_b),
             Some(*axis),
+            None,
             *limits,
             None,
         ),
         CadJointType::Spherical { anchor_a, anchor_b } => {
-            ("spherical", Some(*anchor_a), Some(*anchor_b), None, None, None)
+            ("spherical", Some(*anchor_a), Some(*anchor_b), None, None, None, None)
         }
         CadJointType::Fixed { anchor_a, anchor_b } => {
-            ("fixed", Some(*anchor_a), Some(*anchor_b), None, None, None)
+            ("fixed", Some(*anchor_a), Some(*anchor_b), None, None, None, None)
         }
         CadJointType::Gear {
             ratio,
             axis_a,
-            axis_b: _,
-        } => ("gear", None, None, Some(*axis_a), None, Some(*ratio)),
+            axis_b,
+        } => ("gear", None, None, Some(*axis_a), Some(*axis_b), None, Some(*ratio)),
     };
 
     LiveSceneJoint {
@@ -815,6 +819,7 @@ fn serialize_live_joint(j: &CadJointRecord) -> LiveSceneJoint {
         anchor_a_m,
         anchor_b_m,
         axis,
+        axis_b,
         limits,
         ratio,
         motor_target_velocity: j.motor.map(|m| m.target_velocity),
@@ -1491,5 +1496,118 @@ mod tests {
         assert!(!reserialized.contains("fracture_strain"));
         assert!(!reserialized.contains("fracture_energy_j_m2"));
         assert!(!reserialized.contains("friction_coeff"));
+    }
+
+    #[test]
+    fn test_p5_t69_live_scene_joint_preserves_gear_axis_b_and_legacy_compat() {
+        let renderer = OffscreenRenderer::shared().expect("renderer");
+        let mut state = EngineState::with_renderer(renderer);
+
+        let steel = state
+            .materials
+            .get("steel_carbon_aisi1045")
+            .expect("steel")
+            .clone();
+
+        let mut gear_a = Part::new("gear_a", "Bevel Pinion", steel.clone());
+        gear_a.dag.add_feature(
+            FeatureOp::AddCylinder {
+                radius: 0.02,
+                height: 0.015,
+                segments: 24,
+                position: None,
+                rotation_deg: None,
+            },
+            Some("Pinion Body".to_string()),
+        );
+        gear_a.rebuild().expect("rebuild gear_a");
+
+        let mut gear_b = Part::new("gear_b", "Bevel Crown", steel);
+        gear_b.dag.add_feature(
+            FeatureOp::AddCylinder {
+                radius: 0.04,
+                height: 0.015,
+                segments: 24,
+                position: Some([0.05, 0.0, 0.0]),
+                rotation_deg: Some([0.0, 90.0, 0.0]),
+            },
+            Some("Crown Body".to_string()),
+        );
+        gear_b.rebuild().expect("rebuild gear_b");
+
+        state.physics_world.add_part(&gear_a, true).expect("add gear_a to physics");
+        state.physics_world.add_part(&gear_b, true).expect("add gear_b to physics");
+        state.parts.insert(gear_a.id.clone(), gear_a);
+        state.parts.insert(gear_b.id.clone(), gear_b);
+
+        state
+            .physics_world
+            .add_joint(
+                "j_drive".to_string(),
+                "world",
+                "gear_a",
+                CadJointType::Revolute {
+                    anchor_a: [0.0, 0.0, 0.0],
+                    anchor_b: [0.0, 0.0, 0.0],
+                    axis: [0.0, 0.0, 1.0],
+                    limits: None,
+                },
+                None,
+            )
+            .expect("add revolute joint");
+
+        state
+            .physics_world
+            .add_joint(
+                "j_bevel".to_string(),
+                "gear_a",
+                "gear_b",
+                CadJointType::Gear {
+                    ratio: 0.5,
+                    axis_a: [0.0, 0.0, 1.0],
+                    axis_b: [1.0, 0.0, 0.0],
+                },
+                None,
+            )
+            .expect("add bevel gear joint");
+
+        let snapshot = build_live_snapshot(&state, "stdio");
+        let json_str = serde_json::to_string(&snapshot).expect("serialize snapshot");
+        let parsed: LiveSceneSnapshot =
+            serde_json::from_str(&json_str).expect("deserialize snapshot");
+
+        assert_eq!(parsed.joints.len(), 2);
+        // Sorted deterministically by joint id: j_bevel, j_drive
+        let bevel = &parsed.joints[0];
+        assert_eq!(bevel.id, "j_bevel");
+        assert_eq!(bevel.joint_type, "gear");
+        assert_eq!(bevel.axis, Some([0.0, 0.0, 1.0]));
+        assert_eq!(bevel.axis_b, Some([1.0, 0.0, 0.0]));
+        assert_eq!(bevel.ratio, Some(0.5));
+
+        let drive = &parsed.joints[1];
+        assert_eq!(drive.id, "j_drive");
+        assert_eq!(drive.joint_type, "revolute");
+        assert_eq!(drive.axis, Some([0.0, 0.0, 1.0]));
+        assert_eq!(drive.axis_b, None);
+        let drive_json = serde_json::to_string(drive).expect("serialize revolute joint");
+        assert!(!drive_json.contains("axis_b"));
+
+        // Backward compatibility: legacy LiveSceneJoint JSON without axis_b deserializes cleanly
+        let legacy_joint_json = r#"{
+            "id": "j_legacy_gear",
+            "part_a": "gear_a",
+            "part_b": "gear_b",
+            "joint_type": "gear",
+            "axis": [0.0, 1.0, 0.0],
+            "ratio": 0.25
+        }"#;
+        let legacy_joint: LiveSceneJoint =
+            serde_json::from_str(legacy_joint_json).expect("deserialize legacy gear joint");
+        assert_eq!(legacy_joint.axis, Some([0.0, 1.0, 0.0]));
+        assert_eq!(legacy_joint.axis_b, None);
+        let reserialized_legacy =
+            serde_json::to_string(&legacy_joint).expect("reserialize legacy gear joint");
+        assert!(!reserialized_legacy.contains("axis_b"));
     }
 }

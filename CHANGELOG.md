@@ -5,6 +5,10 @@ All notable changes to `chordvibe-cad-mcp` are documented in this file.
 ## [Unreleased] - 2026-12-02
 
 ### Added & Changed
+- **Forward Gear Joint Secondary Axis `axis_b` in Live Sync (`P5-T69`)**:
+  - Added backward-compatible `axis_b: Option<[f64; 3]>` (`#[serde(default, skip_serializing_if = "Option::is_none")]`) to `LiveSceneJoint` and populated it from `CadJointType::Gear { axis_b, .. }` in `serialize_live_joint` ([`crates/mcp-cad-server/src/live_sync.rs`](crates/mcp-cad-server/src/live_sync.rs)).
+  - Added `axis_b?: [number, number, number] | null` to TS `LiveSceneJoint` and mapped it to `KinematicJoint.axisB` in `mapRustJointsToWebStudio` ([`src/cad/live_sync_adapter.ts`](src/cad/live_sync_adapter.ts)).
+  - Added unit tests in `live_sync.rs` (`test_p5_t69_live_scene_joint_preserves_gear_axis_b_and_legacy_compat`) and [`src/cad/__tests__/live_sync_adapter.test.ts`](src/cad/__tests__/live_sync_adapter.test.ts) (`9/9 PASS`; `npm test` `171/175` with zero new failures; `npm run build` PASS; `mcp-cad-server --lib` `96/96 PASS`, `mcp_contract_tests` `69/69 PASS`, `0` new clippy warnings).
 - **Handle Missing `/qa/artifacts/*.png` with Clean `onError` Fallback in `CadRightSidebar` (`P5-T68`)**:
   - Extracted `QaArtifactPreview` in [`src/components/CadRightSidebar.tsx`](src/components/CadRightSidebar.tsx) with `imgError` state (reset via `useEffect` whenever `artifactImgUrl` changes) and `onError`/`onLoad` handlers to render an engineering fallback card showing the expected `/qa/artifacts/*.png` path and `qa_wide_scan` command instead of a broken browser `<img>` icon when local golden PNGs are absent.
   - Added render/contract coverage in [`src/cad/__tests__/ui_formatters.test.ts`](src/cad/__tests__/ui_formatters.test.ts) (`17/17` targeted PASS, `npm test` `170/174` with zero new failures, `npm run build` PASS) and verified live in Chromium on `http://localhost:3000/?view=studio` (`Эталоны` tab).

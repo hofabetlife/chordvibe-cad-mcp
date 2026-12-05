@@ -456,3 +456,59 @@ test('verifies P5-T65: mapRustMaterialToWebStudio and upsertMaterialsList update
   assert.equal(upsertMaterialsList(studioMaterials, []), studioMaterials);
 });
 
+test('verifies P5-T69: mapRustJointsToWebStudio forwards gear axis_b to axisB and preserves legacy backward compatibility', () => {
+  const sourceAxisA: [number, number, number] = [0, 0, 1];
+  const sourceAxisB: [number, number, number] = [1, 0, 0];
+
+  const joints = mapRustJointsToWebStudio([
+    {
+      id: 'j_bevel',
+      part_a: 'pinion',
+      part_b: 'crown_gear',
+      joint_type: 'gear',
+      axis: sourceAxisA,
+      axis_b: sourceAxisB,
+      ratio: 0.5,
+    },
+    {
+      id: 'j_legacy_gear',
+      part_a: 'spur_a',
+      part_b: 'spur_b',
+      joint_type: 'gear',
+      axis: [0, 1, 0],
+      ratio: 2.0,
+    },
+    {
+      id: 'j_null_axis_b',
+      part_a: 'world',
+      part_b: 'shaft',
+      joint_type: 'revolute',
+      axis: [1, 0, 0],
+      axis_b: null,
+    },
+  ]);
+
+  assert.equal(joints.length, 3);
+
+  // Bevel gear preserves both axis and axisB with defensive array copies
+  assert.equal(joints[0].type, 'gear');
+  assert.deepEqual(joints[0].axis, [0, 0, 1]);
+  assert.deepEqual(joints[0].axisB, [1, 0, 0]);
+  assert.equal(joints[0].gearRatio, 0.5);
+  sourceAxisA[0] = 99;
+  sourceAxisB[2] = 99;
+  assert.deepEqual(joints[0].axis, [0, 0, 1]);
+  assert.deepEqual(joints[0].axisB, [1, 0, 0]);
+
+  // Legacy gear snapshot without axis_b remains backward compatible
+  assert.equal(joints[1].type, 'gear');
+  assert.deepEqual(joints[1].axis, [0, 1, 0]);
+  assert.equal(joints[1].axisB, undefined);
+  assert.equal(joints[1].gearRatio, 2.0);
+
+  // Explicit null axis_b maps cleanly to undefined
+  assert.equal(joints[2].type, 'revolute');
+  assert.deepEqual(joints[2].axis, [1, 0, 0]);
+  assert.equal(joints[2].axisB, undefined);
+});
+
