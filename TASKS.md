@@ -1,12 +1,12 @@
 # MCP-CAD: План работ и реестр задач (Backlog)
 
 > **Единый источник правды по архитектуре и принятым решениям:** Все фундаментальные архитектурные решения, таблицы систем координат примитивов, семантика Solid DAG и контракты 43 инструментов MCP перенесены и подробно описаны в **[`PROJECT_CONTEXT.md`](PROJECT_CONTEXT.md)** (разделы 4, 5 и 8).  
-> **Пошаговые отчёты о выполненных задачах (`P0-T1..T12`, `P1-T1..T4`, `P2-T1..T40`, `P3-T1..T24`, `P4-T0..T10`, `P5-T1..T71`):** хранятся в [`docs/agent_tasks/`](docs/agent_tasks/) и сведены в [Разделе 3](#3-архивный-реестр-выполненных-задач-completed-tasks-p0p5).  
+> **Пошаговые отчёты о выполненных задачах (`P0-T1..T12`, `P1-T1..T4`, `P2-T1..T40`, `P3-T1..T24`, `P4-T0..T10`, `P5-T1..T71`, `P5-T73`):** хранятся в [`docs/agent_tasks/`](docs/agent_tasks/) и сведены в [Разделе 3](#3-архивный-реестр-выполненных-задач-completed-tasks-p0p5).  
 > **Текущий статус верификации (06.12.2026):**  
-> - **Последняя выполненная задача — `P5-T71`** (отложенный порядок и обработка отсутствующих/скрытых/статических/самоссылочных `tool_part_id` для булевых узлов `boolean_union` / `boolean_difference` / `boolean_intersection` в `buildRustSceneSyncPlan` в `src/cad/rust_scene_sync.ts` + unit-тест в `src/cad/__tests__/rust_scene_sync.test.ts`):  
->   - Целевой прогон `npx --yes tsx --test src/cad/__tests__/rust_scene_sync.test.ts`: **12/12 PASS** (`0 failed`); `npm run build` (`vite build`): **PASS** (`0` ошибок); `npm run lint` (`tsc --noEmit`): **0** ошибок в изменённом коде (`2` предсуществующих ошибки в `src/cad/__tests__/rust_scene_sync.test.ts:1239,1302` — заведены как `P5-T106`);  
+> - **Последняя выполненная задача — `P5-T73`** (обнуление `linearVelocities` на упорах `joint.limits` и валидация конечности `joint.limits` / нулевого хода `[c, c]` для призматических шарниров в `stepKinematicsAssembly` в `src/cad/kinematics.ts` + unit-тест в `src/cad/cad_engine.test.ts`):  
+>   - Целевой прогон `npx --yes tsx --test --test-name-pattern="verifies P5-T73|verifies P5-T46|verifies P5-T35|verifies P5-T70" src/cad/cad_engine.test.ts`: **4/4 PASS** (`0 failed`); `npm run build` (`vite build`): **PASS** (`0` ошибок); `npm run lint` (`tsc --noEmit`): **0** ошибок в изменённом коде (`2` предсуществующих ошибки в `src/cad/__tests__/rust_scene_sync.test.ts:1239,1302` — заведены как `P5-T106`);  
 >   - Rust-слой (по `P5-T69`): `cargo test -p mcp-cad-server --lib --no-fail-fast`: **96/96 PASS**, `cargo test -p mcp-cad-server --test mcp_contract_tests`: **69/69 PASS**, `cargo clippy -p mcp-cad-server --all-targets`: **0** новых предупреждений (сохраняются 2 предсуществующих в `cad.rs:4868,7900` — `P5-T107`, и 1 в `sculpt_dyntopo.rs:1219` — `P5-T109`); смежные крейты (по `P5-T63`): `mcp-cad-core`: **146/146 PASS**, `mcp-cad-fea`: **78/78**, `mcp-cad-physics`: **47/47**, `mcp-cad-viewer`: **14/14**;  
->   - Общий прогон `npm test`: **173/177 PASS** (4 предсуществующих падения счётчиков инструментов/воркбенчей после добавления скульптинга в `cad_engine.test.ts` — заведены как `P5-T105`).
+>   - Общий прогон `npm test`: **174/178 PASS** (4 предсуществующих падения счётчиков инструментов/воркбенчей после добавления скульптинга в `cad_engine.test.ts` — заведены как `P5-T105`).
 
 ---
 
@@ -27,7 +27,7 @@
 | **P5-T70** | P5 TS Kinematics | Учёт фактических осей `joint.axis` и `joint.axisB` зубчатых шарниров (`joint.type === 'gear'`) в `stepKinematicsAssembly` (`src/cad/kinematics.ts:149-203`) вместо зашитой оси `Z` | P5-T44 | S | `src/cad/` | ✅ DONE |
 | **P5-T71** | P5 Rust Scene Sync | Корректный порядок создания и обработка отсутствующих/статических `tool_part_id` для булевых узлов `boolean_union` / `boolean_difference` / `boolean_intersection` в `buildRustSceneSyncPlan` (`src/cad/rust_scene_sync.ts:457-470, 560-588`) | P5-T45 | S | `src/cad/` | ✅ DONE |
 | **P5-T72** | P5 TS Tests / CI | Подключение пропущенных сьютов `src/cad/__tests__/coupled_sim_stream.test.ts` и `src/cad/__tests__/press_simulation.test.ts` в скрипт `"test"` в `package.json:12` (CI) | P5-T45 | S | `package.json` | ✅ DONE |
-| **P5-T73** | P5 TS Kinematics | Обнуление `linearVelocities` на упорах `joint.limits` и валидация конечности `joint.limits` / нулевого хода `[c, c]` для призматических шарниров в `stepKinematicsAssembly` (`src/cad/kinematics.ts:119-144`) | P5-T46 | S | `src/cad/` | 📋 TODO |
+| **P5-T73** | P5 TS Kinematics | Обнуление `linearVelocities` на упорах `joint.limits` и валидация конечности `joint.limits` / нулевого хода `[c, c]` для призматических шарниров в `stepKinematicsAssembly` (`src/cad/kinematics.ts:119-144`) | P5-T46 | S | `src/cad/` | ✅ DONE |
 | **P5-T74** | P5 TS Press | Устранение эвристики `v > 0.5 ? v * 1e-3 : v` в `extractHelixParams` / `buildHelixKinematicsData` (`src/cad/press_simulation.ts:280, 865`) и ограничение `totalStrokeTarget <= jointSpan` при `jointSpan < initialGapM` (`press_simulation.ts:1901`) | P5-T47 | S | `src/cad/` | 📋 TODO |
 | **P5-T75** | P5 Contract / Rust | Обработка `Value::Null` для `ratio`/`teeth_a`/`teeth_b` и отложенная регистрация тел в `state.physics_world` до полной валидации аргументов в Rust `create_joint` (`crates/mcp-cad-server/src/tools/physics.rs:163-178, 294-331`) | P5-T43 | S | `mcp-cad-server` | 📋 TODO |
 | **P5-T76** | P5 TS Dispatcher | Строгая валидация типов элементов `limits` (`typeof === 'number'`), строкового типа `length_unit` и ненулевой оси `axis` (`||axis|| >= 1e-7`) для `revolute`/`prismatic` в TS `create_joint` (`src/cad/mcp_dispatcher.ts`) | P5-T48 | S | `src/cad/` | 📋 TODO |
@@ -68,6 +68,7 @@
 | **P5-T111** | P5 Contract Hygiene | Ранняя строгая валидация `filepath`/`file_path`, `binary`, `quality`, `chord_tolerance`, `angular_tolerance_deg`, `max_edge_length` до тесселяции в Rust `export_stl` (`cad.rs`) и удаление неиспользуемого `tools/export.rs` | P5-T64 | S | `mcp-cad-server` | 📋 TODO |
 | **P5-T112** | P5 TS Core | Защита узлов `boolean_difference` с реальным `params.tool_mesh` от безусловного удаления в `R3` при наличии `cut_hole` и расчёт реального AABB для `stl_import`/`cone`/`revolve`/`spur_gear` в `getBaseBoundingHalfExtents` (`src/cad/query_optimizer.ts:310-337, 659-665`) | P5-T67 | S | `src/cad/` | 📋 TODO |
 | **P5-T113** | P5 TS Core | Сравнение `meshAfter.isWatertight` с `meshBefore.isWatertight` (вместо требования `meshAfter.isWatertight === true` при негерметичной исходной BSP-сетке) в `optimizeCadFeatureTree` (`src/cad/query_optimizer.ts:924-927`) | P5-T67 | S | `src/cad/` | 📋 TODO |
+| **P5-T114** | P5 TS Kinematics | Учёт `motorLinearSpeedMs` для призматических шарниров и валидация конечности/порядка `limits` в `evaluateJointLimitStatusTS` (`src/cad/kinematics.ts:543-625`) | P5-T73 | S | `src/cad/` | 📋 TODO |
 | **P6-T1** | P6 Single Engine | Расширение HTTP/Binary/SSE API в `crates/mcp-cad-server` (`GET /api/state`, `GET /api/events`, `GET /api/parts/:id/mesh`, `GET /api/parts/:id/fea-field`, `POST /api/physics/step`, `GET /api/physics/trajectory`, `POST /api/parts/import-stl-bytes`) и проксирование в `server.ts` | P5-T90 | M | `mcp-cad-server`, `server.ts` | 📋 TODO |
 | **P6-T2** | P6 Single Engine | Перевод моделирования, DAG, CSG, параметрических пресетов и STL I/O в Web Studio на Rust API (отказ от `src/cad/primitives.ts` и `src/cad/csg_bsp.ts`) | P6-T1 | M | `src/App.tsx`, `src/cad/`, `src/components/` | 📋 TODO |
 | **P6-T3** | P6 Single Engine | Перевод линейного/нелинейного МКЭ и тепловой карты напряжений во вьюпорте на Rust API (`run_fea_analysis` + `/api/parts/:id/fea-field`, отказ от `src/cad/fea_solver.ts`) | P6-T1 | M | `src/App.tsx`, `src/cad/`, `src/components/` | 📋 TODO |
@@ -97,18 +98,6 @@
 - **Критерии приёмки**:
   - [ ] `npm test` и CI покрывают все 12 TS тестовых файлов в репозитории без «молча пропущенных» сьютов.
 - **Компонент**: `package.json`
-
----
-
-#### P5-T73 [S]: Обнуление `linearVelocities` на упорах `joint.limits` и валидация конечности `joint.limits` / нулевого хода `[c, c]` для призматических шарниров в `stepKinematicsAssembly` (`src/cad/kinematics.ts:119-144`)
-- **Проблема**:
-  Выявлено при реализации `P5-T46`: в ветке `joint.type === 'prismatic'` функции `stepKinematicsAssembly` (`src/cad/kinematics.ts:119-144`) при достижении упора `minL` или `maxL` перемещение `dPos` зажимается, однако `linearVelocities[targetPart.id]` на строке `143` по-прежнему выставляется в полную скорость привода `[ux * vel, uy * vel, uz * vel]` вместо `[0, 0, 0]`. Кроме того, проверка `if (joint.limits)` на строке `120` не валидирует длину кортежа и `Number.isFinite`, поэтому нечисловые пределы (например, `[NaN, 0.5]`) пробрасывают `NaN` в `joint.currentAngleRad` и `targetPart.position`.
-- **Что сделать**:
-  1. В ветке `joint.type === 'prismatic'` (`src/cad/kinematics.ts:119-144`) валидировать 2-элементный конечный кортеж `joint.limits`, точно фиксировать `nextPos` на `minL`/`maxL`, обнулять эффективную линейную скорость `effectiveVel = 0` при достижении упора в направлении движения и при нулевом диапазоне `[c, c]` (без `-0`), сохраняя ненулевую скорость при реверсе от упора.
-  2. Добавить unit-тест в `src/cad/cad_engine.test.ts`.
-- **Критерии приёмки**:
-  - [ ] Призматические шарниры в `stepKinematicsAssembly` и `run_physics_simulation` обнуляют `linearVelocities` на упорах `[minL, maxL]` и при нулевом ходе `[c, c]`, сохраняют скорость при реверсе и устойчивы к нечисловым `limits`.
-- **Компонент**: `src/cad/kinematics.ts`, `src/cad/cad_engine.test.ts`
 
 ---
 
@@ -645,6 +634,19 @@
 
 ---
 
+#### P5-T114 [S]: Учёт `motorLinearSpeedMs` для призматических шарниров и валидация конечности/порядка `limits` в `evaluateJointLimitStatusTS` (`src/cad/kinematics.ts:543-625`)
+- **Проблема**:
+  Выявлено при аудите `src/cad/kinematics.ts` и `src/cad/live_sync_adapter.ts` в ходе `P5-T73`: в `evaluateJointLimitStatusTS` (`src/cad/kinematics.ts:583`, используется в `analyze_mechanism`) знак скорости привода `motorSign` определяется исключительно через `Math.sign(j.motorSpeedRpm)`, игнорируя `j.motorLinearSpeedMs` у призматических шарниров. Для шарниров из Live Sync (`mapRustJointsToWebStudio` выставляет `motorSpeedRpm = 0` и `motorLinearSpeedMs = rawTargetVel`) или прямых призматических моторов `motor_blocked` ошибочно возвращается как `false` на упоре. Кроме того, `evaluateJointLimitStatusTS` и `isZeroRangeLimits` не проверяют `Number.isFinite` и не нормализуют перевёрнутые `limits = [max, min]`.
+- **Что сделать**:
+  1. В `evaluateJointLimitStatusTS` вычислять направление привода для `prismatic` с приоритетом `motorLinearSpeedMs` (как в `stepKinematicsAssembly`) и фолбэком на `motorSpeedRpm`.
+  2. Проверять конечность 2-элементного кортежа `j.limits` и нормализовать `minV = Math.min(limits[0], limits[1])`, `maxV = Math.max(limits[0], limits[1])` в `evaluateJointLimitStatusTS` и `isZeroRangeLimits`.
+  3. Добавить unit-тест в `src/cad/cad_engine.test.ts`.
+- **Критерии приёмки**:
+  - [ ] `analyze_mechanism` корректно выставляет `motor_blocked: true` для призматических шарниров с `motorLinearSpeedMs` (при `motorSpeedRpm === 0`), устойчив к нечисловым `limits` и поддерживает обратный порядок `[max, min]`.
+- **Компонент**: `src/cad/kinematics.ts`, `src/cad/cad_engine.test.ts`
+
+---
+
 ### Фаза 6: Устранение двойного движка TS → Rust (Single Source of Truth)
 
 > **Цель Фазы 6 (реализация ADR-001):**  
@@ -939,4 +941,5 @@
 | **P5-T69** | P5 Live Sync | Проброс второй оси `axis_b` зубчатого шарнира (`CadJointType::Gear`) в `LiveSceneJoint` и `serialize_live_joint` (`crates/mcp-cad-server/src/live_sync.rs`) с `#[serde(default, skip_serializing_if = "Option::is_none")]`, проброс `axis_b` → `KinematicJoint.axisB` в `mapRustJointsToWebStudio` (`src/cad/live_sync_adapter.ts`) и unit-тесты в Rust (`--lib` `96/96`, `mcp_contract_tests` `69/69`, `clippy` `0` новых предупреждений) и TS (`live_sync_adapter.test.ts` `9/9`, `npm test` `171/175`, `npm run build` PASS) | §4.3, §7 | [`P5-T69-report.md`](docs/agent_tasks/P5-T69-report.md) |
 | **P5-T70** | P5 TS Kinematics | Учёт фактических осей `joint.axis` и `joint.axisB` зубчатых шарниров (`joint.type === 'gear'`) в `stepKinematicsAssembly` (`src/cad/kinematics.ts`, `getPrincipalAxisInfo`, проекция `thetaA`/`wA`, сохранение `π/z2` для параллельных цилиндрических `spur_gear` и согласованное обновление `gearB.rotation` / `angularVelocities` по координатным и произвольным 3D-осям) + unit-тест `verifies P5-T70` в `src/cad/cad_engine.test.ts` (`5/5` целевых, `npm test` `172/176`, `npm run build` PASS) | §4.3, §7 | [`P5-T70-report.md`](docs/agent_tasks/P5-T70-report.md) |
 | **P5-T71** | P5 Rust Scene Sync | Отложенное и топологически согласованное выполнение булевых операций `boolean_union`/`boolean_difference`/`boolean_intersection` после создания и трансформации всех базовых деталей (`scheduleDeferredBooleanOperations`), тримминг `tool_part_id` в `mapDagNodeToRustOperation` и безопасный пропуск с предупреждениями в `plan.warnings` при отсутствующих, скрытых (`visible: false`), статических (`isStaticSupportBench`), пустых или самоссылочных `tool_part_id` (`src/cad/rust_scene_sync.ts`) + unit-тест в `src/cad/__tests__/rust_scene_sync.test.ts` (`12/12` целевых, `npm test` `173/177`, `npm run build` PASS) | §5.1, §7 | [`P5-T71-report.md`](docs/agent_tasks/P5-T71-report.md) |
+| **P5-T73** | P5 TS Kinematics | Вынос общего зажима пределов `hasFiniteJointLimits` / `clampJointStepWithLimits` в `src/cad/kinematics.ts` (переиспользован в `revolute` и `prismatic`), валидация конечности 2-элементного кортежа `joint.limits`, нулевого хода `[c, c]`, обнуление `linearVelocities` на упорах и при `[c, c]` без `-0` с сохранением скорости при реверсе от упора + unit-тест `verifies P5-T73` в `src/cad/cad_engine.test.ts` (`4/4` целевых, `npm test` `174/178`, `npm run build` PASS); заведена задача `P5-T114` | §4.3, §7 | [`P5-T73-report.md`](docs/agent_tasks/P5-T73-report.md) |
 | **TS-FIX-01** | TS Suite | Синхронизация числа пресетов МКЭ (5) и импортов типов в `src/cad/{cad_engine.test.ts, primitives.ts}` | §7 | — |

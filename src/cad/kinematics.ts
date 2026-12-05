@@ -1,6 +1,54 @@
 import type { CadPart, KinematicJoint, MeshGeometryData, PhysicsTrajectoryFrame } from '../types/cad';
 import { csgIntersectionMesh } from './csg_bsp';
 
+function hasFiniteJointLimits(limits?: [number, number]): limits is [number, number] {
+  return (
+    Array.isArray(limits) &&
+    limits.length === 2 &&
+    Number.isFinite(limits[0]) &&
+    Number.isFinite(limits[1])
+  );
+}
+
+function clampJointStepWithLimits(
+  currentValue: number,
+  velocity: number,
+  dtSeconds: number,
+  limits?: [number, number]
+): { delta: number; nextValue: number; effectiveVelocity: number } {
+  let delta = velocity * dtSeconds;
+  let effectiveVelocity = velocity;
+  let nextValue = currentValue + delta;
+
+  if (hasFiniteJointLimits(limits)) {
+    const minL = Math.min(limits[0], limits[1]);
+    const maxL = Math.max(limits[0], limits[1]);
+    if (maxL - minL <= 1e-12) {
+      delta = minL - currentValue;
+      nextValue = minL;
+      effectiveVelocity = 0;
+    } else if (nextValue <= minL) {
+      delta = minL - currentValue;
+      nextValue = minL;
+      if (velocity <= 0) {
+        effectiveVelocity = 0;
+      }
+    } else if (nextValue >= maxL) {
+      delta = maxL - currentValue;
+      nextValue = maxL;
+      if (velocity >= 0) {
+        effectiveVelocity = 0;
+      }
+    }
+  }
+
+  return {
+    delta: delta === 0 ? 0 : delta,
+    nextValue: nextValue === 0 ? 0 : nextValue,
+    effectiveVelocity: effectiveVelocity === 0 ? 0 : effectiveVelocity,
+  };
+}
+
 /**
  * Steps rigid-body kinematic assembly transforms and joint angles forward by dtSeconds.
  * Supports:
@@ -44,36 +92,16 @@ export function stepKinematicsAssembly(
         Math.abs(joint.motorSpeedRpm) <= 25
           ? joint.motorSpeedRpm
           : (joint.motorSpeedRpm * 2 * Math.PI) / 60;
-      let dTheta = omegaRadSec * dtSeconds;
-      let effectiveOmega = omegaRadSec;
-      let nextAngle = joint.currentAngleRad + dTheta;
-
-      if (
-        Array.isArray(joint.limits) &&
-        joint.limits.length === 2 &&
-        Number.isFinite(joint.limits[0]) &&
-        Number.isFinite(joint.limits[1])
-      ) {
-        const minL = Math.min(joint.limits[0], joint.limits[1]);
-        const maxL = Math.max(joint.limits[0], joint.limits[1]);
-        if (maxL - minL <= 1e-12) {
-          dTheta = minL - joint.currentAngleRad;
-          nextAngle = minL;
-          effectiveOmega = 0;
-        } else if (nextAngle <= minL) {
-          dTheta = minL - joint.currentAngleRad;
-          nextAngle = minL;
-          if (omegaRadSec <= 0) {
-            effectiveOmega = 0;
-          }
-        } else if (nextAngle >= maxL) {
-          dTheta = maxL - joint.currentAngleRad;
-          nextAngle = maxL;
-          if (omegaRadSec >= 0) {
-            effectiveOmega = 0;
-          }
-        }
-      }
+      const {
+        delta: dTheta,
+        nextValue: nextAngle,
+        effectiveVelocity: effectiveOmega,
+      } = clampJointStepWithLimits(
+        joint.currentAngleRad,
+        omegaRadSec,
+        dtSeconds,
+        joint.limits
+      );
       joint.currentAngleRad = nextAngle;
 
       const targetPart =
@@ -99,14 +127,15 @@ export function stepKinematicsAssembly(
         }
       }
     } else if (joint.type === 'prismatic') {
+      const finiteLimits = hasFiniteJointLimits(joint.limits) ? joint.limits : undefined;
       const hasExplicitLinear =
         typeof joint.motorLinearSpeedMs === 'number' &&
         Number.isFinite(joint.motorLinearSpeedMs) &&
         Math.abs(joint.motorLinearSpeedMs) > 1e-6;
       const defaultDir =
-        joint.limits && Math.abs(joint.limits[0]) > Math.abs(joint.limits[1])
+        finiteLimits && Math.abs(finiteLimits[0]) > Math.abs(finiteLimits[1])
           ? -1
-          : joint.limits && joint.limits[1] < 0
+          : finiteLimits && finiteLimits[1] < 0
             ? -1
             : 1;
       const vel = hasExplicitLinear
@@ -116,18 +145,17 @@ export function stepKinematicsAssembly(
             ? joint.motorSpeedRpm
             : joint.motorSpeedRpm * 0.002
           : defaultDir * 0.025;
-      let dPos = vel * dtSeconds;
-      if (joint.limits) {
-        const minL = Math.min(joint.limits[0], joint.limits[1]);
-        const maxL = Math.max(joint.limits[0], joint.limits[1]);
-        const nextPos = joint.currentAngleRad + dPos;
-        if (nextPos < minL) {
-          dPos = minL - joint.currentAngleRad;
-        } else if (nextPos > maxL) {
-          dPos = maxL - joint.currentAngleRad;
-        }
-      }
-      joint.currentAngleRad += dPos;
+      const {
+        delta: dPos,
+        nextValue: nextPos,
+        effectiveVelocity: effectiveVel,
+      } = clampJointStepWithLimits(
+        joint.currentAngleRad,
+        vel,
+        dtSeconds,
+        finiteLimits
+      );
+      joint.currentAngleRad = nextPos;
       const targetPart =
         partMap.get(joint.partB) ||
         (joint.partA !== 'world' ? partMap.get(joint.partA) : undefined);
@@ -140,7 +168,14 @@ export function stepKinematicsAssembly(
         targetPart.position[0] += ux * dPos;
         targetPart.position[1] += uy * dPos;
         targetPart.position[2] += uz * dPos;
-        linearVelocities[targetPart.id] = [ux * vel, uy * vel, uz * vel];
+        const vx = ux * effectiveVel;
+        const vy = uy * effectiveVel;
+        const vz = uz * effectiveVel;
+        linearVelocities[targetPart.id] = [
+          vx === 0 ? 0 : vx,
+          vy === 0 ? 0 : vy,
+          vz === 0 ? 0 : vz,
+        ];
       }
     }
   }

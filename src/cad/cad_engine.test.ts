@@ -7850,5 +7850,183 @@ describe('MCP-CAD Core Geometry & Topological Verification Suite', () => {
       'MCP bevel driven angularVelocity'
     );
   });
+
+  it('verifies P5-T73: prismatic joint.limits clamp displacement, zero linearVelocities at stops and [c, c], preserve reverse velocity, and handle non-finite limits', () => {
+    let state: EngineStateSnapshot = {
+      parts: [],
+      selectedPartId: '',
+      joints: [],
+      materials: [...DEFAULT_MATERIALS],
+      feaResult: null,
+      physicsFrames: [],
+      quality: 'standard',
+      renderMode: 'shaded',
+    };
+
+    state = executeMcpToolOnEngineState(state, 'add_feature_primitive', {
+      part_id: 'slider_p5_t73',
+      primitive_type: 'box',
+      params: { width: 0.08, height: 0.04, depth: 0.04 },
+    }).nextState;
+
+    // 1. MCP create_joint (limits: [-100, 200] mm -> [-0.1, 0.2] m) + run_physics_simulation
+    state = executeMcpToolOnEngineState(state, 'create_joint', {
+      joint_id: 'j_slider_p5_t73',
+      joint_type: 'prismatic',
+      part_a: 'ground',
+      part_b: 'slider_p5_t73',
+      axis: [1, 0, 0],
+      limits: [-100, 200],
+    }).nextState;
+
+    state = executeMcpToolOnEngineState(state, 'set_joint_motor', {
+      joint_id: 'j_slider_p5_t73',
+      target_velocity: 1.0, // 1.0 m/s -> hits +0.2 m well before 1.0 s
+      max_force: 100.0,
+    }).nextState;
+
+    state = executeMcpToolOnEngineState(state, 'run_physics_simulation', {
+      duration_seconds: 1.0,
+      dt: 0.02,
+    }).nextState;
+
+    const sliderAfterPos = state.parts.find((p) => p.id === 'slider_p5_t73')!;
+    assert.ok(
+      Math.abs(state.joints[0].currentAngleRad - 0.2) < 1e-9,
+      `Expected prismatic joint displacement to clamp at +0.2 m, got ${state.joints[0].currentAngleRad}`
+    );
+    assert.ok(
+      Math.abs(sliderAfterPos.position[0] - 0.2) < 1e-9,
+      `Expected part position[0] to clamp at +0.2 m, got ${sliderAfterPos.position[0]}`
+    );
+    const lastFrame = state.physicsFrames[state.physicsFrames.length - 1];
+    assert.deepEqual(lastFrame.partTransforms['slider_p5_t73'].linearVelocity, [0, 0, 0]);
+    for (const c of lastFrame.partTransforms['slider_p5_t73'].linearVelocity!) {
+      assert.ok(!Object.is(c, -0), 'Expected no -0 in zeroed linearVelocity at maxL');
+    }
+
+    const mechReport = executeMcpToolOnEngineState(state, 'analyze_mechanism', {}).response;
+    assert.equal(mechReport.joints_at_limits.length, 1);
+    assert.equal(mechReport.joints_at_limits[0].boundary, 'max');
+    assert.equal(mechReport.joints_at_limits[0].motor_blocked, true);
+
+    // 2. Reversing away from maxL keeps non-zero velocity at dt=0 and mid-stroke, then zeroes at minL (-0.1 m)
+    state = executeMcpToolOnEngineState(state, 'set_joint_motor', {
+      joint_id: 'j_slider_p5_t73',
+      target_velocity: -1.0,
+      max_force: 100.0,
+    }).nextState;
+
+    const stepAwayDt0 = stepKinematicsAssembly(state.parts, state.joints, 0);
+    assert.deepEqual(stepAwayDt0.linearVelocities['slider_p5_t73'], [-1.0, 0, 0]);
+    for (const c of stepAwayDt0.linearVelocities['slider_p5_t73']) {
+      assert.ok(!Object.is(c, -0), 'Expected no -0 in reverse linearVelocity at dt=0');
+    }
+
+    const stepMid = stepKinematicsAssembly(state.parts, state.joints, 0.1);
+    assert.ok(
+      Math.abs(stepMid.updatedJoints[0].currentAngleRad - 0.1) < 1e-9,
+      `Expected intermediate reverse displacement 0.1 m, got ${stepMid.updatedJoints[0].currentAngleRad}`
+    );
+    assert.deepEqual(stepMid.linearVelocities['slider_p5_t73'], [-1.0, 0, 0]);
+
+    const stepMinClamp = stepKinematicsAssembly(stepMid.updatedParts, stepMid.updatedJoints, 1.0);
+    const sliderAfterNeg = stepMinClamp.updatedParts.find((p) => p.id === 'slider_p5_t73')!;
+    assert.ok(
+      Math.abs(stepMinClamp.updatedJoints[0].currentAngleRad - -0.1) < 1e-9,
+      `Expected prismatic joint displacement to clamp at -0.1 m, got ${stepMinClamp.updatedJoints[0].currentAngleRad}`
+    );
+    assert.ok(
+      Math.abs(sliderAfterNeg.position[0] - -0.1) < 1e-9,
+      `Expected part position[0] to clamp at -0.1 m, got ${sliderAfterNeg.position[0]}`
+    );
+    assert.deepEqual(stepMinClamp.linearVelocities['slider_p5_t73'], [0, 0, 0]);
+    for (const c of stepMinClamp.linearVelocities['slider_p5_t73']) {
+      assert.ok(!Object.is(c, -0), 'Expected no -0 in zeroed linearVelocity at minL');
+    }
+
+    // 3. Reversed tuple limits [max, min] + negative Y axis [0, -2, 0] (verifies no -0 in linearVelocities)
+    const ySliderPart = {
+      ...sliderAfterPos,
+      id: 'slider_y_neg_p5_t73',
+      position: [0, 0, 0] as [number, number, number],
+    };
+    const ySliderJoint = {
+      id: 'j_slider_y_neg_p5_t73',
+      name: 'Y Slider',
+      type: 'prismatic' as const,
+      partA: 'ground',
+      partB: 'slider_y_neg_p5_t73',
+      anchor: [0, 0, 0] as [number, number, number],
+      axis: [0, -2, 0] as [number, number, number],
+      limits: [0.3, -0.15] as [number, number],
+      motorSpeedRpm: 0,
+      motorLinearSpeedMs: 1.5,
+      motorTorqueNm: 50,
+      motorEnabled: true,
+      currentAngleRad: 0,
+    };
+    const stepY = stepKinematicsAssembly([ySliderPart], [ySliderJoint], 1.0);
+    assert.ok(Math.abs(stepY.updatedJoints[0].currentAngleRad - 0.3) < 1e-9);
+    assert.ok(Math.abs(stepY.updatedParts[0].position[1] - -0.3) < 1e-9);
+    assert.deepEqual(stepY.linearVelocities['slider_y_neg_p5_t73'], [0, 0, 0]);
+    for (const c of stepY.linearVelocities['slider_y_neg_p5_t73']) {
+      assert.ok(!Object.is(c, -0), 'Expected no -0 on negative Y prismatic stop');
+    }
+
+    // 4. Zero-range prismatic limits [0, 0] and [c, c] stay locked with zero linearVelocities at dt=0 and dt>0
+    const lockedZeroJoint = {
+      ...ySliderJoint,
+      id: 'j_locked_prism_0',
+      axis: [-1, 0, 0] as [number, number, number],
+      limits: [0, 0] as [number, number],
+      motorLinearSpeedMs: 0.8,
+      currentAngleRad: 0,
+    };
+    const stepLockedDt0 = stepKinematicsAssembly([ySliderPart], [lockedZeroJoint], 0);
+    assert.equal(stepLockedDt0.updatedJoints[0].currentAngleRad, 0);
+    assert.deepEqual(stepLockedDt0.linearVelocities['slider_y_neg_p5_t73'], [0, 0, 0]);
+
+    const stepLockedPos = stepKinematicsAssembly([ySliderPart], [lockedZeroJoint], 0.5);
+    assert.equal(stepLockedPos.updatedJoints[0].currentAngleRad, 0);
+    assert.deepEqual(stepLockedPos.updatedParts[0].position, [0, 0, 0]);
+    assert.deepEqual(stepLockedPos.linearVelocities['slider_y_neg_p5_t73'], [0, 0, 0]);
+
+    const lockedNonZeroJoint = {
+      ...lockedZeroJoint,
+      id: 'j_locked_prism_c',
+      limits: [0.25, 0.25] as [number, number],
+      motorLinearSpeedMs: -0.8,
+      currentAngleRad: 0.25,
+    };
+    const stepLockedC = stepKinematicsAssembly([ySliderPart], [lockedNonZeroJoint], 0.5);
+    assert.equal(stepLockedC.updatedJoints[0].currentAngleRad, 0.25);
+    assert.deepEqual(stepLockedC.updatedParts[0].position, [0, 0, 0]);
+    assert.deepEqual(stepLockedC.linearVelocities['slider_y_neg_p5_t73'], [0, 0, 0]);
+
+    // 5. Non-finite or malformed prismatic limits fall back to free motion without NaN
+    const nanLimitJoint = {
+      ...ySliderJoint,
+      id: 'j_nan_prism',
+      axis: [1, 0, 0] as [number, number, number],
+      limits: [Number.NaN, 0.5] as [number, number],
+      motorLinearSpeedMs: 0.4,
+      currentAngleRad: 0,
+    };
+    const stepNan = stepKinematicsAssembly([ySliderPart], [nanLimitJoint], 0.5);
+    assert.ok(Number.isFinite(stepNan.updatedJoints[0].currentAngleRad));
+    assert.ok(Math.abs(stepNan.updatedJoints[0].currentAngleRad - 0.2) < 1e-9);
+    assert.deepEqual(stepNan.linearVelocities['slider_y_neg_p5_t73'], [0.4, 0, 0]);
+
+    const malformedLimitJoint = {
+      ...nanLimitJoint,
+      id: 'j_malformed_prism',
+      limits: [0.5] as unknown as [number, number],
+    };
+    const stepMalformed = stepKinematicsAssembly([ySliderPart], [malformedLimitJoint], 0.5);
+    assert.ok(Number.isFinite(stepMalformed.updatedJoints[0].currentAngleRad));
+    assert.ok(Math.abs(stepMalformed.updatedJoints[0].currentAngleRad - 0.2) < 1e-9);
+    assert.deepEqual(stepMalformed.linearVelocities['slider_y_neg_p5_t73'], [0.4, 0, 0]);
+  });
 });
 

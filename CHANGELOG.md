@@ -5,6 +5,9 @@ All notable changes to `chordvibe-cad-mcp` are documented in this file.
 ## [Unreleased] - 2026-12-02
 
 ### Added & Changed
+- **Clamp Prismatic `joint.limits`, Zero `linearVelocities` at Stops/`[c, c]`, & Validate Finite Limits in `stepKinematicsAssembly` (`P5-T73`)**:
+  - Extracted shared `hasFiniteJointLimits` and `clampJointStepWithLimits` helpers in [`src/cad/kinematics.ts`](src/cad/kinematics.ts) (reused across both `revolute` and `prismatic` branches of `stepKinematicsAssembly`) so prismatic joints validate 2-element finite `limits`, handle reversed `[max, min]` and zero-range `[c, c]` limits (`effectiveVel = 0`), clamp `currentAngleRad` and `targetPart.position` accurately to `[minL, maxL]`, zero `linearVelocities` at stops without `-0`, and preserve non-zero reverse velocity away from stops (including `dt = 0`).
+  - Added regression and end-to-end MCP test `verifies P5-T73` in [`src/cad/cad_engine.test.ts`](src/cad/cad_engine.test.ts) (`4/4` targeted PASS, `npm test` `174/178` with zero new failures, `npm run build` PASS).
 - **Defer & Guard `boolean_*` Operations in `buildRustSceneSyncPlan` (`P5-T71`)**:
   - Updated [`src/cad/rust_scene_sync.ts`](src/cad/rust_scene_sync.ts) (`mapDagNodeToRustOperation` + `scheduleDeferredBooleanOperations` in `buildRustSceneSyncPlan`) so `boolean_union`, `boolean_difference`, and `boolean_intersection` operations are emitted strictly after all synced parts are created (`create_part`) and transformed (`transform_part`) and before `create_joint`, ordered topologically across `tool_part_id -> target_part_id` chains while preserving per-part DAG order.
   - Added clear `plan.warnings` skipping instead of failing with `PART_NOT_FOUND`/`INVALID_ARGUMENT` whenever an enabled boolean node references an empty, self-referencing, deleted/missing, hidden (`visible: false`), or static (`isStaticSupportBench`) `tool_part_id` absent from `syncedPartIds`.
