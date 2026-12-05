@@ -1,12 +1,12 @@
 # MCP-CAD: План работ и реестр задач (Backlog)
 
 > **Единый источник правды по архитектуре и принятым решениям:** Все фундаментальные архитектурные решения, таблицы систем координат примитивов, семантика Solid DAG и контракты 43 инструментов MCP перенесены и подробно описаны в **[`PROJECT_CONTEXT.md`](PROJECT_CONTEXT.md)** (разделы 4, 5 и 8).  
-> **Пошаговые отчёты о выполненных задачах (`P0-T1..T12`, `P1-T1..T4`, `P2-T1..T40`, `P3-T1..T24`, `P4-T0..T10`, `P5-T1..T71`, `P5-T73`):** хранятся в [`docs/agent_tasks/`](docs/agent_tasks/) и сведены в [Разделе 3](#3-архивный-реестр-выполненных-задач-completed-tasks-p0p5).  
+> **Пошаговые отчёты о выполненных задачах (`P0-T1..T12`, `P1-T1..T4`, `P2-T1..T40`, `P3-T1..T24`, `P4-T0..T10`, `P5-T1..T71`, `P5-T73..T74`):** хранятся в [`docs/agent_tasks/`](docs/agent_tasks/) и сведены в [Разделе 3](#3-архивный-реестр-выполненных-задач-completed-tasks-p0p5).  
 > **Текущий статус верификации (06.12.2026):**  
-> - **Последняя выполненная задача — `P5-T73`** (обнуление `linearVelocities` на упорах `joint.limits` и валидация конечности `joint.limits` / нулевого хода `[c, c]` для призматических шарниров в `stepKinematicsAssembly` в `src/cad/kinematics.ts` + unit-тест в `src/cad/cad_engine.test.ts`):  
->   - Целевой прогон `npx --yes tsx --test --test-name-pattern="verifies P5-T73|verifies P5-T46|verifies P5-T35|verifies P5-T70" src/cad/cad_engine.test.ts`: **4/4 PASS** (`0 failed`); `npm run build` (`vite build`): **PASS** (`0` ошибок); `npm run lint` (`tsc --noEmit`): **0** ошибок в изменённом коде (`2` предсуществующих ошибки в `src/cad/__tests__/rust_scene_sync.test.ts:1239,1302` — заведены как `P5-T106`);  
+> - **Последняя выполненная задача — `P5-T74`** (устранение эвристики `v > 0.5 ? v * 1e-3 : v` через `readHelixDagParamsInMeters` в `extractHelixParams`/`buildHelixKinematicsData`, ограничение `totalStrokeTarget <= jointSpan` в `bakePressDestructionCache` и защита `reachesBind` при `jointSpan <= initialGapM` в `src/cad/press_simulation.ts` + unit-тест в `src/cad/__tests__/press_simulation.test.ts`):  
+>   - Целевой прогон `npx --yes tsx --test src/cad/__tests__/press_simulation.test.ts`: **8/8 PASS** (`0 failed`); `npx --yes tsx --test --test-name-pattern="verifies P5-T35|verifies P5-T47" src/cad/cad_engine.test.ts`: **2/2 PASS** (`0 failed`); `npm run build` (`vite build`): **PASS** (`0` ошибок); `npm run lint` (`tsc --noEmit`): **0** ошибок в изменённом коде (`2` предсуществующих ошибки в `src/cad/__tests__/rust_scene_sync.test.ts:1239,1302` — заведены как `P5-T106`);  
 >   - Rust-слой (по `P5-T69`): `cargo test -p mcp-cad-server --lib --no-fail-fast`: **96/96 PASS**, `cargo test -p mcp-cad-server --test mcp_contract_tests`: **69/69 PASS**, `cargo clippy -p mcp-cad-server --all-targets`: **0** новых предупреждений (сохраняются 2 предсуществующих в `cad.rs:4868,7900` — `P5-T107`, и 1 в `sculpt_dyntopo.rs:1219` — `P5-T109`); смежные крейты (по `P5-T63`): `mcp-cad-core`: **146/146 PASS**, `mcp-cad-fea`: **78/78**, `mcp-cad-physics`: **47/47**, `mcp-cad-viewer`: **14/14**;  
->   - Общий прогон `npm test`: **174/178 PASS** (4 предсуществующих падения счётчиков инструментов/воркбенчей после добавления скульптинга в `cad_engine.test.ts` — заведены как `P5-T105`).
+>   - Общий прогон `npm test`: **175/179 PASS** (4 предсуществующих падения счётчиков инструментов/воркбенчей после добавления скульптинга в `cad_engine.test.ts` — заведены как `P5-T105`).
 
 ---
 
@@ -28,7 +28,7 @@
 | **P5-T71** | P5 Rust Scene Sync | Корректный порядок создания и обработка отсутствующих/статических `tool_part_id` для булевых узлов `boolean_union` / `boolean_difference` / `boolean_intersection` в `buildRustSceneSyncPlan` (`src/cad/rust_scene_sync.ts:457-470, 560-588`) | P5-T45 | S | `src/cad/` | ✅ DONE |
 | **P5-T72** | P5 TS Tests / CI | Подключение пропущенных сьютов `src/cad/__tests__/coupled_sim_stream.test.ts` и `src/cad/__tests__/press_simulation.test.ts` в скрипт `"test"` в `package.json:12` (CI) | P5-T45 | S | `package.json` | ✅ DONE |
 | **P5-T73** | P5 TS Kinematics | Обнуление `linearVelocities` на упорах `joint.limits` и валидация конечности `joint.limits` / нулевого хода `[c, c]` для призматических шарниров в `stepKinematicsAssembly` (`src/cad/kinematics.ts:119-144`) | P5-T46 | S | `src/cad/` | ✅ DONE |
-| **P5-T74** | P5 TS Press | Устранение эвристики `v > 0.5 ? v * 1e-3 : v` в `extractHelixParams` / `buildHelixKinematicsData` (`src/cad/press_simulation.ts:280, 865`) и ограничение `totalStrokeTarget <= jointSpan` при `jointSpan < initialGapM` (`press_simulation.ts:1901`) | P5-T47 | S | `src/cad/` | 📋 TODO |
+| **P5-T74** | P5 TS Press | Устранение эвристики `v > 0.5 ? v * 1e-3 : v` в `extractHelixParams` / `buildHelixKinematicsData` (`src/cad/press_simulation.ts:280, 865`) и ограничение `totalStrokeTarget <= jointSpan` при `jointSpan < initialGapM` (`press_simulation.ts:1901`) | P5-T47 | S | `src/cad/` | ✅ DONE |
 | **P5-T75** | P5 Contract / Rust | Обработка `Value::Null` для `ratio`/`teeth_a`/`teeth_b` и отложенная регистрация тел в `state.physics_world` до полной валидации аргументов в Rust `create_joint` (`crates/mcp-cad-server/src/tools/physics.rs:163-178, 294-331`) | P5-T43 | S | `mcp-cad-server` | 📋 TODO |
 | **P5-T76** | P5 TS Dispatcher | Строгая валидация типов элементов `limits` (`typeof === 'number'`), строкового типа `length_unit` и ненулевой оси `axis` (`||axis|| >= 1e-7`) для `revolute`/`prismatic` в TS `create_joint` (`src/cad/mcp_dispatcher.ts`) | P5-T48 | S | `src/cad/` | 📋 TODO |
 | **P5-T77** | P5 Web UI | Запрет самосоединения (`partA === partB`) и бесколлизионная генерация `joint.id` в UI-форме создания шарнира `handleCreateJointSubmit` (`src/components/CadLeftSidebar.tsx:117-142, 740-769`) | P5-T48 | S | `src/components/` | 📋 TODO |
@@ -98,21 +98,6 @@
 - **Критерии приёмки**:
   - [ ] `npm test` и CI покрывают все 12 TS тестовых файлов в репозитории без «молча пропущенных» сьютов.
 - **Компонент**: `package.json`
-
----
-
-#### P5-T74 [S]: Устранение эвристики `v > 0.5 ? v * 1e-3 : v` в `extractHelixParams` / `buildHelixKinematicsData` и ограничение `totalStrokeTarget <= jointSpan` при `jointSpan < initialGapM` (`src/cad/press_simulation.ts`)
-- **Проблема**:
-  Выявлено при аудите `src/cad/press_simulation.ts` в ходе `P5-T47`:
-  1. В `extractHelixParams` (`src/cad/press_simulation.ts:280`) и `buildHelixKinematicsData` (`src/cad/press_simulation.ts:865`) сохраняется остаточная эвристика `const toMeters = (v: number) => (v > 0.5 ? v * 1e-3 : v);`. Для крупногабаритных промышленных пружин с высотой `height > 0.5 м` (в метрах СИ) она ошибочно делит высоту/диаметр на `1000`, а для тонкой проволоки `wire_radius <= 0.5` в мм не выполняет преобразование.
-  2. В `bakePressDestructionCache` (`src/cad/press_simulation.ts:1901-1905`) целевой ход ползуна `totalStrokeTarget = press.initialGapM + Math.min(maxAchievableCompressionM, maxNonPenetratingCompM)` не ограничивается сверху величиной `jointSpan` призматического шарнира в случае `jointSpan < initialGapM`, из-за чего короткоходный пресс пролетает весь воздушный зазор `initialGapM` поверх предела `joint.limits`.
-- **Что сделать**:
-  1. Заменить эвристику `v > 0.5 ? v * 1e-3 : v` в `extractHelixParams` и `buildHelixKinematicsData` на согласованную проверку масштаба против фактического `freeLengthM`/AABB сетки (или строгое чтение в метрах СИ в соответствии с контрактом DAG).
-  2. В `bakePressDestructionCache` ограничить `totalStrokeTarget` ходом `jointSpan` при наличии конечных `press.joint?.limits`.
-  3. Добавить unit-тесты в `src/cad/__tests__/press_simulation.test.ts`.
-- **Критерии приёмки**:
-  - [ ] Крупная пружина высотой `> 0.5 м` корректно извлекает параметры в `extractHelixParams`/`buildHelixKinematicsData`, а пресс с `jointSpan < initialGapM` останавливается строго на пределе хода `jointSpan` без ложного контакта.
-- **Компонент**: `src/cad/press_simulation.ts`, `src/cad/__tests__/press_simulation.test.ts`
 
 ---
 
@@ -942,4 +927,5 @@
 | **P5-T70** | P5 TS Kinematics | Учёт фактических осей `joint.axis` и `joint.axisB` зубчатых шарниров (`joint.type === 'gear'`) в `stepKinematicsAssembly` (`src/cad/kinematics.ts`, `getPrincipalAxisInfo`, проекция `thetaA`/`wA`, сохранение `π/z2` для параллельных цилиндрических `spur_gear` и согласованное обновление `gearB.rotation` / `angularVelocities` по координатным и произвольным 3D-осям) + unit-тест `verifies P5-T70` в `src/cad/cad_engine.test.ts` (`5/5` целевых, `npm test` `172/176`, `npm run build` PASS) | §4.3, §7 | [`P5-T70-report.md`](docs/agent_tasks/P5-T70-report.md) |
 | **P5-T71** | P5 Rust Scene Sync | Отложенное и топологически согласованное выполнение булевых операций `boolean_union`/`boolean_difference`/`boolean_intersection` после создания и трансформации всех базовых деталей (`scheduleDeferredBooleanOperations`), тримминг `tool_part_id` в `mapDagNodeToRustOperation` и безопасный пропуск с предупреждениями в `plan.warnings` при отсутствующих, скрытых (`visible: false`), статических (`isStaticSupportBench`), пустых или самоссылочных `tool_part_id` (`src/cad/rust_scene_sync.ts`) + unit-тест в `src/cad/__tests__/rust_scene_sync.test.ts` (`12/12` целевых, `npm test` `173/177`, `npm run build` PASS) | §5.1, §7 | [`P5-T71-report.md`](docs/agent_tasks/P5-T71-report.md) |
 | **P5-T73** | P5 TS Kinematics | Вынос общего зажима пределов `hasFiniteJointLimits` / `clampJointStepWithLimits` в `src/cad/kinematics.ts` (переиспользован в `revolute` и `prismatic`), валидация конечности 2-элементного кортежа `joint.limits`, нулевого хода `[c, c]`, обнуление `linearVelocities` на упорах и при `[c, c]` без `-0` с сохранением скорости при реверсе от упора + unit-тест `verifies P5-T73` в `src/cad/cad_engine.test.ts` (`4/4` целевых, `npm test` `174/178`, `npm run build` PASS); заведена задача `P5-T114` | §4.3, §7 | [`P5-T73-report.md`](docs/agent_tasks/P5-T73-report.md) |
+| **P5-T74** | P5 TS Press | Замена эвристики `v > 0.5 ? v * 1e-3 : v` на единое чтение `readHelixDagParamsInMeters` против геометрии сетки в `extractHelixParams` и `buildHelixKinematicsData`, общий `getFinitePrismaticJointSpanM`, ограничение `totalStrokeTarget <= jointSpan` и защита `reachesBind` при `jointSpan <= initialGapM` в `bakePressDestructionCache` (`src/cad/press_simulation.ts`) + unit-тест в `src/cad/__tests__/press_simulation.test.ts` (`8/8` целевых, `2/2` `P5-T35\|P5-T47`, `npm test` `175/179`, `npm run build` PASS) | §4.3, §7 | [`P5-T74-report.md`](docs/agent_tasks/P5-T74-report.md) |
 | **TS-FIX-01** | TS Suite | Синхронизация числа пресетов МКЭ (5) и импортов типов в `src/cad/{cad_engine.test.ts, primitives.ts}` | §7 | — |

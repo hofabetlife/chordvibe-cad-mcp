@@ -254,46 +254,106 @@ function isPlateOrBaseName(part: CadPart): boolean {
   return /base|plate|anvil|ram|press|plunger|piston|плит|пресс|опор|основан/.test(hay);
 }
 
-function extractHelixParams(part: CadPart, aabb: { size: Vec3 }, freeLengthM: number): {
+function readPositiveFiniteParam(
+  params: Record<string, unknown>,
+  ...keys: string[]
+): number {
+  for (const key of keys) {
+    const val = params[key];
+    if (typeof val === 'number' && Number.isFinite(val) && val > 0) {
+      return val;
+    }
+  }
+  return 0;
+}
+
+/**
+ * Reads helix DAG parameters in SI meters. By contract DAG params are stored in meters;
+ * only rescales uniformly by 1e-3 if primary dimensions are ~1000x larger than the mesh's
+ * SI geometry (legacy mm payloads), avoiding arbitrary thresholds like `v > 0.5`.
+ */
+function readHelixDagParamsInMeters(
+  part: CadPart,
+  refAxialLengthM: number,
+  refHelixRadiusM: number,
+  refWireRadiusM: number
+): {
+  helixRadiusM: number;
+  wireRadiusM: number;
+  pitchM: number;
+  heightM: number;
+} {
+  const helixNode =
+    part.dag.find((n) => n.type === 'helix' && n.enabled !== false) ??
+    part.dag.find((n) => n.type === 'helix');
+  const p = (helixNode?.params ?? {}) as Record<string, unknown>;
+  const rawHelixR = readPositiveFiniteParam(p, 'helix_radius', 'helixRadius');
+  const rawWireR = readPositiveFiniteParam(p, 'wire_radius', 'wireRadius');
+  const rawPitch = readPositiveFiniteParam(p, 'pitch');
+  const rawHeight = readPositiveFiniteParam(p, 'height');
+
+  let scale = 1;
+  if (rawHeight > 0 && refAxialLengthM > 1e-4) {
+    if (rawHeight / refAxialLengthM > 100) scale = 1e-3;
+  } else if (rawHelixR > 0 && refHelixRadiusM > 1e-5) {
+    if (rawHelixR / refHelixRadiusM > 100) scale = 1e-3;
+  } else if (rawWireR > 0 && refWireRadiusM > 1e-5) {
+    if (rawWireR / refWireRadiusM > 100) scale = 1e-3;
+  } else if (rawPitch > 0 && refAxialLengthM > 1e-4) {
+    if (rawPitch / refAxialLengthM > 100) scale = 1e-3;
+  }
+
+  return {
+    helixRadiusM: rawHelixR * scale,
+    wireRadiusM: rawWireR * scale,
+    pitchM: rawPitch * scale,
+    heightM: rawHeight * scale,
+  };
+}
+
+function getFinitePrismaticJointSpanM(
+  joint: KinematicJoint | null | undefined
+): number | null {
+  if (!joint?.limits || joint.limits.length !== 2) return null;
+  const [l0, l1] = joint.limits;
+  if (!Number.isFinite(l0) || !Number.isFinite(l1)) return null;
+  return Math.abs(l1 - l0);
+}
+
+export function extractHelixParams(part: CadPart, aabb: { size: Vec3 }, freeLengthM: number): {
   meanCoilDiameterM: number;
   wireDiameterM: number;
   activeCoils: number;
 } {
-  const helixNode = part.dag.find((n) => n.type === 'helix');
-  const p = (helixNode?.params ?? {}) as Record<string, unknown>;
-  const rawHelixR =
-    typeof p.helix_radius === 'number'
-      ? p.helix_radius
-      : typeof p.helixRadius === 'number'
-        ? p.helixRadius
-        : 0;
-  const rawWireR =
-    typeof p.wire_radius === 'number'
-      ? p.wire_radius
-      : typeof p.wireRadius === 'number'
-        ? p.wireRadius
-        : 0;
-  const rawPitch = typeof p.pitch === 'number' ? p.pitch : 0;
-  const rawHeight = typeof p.height === 'number' ? p.height : 0;
-
-  // Rust DAG params are serialized in meters (or occasionally mm if > 1.0)
-  const toMeters = (v: number) => (v > 0.5 ? v * 1e-3 : v);
-
+  const maxAabbSpan = Math.max(1e-3, aabb.size[0], aabb.size[1], aabb.size[2]);
   const transverseSpan = Math.max(
     1e-3,
     Math.min(aabb.size[0], aabb.size[1]) > freeLengthM * 0.25
       ? 0.5 * (aabb.size[0] + aabb.size[1])
-      : Math.max(aabb.size[0], aabb.size[1], aabb.size[2]) * 0.55
+      : maxAabbSpan * 0.55
+  );
+  const {
+    helixRadiusM,
+    wireRadiusM,
+    pitchM,
+    heightM,
+  } = readHelixDagParamsInMeters(
+    part,
+    freeLengthM,
+    0.5 * maxAabbSpan,
+    0.05 * maxAabbSpan
   );
 
   const wireDiameterM =
-    rawWireR > 0 ? 2 * toMeters(rawWireR) : Math.max(0.002, Math.min(0.008, transverseSpan * 0.115));
+    wireRadiusM > 0
+      ? 2 * wireRadiusM
+      : Math.max(0.002, Math.min(0.008, transverseSpan * 0.115));
   const meanCoilDiameterM =
-    rawHelixR > 0
-      ? 2 * toMeters(rawHelixR)
+    helixRadiusM > 0
+      ? 2 * helixRadiusM
       : Math.max(wireDiameterM * 4, transverseSpan - wireDiameterM);
-  const h = rawHeight > 0 ? toMeters(rawHeight) : freeLengthM;
-  const pitch = rawPitch > 0 ? toMeters(rawPitch) : Math.max(wireDiameterM * 2.2, h / 5.5);
+  const h = heightM > 0 ? heightM : freeLengthM;
+  const pitch = pitchM > 0 ? pitchM : Math.max(wireDiameterM * 2.2, h / 5.5);
   const activeCoils = Math.max(2, Math.min(18, h / Math.max(1e-4, pitch)));
 
   return { meanCoilDiameterM, wireDiameterM, activeCoils };
@@ -485,23 +545,18 @@ export function detectPressAssembly(
   // Respect prismatic joint travel limit if specified, otherwise compress to solid height
   const specimenCompLimitM = Math.max(0.002, freeLengthM - solidHeightM);
   let maxStrokeM = specimenCompLimitM;
-  if (prismaticJoint?.limits && prismaticJoint.limits.length === 2) {
-    const [l0, l1] = prismaticJoint.limits;
-    if (Number.isFinite(l0) && Number.isFinite(l1)) {
-      const jointSpan = Math.abs(l1 - l0);
-      if (jointSpan > 1e-4) {
-        // Joint limits are always stored in SI meters (e.g. [0, -0.036] -> 0.036 m, or [-1.5, 1.5] -> 3.0 m).
-        // `maxStrokeM` is pure specimen compression (bakePressDestructionCache adds `initialGapM`
-        // separately), so subtract `initialGapM` from both joint travel and base clearance to avoid
-        // double-counting the air gap or penetrating past the specimen's solid height on the base.
-        const availableJointCompM = Math.max(0, jointSpan - initialGapM);
-        const clearanceToBase = Math.max(
-          0.002,
-          Math.min(specimenCompLimitM, baseFaceS - pressMaxS - initialGapM - solidHeightM)
-        );
-        maxStrokeM = Math.min(availableJointCompM, clearanceToBase);
-      }
-    }
+  const jointSpan = getFinitePrismaticJointSpanM(prismaticJoint);
+  if (jointSpan !== null) {
+    // Joint limits are always stored in SI meters (e.g. [0, -0.036] -> 0.036 m, or [-1.5, 1.5] -> 3.0 m).
+    // `maxStrokeM` is pure specimen compression (bakePressDestructionCache adds `initialGapM`
+    // separately), so subtract `initialGapM` from both joint travel and base clearance to avoid
+    // double-counting the air gap or penetrating past the specimen's solid height on the base.
+    const availableJointCompM = Math.max(0, jointSpan - initialGapM);
+    const clearanceToBase = Math.max(
+      0.002,
+      Math.min(specimenCompLimitM, baseFaceS - pressMaxS - initialGapM - solidHeightM)
+    );
+    maxStrokeM = Math.min(availableJointCompM, clearanceToBase);
   }
 
   const jointForceN =
@@ -748,7 +803,7 @@ interface HelixKinematicsData {
  * of a helical coil spring mesh so compression deforms the 3D centerline without squashing the
  * circular wire cross-section or jumping across coils at the ±π azimuth seam.
  */
-function buildHelixKinematicsData(
+export function buildHelixKinematicsData(
   part: CadPart,
   press: DetectedPressAssembly
 ): HelixKinematicsData | null {
@@ -866,16 +921,16 @@ function buildHelixKinematicsData(
     if (r > rMax) rMax = r;
   }
 
-  let R = 0.5 * (rMin + rMax);
-  let rW = 0.5 * (rMax - rMin);
-  const helixNode = part.dag.find((n) => n.type === 'helix');
-  const hpRaw = (helixNode?.params ?? {}) as Record<string, unknown>;
-  const toMeters = (v: number) => (v > 0.5 ? v * 1e-3 : v);
-  if (typeof hpRaw.helix_radius === 'number' && hpRaw.helix_radius > 0) {
-    R = toMeters(hpRaw.helix_radius);
+  const rMeshMean = 0.5 * (rMin + rMax);
+  const rMeshWire = 0.5 * (rMax - rMin);
+  let R = rMeshMean;
+  let rW = rMeshWire;
+  const dagHelix = readHelixDagParamsInMeters(part, L0, rMeshMean, rMeshWire);
+  if (dagHelix.helixRadiusM > 0) {
+    R = dagHelix.helixRadiusM;
   }
-  if (typeof hpRaw.wire_radius === 'number' && hpRaw.wire_radius > 0) {
-    rW = toMeters(hpRaw.wire_radius);
+  if (dagHelix.wireRadiusM > 0) {
+    rW = dagHelix.wireRadiusM;
   }
   if (!(R > 1e-4) || !(rW > 5e-5) || rW >= R * 0.85) return null;
 
@@ -904,8 +959,8 @@ function buildHelixKinematicsData(
 
   let pitchEst = L0 / 5.5;
   let hasDagPitch = false;
-  if (typeof hpRaw.pitch === 'number' && hpRaw.pitch > 0) {
-    const dagP = toMeters(hpRaw.pitch);
+  if (dagHelix.pitchM > 0) {
+    const dagP = dagHelix.pitchM;
     if (dagP > 1.8 * rW && dagP < L0 * 0.95) {
       pitchEst = dagP;
       hasDagPitch = true;
@@ -1732,7 +1787,8 @@ export function bakePressDestructionCache(
   // Compute physical coil-bind force and whether overload destroys the specimen
   const bindForceN = press.stiffnessNPerM * press.maxStrokeM;
   const effectiveMaxForceN = press.maxForceN;
-  const reachesBind = effectiveMaxForceN >= bindForceN * 0.85;
+  const reachesBind =
+    press.maxStrokeM > 1e-5 && effectiveMaxForceN >= bindForceN * 0.85;
   const maxAchievableCompressionM = reachesBind
     ? press.maxStrokeM
     : Math.min(press.maxStrokeM, effectiveMaxForceN / Math.max(1, press.stiffnessNPerM));
@@ -1898,6 +1954,14 @@ export function bakePressDestructionCache(
       )
     : maxAchievableCompressionM;
 
+  const jointSpanM = getFinitePrismaticJointSpanM(press.joint);
+  const rawTotalStrokeTarget =
+    press.initialGapM + Math.min(maxAchievableCompressionM, maxNonPenetratingCompM);
+  const totalStrokeTarget =
+    jointSpanM !== null
+      ? Math.min(rawTotalStrokeTarget, jointSpanM)
+      : rawTotalStrokeTarget;
+
   let prevPressTravelM = 0;
 
   for (let frameIdx = 0; frameIdx <= totalFrames; frameIdx++) {
@@ -1906,8 +1970,6 @@ export function bakePressDestructionCache(
     // Smooth S-curve press stroke profile
     const uStroke = Math.max(0, Math.min(1, timeSec / Math.max(0.1, tCompressEnd)));
     const smoothStroke = uStroke * uStroke * (3 - 2 * uStroke);
-    const totalStrokeTarget =
-      press.initialGapM + Math.min(maxAchievableCompressionM, maxNonPenetratingCompM);
 
     let pressTravelM = totalStrokeTarget * smoothStroke;
     let compressionM = Math.max(0, pressTravelM - press.initialGapM);

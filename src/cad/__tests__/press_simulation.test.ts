@@ -14,8 +14,11 @@ import {
 } from '../live_sync_adapter';
 import { DEFAULT_MATERIALS, getMaterialById } from '../materials';
 import {
+  bakePressDestructionCache,
   buildDestructionCacheFromLivePhysics,
+  buildHelixKinematicsData,
   detectPressAssembly,
+  extractHelixParams,
 } from '../press_simulation';
 import { createBoxMesh, createHelixMesh } from '../primitives';
 import { LiveSyncStore } from '../../server/live_sync_store';
@@ -831,6 +834,223 @@ test('2-part cube dropped onto aluminum spring prevents coil interpenetration, s
       cubeBottomY >= springTopY - 0.001,
       `Cube penetrated intact spring at frame ${fi}: cubeBottomY=${(cubeBottomY * 1000).toFixed(2)}mm < springTopY=${(springTopY * 1000).toFixed(2)}mm`
     );
+  }
+});
+
+test('verifies P5-T74: large helix springs (> 0.5 m) preserve SI meters without 1e-3 heuristic and short-stroke press (jointSpan < initialGapM) stops at jointSpan without false contact', () => {
+  const steelMat = getMaterialById('steel_1045', DEFAULT_MATERIALS);
+  const aluMat = getMaterialById('alu_6061', DEFAULT_MATERIALS);
+
+  // 1. Large industrial spring (> 0.5 m height, helix_radius, and pitch in SI meters)
+  const bigR = 0.6;
+  const bigWireR = 0.05;
+  const bigPitch = 0.6;
+  const bigHeight = 2.4; // 4 active coils
+  const bigSpringMesh = rotateMeshX90(
+    createHelixMesh(bigR, bigWireR, bigPitch, bigHeight, 1, true, 'draft', aluMat.density)
+  );
+  const bigHalfZ = 0.5 * (bigSpringMesh.boundingBox.max[2] - bigSpringMesh.boundingBox.min[2]);
+
+  const bigBase: CadPart = {
+    id: 'big_base',
+    name: 'Big Base',
+    materialId: 'steel_1045',
+    dag: [{ id: 'bb', name: 'Box', type: 'box', params: { width: 1.6, height: 1.6, depth: 0.2 }, enabled: true }],
+    mesh: translateMeshInPlace(createBoxMesh(1.6, 1.6, 0.2, steelMat.density), [0, 0, -(bigHalfZ + 0.1)]),
+    visible: true,
+    isFixed: true,
+    position: [0, 0, 0],
+    rotation: [0, 0, 0],
+    scale: [1, 1, 1],
+  };
+  const bigSpring: CadPart = {
+    id: 'big_spring',
+    name: 'Industrial Spring',
+    materialId: 'alu_6061',
+    dag: [
+      {
+        id: 'bh',
+        name: 'Helix',
+        type: 'helix',
+        params: {
+          helix_radius: bigR,
+          wire_radius: bigWireR,
+          pitch: bigPitch,
+          height: bigHeight,
+        },
+        enabled: true,
+      },
+    ],
+    mesh: bigSpringMesh,
+    visible: true,
+    isFixed: false,
+    position: [0, 0, 0],
+    rotation: [0, 0, 0],
+    scale: [1, 1, 1],
+  };
+  const bigPress: CadPart = {
+    id: 'big_press',
+    name: 'Big Press',
+    materialId: 'steel_1045',
+    dag: [{ id: 'bp', name: 'Box', type: 'box', params: { width: 1.6, height: 1.6, depth: 0.2 }, enabled: true }],
+    mesh: translateMeshInPlace(createBoxMesh(1.6, 1.6, 0.2, steelMat.density), [0, 0, bigHalfZ + 0.1]),
+    visible: true,
+    isFixed: false,
+    position: [0, 0, 0],
+    rotation: [0, 0, 0],
+    scale: [1, 1, 1],
+  };
+  const bigJoint = mapRustJointsToWebStudio([
+    {
+      id: 'big_slider',
+      part_a: 'big_base',
+      part_b: 'big_press',
+      joint_type: 'prismatic',
+      axis: [0, 0, 1],
+      limits: [0, -1.2],
+      motor_target_velocity: -0.5,
+      motor_max_force: 500000,
+    },
+  ])[0];
+
+  const bigAabbSize: [number, number, number] = [
+    bigSpringMesh.boundingBox.max[0] - bigSpringMesh.boundingBox.min[0],
+    bigSpringMesh.boundingBox.max[1] - bigSpringMesh.boundingBox.min[1],
+    bigSpringMesh.boundingBox.max[2] - bigSpringMesh.boundingBox.min[2],
+  ];
+  const hpBig = extractHelixParams(bigSpring, { size: bigAabbSize }, bigAabbSize[2]);
+  assert.ok(Math.abs(hpBig.meanCoilDiameterM - 2 * bigR) < 1e-9);
+  assert.ok(Math.abs(hpBig.wireDiameterM - 2 * bigWireR) < 1e-9);
+  assert.ok(Math.abs(hpBig.activeCoils - 4) < 1e-9);
+
+  const detectedBig = detectPressAssembly([bigBase, bigSpring, bigPress], [bigJoint], DEFAULT_MATERIALS);
+  assert.ok(detectedBig, 'Expected large-scale spring press assembly to be detected');
+  assert.ok(Math.abs(detectedBig.meanCoilDiameterM - 2 * bigR) < 1e-9);
+  assert.ok(Math.abs(detectedBig.wireDiameterM - 2 * bigWireR) < 1e-9);
+
+  const bigKinematics = buildHelixKinematicsData(bigSpring, detectedBig);
+  assert.ok(bigKinematics, 'Expected buildHelixKinematicsData to succeed for > 0.5 m spring');
+  assert.ok(Math.abs(bigKinematics.meanCoilRadius - bigR) < 1e-9);
+  assert.ok(Math.abs(bigKinematics.wireRadius - bigWireR) < 1e-9);
+  assert.ok(Math.abs(bigKinematics.pitch0 - bigPitch) < 1e-9);
+
+  const bigCache = bakePressDestructionCache(
+    [bigBase, bigSpring, bigPress],
+    [bigJoint],
+    DEFAULT_MATERIALS,
+    { ...DEFAULT_DESTRUCTION_CONFIG, scenarioMode: 'impact_crush', durationSec: 1.5, fps: 24 },
+    detectedBig
+  );
+  assert.ok(bigCache.frames.length > 10);
+  const midBig = bigCache.frames[Math.floor(bigCache.frames.length * 0.45)].partStates.big_spring;
+  assert.ok(midBig.deformedDisplacements, 'Expected Kirchhoff displacements on > 0.5 m spring');
+  assert.ok(midBig.nodalStressMPa, 'Expected nodal stress on > 0.5 m spring');
+
+  // 2. Legacy mm DAG payload with thin wire (wire_radius <= 0.5 in mm) rescales uniformly by 1e-3
+  const thinMmMesh = rotateMeshX90(
+    createHelixMesh(0.015, 0.0004, 0.01, 0.055, 1, true, 'draft', aluMat.density)
+  );
+  const thinMmSpring: CadPart = {
+    ...bigSpring,
+    id: 'thin_mm_spring',
+    dag: [
+      {
+        id: 'th',
+        name: 'Helix',
+        type: 'helix',
+        params: {
+          helix_radius: 15,
+          wire_radius: 0.4,
+          pitch: 10,
+          height: 55,
+        },
+        enabled: true,
+      },
+    ],
+    mesh: thinMmMesh,
+  };
+  const thinSize: [number, number, number] = [
+    thinMmMesh.boundingBox.max[0] - thinMmMesh.boundingBox.min[0],
+    thinMmMesh.boundingBox.max[1] - thinMmMesh.boundingBox.min[1],
+    thinMmMesh.boundingBox.max[2] - thinMmMesh.boundingBox.min[2],
+  ];
+  const hpThinMm = extractHelixParams(thinMmSpring, { size: thinSize }, thinSize[2]);
+  assert.ok(Math.abs(hpThinMm.meanCoilDiameterM - 0.03) < 1e-9);
+  assert.ok(Math.abs(hpThinMm.wireDiameterM - 0.0008) < 1e-9);
+  assert.ok(Math.abs(hpThinMm.activeCoils - 5.5) < 1e-9);
+
+  const thinKinematics = buildHelixKinematicsData(thinMmSpring, detectedBig);
+  assert.ok(thinKinematics, 'Expected buildHelixKinematicsData to rescale thin-wire mm DAG uniformly');
+  assert.ok(Math.abs(thinKinematics.meanCoilRadius - 0.015) < 1e-9);
+  assert.ok(Math.abs(thinKinematics.wireRadius - 0.0004) < 1e-9);
+  assert.ok(Math.abs(thinKinematics.pitch0 - 0.01) < 1e-9);
+
+  // 3. Short-stroke press with jointSpan (0.02 m) < initialGapM (0.05 m) stops at jointSpan without false contact
+  const { parts: baseParts, joints: baseJoints } = buildClampedSpringPressAssembly();
+  const springTopZ = baseParts[1].mesh.boundingBox.max[2];
+  const pressBottomZ = baseParts[2].mesh.boundingBox.min[2];
+  const gapShiftZ = 0.05 - (pressBottomZ - springTopZ);
+  const gapParts = baseParts.map((p) =>
+    p.id === 'press_plate' ? { ...p, mesh: translateMeshInPlace(p.mesh, [0, 0, gapShiftZ]) } : p
+  );
+  const shortStrokeJoint: KinematicJoint = {
+    ...baseJoints[0],
+    limits: [0, -0.02], // jointSpan = 0.02 m < initialGapM = 0.05 m
+  };
+
+  const shortPress = detectPressAssembly(gapParts, [shortStrokeJoint], DEFAULT_MATERIALS);
+  assert.ok(shortPress, 'Expected short-stroke press assembly to be detected');
+  assert.ok(Math.abs(shortPress.initialGapM - 0.05) < 1e-5);
+  assert.equal(shortPress.maxStrokeM, 0);
+
+  const shortCache = bakePressDestructionCache(
+    gapParts,
+    [shortStrokeJoint],
+    DEFAULT_MATERIALS,
+    {
+      ...DEFAULT_DESTRUCTION_CONFIG,
+      scenarioMode: 'impact_crush',
+      durationSec: 2.0,
+      fps: 30,
+    },
+    shortPress
+  );
+
+  assert.equal(shortCache.events.length, 0, 'Short-stroke press must not log contact/yield/coil-bind events');
+  for (const frame of shortCache.frames) {
+    const travelM = -frame.partStates.press_plate.position[2];
+    assert.ok(
+      travelM >= -1e-9 && travelM <= 0.02 + 1e-9,
+      `Press plate travel (${travelM} m) must stay strictly within jointSpan (0.02 m)`
+    );
+    assert.equal(frame.metrics.contactForceN, 0);
+    assert.equal(frame.metrics.peakStressMPa, 0);
+    assert.equal(frame.metrics.maxDamage, 0);
+    assert.equal(frame.metrics.activeShardsCount, 0);
+    assert.equal(frame.partStates.spring_1.intact, true);
+  }
+  const finalTravelM = -shortCache.frames[shortCache.frames.length - 1].partStates.press_plate.position[2];
+  assert.ok(
+    Math.abs(finalTravelM - 0.02) < 1e-6,
+    `Expected press plate to stop strictly at jointSpan 0.02 m, got ${finalTravelM} m`
+  );
+
+  // 4. Zero-span locked prismatic joint [0, 0] keeps press stationary with zero events
+  const lockedJoint: KinematicJoint = { ...baseJoints[0], limits: [0, 0] };
+  const lockedPress = detectPressAssembly(gapParts, [lockedJoint], DEFAULT_MATERIALS);
+  assert.ok(lockedPress);
+  assert.equal(lockedPress.maxStrokeM, 0);
+  const lockedCache = bakePressDestructionCache(
+    gapParts,
+    [lockedJoint],
+    DEFAULT_MATERIALS,
+    { ...DEFAULT_DESTRUCTION_CONFIG, scenarioMode: 'impact_crush', durationSec: 1.5, fps: 24 },
+    lockedPress
+  );
+  assert.equal(lockedCache.events.length, 0);
+  for (const frame of lockedCache.frames) {
+    assert.deepEqual(frame.partStates.press_plate.position, [0, 0, 0]);
+    assert.equal(frame.metrics.contactForceN, 0);
   }
 });
 
