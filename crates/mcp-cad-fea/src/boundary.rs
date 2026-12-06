@@ -3518,6 +3518,44 @@ pub fn select_321_minimal_support_constraints(
     (constraints, [n1, best_n2, best_n3])
 }
 
+/// Computes strictly positive nodal volume weights $v_n$ (`m^3`) across all mesh elements.
+///
+/// - For quadratic `TET10` meshes (`mesh.is_tet10()`), integrates each curved isoparametric
+///   element volume via 4-point degree-2 tetrahedral Gauss quadrature
+///   ([`crate::element::tet10_isoparametric_volume`]) and distributes it using strictly positive
+///   HRZ lumping ([`crate::element::tet10_hrz_lumped_fraction`]: `1/36` per corner node, `4/27`
+///   per mid-edge node).
+/// - For linear `TET4` meshes, distributes each element's volume equally (`vol / 4`) across its
+///   4 corner nodes.
+pub fn compute_nodal_volume_weights(mesh: &TetrahedralMesh) -> Vec<f64> {
+    let mut vol_weights = vec![0.0_f64; mesh.node_count()];
+    if mesh.is_tet10() {
+        for &ten in &mesh.tet10_elements {
+            let mut positions = [[0.0_f64; 3]; 10];
+            for (local_idx, &nid) in ten.iter().enumerate() {
+                positions[local_idx] = mesh.nodes[nid].position;
+            }
+            let vol = crate::element::tet10_isoparametric_volume(&positions);
+            for (local_idx, &nid) in ten.iter().enumerate() {
+                vol_weights[nid] += vol * crate::element::tet10_hrz_lumped_fraction(local_idx);
+            }
+        }
+    } else {
+        for elem in &mesh.elements {
+            let p0 = mesh.nodes[elem.node_indices[0]].pos_vec();
+            let p1 = mesh.nodes[elem.node_indices[1]].pos_vec();
+            let p2 = mesh.nodes[elem.node_indices[2]].pos_vec();
+            let p3 = mesh.nodes[elem.node_indices[3]].pos_vec();
+            let vol = ((p1 - p0).cross(&(p2 - p0)).dot(&(p3 - p0))).abs() / 6.0;
+            let share = vol * 0.25;
+            for &nid in &elem.node_indices {
+                vol_weights[nid] += share;
+            }
+        }
+    }
+    vol_weights
+}
+
 /// Synthesizes FEA `BoundaryConditions` and a `FeaSimulationSource` provenance report for a part
 /// from extracted physics simulation joint loads and D'Alembert inertial state (`P3-T7`).
 ///
@@ -3686,33 +3724,7 @@ pub fn build_simulation_boundary_conditions(
 
     // 3. Compute nodal volume weights v_n across elements (excluding the 3 kinematic support nodes
     //    when sufficient nodes exist so the 6 fixed DOFs carry zero external nodal force)
-    let mut vol_weights = vec![0.0_f64; total_nodes];
-    if mesh.is_tet10() {
-        for (elem_idx, elem) in mesh.elements.iter().enumerate() {
-            let p0 = mesh.nodes[elem.node_indices[0]].pos_vec();
-            let p1 = mesh.nodes[elem.node_indices[1]].pos_vec();
-            let p2 = mesh.nodes[elem.node_indices[2]].pos_vec();
-            let p3 = mesh.nodes[elem.node_indices[3]].pos_vec();
-            let vol = ((p1 - p0).cross(&(p2 - p0)).dot(&(p3 - p0))).abs() / 6.0;
-            let ten = mesh.tet10_elements[elem_idx];
-            let share = vol / 10.0;
-            for &nid in &ten {
-                vol_weights[nid] += share;
-            }
-        }
-    } else {
-        for elem in &mesh.elements {
-            let p0 = mesh.nodes[elem.node_indices[0]].pos_vec();
-            let p1 = mesh.nodes[elem.node_indices[1]].pos_vec();
-            let p2 = mesh.nodes[elem.node_indices[2]].pos_vec();
-            let p3 = mesh.nodes[elem.node_indices[3]].pos_vec();
-            let vol = ((p1 - p0).cross(&(p2 - p0)).dot(&(p3 - p0))).abs() / 6.0;
-            let share = vol * 0.25;
-            for &nid in &elem.node_indices {
-                vol_weights[nid] += share;
-            }
-        }
-    }
+    let mut vol_weights = compute_nodal_volume_weights(mesh);
 
     if total_nodes > 8 {
         for &sn in &support_nodes_321 {
@@ -5409,6 +5421,251 @@ mod tests {
                 "{label}: moment mismatch {sum_m:?}"
             );
         }
+    }
+
+    #[test]
+    fn test_p5_t103_tet10_isoparametric_hrz_vol_weights_and_inertial_relief() {
+        use crate::tetra_mesh::{TetElement, TetNode};
+        use mcp_cad_core::primitives::{create_cylinder, create_sphere};
+
+        // 1. Single straight-sided TET10 element: exact HRZ fractions (1/36 corner, 4/27 mid-edge)
+        //    and exact centroid preservation.
+        let straight_tet4 = TetrahedralMesh::new(
+            vec![
+                TetNode::new(0, [0.0, 0.0, 0.0]),
+                TetNode::new(1, [0.12, 0.0, 0.0]),
+                TetNode::new(2, [0.0, 0.08, 0.0]),
+                TetNode::new(3, [0.0, 0.0, 0.06]),
+            ],
+            vec![TetElement::new(0, [0, 1, 2, 3])],
+        );
+        let straight_tet10 = straight_tet4.to_tet10();
+        let straight_weights = compute_nodal_volume_weights(&straight_tet10);
+        let exact_tet_vol = (0.12 * 0.08 * 0.06) / 6.0;
+        let straight_vol_sum: f64 = straight_weights.iter().sum();
+        assert!(
+            (straight_vol_sum - exact_tet_vol).abs() < 1e-16,
+            "Straight TET10 volume sum {straight_vol_sum:.12e} vs exact {exact_tet_vol:.12e}"
+        );
+        for (nid, &w) in straight_weights.iter().enumerate() {
+            assert!(w > 0.0, "Weight for node {nid} must be strictly positive");
+            let expected = if nid < 4 {
+                exact_tet_vol / 36.0
+            } else {
+                exact_tet_vol * (4.0 / 27.0)
+            };
+            assert!(
+                (w - expected).abs() < 1e-16,
+                "HRZ weight mismatch at node {nid}: got {w:.12e}, expected {expected:.12e}"
+            );
+        }
+        let straight_cm: Vector3<f64> = straight_weights
+            .iter()
+            .enumerate()
+            .map(|(nid, &w)| straight_tet10.nodes[nid].pos_vec() * (w / straight_vol_sum))
+            .sum();
+        let exact_tet_cm = Vector3::new(0.12 / 4.0, 0.08 / 4.0, 0.06 / 4.0);
+        assert!(
+            (straight_cm - exact_tet_cm).norm() < 1e-15,
+            "Straight TET10 HRZ centroid {straight_cm:?} vs exact {exact_tet_cm:?}"
+        );
+
+        // 2. Curved conforming TET10 cylinder: isoparametric Gauss volume beats linear corner-tet
+        //    volume against analytical pi * R^2 * H, all weights > 0, and CM accuracy (including shifted).
+        let radius = 0.025_f64;
+        let height = 0.080_f64;
+        let cyl_cad = create_cylinder(radius, height, 32);
+        let side_face = cyl_cad
+            .faces
+            .iter()
+            .find(|f| f.role == "side")
+            .expect("Cylinder must have side face");
+        let side_tris = extract_face_triangles(&cyl_cad, &[side_face.id]);
+        let conf_opts = ConformingMeshOptions::high_accuracy(MeshDensity::Coarse);
+        let cyl_tet10 = TetrahedralMesh::from_mesh_conforming(&cyl_cad, &conf_opts)
+            .expect("Conforming TET10 cylinder must build");
+        assert!(cyl_tet10.is_tet10() && cyl_tet10.is_boundary_conforming());
+
+        let cyl_weights = compute_nodal_volume_weights(&cyl_tet10);
+        assert_eq!(cyl_weights.len(), cyl_tet10.node_count());
+        assert!(
+            cyl_weights.iter().all(|&w| w.is_finite() && w > 0.0),
+            "All TET10 cylinder nodal vol_weights must be finite and strictly positive"
+        );
+        let cyl_iso_vol: f64 = cyl_weights.iter().sum();
+        let cyl_lin_vol: f64 = cyl_tet10
+            .elements
+            .iter()
+            .map(|elem| {
+                let p0 = cyl_tet10.nodes[elem.node_indices[0]].pos_vec();
+                let p1 = cyl_tet10.nodes[elem.node_indices[1]].pos_vec();
+                let p2 = cyl_tet10.nodes[elem.node_indices[2]].pos_vec();
+                let p3 = cyl_tet10.nodes[elem.node_indices[3]].pos_vec();
+                ((p1 - p0).cross(&(p2 - p0)).dot(&(p3 - p0))).abs() / 6.0
+            })
+            .sum();
+        let exact_cyl_vol = std::f64::consts::PI * radius * radius * height;
+        assert!(
+            cyl_iso_vol > cyl_lin_vol,
+            "Curved isoparametric TET10 cylinder volume ({cyl_iso_vol:.6e}) must exceed linear chord volume ({cyl_lin_vol:.6e})"
+        );
+        assert!(
+            (cyl_iso_vol - exact_cyl_vol).abs() < (cyl_lin_vol - exact_cyl_vol).abs(),
+            "Isoparametric TET10 volume error ({:.3e}) must be smaller than linear chord error ({:.3e}) vs exact {exact_cyl_vol:.6e}",
+            (cyl_iso_vol - exact_cyl_vol).abs(),
+            (cyl_lin_vol - exact_cyl_vol).abs()
+        );
+
+        let cyl_cm: Vector3<f64> = cyl_weights
+            .iter()
+            .enumerate()
+            .map(|(nid, &w)| cyl_tet10.nodes[nid].pos_vec() * (w / cyl_iso_vol))
+            .sum();
+        assert!(
+            cyl_cm.norm() < 1e-4,
+            "Centered curved TET10 cylinder HRZ CM must be near origin (< 1e-4 m), got {cyl_cm:?}"
+        );
+
+        // Verify translation invariance of CM & volume on an off-origin shifted curved TET10 mesh
+        let shift = Vector3::new(0.035, -0.020, 0.050);
+        let mut shifted_cyl = cyl_tet10.clone();
+        for node in &mut shifted_cyl.nodes {
+            node.position[0] += shift.x;
+            node.position[1] += shift.y;
+            node.position[2] += shift.z;
+        }
+        let shifted_weights = compute_nodal_volume_weights(&shifted_cyl);
+        let shifted_vol: f64 = shifted_weights.iter().sum();
+        assert!((shifted_vol - cyl_iso_vol).abs() < 1e-15);
+        let shifted_cm: Vector3<f64> = shifted_weights
+            .iter()
+            .enumerate()
+            .map(|(nid, &w)| shifted_cyl.nodes[nid].pos_vec() * (w / shifted_vol))
+            .sum();
+        assert!(
+            (shifted_cm - (cyl_cm + shift)).norm() < 1e-14,
+            "Shifted TET10 HRZ CM must be translation-equivariant"
+        );
+
+        // 3. Doubly-curved conforming TET10 sphere: isoparametric Gauss volume beats linear chord volume
+        let sphere_r = 0.030_f64;
+        let sphere_cad = create_sphere(sphere_r, 20, 12);
+        let sphere_tet10 = TetrahedralMesh::from_mesh_conforming(&sphere_cad, &conf_opts)
+            .expect("Conforming TET10 sphere must build");
+        assert!(sphere_tet10.is_tet10() && sphere_tet10.is_boundary_conforming());
+
+        let sph_weights = compute_nodal_volume_weights(&sphere_tet10);
+        assert!(
+            sph_weights.iter().all(|&w| w.is_finite() && w > 0.0),
+            "All TET10 sphere nodal vol_weights must be finite and strictly positive"
+        );
+        let sph_iso_vol: f64 = sph_weights.iter().sum();
+        let sph_lin_vol: f64 = sphere_tet10
+            .elements
+            .iter()
+            .map(|elem| {
+                let p0 = sphere_tet10.nodes[elem.node_indices[0]].pos_vec();
+                let p1 = sphere_tet10.nodes[elem.node_indices[1]].pos_vec();
+                let p2 = sphere_tet10.nodes[elem.node_indices[2]].pos_vec();
+                let p3 = sphere_tet10.nodes[elem.node_indices[3]].pos_vec();
+                ((p1 - p0).cross(&(p2 - p0)).dot(&(p3 - p0))).abs() / 6.0
+            })
+            .sum();
+        let exact_sph_vol = (4.0 / 3.0) * std::f64::consts::PI * sphere_r.powi(3);
+        assert!(
+            sph_iso_vol > sph_lin_vol,
+            "Curved isoparametric TET10 sphere volume ({sph_iso_vol:.6e}) must exceed linear chord volume ({sph_lin_vol:.6e})"
+        );
+        assert!(
+            (sph_iso_vol - exact_sph_vol).abs() < (sph_lin_vol - exact_sph_vol).abs(),
+            "Isoparametric TET10 sphere volume error ({:.3e}) must be smaller than linear chord error ({:.3e}) vs exact {exact_sph_vol:.6e}",
+            (sph_iso_vol - exact_sph_vol).abs(),
+            (sph_lin_vol - exact_sph_vol).abs()
+        );
+        let sph_cm: Vector3<f64> = sph_weights
+            .iter()
+            .enumerate()
+            .map(|(nid, &w)| sphere_tet10.nodes[nid].pos_vec() * (w / sph_iso_vol))
+            .sum();
+        assert!(
+            sph_cm.norm() < 1e-4,
+            "Centered curved TET10 sphere HRZ CM must be near origin (< 1e-4 m), got {sph_cm:?}"
+        );
+
+        // 4. End-to-end build_simulation_boundary_conditions on curved TET10 cylinder with full
+        //    D'Alembert rotational/linear acceleration + gravity + 3D joint force/torque,
+        //    and P3-T7 analyze_mesh verification.
+        let joint_spec = SimulationJointLoadSpec {
+            joint_id: "j_cyl_inertial".to_string(),
+            joint_type: "revolute".to_string(),
+            anchor_local_m: [0.0, 0.0, -0.02],
+            force_n: [150.0, -70.0, 45.0],
+            torque_nm: [12.0, -18.0, 35.0],
+            matched_face_name: Some(side_face.name.clone()),
+            face_triangles: Some(side_tris),
+        };
+        let inertia_spec = SimulationInertialLoadSpec {
+            mass_kg: 1.23,
+            center_of_mass_local_m: [0.0, 0.0, 0.0],
+            linear_acceleration_mps2: [2.5, -1.2, 0.8],
+            angular_acceleration_rad_s2: [15.0, -25.0, 40.0],
+            angular_velocity_rad_s: [5.0, 12.0, -30.0],
+            gravity_local_mps2: [0.0, 0.0, -9.81],
+        };
+        let (sim_bc, sim_src) = build_simulation_boundary_conditions(
+            &cyl_tet10,
+            &[joint_spec],
+            &inertia_spec,
+            None,
+            0.05,
+            "peak",
+            5,
+            1000.0,
+        )
+        .expect("build_simulation_boundary_conditions on curved TET10 cylinder must succeed");
+        assert!(sim_src.inertial_relief_applied);
+        let resolved_sim = sim_bc
+            .resolve(&cyl_tet10)
+            .expect("Simulation BC on curved TET10 cylinder must resolve");
+
+        let mut net_f = Vector3::zeros();
+        let mut net_m = Vector3::zeros();
+        for (nid, f) in resolved_sim.nodal_forces.iter().enumerate() {
+            let fv = Vector3::from(*f);
+            net_f += fv;
+            net_m += cyl_tet10.nodes[nid].pos_vec().cross(&fv);
+        }
+        assert!(
+            net_f.norm() < 1e-11,
+            "Inertial relief net force residual must be < 1e-11, got {:.3e}",
+            net_f.norm()
+        );
+        assert!(
+            net_m.norm() < 1e-11,
+            "Inertial relief net moment residual must be < 1e-11, got {:.3e}",
+            net_m.norm()
+        );
+
+        let steel = Material::new("steel_p5t103", 200.0, 0.30, 250.0, 7850.0, "Steel");
+        let fea_report = crate::analyze_mesh("p5_t103_cyl", &cyl_tet10, &steel, &sim_bc, None)
+            .expect("analyze_mesh on curved TET10 cylinder with HRZ inertial relief must succeed");
+        assert!(fea_report.max_displacement_m.is_finite());
+        assert!(
+            fea_report.diagnostics.equilibrium_error_pct < 1e-6,
+            "3-2-1 inertial relief force equilibrium error too large: {:.3e}%",
+            fea_report.diagnostics.equilibrium_error_pct
+        );
+        assert!(
+            fea_report.diagnostics.moment_equilibrium_error_pct < 1e-6,
+            "3-2-1 inertial relief moment equilibrium error too large: {:.3e}%",
+            fea_report.diagnostics.moment_equilibrium_error_pct
+        );
+        let rxn = Vector3::from(fea_report.diagnostics.reaction_total);
+        assert!(
+            rxn.norm() < 1e-5,
+            "3-2-1 inertial relief support reactions must be negligible (< 1e-5 N), got {:.3e} N",
+            rxn.norm()
+        );
     }
 }
 

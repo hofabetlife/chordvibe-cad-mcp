@@ -24,8 +24,8 @@ pub mod sparse_solver;
 pub mod tetra_mesh;
 
 pub use boundary::{
-    build_simulation_boundary_conditions, extract_face_triangles, match_joint_anchor_to_cad_face,
-    match_surface_nodes_and_weights, point_to_triangle_distance_3d,
+    build_simulation_boundary_conditions, compute_nodal_volume_weights, extract_face_triangles,
+    match_joint_anchor_to_cad_face, match_surface_nodes_and_weights, point_to_triangle_distance_3d,
     select_321_minimal_support_constraints, AabbFace, BoundaryConditions, DirichletConstraint,
     DofComponent, HubCoupling, HubNodeSelector, MatchedSurfaceNode, NeumannLoad,
     PrismaticHubDrive, ResolvedBoundary, ResolvedHubCoupling, ResolvedHubCouplingKind,
@@ -73,10 +73,10 @@ pub use elasticity::{
 pub use element::{
     check_tet10_gauss_jacobians, compute_volume_and_b_matrix, corotated_biot_strain_voigt,
     matrix3_to_voigt_stress, polar_decomposition_so3, rotate_voigt_strain, rotate_voigt_stress,
-    tet10_barycentric_derivatives, tet10_min_gauss_jacobian_ratio, tet10_shape_functions,
-    voigt_stress_to_matrix3, Matrix12, Matrix30, Matrix6x12, Matrix6x30, TET10_EDGE_PAIRS,
-    TET10_GAUSS_A, TET10_GAUSS_B, TET10_GAUSS_POINTS, TET10_GAUSS_WEIGHT_REF, Tet10Element,
-    Tet4Element, Vector12, Vector30,
+    tet10_barycentric_derivatives, tet10_hrz_lumped_fraction, tet10_isoparametric_volume,
+    tet10_min_gauss_jacobian_ratio, tet10_shape_functions, voigt_stress_to_matrix3, Matrix12,
+    Matrix30, Matrix6x12, Matrix6x30, TET10_EDGE_PAIRS, TET10_GAUSS_A, TET10_GAUSS_B,
+    TET10_GAUSS_POINTS, TET10_GAUSS_WEIGHT_REF, Tet10Element, Tet4Element, Vector12, Vector30,
 };
 pub use error::FeaError;
 pub use fracture::{

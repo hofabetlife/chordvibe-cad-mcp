@@ -33,7 +33,9 @@ use crate::damage::{
     effective_stiffness_factor, evaluate_element_damage, DamageMaterialParams, ElementDamageState,
 };
 use crate::elasticity::{von_mises_from_voigt, GaussPointState, J2MaterialParams};
-use crate::element::{rotate_voigt_stress, Tet10Element, Tet4Element, Vector12, Vector30};
+use crate::element::{
+    rotate_voigt_stress, tet10_hrz_lumped_fraction, Tet10Element, Tet4Element, Vector12, Vector30,
+};
 use crate::error::FeaError;
 use crate::fracture::{
     apply_face_splitting_step_with_map, compute_face_splitting_stiffness_scales,
@@ -873,20 +875,6 @@ fn tet10_consistent_mass_scalar(a: usize, b: usize) -> f64 {
         } else {
             8.0 / 420.0
         }
-    }
-}
-
-/// Strictly positive HRZ (Hinton–Rock–Zienkiewicz) lumped mass fraction for `TET10` local node `a`:
-/// - corners (`0..4`): `1/36`
-/// - mid-edge nodes (`4..10`): `4/27`
-///
-/// Sum = `4 * (1/36) + 6 * (4/27) = 1/9 + 8/9 = 1.0`.
-#[inline]
-fn tet10_hrz_lumped_fraction(local_node: usize) -> f64 {
-    if local_node < 4 {
-        1.0 / 36.0
-    } else {
-        4.0 / 27.0
     }
 }
 

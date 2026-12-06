@@ -86,6 +86,61 @@ pub fn tet10_barycentric_derivatives(l: [f64; 4]) -> [[f64; 4]; 10] {
     dn_dl
 }
 
+/// Strictly positive HRZ (Hinton–Rock–Zienkiewicz) lumped mass/volume fraction for `TET10` local node `local_node`:
+/// - corners (`0..4`): `1/36`
+/// - mid-edge nodes (`4..10`): `4/27`
+///
+/// Sum = `4 * (1/36) + 6 * (4/27) = 1/9 + 8/9 = 1.0`.
+#[inline]
+pub fn tet10_hrz_lumped_fraction(local_node: usize) -> f64 {
+    if local_node < 4 {
+        1.0 / 36.0
+    } else {
+        4.0 / 27.0
+    }
+}
+
+/// Computes the isoparametric volume of a quadratic `TET10` element via 4-point degree-2
+/// tetrahedral Gauss quadrature (`TET10_GAUSS_POINTS`).
+///
+/// For positively oriented elements this matches [`Tet10Element::volume`]. If all 4 Gauss-point
+/// Jacobian determinants are negative (uniformly reversed winding), returns the positive magnitude.
+/// Falls back to the linear corner-tetrahedron volume if mixed or non-finite signs occur.
+pub fn tet10_isoparametric_volume(positions: &[[f64; 3]; 10]) -> f64 {
+    let mut sum_det = 0.0_f64;
+    let mut all_pos = true;
+    let mut all_neg = true;
+
+    for &l in &TET10_GAUSS_POINTS {
+        let (j_mat, _) = tet10_jacobian_and_dn_dxi(positions, l);
+        let det_j = j_mat.determinant();
+        if !det_j.is_finite() {
+            all_pos = false;
+            all_neg = false;
+            break;
+        }
+        if det_j <= 0.0 {
+            all_pos = false;
+        }
+        if det_j >= 0.0 {
+            all_neg = false;
+        }
+        sum_det += det_j;
+    }
+
+    if all_pos {
+        TET10_GAUSS_WEIGHT_REF * sum_det
+    } else if all_neg {
+        -TET10_GAUSS_WEIGHT_REF * sum_det
+    } else {
+        let p0 = Vector3::from(positions[0]);
+        let p1 = Vector3::from(positions[1]);
+        let p2 = Vector3::from(positions[2]);
+        let p3 = Vector3::from(positions[3]);
+        ((p1 - p0).cross(&(p2 - p0)).dot(&(p3 - p0))).abs() / 6.0
+    }
+}
+
 /// Linear 4-node tetrahedral element (TET4) providing volume, strain matrix B,
 /// element stiffness matrix Ke, and stress recovery.
 #[derive(Debug, Clone)]
@@ -1158,26 +1213,7 @@ pub fn tet10_min_gauss_jacobian_ratio(positions: &[[f64; 3]; 10]) -> f64 {
 
     let mut min_det = f64::INFINITY;
     for &l in &TET10_GAUSS_POINTS {
-        let dn_dl = tet10_barycentric_derivatives(l);
-        let mut j_mat = Matrix3::<f64>::zeros();
-        for k in 0..10 {
-            let d0 = dn_dl[k][0];
-            let dxi0 = dn_dl[k][1] - d0;
-            let dxi1 = dn_dl[k][2] - d0;
-            let dxi2 = dn_dl[k][3] - d0;
-            let px = positions[k][0];
-            let py = positions[k][1];
-            let pz = positions[k][2];
-            j_mat[(0, 0)] += px * dxi0;
-            j_mat[(0, 1)] += px * dxi1;
-            j_mat[(0, 2)] += px * dxi2;
-            j_mat[(1, 0)] += py * dxi0;
-            j_mat[(1, 1)] += py * dxi1;
-            j_mat[(1, 2)] += py * dxi2;
-            j_mat[(2, 0)] += pz * dxi0;
-            j_mat[(2, 1)] += pz * dxi1;
-            j_mat[(2, 2)] += pz * dxi2;
-        }
+        let (j_mat, _) = tet10_jacobian_and_dn_dxi(positions, l);
         let det_j = j_mat.determinant();
         if !det_j.is_finite() || det_j <= 1e-15 {
             return det_j / corner_det;
@@ -1189,13 +1225,13 @@ pub fn tet10_min_gauss_jacobian_ratio(positions: &[[f64; 3]; 10]) -> f64 {
     min_det / corner_det
 }
 
-/// Computes the isoparametric Jacobian determinant $\det J(\mathbf{L})$ and physical Cartesian
-/// gradients $\nabla N_k(\mathbf{L})$ ($k \in 0..10$) at barycentric coordinates `l = [L0, L1, L2, L3]`.
-fn compute_tet10_jacobian_and_gradients(
-    elem_id: usize,
+/// Evaluates the $3 \times 3$ isoparametric Jacobian $J(\mathbf{L}) = \partial\mathbf{x}/\partial\boldsymbol{\xi}$
+/// and reference-coordinate shape derivatives $\partial N_k / \partial\boldsymbol{\xi}$ at barycentric coordinates `l`.
+#[inline]
+fn tet10_jacobian_and_dn_dxi(
     positions: &[[f64; 3]; 10],
     l: [f64; 4],
-) -> Result<(f64, [[f64; 3]; 10]), FeaError> {
+) -> (Matrix3<f64>, [[f64; 3]; 10]) {
     let dn_dl = tet10_barycentric_derivatives(l);
 
     // Reference coordinates (xi_1, xi_2, xi_3) = (L1, L2, L3) with L0 = 1 - xi_1 - xi_2 - xi_3:
@@ -1227,6 +1263,18 @@ fn compute_tet10_jacobian_and_gradients(
         j_mat[(2, 1)] += pz * dxi1;
         j_mat[(2, 2)] += pz * dxi2;
     }
+
+    (j_mat, dn_dxi)
+}
+
+/// Computes the isoparametric Jacobian determinant $\det J(\mathbf{L})$ and physical Cartesian
+/// gradients $\nabla N_k(\mathbf{L})$ ($k \in 0..10$) at barycentric coordinates `l = [L0, L1, L2, L3]`.
+fn compute_tet10_jacobian_and_gradients(
+    elem_id: usize,
+    positions: &[[f64; 3]; 10],
+    l: [f64; 4],
+) -> Result<(f64, [[f64; 3]; 10]), FeaError> {
+    let (j_mat, dn_dxi) = tet10_jacobian_and_dn_dxi(positions, l);
 
     let det_j = j_mat.determinant();
     if det_j <= 1e-15 {
