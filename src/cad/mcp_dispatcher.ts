@@ -566,9 +566,49 @@ function assertNotReservedPartId(partId: string): void {
   }
 }
 
+let autoPartIdSeq = 0;
+
+function generateUniqueAutoPartId(parts: readonly CadPart[]): string {
+  const existingIds = new Set(parts.map((p) => p.id));
+  let suffix = Math.max(Date.now(), autoPartIdSeq + 1);
+  while (existingIds.has(`part_${suffix}`)) {
+    suffix += 1;
+  }
+  autoPartIdSeq = suffix;
+  return `part_${suffix}`;
+}
+
+function resolveUniqueDefaultImportPartId(parts: readonly CadPart[]): string {
+  const existingIds = new Set(parts.map((p) => p.id));
+  if (!existingIds.has('imported_stl_part')) {
+    return 'imported_stl_part';
+  }
+  let idx = 2;
+  while (existingIds.has(`imported_stl_part_${idx}`)) {
+    idx += 1;
+  }
+  return `imported_stl_part_${idx}`;
+}
+
+function parseOptionalBooleanArg(
+  raw: unknown,
+  fieldName: string,
+  defaultValue = false
+): boolean {
+  if (raw === undefined || raw === null) {
+    return defaultValue;
+  }
+  if (typeof raw !== 'boolean') {
+    throw new Error(
+      `INVALID_ARGUMENT: Invalid '${fieldName}': must be a boolean`
+    );
+  }
+  return raw;
+}
+
 function resolveOptionalPartIdArg(
   params: Record<string, any>,
-  defaultId: string
+  defaultId: string | (() => string)
 ): string {
   const explicitPartId =
     params.part_id !== undefined
@@ -584,7 +624,10 @@ function resolveOptionalPartIdArg(
   if (explicitId !== undefined) {
     assertNotReservedPartId(explicitId);
   }
-  const resolvedId = explicitPartId ?? explicitId ?? defaultId;
+  const resolvedId =
+    explicitPartId ??
+    explicitId ??
+    (typeof defaultId === 'function' ? defaultId() : defaultId);
   assertNotReservedPartId(resolvedId);
   return resolvedId;
 }
@@ -697,8 +740,16 @@ export function executeMcpToolOnEngineState(
     }
 
     case 'create_part': {
-      const newId = resolveOptionalPartIdArg(params, `part_${Date.now()}`);
+      const newId = resolveOptionalPartIdArg(params, () =>
+        generateUniqueAutoPartId(state.parts)
+      );
+      if (state.parts.some((p) => p.id === newId)) {
+        throw new Error(
+          `PART_ALREADY_EXISTS: Part with id '${newId}' already exists`
+        );
+      }
       const partName = resolveOptionalPartNameArg(params, newId);
+      const isFixed = parseOptionalBooleanArg(params.is_fixed, 'is_fixed', false);
       const matId = String(params.material || 'steel_1045');
       const density = getDensity(matId);
       const dag = [
@@ -714,6 +765,7 @@ export function executeMcpToolOnEngineState(
         id: newId,
         name: partName,
         materialId: matId,
+        isFixed,
         dag,
         mesh: evaluateFeatureTree(dag, state.quality, density),
         visible: true,
@@ -721,11 +773,12 @@ export function executeMcpToolOnEngineState(
         rotation: [0, 0, 0],
         scale: [1, 1, 1],
       };
-      state.parts = [...state.parts.filter((p) => p.id !== newId), newPart];
+      state.parts = [...state.parts, newPart];
       state.selectedPartId = newId;
       response = {
         status: 'created',
         part_id: newId,
+        is_fixed: isFixed,
         triangles: newPart.mesh.triangleCount,
         is_watertight: newPart.mesh.isWatertight,
       };
@@ -2435,13 +2488,31 @@ export function executeMcpToolOnEngineState(
     }
 
     case 'import_stl': {
-      const filePath = String(params.file_path || params.filepath || 'output/spur_gear.stl');
+      const explicitFilePath =
+        params.file_path !== undefined
+          ? parseExplicitNonEmptyStringArg(params.file_path, 'file_path')
+          : undefined;
+      const explicitFilepath =
+        params.filepath !== undefined
+          ? parseExplicitNonEmptyStringArg(params.filepath, 'filepath')
+          : undefined;
+      const filePath =
+        explicitFilePath ?? explicitFilepath ?? 'output/spur_gear.stl';
       if (!filePath.toLowerCase().endsWith('.stl')) {
-        throw new Error('import_stl requires a valid .stl file_path');
+        throw new Error(
+          'INVALID_ARGUMENT: import_stl requires a valid .stl file_path'
+        );
       }
-      const partId = resolveOptionalPartIdArg(params, 'imported_stl_part');
+      const partId = resolveOptionalPartIdArg(params, () =>
+        resolveUniqueDefaultImportPartId(state.parts)
+      );
+      if (state.parts.some((p) => p.id === partId)) {
+        throw new Error(
+          `PART_ALREADY_EXISTS: Part with id '${partId}' already exists`
+        );
+      }
       const partName = resolveOptionalPartNameArg(params, partId);
-      const isFixed = Boolean(params.is_fixed);
+      const isFixed = parseOptionalBooleanArg(params.is_fixed, 'is_fixed', false);
       const matId = String(params.material || 'steel_1045');
       const density = getDensity(matId);
       const mesh = createBoxMesh(0.05, 0.05, 0.05, density);
@@ -2466,10 +2537,7 @@ export function executeMcpToolOnEngineState(
         scale: [1, 1, 1],
         nativeStlUrl: filePath.startsWith('/') ? filePath : `/${filePath}`,
       };
-      state.parts = [
-        ...state.parts.filter((p) => p.id !== partId),
-        importedPart,
-      ];
+      state.parts = [...state.parts, importedPart];
       state.selectedPartId = partId;
       response = {
         status: 'imported',

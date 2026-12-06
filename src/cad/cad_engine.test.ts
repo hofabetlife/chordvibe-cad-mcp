@@ -8191,5 +8191,228 @@ describe('MCP-CAD Core Geometry & Topological Verification Suite', () => {
     assert.deepEqual(validGearExplicitAxes.axis, [0, 0, 1]);
     assert.deepEqual(validGearExplicitAxes.axisB, [0, 1, 0]);
   });
+
+  it('verifies P5-T80: create_part persists/validates is_fixed, rejects duplicate part_id with collision-free auto-ID, and import_stl rejects empty/non-string file_path/filepath', () => {
+    const makeEmptyState = (): EngineStateSnapshot => ({
+      parts: [],
+      selectedPartId: '',
+      joints: [],
+      materials: [...DEFAULT_MATERIALS],
+      feaResult: null,
+      physicsFrames: [],
+      quality: 'standard',
+      renderMode: 'shaded',
+    });
+
+    // 1. create_part is_fixed persistence & response (omitted, null, false, true, invalid types)
+    const omittedFixed = executeMcpToolOnEngineState(makeEmptyState(), 'create_part', {
+      part_id: 'part_omitted_fixed',
+    });
+    assert.equal(omittedFixed.response.is_fixed, false);
+    assert.equal(omittedFixed.nextState.parts[0].isFixed, false);
+
+    const nullFixed = executeMcpToolOnEngineState(makeEmptyState(), 'create_part', {
+      part_id: 'part_null_fixed',
+      is_fixed: null,
+    });
+    assert.equal(nullFixed.response.is_fixed, false);
+    assert.equal(nullFixed.nextState.parts[0].isFixed, false);
+
+    const trueFixed = executeMcpToolOnEngineState(makeEmptyState(), 'create_part', {
+      part_id: 'part_true_fixed',
+      is_fixed: true,
+    });
+    assert.equal(trueFixed.response.is_fixed, true);
+    assert.equal(trueFixed.nextState.parts[0].isFixed, true);
+
+    const falseFixed = executeMcpToolOnEngineState(makeEmptyState(), 'create_part', {
+      part_id: 'part_false_fixed',
+      is_fixed: false,
+    });
+    assert.equal(falseFixed.response.is_fixed, false);
+    assert.equal(falseFixed.nextState.parts[0].isFixed, false);
+
+    for (const badBool of ['true', 'false', '', 1, 0, {}, []]) {
+      assert.throws(
+        () =>
+          executeMcpToolOnEngineState(makeEmptyState(), 'create_part', {
+            part_id: 'part_bad_fixed',
+            is_fixed: badBool,
+          }),
+        /INVALID_ARGUMENT: Invalid 'is_fixed': must be a boolean/,
+        `create_part must reject non-boolean is_fixed=${JSON.stringify(badBool)}`
+      );
+      assert.throws(
+        () =>
+          executeMcpToolOnEngineState(makeEmptyState(), 'import_stl', {
+            file_path: 'output/test.stl',
+            part_id: 'stl_bad_fixed',
+            is_fixed: badBool,
+          }),
+        /INVALID_ARGUMENT: Invalid 'is_fixed': must be a boolean/,
+        `import_stl must reject non-boolean is_fixed=${JSON.stringify(badBool)}`
+      );
+    }
+
+    // 2. Duplicate part_id / id rejection in create_part and import_stl (no silent overwrite)
+    const orig = executeMcpToolOnEngineState(makeEmptyState(), 'create_part', {
+      part_id: 'dup_part_id',
+      name: 'Original Part',
+      material: 'aluminum_6061_t6',
+      is_fixed: true,
+    }).nextState;
+
+    assert.throws(
+      () =>
+        executeMcpToolOnEngineState(orig, 'create_part', {
+          part_id: 'dup_part_id',
+          name: 'Overwritten',
+        }),
+      /PART_ALREADY_EXISTS: Part with id 'dup_part_id' already exists/
+    );
+    assert.throws(
+      () =>
+        executeMcpToolOnEngineState(orig, 'create_part', {
+          id: '  dup_part_id  ',
+          name: 'Overwritten via alias',
+        }),
+      /PART_ALREADY_EXISTS: Part with id 'dup_part_id' already exists/
+    );
+    assert.throws(
+      () =>
+        executeMcpToolOnEngineState(orig, 'import_stl', {
+          file_path: 'output/overwrite.stl',
+          part_id: 'dup_part_id',
+        }),
+      /PART_ALREADY_EXISTS: Part with id 'dup_part_id' already exists/
+    );
+    assert.throws(
+      () =>
+        executeMcpToolOnEngineState(orig, 'import_stl', {
+          file_path: 'output/overwrite.stl',
+          id: 'dup_part_id',
+        }),
+      /PART_ALREADY_EXISTS: Part with id 'dup_part_id' already exists/
+    );
+    assert.equal(orig.parts.length, 1);
+    assert.equal(orig.parts[0].name, 'Original Part');
+    assert.equal(orig.parts[0].isFixed, true);
+
+    const stlOrig = executeMcpToolOnEngineState(makeEmptyState(), 'import_stl', {
+      file_path: 'output/first.stl',
+      part_id: 'stl_unique_id',
+    }).nextState;
+    assert.throws(
+      () =>
+        executeMcpToolOnEngineState(stlOrig, 'import_stl', {
+          file_path: 'output/second.stl',
+          part_id: 'stl_unique_id',
+        }),
+      /PART_ALREADY_EXISTS: Part with id 'stl_unique_id' already exists/
+    );
+
+    // 3. Collision-free auto-ID generation in create_part and import_stl within the same millisecond
+    let burstState = makeEmptyState();
+    const seenAutoIds = new Set<string>();
+    for (let i = 0; i < 12; i += 1) {
+      const res = executeMcpToolOnEngineState(burstState, 'create_part', {});
+      const generatedId = String(res.response.part_id);
+      assert.match(generatedId, /^part_\d+$/);
+      assert.equal(seenAutoIds.has(generatedId), false, `Duplicate auto part_id ${generatedId}`);
+      seenAutoIds.add(generatedId);
+      burstState = res.nextState;
+    }
+    assert.equal(burstState.parts.length, 12);
+
+    let stlBurstState = makeEmptyState();
+    const stl1 = executeMcpToolOnEngineState(stlBurstState, 'import_stl', {
+      file_path: 'output/a.stl',
+    });
+    assert.equal(stl1.response.part_id, 'imported_stl_part');
+    stlBurstState = stl1.nextState;
+
+    const stl2 = executeMcpToolOnEngineState(stlBurstState, 'import_stl', {
+      file_path: 'output/b.stl',
+    });
+    assert.equal(stl2.response.part_id, 'imported_stl_part_2');
+    stlBurstState = stl2.nextState;
+
+    const stl3 = executeMcpToolOnEngineState(stlBurstState, 'import_stl', {
+      file_path: 'output/c.stl',
+    });
+    assert.equal(stl3.response.part_id, 'imported_stl_part_3');
+    assert.equal(stl3.nextState.parts.length, 3);
+
+    // 4. import_stl file_path / filepath: omitted fallback vs explicit empty/whitespace/non-string rejection
+    const omittedPathRes = executeMcpToolOnEngineState(makeEmptyState(), 'import_stl', {
+      part_id: 'stl_omitted_path',
+    });
+    assert.equal(omittedPathRes.response.file_path, 'output/spur_gear.stl');
+
+    const trimmedPathRes = executeMcpToolOnEngineState(makeEmptyState(), 'import_stl', {
+      part_id: 'stl_trimmed_path',
+      filepath: '  output/custom_part.stl  ',
+    });
+    assert.equal(trimmedPathRes.response.file_path, 'output/custom_part.stl');
+
+    for (const emptyPath of ['', '   ', '\t\n']) {
+      assert.throws(
+        () =>
+          executeMcpToolOnEngineState(makeEmptyState(), 'import_stl', {
+            file_path: emptyPath,
+          }),
+        /INVALID_ARGUMENT: Argument 'file_path' cannot be empty/
+      );
+      assert.throws(
+        () =>
+          executeMcpToolOnEngineState(makeEmptyState(), 'import_stl', {
+            filepath: emptyPath,
+          }),
+        /INVALID_ARGUMENT: Argument 'filepath' cannot be empty/
+      );
+    }
+
+    for (const badPath of [null, 123, false, true, {}, []]) {
+      assert.throws(
+        () =>
+          executeMcpToolOnEngineState(makeEmptyState(), 'import_stl', {
+            file_path: badPath,
+          }),
+        /INVALID_ARGUMENT: Argument 'file_path' must be a non-empty string/
+      );
+      assert.throws(
+        () =>
+          executeMcpToolOnEngineState(makeEmptyState(), 'import_stl', {
+            filepath: badPath,
+          }),
+        /INVALID_ARGUMENT: Argument 'filepath' must be a non-empty string/
+      );
+    }
+
+    // Shadowed invalid alias must not silently fall back to the other valid alias
+    assert.throws(
+      () =>
+        executeMcpToolOnEngineState(makeEmptyState(), 'import_stl', {
+          file_path: '',
+          filepath: 'output/valid.stl',
+        }),
+      /INVALID_ARGUMENT: Argument 'file_path' cannot be empty/
+    );
+    assert.throws(
+      () =>
+        executeMcpToolOnEngineState(makeEmptyState(), 'import_stl', {
+          file_path: 'output/valid.stl',
+          filepath: 123,
+        }),
+      /INVALID_ARGUMENT: Argument 'filepath' must be a non-empty string/
+    );
+    assert.throws(
+      () =>
+        executeMcpToolOnEngineState(makeEmptyState(), 'import_stl', {
+          file_path: 'output/not_an_stl.obj',
+        }),
+      /INVALID_ARGUMENT: import_stl requires a valid \.stl file_path/
+    );
+  });
 });
 
