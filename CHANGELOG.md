@@ -5,6 +5,9 @@ All notable changes to `chordvibe-cad-mcp` are documented in this file.
 ## [Unreleased] - 2026-12-06
 
 ### Added & Changed
+- **Reset `basePrimitiveNode = null` After `case 'transform'` in TS `evaluateFeatureTree` (`P5-T101`)**:
+  - Updated `case 'transform'` in `evaluateFeatureTree` ([`src/cad/primitives.ts`](src/cad/primitives.ts)) to clear `basePrimitiveNode = null` after `applyTransformToMesh`, preventing subsequent `cut_hole` or `cut_helical_groove` operations from rebuilding an untransformed `cylinder`/`polygon_prism` at the origin and discarding translation, rotation, or scale.
+  - Added regression test `verifies P5-T101` in [`src/cad/cad_engine.test.ts`](src/cad/cad_engine.test.ts) covering `[cylinder, transform, cut_hole]`, `[polygon_prism, transform, cut_hole]`, `[polygon_prism, transform, cut_helical_groove(profile_type: 'v_thread')]`, and end-to-end `add_feature_primitive -> transform_part -> cut_hole` (`6/6` targeted PASS, `189/193` `npm test` with 4 pre-existing `P5-T105` mismatches, `npm run build` PASS).
 - **Auto-Union Sequential Additive Primitives in TS `evaluateFeatureTree` (`P5-T100`)**:
   - Updated `evaluateFeatureTree` in [`src/cad/primitives.ts`](src/cad/primitives.ts) so additive primitive nodes (`box`, `cylinder`, `sphere`, `cone`, `polygon_prism`, `spur_gear`, `revolve`, `wheel_rim`, `helix`/`coil_spring`, `stl_import`, `sculpt_clay_sphere`, `sculpt_bust_blank`) construct `primMesh`, apply per-node `position`/`rotation_deg` locally to `primMesh`, flush any `pendingHoles` on `currentMesh`, and automatically combine via `csgUnionMesh(currentMesh, primMesh, density)` (with `basePrimitiveNode = null`) when `currentMesh !== null`, matching Rust `FeatureTree` semantics (`PROJECT_CONTEXT.md` §4.2).
   - Restricted `stl_import` `existingMesh` fallback in `evaluateFeatureTree` to the root (`!currentMesh`) case so subsequent `stl_import` nodes without `params.mesh` never re-union the existing mesh onto itself.

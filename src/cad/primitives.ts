@@ -3362,6 +3362,7 @@ export function evaluateFeatureTree(
             ? [Number(p.scale[0]), Number(p.scale[1]), Number(p.scale[2])]
             : [1, 1, 1];
           currentMesh = applyTransformToMesh(currentMesh, tr, rot, sc, density);
+          basePrimitiveNode = null;
         }
         break;
       }

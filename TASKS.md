@@ -1,12 +1,12 @@
 # MCP-CAD: План работ и реестр задач (Backlog)
 
 > **Единый источник правды по архитектуре и принятым решениям:** Все фундаментальные архитектурные решения, таблицы систем координат примитивов, семантика Solid DAG и контракты 43 инструментов MCP перенесены и подробно описаны в **[`PROJECT_CONTEXT.md`](PROJECT_CONTEXT.md)** (разделы 4, 5 и 8).  
-> **Пошаговые отчёты о выполненных задачах (`P0-T1..T12`, `P1-T1..T4`, `P2-T1..T40`, `P3-T1..T24`, `P4-T0..T10`, `P5-T1..T71`, `P5-T73..T90`, `P5-T92..T100`):** хранятся в [`docs/agent_tasks/`](docs/agent_tasks/) и сведены в [Разделе 3](#3-архивный-реестр-выполненных-задач-completed-tasks-p0p5).  
+> **Пошаговые отчёты о выполненных задачах (`P0-T1..T12`, `P1-T1..T4`, `P2-T1..T40`, `P3-T1..T24`, `P4-T0..T10`, `P5-T1..T71`, `P5-T73..T90`, `P5-T92..T101`):** хранятся в [`docs/agent_tasks/`](docs/agent_tasks/) и сведены в [Разделе 3](#3-архивный-реестр-выполненных-задач-completed-tasks-p0p5).  
 > **Текущий статус верификации (06.12.2026):**  
-> - **Последняя выполненная задача — `P5-T100`** (автоматическое булево объединение `csgUnionMesh` последовательных аддитивных примитивов `node_idx >= 1` в TS `evaluateFeatureTree` с локальной трансформацией нового примитива, сбросом `pendingHoles` и сбросом `basePrimitiveNode = null` в `src/cad/primitives.ts`, а также регрессионный тест в `src/cad/cad_engine.test.ts`):  
+> - **Последняя выполненная задача — `P5-T101`** (сброс `basePrimitiveNode = null` в ветке `case 'transform'` функции `evaluateFeatureTree` в `src/cad/primitives.ts` и регрессионный тест `verifies P5-T101` в `src/cad/cad_engine.test.ts`):  
 >   - Rust-слой (по `P5-T85`): `cargo test -p mcp-cad-server --lib --no-fail-fast`: **99/99 PASS** (`0 failed`), `cargo test -p mcp-cad-server --test mcp_contract_tests`: **72/72 PASS** (`0 failed`), `cargo clippy -p mcp-cad-server --all-targets`: **0** новых предупреждений (сохраняются 2 предсуществующих в `cad.rs:4868,7900` — `P5-T107`, и 1 в `sculpt_dyntopo.rs:1219` — `P5-T109`); смежные крейты (по `P5-T63`): `mcp-cad-core`: **146/146 PASS**, `mcp-cad-fea`: **78/78**, `mcp-cad-physics`: **47/47**, `mcp-cad-viewer`: **14/14**;  
->   - TS/Frontend-слой (по `P5-T100`): целевой прогон `npx --yes tsx --test --test-name-pattern="verifies P5-T100|verifies P5-T99|verifies P5-T54|verifies P5-T53|verifies P5-T41" src/cad/cad_engine.test.ts`: **5/5 PASS**; `npm run build` (`vite build`): **PASS** (`0` ошибок); `npm run lint` (`tsc --noEmit`): **0** ошибок в изменённом и новом коде (`2` предсуществующих ошибки в `src/cad/__tests__/rust_scene_sync.test.ts:1239,1302` — заведены как `P5-T106`);  
->   - Общий прогон `npm test` (по `P5-T100`, 15 TS-сьютов): **188/192 PASS** (4 предсуществующих падения счётчиков инструментов/воркбенчей после добавления скульптинга в `cad_engine.test.ts` — заведены как `P5-T105`; ещё 2 сьюта `reference_views.test.ts` `5/5` и `sculpt_engine.test.ts` `11/11` пока не подключены в `package.json` — заведено как `P5-T117`).
+>   - TS/Frontend-слой (по `P5-T101`): целевой прогон `npx --yes tsx --test --test-name-pattern="verifies P5-T101|verifies P5-T100|verifies P5-T99|verifies P5-T54|verifies P5-T53|verifies P5-T41" src/cad/cad_engine.test.ts`: **6/6 PASS**; `npm run build` (`vite build`): **PASS** (`0` ошибок); `npm run lint` (`tsc --noEmit`): **0** ошибок в изменённом и новом коде (`2` предсуществующих ошибки в `src/cad/__tests__/rust_scene_sync.test.ts:1239,1302` — заведены как `P5-T106`);  
+>   - Общий прогон `npm test` (по `P5-T101`, 15 TS-сьютов): **189/193 PASS** (4 предсуществующих падения счётчиков инструментов/воркбенчей после добавления скульптинга в `cad_engine.test.ts` — заведены как `P5-T105`; ещё 2 сьюта `reference_views.test.ts` `5/5` и `sculpt_engine.test.ts` `11/11` пока не подключены в `package.json` — заведено как `P5-T117`).
 
 ---
 
@@ -55,7 +55,7 @@
 | **P5-T98** | P5 Web UI / STL | Бесколлизионная генерация `part.id` при повторной загрузке локального STL с тем же именем файла в `handleImportStlFile` (`src/hooks/useScenePresets.ts`, `src/cad/native_bridge.ts`, `src/App.tsx`) | P5-T53 | S | `src/hooks/`, `src/cad/`, `src/App.tsx` | ✅ DONE |
 | **P5-T99** | P5 Live Sync | Защита от двойной трансформации Live-Sync деталей с `dag = [stl_import, transform]` без `params.mesh` при смене материала или качества (`src/types/cad.ts`, `src/cad/live_sync_adapter.ts`, `src/hooks/useLiveSync.ts`, `src/cad/primitives.ts`) | P5-T53 | S | `src/types/`, `src/cad/`, `src/hooks/` | ✅ DONE |
 | **P5-T100** | P5 TS Core | Автоматическое булево объединение (`csgUnionMesh`) последовательных аддитивных примитивов (`node_idx >= 1`) в TS `evaluateFeatureTree` (`src/cad/primitives.ts`) в паритете с Rust `FeatureTree` | P5-T54 | S | `src/cad/` | ✅ DONE |
-| **P5-T101** | P5 TS Core | Сброс `basePrimitiveNode = null` после `case 'transform'` в `evaluateFeatureTree` (`src/cad/primitives.ts`) для сохранения трансформации при последующем `cut_hole`/`cut_helical_groove` | P5-T54 | S | `src/cad/` | 📋 TODO |
+| **P5-T101** | P5 TS Core | Сброс `basePrimitiveNode = null` после `case 'transform'` в `evaluateFeatureTree` (`src/cad/primitives.ts`) для сохранения трансформации при последующем `cut_hole`/`cut_helical_groove` | P5-T54 | S | `src/cad/` | ✅ DONE |
 | **P5-T102** | P5 High-Accuracy FEM | Unit- и интеграционные тесты для `DeformedSurfaceMesh::closest_point_signed_self_contact` (`SelfContactSearchParams`, `contact.rs:1135`) и ветки самоконтакта `DeformablePair` (`body_a == body_b`) в `solve_dynamic_hht_coupled` (`dynamics.rs`) | P5-T55 | S | `mcp-cad-fea` | 📋 TODO |
 | **P5-T103** | P5 High-Accuracy FEM | Изопараметрическое интегрирование объёма и HRZ-согласованные узловые веса `vol_weights` для `TET10` в `build_simulation_boundary_conditions` (`crates/mcp-cad-fea/src/boundary.rs:3690-3703`) | P5-T56 | S | `mcp-cad-fea` | 📋 TODO |
 | **P5-T104** | P5 Contract / Sim | Проброс опций `fracture_topology_mode` (`"element_erosion" \| "face_splitting"`), `face_split_normal_alignment`, `crack_max_penetration_tol`, `crack_self_contact_friction` и телеметрии `total_split_faces` / `split_face_count` / `max_crack_self_penetration_m` / `crack_self_contact_force_n` в `bake_coupled_simulation` и `query_simulation_frame` (`coupled_sim.rs`, `mod.rs`, `docs/MCP_API_REFERENCE.md`) | P5-T57 | S | `mcp-cad-server`, Docs | 📋 TODO |
@@ -75,6 +75,8 @@
 | **P5-T118** | P5 Web UI | Фильтрация `null`-значений параметров DAG в `buildDagInspectorEntries` (`src/cad/dag_inspector.ts:157`) для исключения строк вида `Позиция · null` / `Поворот · null` в `CadLeftSidebar` | — | S | `src/cad/`, `src/components/` | 📋 TODO |
 | **P5-T119** | P5 Web UI | Бесколлизионная генерация `part.id` при добавлении примитивов в `handleAddPrimitive` (`src/hooks/useScenePresets.ts:279`) с учётом существующих ID в `parts` | P5-T98 | S | `src/hooks/` | 📋 TODO |
 | **P5-T120** | P5 Live Sync | Защита от потери `boolean_*` (без `tool_mesh`) и `sculpt_stroke` (без `points`) на запечённых Live-Sync деталях с параметрическим корнем в `evaluateFeatureTree` (`src/cad/primitives.ts`, `crates/mcp-cad-server/src/live_sync.rs`) | P5-T99 | S | `src/cad/`, `mcp-cad-server` | 📋 TODO |
+| **P5-T121** | P5 TS Core | Сброс `basePrimitiveNode = null` при ненулевых `position`/`rotation_deg` у корневого примитива (`node_idx == 0`) в `evaluateFeatureTree` (`src/cad/primitives.ts`) | P5-T101 | S | `src/cad/` | 📋 TODO |
+| **P5-T122** | P5 TS Core | Защита от безусловной перезаписи `currentMesh` в `case 'cut_helical_groove'` (`profile_type === 'circular'`) при `basePrimitiveNode === null` в `evaluateFeatureTree` (`src/cad/primitives.ts`) | P5-T101 | S | `src/cad/` | 📋 TODO |
 | **P6-T1** | P6 Single Engine | Расширение HTTP/Binary/SSE API в `crates/mcp-cad-server` (`GET /api/state`, `GET /api/events`, `GET /api/parts/:id/mesh`, `GET /api/parts/:id/fea-field`, `POST /api/physics/step`, `GET /api/physics/trajectory`, `POST /api/parts/import-stl-bytes`) и проксирование в `server.ts` | P5-T90 | M | `mcp-cad-server`, `server.ts` | 📋 TODO |
 | **P6-T2** | P6 Single Engine | Перевод моделирования, DAG, CSG, параметрических пресетов и STL I/O в Web Studio на Rust API (отказ от `src/cad/primitives.ts` и `src/cad/csg_bsp.ts`) | P6-T1 | M | `src/App.tsx`, `src/cad/`, `src/components/` | 📋 TODO |
 | **P6-T3** | P6 Single Engine | Перевод линейного/нелинейного МКЭ и тепловой карты напряжений во вьюпорте на Rust API (`run_fea_analysis` + `/api/parts/:id/fea-field`, отказ от `src/cad/fea_solver.ts`) | P6-T1 | M | `src/App.tsx`, `src/cad/`, `src/components/` | 📋 TODO |
@@ -261,18 +263,6 @@
 - **Критерии приёмки**:
   - [x] В интерфейсе отсутствуют опечатка «Кирсча», рассогласованные числительные вида «1 узлов» / «1 отверстий» и английские запятые в счётчике треугольников (подтверждено unit-тестами и в браузере).
 - **Компонент**: `src/cad/workbenches.ts`, `src/components/CadRibbonToolbar.tsx`, `src/components/CadRightSidebar.tsx`, `src/components/CadQueryOptimizerPanel.tsx`, `src/cad/query_optimizer.ts`, `src/components/CadStatusBar.tsx`
-
----
-
-#### P5-T101 [S]: Сброс `basePrimitiveNode = null` после `case 'transform'` в `evaluateFeatureTree` (`src/cad/primitives.ts`)
-- **Проблема**:
-  Выявлено при аудите `evaluateFeatureTree` в `P5-T54`: в ветке `case 'transform'` (`src/cad/primitives.ts`) переменная `basePrimitiveNode` не сбрасывается в `null`, поэтому если за `cylinder` или `polygon_prism` следует `transform`, а затем центрированный `cut_hole` или `cut_helical_groove`, быстрые аналитические ветки (`createRevolveMesh` / `createPolygonPrismMesh`) заново пересоздают нетрансформированный примитив из `basePrimitiveNode.params` и теряют ранее применённую трансформацию.
-- **Что сделать**:
-  1. Сбрасывать `basePrimitiveNode = null` в `case 'transform'` после применения нетривиальной трансформации (или после любого `transform`), чтобы последующие вырезы не откатывали геометрию к нетрансформированному примитиву.
-  2. Добавить unit-тест в `src/cad/cad_engine.test.ts`.
-- **Критерии приёмки**:
-  - [ ] Цепочка `[cylinder | polygon_prism, transform, cut_hole]` сохраняет трансформированные координаты и габариты детали после выреза.
-- **Компонент**: `src/cad/primitives.ts`, `src/cad/cad_engine.test.ts`
 
 ---
 
@@ -514,6 +504,30 @@
 - **Критерии приёмки**:
   - [ ] Смена материала или качества на запечённой Live-Sync детали с `dag = [box | sculpt_clay_sphere, boolean_* | sculpt_stroke]` без бинарных буферов сохраняет геометрию и пропорционально масштабирует `mass`/`inertiaTensor`.
 - **Компонент**: `src/cad/primitives.ts`, `src/cad/cad_engine.test.ts`, `crates/mcp-cad-server/src/live_sync.rs`
+
+---
+
+#### P5-T121 [S]: Сброс `basePrimitiveNode = null` при ненулевых `position`/`rotation_deg` у корневого примитива (`node_idx == 0`) в `evaluateFeatureTree` (`src/cad/primitives.ts`)
+- **Проблема**:
+  Выявлено при аудите `evaluateFeatureTree` в ходе `P5-T101`: если первый активный примитив (`currentMesh === null`, например `cylinder` или `polygon_prism`) имеет ненулевые `params.position` или `params.rotation_deg`, ветка `if (primMesh)` применяет `applyTransformToMesh(primMesh, pos, rot, [1, 1, 1], density)`, но затем всё равно сохраняет `basePrimitiveNode = node`. Последующий центрированный `cut_hole` пересоздаст деталь в `(0, 0, 0)` из `basePrimitiveNode.params`, потеряв исходное смещение/поворот примитива.
+- **Что сделать**:
+  1. В `evaluateFeatureTree` (`src/cad/primitives.ts`) присваивать `basePrimitiveNode = hasLocalTransform ? null : node` при инициализации `currentMesh = primMesh`.
+  2. Добавить unit-тест в `src/cad/cad_engine.test.ts`.
+- **Критерии приёмки**:
+  - [ ] Цепочка `[cylinder | polygon_prism (с ненулевыми position/rotation_deg), cut_hole]` сохраняет смещение и поворот детали после выреза.
+- **Компонент**: `src/cad/primitives.ts`, `src/cad/cad_engine.test.ts`
+
+---
+
+#### P5-T122 [S]: Защита от безусловной перезаписи `currentMesh` в `case 'cut_helical_groove'` (`profile_type === 'circular'`) при `basePrimitiveNode === null` (`src/cad/primitives.ts`)
+- **Проблема**:
+  Выявлено при аудите `evaluateFeatureTree` в ходе `P5-T101`: в `case 'cut_helical_groove'` (`src/cad/primitives.ts`) условие `else if (basePrimitiveNode?.type === 'cylinder' || profileType === 'circular')` срабатывает при значении по умолчанию `profile_type = 'circular'` даже тогда, когда `basePrimitiveNode === null` (после `transform`, `boolean_*`, `csgUnionMesh` или на детали с `polygon_prism`). В результате `currentMesh` полностью заменяется новым `createHelicalDrillMesh(...)` в начале координат с потерей предыдущих трансформаций и составной геометрии.
+- **Что сделать**:
+  1. Ограничить быструю замену `createHelicalDrillMesh` случаями совместимого не-трансформированного цилиндрического корня (либо применять накопленную трансформацию / CSG-вычитание поверх `currentMesh`).
+  2. Добавить регрессионный тест в `src/cad/cad_engine.test.ts`.
+- **Критерии приёмки**:
+  - [ ] Вызов `cut_helical_groove` после `transform` или составного `csgUnionMesh` не сбрасывает геометрию к новому цилиндру в `(0, 0, 0)`.
+- **Компонент**: `src/cad/primitives.ts`, `src/cad/cad_engine.test.ts`
 
 ---
 
@@ -828,4 +842,5 @@
 | **P5-T98** | P5 Web UI / STL | Бесколлизионная генерация `part.id` при повторном импорте локального STL (`resolveUniquePartId` и `appendUploadedStlPart` в `src/cad/native_bridge.ts`, учёт `partsRef`/`pendingImportIdsRef` в `handleImportStlFile` в `src/hooks/useScenePresets.ts`, проброс `partsRef` из `src/App.tsx`) + тест `verifies P5-T98` в `src/cad/cad_engine.test.ts` (`5/5` целевых, `185/189` `npm test`, `vite build` PASS); заведена задача `P5-T119` | §5.5, §7 | [`P5-T98-report.md`](docs/agent_tasks/P5-T98-report.md) |
 | **P5-T99** | P5 Live Sync | Маркировка гидратированных Rust Live-Sync STL мешей (`MeshGeometryData.isBakedLiveSyncMesh`, `markBakedLiveSyncMesh` в `src/cad/live_sync_adapter.ts`, вызов в `src/hooks/useLiveSync.ts`) и раннее масштабирование плотности `rescaleMeshForDensity` в `evaluateFeatureTree` (`src/cad/primitives.ts`) для `stl_import` без `params.mesh` и с последующими `transform`/`cut_hole`/CSG + тесты в `live_sync_adapter.test.ts` (`10/10`) и `cad_engine.test.ts` (`5/5` целевых, `187/191` `npm test`, `vite build` PASS); заведена задача `P5-T120` | §4.2, §7 | [`P5-T99-report.md`](docs/agent_tasks/P5-T99-report.md) |
 | **P5-T100** | P5 TS Core | Автоматическое булево объединение (`csgUnionMesh`) последовательных аддитивных примитивов (`node_idx >= 1`) в `evaluateFeatureTree` (`src/cad/primitives.ts`: локальная трансформация `primMesh`, сброс `pendingHoles`, объединение с `currentMesh` и сброс `basePrimitiveNode = null` в паритете с Rust `FeatureTree`) + тест `verifies P5-T100` в `src/cad/cad_engine.test.ts` (`5/5` целевых, `188/192` `npm test`, `vite build` PASS) | §4.2, §7 | [`P5-T100-report.md`](docs/agent_tasks/P5-T100-report.md) |
+| **P5-T101** | P5 TS Core | Сброс `basePrimitiveNode = null` в ветке `case 'transform'` функции `evaluateFeatureTree` (`src/cad/primitives.ts`) для сохранения трансформированной (сдвинутой, повёрнутой, масштабированной) геометрии `cylinder`/`polygon_prism` при последующих `cut_hole`/`cut_helical_groove` + тест `verifies P5-T101` в `src/cad/cad_engine.test.ts` (`6/6` целевых, `189/193` `npm test`, `vite build` PASS); заведены задачи `P5-T121` и `P5-T122` | §4.2, §7 | [`P5-T101-report.md`](docs/agent_tasks/P5-T101-report.md) |
 | **TS-FIX-01** | TS Suite | Синхронизация числа пресетов МКЭ (5) и импортов типов в `src/cad/{cad_engine.test.ts, primitives.ts}` | §7 | — |

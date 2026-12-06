@@ -9233,5 +9233,307 @@ describe('MCP-CAD Core Geometry & Topological Verification Suite', () => {
     assert.ok(Math.abs(disabledSecond.volume - 0.04 ** 3) < 1e-9);
     assert.ok(Math.abs(disabledSecond.boundingBox.max[0] - 0.02) < 1e-6);
   });
+
+  it('verifies P5-T101: resetting basePrimitiveNode after transform preserves translated/rotated/scaled geometry for subsequent cut_hole and cut_helical_groove', () => {
+    const steelDensity = 7850;
+
+    // 1. [cylinder, transform(translation), cut_hole(position=[0,0,0])] must NOT revert cylinder to origin
+    const cylTranslatedHole = evaluateFeatureTree(
+      [
+        {
+          id: 'c1',
+          name: 'Base Cylinder',
+          type: 'cylinder',
+          params: { radius: 0.025, height: 0.08 },
+          enabled: true,
+        },
+        {
+          id: 't1',
+          name: 'Translate +X 100mm',
+          type: 'transform',
+          params: { translation: [0.1, 0, 0] },
+          enabled: true,
+        },
+        {
+          id: 'h1',
+          name: 'Origin Hole',
+          type: 'cut_hole',
+          params: {
+            position: [0, 0, 0],
+            normal: [0, -1, 0],
+            radius: 0.005,
+            depth: 0.08,
+          },
+          enabled: true,
+        },
+      ],
+      'standard',
+      steelDensity
+    );
+    assert.ok(
+      cylTranslatedHole.boundingBox.min[0] > 0.074 &&
+        cylTranslatedHole.boundingBox.max[0] < 0.126 &&
+        Math.abs(cylTranslatedHole.centerOfMass[0] - 0.1) < 1e-4,
+      `Translated cylinder after cut_hole must stay near X=0.1m, got bbox=[${cylTranslatedHole.boundingBox.min[0]}, ${cylTranslatedHole.boundingBox.max[0]}]`
+    );
+
+    // 2. [cylinder, transform(rotation + scale), cut_hole(position=[0,0,0])] preserves rotation & scale while cutting hole
+    const cylRotScaleNoHole = evaluateFeatureTree(
+      [
+        {
+          id: 'c2',
+          name: 'Base Cylinder',
+          type: 'cylinder',
+          params: { radius: 0.02, height: 0.08 },
+          enabled: true,
+        },
+        {
+          id: 't2',
+          name: 'Rotate 90deg Z and Scale',
+          type: 'transform',
+          params: { rotation_deg: [0, 0, 90], scale: [1, 1.5, 1] },
+          enabled: true,
+        },
+      ],
+      'standard',
+      steelDensity
+    );
+    const cylRotScaleWithHole = evaluateFeatureTree(
+      [
+        {
+          id: 'c2',
+          name: 'Base Cylinder',
+          type: 'cylinder',
+          params: { radius: 0.02, height: 0.08 },
+          enabled: true,
+        },
+        {
+          id: 't2',
+          name: 'Rotate 90deg Z and Scale',
+          type: 'transform',
+          params: { rotation_deg: [0, 0, 90], scale: [1, 1.5, 1] },
+          enabled: true,
+        },
+        {
+          id: 'h2',
+          name: 'Centered Bore',
+          type: 'cut_hole',
+          params: {
+            position: [0, 0, 0],
+            normal: [0, -1, 0],
+            radius: 0.005,
+            depth: 0.08,
+          },
+          enabled: true,
+        },
+      ],
+      'standard',
+      steelDensity
+    );
+    assert.ok(
+      cylRotScaleWithHole.boundingBox.max[0] > 0.059 &&
+        cylRotScaleWithHole.boundingBox.max[0] < 0.061 &&
+        cylRotScaleWithHole.boundingBox.max[1] > 0.019 &&
+        cylRotScaleWithHole.boundingBox.max[1] < 0.021,
+      `Rotated+scaled cylinder after cut_hole must preserve swapped/scaled extents, got max=${JSON.stringify(cylRotScaleWithHole.boundingBox.max)}`
+    );
+    const rotScaleAabbVol =
+      (cylRotScaleWithHole.boundingBox.max[0] - cylRotScaleWithHole.boundingBox.min[0]) *
+      (cylRotScaleWithHole.boundingBox.max[1] - cylRotScaleWithHole.boundingBox.min[1]) *
+      (cylRotScaleWithHole.boundingBox.max[2] - cylRotScaleWithHole.boundingBox.min[2]);
+    assert.ok(
+      cylRotScaleWithHole.volume < rotScaleAabbVol - 1e-6 &&
+        cylRotScaleWithHole.eulerGenus >= 1,
+      'Centered cut_hole after transformed cylinder must drill the through-hole inside preserved AABB'
+    );
+    for (let axis = 0; axis < 3; axis++) {
+      assert.ok(
+        Math.abs(cylRotScaleWithHole.boundingBox.min[axis] - cylRotScaleNoHole.boundingBox.min[axis]) < 1e-5 &&
+          Math.abs(cylRotScaleWithHole.boundingBox.max[axis] - cylRotScaleNoHole.boundingBox.max[axis]) < 1e-5,
+        'Centered cut_hole must preserve exact transformed bounding box extents'
+      );
+    }
+
+    // 3. [polygon_prism, transform(translation), cut_hole] preserves translated bounds & cuts hole when aligned
+    const hexTranslatedNoHole = evaluateFeatureTree(
+      [
+        {
+          id: 'p1',
+          name: 'Hex Prism',
+          type: 'polygon_prism',
+          params: { sides: 6, outer_radius: 0.01, height: 0.008, chamfer_radius: 0.0008 },
+          enabled: true,
+        },
+        {
+          id: 't3',
+          name: 'Translate +X 50mm',
+          type: 'transform',
+          params: { translation: [0.05, 0, 0] },
+          enabled: true,
+        },
+      ],
+      'standard',
+      steelDensity
+    );
+    const hexTranslatedOriginHole = evaluateFeatureTree(
+      [
+        {
+          id: 'p1',
+          name: 'Hex Prism',
+          type: 'polygon_prism',
+          params: { sides: 6, outer_radius: 0.01, height: 0.008, chamfer_radius: 0.0008 },
+          enabled: true,
+        },
+        {
+          id: 't3',
+          name: 'Translate +X 50mm',
+          type: 'transform',
+          params: { translation: [0.05, 0, 0] },
+          enabled: true,
+        },
+        {
+          id: 'h3',
+          name: 'Origin Hole',
+          type: 'cut_hole',
+          params: { position: [0, 0, 0], normal: [0, -1, 0], radius: 0.003, depth: 0.02 },
+          enabled: true,
+        },
+      ],
+      'standard',
+      steelDensity
+    );
+    assert.ok(
+      hexTranslatedOriginHole.boundingBox.min[0] > 0.039 &&
+        hexTranslatedOriginHole.boundingBox.max[0] < 0.061 &&
+        Math.abs(hexTranslatedOriginHole.centerOfMass[0] - 0.05) < 1e-4,
+      `Translated polygon_prism after origin cut_hole must stay near X=0.05m`
+    );
+
+    const hexTranslatedAlignedHole = evaluateFeatureTree(
+      [
+        {
+          id: 'p1',
+          name: 'Hex Prism',
+          type: 'polygon_prism',
+          params: { sides: 6, outer_radius: 0.01, height: 0.008, chamfer_radius: 0.0008 },
+          enabled: true,
+        },
+        {
+          id: 't3',
+          name: 'Translate +X 50mm',
+          type: 'transform',
+          params: { translation: [0.05, 0, 0] },
+          enabled: true,
+        },
+        {
+          id: 'h3b',
+          name: 'Aligned Bore',
+          type: 'cut_hole',
+          params: { position: [0.05, 0, 0], normal: [0, -1, 0], radius: 0.003, depth: 0.02 },
+          enabled: true,
+        },
+      ],
+      'standard',
+      steelDensity
+    );
+    const hexAabbVol =
+      (hexTranslatedAlignedHole.boundingBox.max[0] - hexTranslatedAlignedHole.boundingBox.min[0]) *
+      (hexTranslatedAlignedHole.boundingBox.max[1] - hexTranslatedAlignedHole.boundingBox.min[1]) *
+      (hexTranslatedAlignedHole.boundingBox.max[2] - hexTranslatedAlignedHole.boundingBox.min[2]);
+    assert.ok(
+      hexTranslatedAlignedHole.boundingBox.min[0] > 0.039 &&
+        hexTranslatedAlignedHole.boundingBox.max[0] < 0.061 &&
+        hexTranslatedAlignedHole.volume < hexAabbVol - 1e-8 &&
+        hexTranslatedAlignedHole.eulerGenus >= 1,
+      'Aligned cut_hole on translated polygon_prism must drill hole while preserving translated bbox'
+    );
+
+    for (let axis = 0; axis < 3; axis++) {
+      assert.ok(
+        Math.abs(hexTranslatedAlignedHole.boundingBox.min[axis] - hexTranslatedNoHole.boundingBox.min[axis]) < 1e-5 &&
+          Math.abs(hexTranslatedAlignedHole.boundingBox.max[axis] - hexTranslatedNoHole.boundingBox.max[axis]) < 1e-5,
+        'Aligned cut_hole must preserve exact translated polygon_prism bounding box extents'
+      );
+    }
+
+    // 4. [polygon_prism, transform, cut_helical_groove(profile_type: 'v_thread')] must NOT revert to untransformed nut
+    const hexTranslatedNonCircularGroove = evaluateFeatureTree(
+      [
+        {
+          id: 'p2',
+          name: 'Hex Prism',
+          type: 'polygon_prism',
+          params: { sides: 6, outer_radius: 0.01, height: 0.008, chamfer_radius: 0.0008 },
+          enabled: true,
+        },
+        {
+          id: 't4',
+          name: 'Translate +X 50mm',
+          type: 'transform',
+          params: { translation: [0.05, 0, 0] },
+          enabled: true,
+        },
+        {
+          id: 'g1',
+          name: 'Internal Thread',
+          type: 'cut_helical_groove',
+          params: {
+            helix_radius: 0.005,
+            groove_radius: 0.0008,
+            pitch: 0.0015,
+            profile_type: 'v_thread',
+          },
+          enabled: true,
+        },
+      ],
+      'standard',
+      steelDensity
+    );
+    assert.ok(
+      hexTranslatedNonCircularGroove.boundingBox.min[0] > 0.039 &&
+        hexTranslatedNonCircularGroove.boundingBox.max[0] < 0.061,
+      'Non-circular cut_helical_groove after transformed polygon_prism must not revert to untransformed prism'
+    );
+
+    // 5. End-to-end MCP workflow: add_feature_primitive -> transform_part -> cut_hole
+    let state: EngineStateSnapshot = {
+      parts: [],
+      selectedPartId: '',
+      joints: [],
+      materials: [...DEFAULT_MATERIALS],
+      feaResult: null,
+      physicsFrames: [],
+      quality: 'standard',
+      renderMode: 'shaded',
+    };
+    state = executeMcpToolOnEngineState(state, 'add_feature_primitive', {
+      part_id: 'cyl_p5_t101',
+      primitive_type: 'cylinder',
+      params: { radius: 0.02, height: 0.06 },
+      length_unit: 'm',
+    }).nextState;
+    state = executeMcpToolOnEngineState(state, 'transform_part', {
+      part_id: 'cyl_p5_t101',
+      translation: [0.1, 0, 0],
+      scale: [1, 1.5, 1],
+      length_unit: 'm',
+    }).nextState;
+    state = executeMcpToolOnEngineState(state, 'cut_hole', {
+      part_id: 'cyl_p5_t101',
+      position: [0.1, 0, 0],
+      normal: [0, -1, 0],
+      radius: 0.005,
+      depth: 0.1,
+      length_unit: 'm',
+    }).nextState;
+    const mcpPart = state.parts.find((p) => p.id === 'cyl_p5_t101')!;
+    assert.ok(
+      mcpPart.mesh.boundingBox.min[0] > 0.079 &&
+        mcpPart.mesh.boundingBox.max[0] < 0.121 &&
+        mcpPart.mesh.boundingBox.max[1] > 0.044 &&
+        mcpPart.mesh.eulerGenus >= 1,
+      `MCP transform_part -> cut_hole must preserve translation/scale and drill hole, got bbox=${JSON.stringify(mcpPart.mesh.boundingBox)}`
+    );
+  });
 });
 
