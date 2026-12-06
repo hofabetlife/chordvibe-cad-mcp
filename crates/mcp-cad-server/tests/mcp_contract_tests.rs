@@ -14363,3 +14363,225 @@ async fn test_mcp_p5_t85_coupled_sim_strict_json_types() {
         assert_eq!(env["error"]["param"], expected_param);
     }
 }
+
+#[tokio::test]
+async fn test_mcp_p5_t110_spur_gear_add_and_modify_strict_validation() {
+    let state = EngineState::new()
+        .expect("EngineState initialization failed")
+        .into_shared();
+
+    let create_resp = rpc_call(
+        &state,
+        json!({
+            "jsonrpc": "2.0",
+            "id": 11001,
+            "method": "tools/call",
+            "params": {
+                "name": "create_part",
+                "arguments": {
+                    "part_id": "gear_p5_t110_rpc",
+                    "name": "P5-T110 Spur Gear",
+                    "material": "steel_structural_aisi1020"
+                }
+            }
+        }),
+    )
+    .await;
+    assert_ne!(create_resp["result"]["isError"], json!(true));
+
+    // 1. Invalid add_feature_primitive("spur_gear") calls must return INVALID_ARGUMENT
+    let add_invalid_cases = [
+        (
+            "pressure_angle_deg",
+            json!({ "module": 2.0, "teeth": 20, "face_width": 15.0, "pressure_angle_deg": 0.0 }),
+        ),
+        (
+            "pressure_angle_deg",
+            json!({ "module": 2.0, "teeth": 20, "face_width": 15.0, "pressure_angle_deg": 90.0 }),
+        ),
+        (
+            "pressure_angle_deg",
+            json!({ "module": 2.0, "teeth": 20, "face_width": 15.0, "pressure_angle_deg": "20" }),
+        ),
+        (
+            "pressure_angle",
+            json!({ "module": 2.0, "teeth": 20, "face_width": 15.0, "pressure_angle_deg": 20.0, "pressure_angle": "bad" }),
+        ),
+        (
+            "module",
+            json!({ "module": 0.0, "teeth": 20, "face_width": 15.0 }),
+        ),
+        (
+            "teeth",
+            json!({ "module": 2.0, "teeth": 2, "face_width": 15.0 }),
+        ),
+        (
+            "teeth",
+            json!({ "module": 2.0, "teeth": 20.5, "face_width": 15.0 }),
+        ),
+        (
+            "face_width",
+            json!({ "module": 2.0, "teeth": 20, "face_width": -5.0 }),
+        ),
+        (
+            "bore_diameter",
+            json!({ "module": 2.0, "teeth": 20, "face_width": 15.0, "bore_diameter": -2.0 }),
+        ),
+        (
+            "hub_diameter",
+            json!({ "module": 2.0, "teeth": 20, "face_width": 15.0, "hub_diameter": "25" }),
+        ),
+    ];
+
+    for (idx, (expected_param, bad_params)) in add_invalid_cases.iter().enumerate() {
+        let resp = rpc_call(
+            &state,
+            json!({
+                "jsonrpc": "2.0",
+                "id": 11010 + idx as i64,
+                "method": "tools/call",
+                "params": {
+                    "name": "add_feature_primitive",
+                    "arguments": {
+                        "part_id": "gear_p5_t110_rpc",
+                        "primitive_type": "spur_gear",
+                        "params": bad_params
+                    }
+                }
+            }),
+        )
+        .await;
+        assert_eq!(
+            resp["result"]["isError"],
+            json!(true),
+            "add_feature_primitive must reject {bad_params}"
+        );
+        let env = parse_error_envelope(&resp);
+        assert_eq!(env.error.code, "INVALID_ARGUMENT");
+        assert_eq!(env.error.param.as_deref(), Some(*expected_param));
+    }
+
+    // 2. Valid add_feature_primitive("spur_gear") succeeds
+    let add_ok_resp = rpc_call(
+        &state,
+        json!({
+            "jsonrpc": "2.0",
+            "id": 11030,
+            "method": "tools/call",
+            "params": {
+                "name": "add_feature_primitive",
+                "arguments": {
+                    "part_id": "gear_p5_t110_rpc",
+                    "primitive_type": "spur_gear",
+                    "params": {
+                        "module": 2.0,
+                        "teeth": 20,
+                        "face_width": 15.0,
+                        "pressure_angle_deg": 20.0,
+                        "bore_diameter": 10.0,
+                        "keyway_width": null
+                    }
+                }
+            }
+        }),
+    )
+    .await;
+    assert_ne!(add_ok_resp["result"]["isError"], json!(true));
+    let add_ok_data: Value =
+        serde_json::from_str(add_ok_resp["result"]["content"][0]["text"].as_str().unwrap())
+            .unwrap();
+    let feat_id = add_ok_data["feature_id"].as_str().unwrap().to_string();
+    assert_eq!(add_ok_data["revision"], 1);
+
+    // 3. Invalid modify_feature(AddSpurGear) overrides must return INVALID_ARGUMENT without mutating revision
+    let modify_invalid_cases = [
+        ("pressure_angle_deg", json!({ "pressure_angle_deg": 0.0 })),
+        ("pressure_angle_deg", json!({ "pressure_angle_deg": -5.0 })),
+        ("pressure_angle_deg", json!({ "pressure_angle_deg": 90.0 })),
+        ("pressure_angle_deg", json!({ "pressure_angle_deg": "14.5" })),
+        ("pressure_angle", json!({ "pressure_angle": true })),
+        ("module", json!({ "module": "3" })),
+        ("teeth", json!({ "teeth": 2 })),
+        ("face_width", json!({ "face_width": 0.0 })),
+        ("bore_radius", json!({ "bore_radius": -1.0 })),
+        ("hub_length", json!({ "hub_length": "10" })),
+    ];
+
+    for (idx, (expected_param, bad_override)) in modify_invalid_cases.iter().enumerate() {
+        let resp = rpc_call(
+            &state,
+            json!({
+                "jsonrpc": "2.0",
+                "id": 11040 + idx as i64,
+                "method": "tools/call",
+                "params": {
+                    "name": "modify_feature",
+                    "arguments": {
+                        "part_id": "gear_p5_t110_rpc",
+                        "feature_id": feat_id,
+                        "params": bad_override
+                    }
+                }
+            }),
+        )
+        .await;
+        assert_eq!(
+            resp["result"]["isError"],
+            json!(true),
+            "modify_feature must reject {bad_override}"
+        );
+        let env = parse_error_envelope(&resp);
+        assert_eq!(env.error.code, "INVALID_ARGUMENT");
+        assert_eq!(env.error.param.as_deref(), Some(*expected_param));
+    }
+
+    // 4. Valid modify_feature updates pressure_angle_deg to 14.5 while null preserves bore_radius
+    let mod_ok_resp = rpc_call(
+        &state,
+        json!({
+            "jsonrpc": "2.0",
+            "id": 11060,
+            "method": "tools/call",
+            "params": {
+                "name": "modify_feature",
+                "arguments": {
+                    "part_id": "gear_p5_t110_rpc",
+                    "feature_id": feat_id,
+                    "params": {
+                        "pressure_angle_deg": 14.5,
+                        "bore_radius": null
+                    }
+                }
+            }
+        }),
+    )
+    .await;
+    assert_ne!(mod_ok_resp["result"]["isError"], json!(true));
+    let mod_ok_data: Value =
+        serde_json::from_str(mod_ok_resp["result"]["content"][0]["text"].as_str().unwrap())
+            .unwrap();
+    assert_eq!(mod_ok_data["revision"], 2);
+
+    let dag_resp = rpc_call(
+        &state,
+        json!({
+            "jsonrpc": "2.0",
+            "id": 11061,
+            "method": "tools/call",
+            "params": {
+                "name": "get_feature_tree",
+                "arguments": {
+                    "part_id": "gear_p5_t110_rpc"
+                }
+            }
+        }),
+    )
+    .await;
+    assert_ne!(dag_resp["result"]["isError"], json!(true));
+    let dag_data: Value =
+        serde_json::from_str(dag_resp["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+    assert_eq!(dag_data["revision"], 2);
+    let op = &dag_data["dag"][0]["op"]["AddSpurGear"];
+    assert!((op["pressure_angle_deg"].as_f64().unwrap() - 14.5).abs() < 1e-9);
+    assert!((op["bore_radius"].as_f64().unwrap() - 5.0).abs() < 1e-9);
+}

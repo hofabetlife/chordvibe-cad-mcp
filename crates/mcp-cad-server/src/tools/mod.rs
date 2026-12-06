@@ -113,10 +113,10 @@ pub fn list_tools() -> Vec<ToolDefinition> {
                             "width_across_flats": { "type": "number", "description": "Width across flats (S, e.g. wrench size for nuts/bolts) in active length_unit (mm by default, or m)" },
                             "chamfer": { "type": "number", "description": "Optional conical end chamfer size (30-degree DIN 934 chamfer) in active length_unit (mm by default, or m)" },
                             "chamfer_radius": { "type": "number", "description": "Alias for chamfer size on polygon_prism in active length_unit (mm by default, or m)" },
-                            "module": { "type": "number", "description": "Spur gear module (m) in active length_unit (mm by default, e.g. 2.0 for 2 mm module, or 0.002 when length_unit='m')" },
-                            "teeth": { "type": "integer", "description": "Number of gear teeth (dimensionless integer z, e.g. 20)" },
-                            "pressure_angle_deg": { "type": "number", "description": "Pressure angle in degrees (deg, default 20.0)" },
-                            "face_width": { "type": "number", "description": "Gear face width (thickness along gear axis) in active length_unit (mm by default, or m)" },
+                            "module": { "type": "number", "description": "Spur gear module (m > 0) in active length_unit (mm by default, e.g. 2.0 for 2 mm module, or 0.002 when length_unit='m')" },
+                            "teeth": { "type": "integer", "description": "Number of gear teeth (dimensionless integer z >= 3, e.g. 20)" },
+                            "pressure_angle_deg": { "type": "number", "description": "Pressure angle in degrees in range (0.0, 90.0) (deg, default 20.0)" },
+                            "face_width": { "type": "number", "description": "Gear face width (thickness along gear axis, > 0) in active length_unit (mm by default, or m)" },
                             "bore_radius": { "type": "number", "description": "Optional shaft bore hole radius in active length_unit (mm by default, or m)" },
                             "bore_diameter": { "type": "number", "description": "Optional shaft bore hole diameter in active length_unit (mm by default, or m)" },
                             "keyway_width": { "type": "number", "description": "Optional DIN 6885 keyway slot width in active length_unit (mm by default, or m)" },
@@ -263,7 +263,7 @@ pub fn list_tools() -> Vec<ToolDefinition> {
         // 6. modify_feature
         ToolDefinition {
             name: "modify_feature".to_string(),
-            description: "Edits parameters of an existing step in the part's parametric history DAG and rebuilds the 3D solid mesh, incrementing part.revision (which marks prior FEA results 'STALE'). Units: linear dimensions and positions in active length_unit ('mm' by default, or 'm'); angles in degrees (deg). Example: {\"part_id\": \"bracket_1\", \"feature_id\": \"00000000-0000-0000-0000-000000000001\", \"params\": {\"width\": 120.0, \"height\": 25.0, \"depth\": 20.0}}. Common errors: PART_NOT_FOUND, FEATURE_NOT_FOUND (unknown feature_id), INVALID_ARGUMENT (invalid parameter values). Next step: call 'validate_mesh', then re-run 'run_fea_analysis' if structural requirements are active, and 'check_requirements'.".to_string(),
+            description: "Edits parameters of an existing step in the part's parametric history DAG and rebuilds the 3D solid mesh, incrementing part.revision (which marks prior FEA results 'STALE'). Units: linear dimensions and positions in active length_unit ('mm' by default, or 'm'); angles in degrees (deg). Example: {\"part_id\": \"bracket_1\", \"feature_id\": \"00000000-0000-0000-0000-000000000001\", \"params\": {\"width\": 120.0, \"height\": 25.0, \"depth\": 20.0}}. Common errors: PART_NOT_FOUND, FEATURE_NOT_FOUND (unknown feature_id), INVALID_ARGUMENT (invalid parameter values or types, e.g. spur_gear module/face_width <= 0, teeth < 3, or pressure_angle_deg outside (0.0, 90.0)). Next step: call 'validate_mesh', then re-run 'run_fea_analysis' if structural requirements are active, and 'check_requirements'.".to_string(),
             input_schema: json!({
                 "type": "object",
                 "properties": {

@@ -426,7 +426,7 @@
 - `"sphere"`: `{"radius": number, "sectors"?: integer, "stacks"?: integer}`
 - `"cone"`: `{"radius_bottom": number, "radius_top"?: number, "height": number, "segments"?: integer}`
 - `"polygon_prism"`: `{"height": number, "sides"?: integer, "width_across_flats"?: number, "radius"?: number, "outer_radius"?: number, "chamfer"?: number, "chamfer_radius"?: number}` (правильная призма для гаек/болтов с коническими торцевыми фасками 30° по DIN 934; поддерживаются алиасы `outer_radius` для `radius` и `chamfer_radius` для `chamfer`)
-- `"spur_gear"`: `{"module": number, "teeth": integer, "face_width": number, "pressure_angle_deg"?: number, "bore_radius"?: number, "bore_diameter"?: number, "keyway_width"?: number, "keyway_depth"?: number, "hub_diameter"?: number, "hub_length"?: number}` (прямозубая цилиндрическая шестерня с точным эвольвентным профилем по DIN 867 / ISO 53, опциональной ступицей и шпоночным пазом DIN 6885)
+- `"spur_gear"`: `{"module": number, "teeth": integer, "face_width": number, "pressure_angle_deg"?: number, "bore_radius"?: number, "bore_diameter"?: number, "keyway_width"?: number, "keyway_depth"?: number, "hub_diameter"?: number, "hub_length"?: number}` (прямозубая цилиндрическая шестерня с точным эвольвентным профилем по DIN 867 / ISO 53, опциональной ступицей и шпоночным пазом DIN 6885; допустимые значения: `module > 0`, `teeth >= 3`, `face_width > 0`, `pressure_angle_deg` в `(0.0, 90.0)`, по умолчанию `20.0`, опциональные размеры `>= 0`)
 - `"revolve"`: `{"profile": [[r, z], ...], "inner_radius"?: number, "angle_deg"?: number, "segments"?: integer}` (тело вращения 2D-профиля вокруг оси Z; при задании 2-точечной внешней образующей `[[r0, z0], [r1, z1]]` и `inner_radius` автоматически формируется 4-точечный кольцевой профиль `[[inner_r, z0], [r0, z0], [r1, z1], [inner_r, z1]]`; угол поворота `angle_deg` по умолчанию 360°, с плоскими крышками для углов < 360°)
 - `"wheel_rim"`: `{"rim_diameter": number, "rim_width": number, "flange_diameter"?: number, "hub_diameter"?: number, "hub_bore_diameter"?: number, "pcd_diameter"?: number, "bolt_holes_count"?: integer, "bolt_hole_diameter"?: number, "spokes_count"?: integer, "spoke_width"?: number, "spoke_thickness"?: number, "offset_et"?: number}` (параметрический легкосплавный колесный диск со ступенчатым ободом, закраинами, монтажным ручьем, ступицей, PCD разболтовкой и спицами с открытыми окнами вентиляции тормозов)
 - `"helix"` (алиас `"coil_spring"`): `{"helix_radius": number, "wire_radius": number, "pitch"?: number, "height"?: number, "turns"?: number, "starts"?: integer, "is_right_hand"?: boolean}` (водонепроницаемая аддитивная винтовая спираль / цилиндрическая пружина из круглой проволоки, центрированная по $Z \in [-height/2, +height/2]$; поддерживаются алиасы `coil_radius`/`mean_diameter`/`coil_diameter`, `wire_diameter`/`tube_radius`, `free_length`, `active_coils`; достаточно задать любые 2 из `pitch`, `height`, `turns`; именованные грани: `cap_bottom`, `cap_top`, `side`)
@@ -533,7 +533,7 @@
 |---|---|---|---|
 | `part_id` | `string` | Да | Идентификатор целевой детали |
 | `feature_id` | `string` | Да | UUID узла в дереве операций |
-| `params` | `object` | Да | Обновленный набор геометрических параметров |
+| `params` | `object` | Да | Обновлённый набор геометрических параметров (с теми же ограничениями типов и диапазонов, что и при создании фичи; например для `spur_gear`: `module > 0`, `teeth >= 3`, `face_width > 0`, `pressure_angle_deg` в `(0.0, 90.0)`, опциональные размеры `>= 0`) |
 
 #### Пример запроса
 ```json

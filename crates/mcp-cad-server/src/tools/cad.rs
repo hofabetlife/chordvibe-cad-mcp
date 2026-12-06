@@ -50,6 +50,125 @@ fn parse_opt_f64_strict(args: &Value, field: &str) -> Result<Option<f64>, Server
         })
 }
 
+/// Strictly parses an optional finite non-negative `f64` argument by key (`None` or `Value::Null` => `Ok(None)`).
+fn parse_opt_nonneg_f64_strict(args: &Value, field: &str) -> Result<Option<f64>, ServerError> {
+    let Some(val) = parse_opt_f64_strict(args, field)? else {
+        return Ok(None);
+    };
+    if val < 0.0 {
+        return Err(ServerError::InvalidArgument(format!(
+            "Parameter '{field}' must be non-negative"
+        )));
+    }
+    Ok(Some(val))
+}
+
+/// Existing `FeatureOp::AddSpurGear` dimensional defaults used when modifying a gear feature.
+struct SpurGearDefaults {
+    module: f64,
+    teeth: usize,
+    pressure_angle_deg: f64,
+    face_width: f64,
+    bore_radius: Option<f64>,
+    keyway_width: Option<f64>,
+    keyway_depth: Option<f64>,
+    hub_diameter: Option<f64>,
+    hub_length: Option<f64>,
+}
+
+/// Strictly parses and validates `spur_gear` parameters for `add_feature_primitive` and `modify_feature`.
+fn parse_spur_gear_feature_op(
+    params: &Value,
+    k_to_m: f64,
+    existing: Option<SpurGearDefaults>,
+    position: Option<[f64; 3]>,
+    rotation_deg: Option<[f64; 3]>,
+    extra_dims_m: &mut Vec<f64>,
+) -> Result<FeatureOp, ServerError> {
+    let module = parse_opt_f64_aliases_strict(params, &["module", "m"])?
+        .map(|m| m * k_to_m)
+        .or_else(|| existing.as_ref().map(|e| e.module))
+        .ok_or_else(|| ServerError::InvalidArgument("Spur gear requires 'module'".to_string()))?;
+    if !module.is_finite() || module <= 1e-9 {
+        return Err(ServerError::InvalidArgument(
+            "Module 'module' must be positive and non-zero".to_string(),
+        ));
+    }
+
+    let teeth = parse_opt_u64_aliases_strict(params, &["teeth", "z"])?
+        .map(|z| {
+            usize::try_from(z).map_err(|_| {
+                ServerError::InvalidArgument("Parameter 'teeth' is out of range".to_string())
+            })
+        })
+        .transpose()?
+        .or_else(|| existing.as_ref().map(|e| e.teeth))
+        .ok_or_else(|| ServerError::InvalidArgument("Spur gear requires 'teeth'".to_string()))?;
+    if teeth < 3 {
+        return Err(ServerError::InvalidArgument(
+            "Teeth count 'teeth' must be at least 3".to_string(),
+        ));
+    }
+
+    let pressure_angle_deg =
+        parse_opt_f64_aliases_strict(params, &["pressure_angle_deg", "pressure_angle"])?
+            .or_else(|| existing.as_ref().map(|e| e.pressure_angle_deg))
+            .unwrap_or(20.0);
+    if !pressure_angle_deg.is_finite() || pressure_angle_deg <= 0.0 || pressure_angle_deg >= 90.0 {
+        return Err(ServerError::InvalidArgument(
+            "Parameter 'pressure_angle_deg' must be in range (0.0, 90.0) degrees".to_string(),
+        ));
+    }
+
+    let face_width = parse_opt_f64_aliases_strict(params, &["face_width", "width", "b"])?
+        .map(|w| w * k_to_m)
+        .or_else(|| existing.as_ref().map(|e| e.face_width))
+        .ok_or_else(|| {
+            ServerError::InvalidArgument("Spur gear requires 'face_width'".to_string())
+        })?;
+    if !face_width.is_finite() || face_width <= 1e-9 {
+        return Err(ServerError::InvalidArgument(
+            "Face width 'face_width' must be positive and non-zero".to_string(),
+        ));
+    }
+
+    let bore_radius_opt = parse_opt_nonneg_f64_strict(params, "bore_radius")?;
+    let bore_diameter_opt = parse_opt_nonneg_f64_strict(params, "bore_diameter")?;
+    let bore_radius = bore_radius_opt
+        .or_else(|| bore_diameter_opt.map(|d| d * 0.5))
+        .map(|r| r * k_to_m)
+        .or_else(|| existing.as_ref().and_then(|e| e.bore_radius));
+
+    let keyway_width = parse_opt_nonneg_f64_strict(params, "keyway_width")?
+        .map(|w| w * k_to_m)
+        .or_else(|| existing.as_ref().and_then(|e| e.keyway_width));
+    let keyway_depth = parse_opt_nonneg_f64_strict(params, "keyway_depth")?
+        .map(|d| d * k_to_m)
+        .or_else(|| existing.as_ref().and_then(|e| e.keyway_depth));
+    let hub_diameter = parse_opt_nonneg_f64_strict(params, "hub_diameter")?
+        .map(|d| d * k_to_m)
+        .or_else(|| existing.as_ref().and_then(|e| e.hub_diameter));
+    let hub_length = parse_opt_nonneg_f64_strict(params, "hub_length")?
+        .map(|l| l * k_to_m)
+        .or_else(|| existing.as_ref().and_then(|e| e.hub_length));
+
+    extra_dims_m.extend_from_slice(&[module * (teeth as f64), face_width]);
+
+    Ok(FeatureOp::AddSpurGear {
+        module,
+        teeth,
+        pressure_angle_deg,
+        face_width,
+        bore_radius,
+        keyway_width,
+        keyway_depth,
+        hub_diameter,
+        hub_length,
+        position,
+        rotation_deg,
+    })
+}
+
 /// Strictly parses an optional string argument by key (`None` or `Value::Null` => `Ok(None)`).
 fn parse_opt_str_strict<'a>(args: &'a Value, field: &str) -> Result<Option<&'a str>, ServerError> {
     let Some(v) = args.get(field) else {
@@ -854,68 +973,14 @@ pub fn add_feature_primitive(args: &Value, state: &mut EngineState) -> Result<Va
                 rotation_deg,
             }
         }
-        "spur_gear" => {
-            let module = params
-                .get("module")
-                .or_else(|| params.get("m"))
-                .and_then(|v| v.as_f64())
-                .ok_or_else(|| ServerError::InvalidArgument("Spur gear requires 'module'".to_string()))?
-                * k_to_m;
-            let teeth = params
-                .get("teeth")
-                .or_else(|| params.get("z"))
-                .and_then(|v| v.as_u64())
-                .ok_or_else(|| ServerError::InvalidArgument("Spur gear requires 'teeth'".to_string()))? as usize;
-            let pressure_angle_deg = params
-                .get("pressure_angle_deg")
-                .or_else(|| params.get("pressure_angle"))
-                .and_then(|v| v.as_f64())
-                .unwrap_or(20.0);
-            let face_width = params
-                .get("face_width")
-                .or_else(|| params.get("width"))
-                .or_else(|| params.get("b"))
-                .and_then(|v| v.as_f64())
-                .ok_or_else(|| ServerError::InvalidArgument("Spur gear requires 'face_width'".to_string()))?
-                * k_to_m;
-            let bore_radius = params
-                .get("bore_radius")
-                .and_then(|v| v.as_f64())
-                .or_else(|| params.get("bore_diameter").and_then(|v| v.as_f64()).map(|d| d * 0.5))
-                .map(|r| r * k_to_m);
-            let keyway_width = params
-                .get("keyway_width")
-                .and_then(|v| v.as_f64())
-                .map(|w| w * k_to_m);
-            let keyway_depth = params
-                .get("keyway_depth")
-                .and_then(|v| v.as_f64())
-                .map(|d| d * k_to_m);
-            let hub_diameter = params
-                .get("hub_diameter")
-                .and_then(|v| v.as_f64())
-                .map(|d| d * k_to_m);
-            let hub_length = params
-                .get("hub_length")
-                .and_then(|v| v.as_f64())
-                .map(|l| l * k_to_m);
-
-            extra_dims_m.extend_from_slice(&[module * (teeth as f64), face_width]);
-
-            FeatureOp::AddSpurGear {
-                module,
-                teeth,
-                pressure_angle_deg,
-                face_width,
-                bore_radius,
-                keyway_width,
-                keyway_depth,
-                hub_diameter,
-                hub_length,
-                position,
-                rotation_deg,
-            }
-        }
+        "spur_gear" => parse_spur_gear_feature_op(
+            params,
+            k_to_m,
+            None,
+            position,
+            rotation_deg,
+            &mut extra_dims_m,
+        )?,
         "revolve" => {
             let profile_val = params
                 .get("profile")
@@ -1784,38 +1849,29 @@ pub fn modify_feature(args: &Value, state: &mut EngineState) -> Result<Value, Se
                 position,
                 rotation_deg,
             } => {
-                let new_m = params.get("module").or_else(|| params.get("m")).and_then(|v| v.as_f64()).map(|m| m * k_to_m).unwrap_or(*module);
-                let new_z = params.get("teeth").or_else(|| params.get("z")).and_then(|v| v.as_u64()).map(|z| z as usize).unwrap_or(*teeth);
-                let new_pa = params.get("pressure_angle_deg").or_else(|| params.get("pressure_angle")).and_then(|v| v.as_f64()).unwrap_or(*pressure_angle_deg);
-                let new_fw = params.get("face_width").or_else(|| params.get("width")).or_else(|| params.get("b")).and_then(|v| v.as_f64()).map(|w| w * k_to_m).unwrap_or(*face_width);
-                let new_bore = params.get("bore_radius").and_then(|v| v.as_f64())
-                    .or_else(|| params.get("bore_diameter").and_then(|v| v.as_f64()).map(|d| d * 0.5))
-                    .map(|r| r * k_to_m)
-                    .or(*bore_radius);
-                let new_kw = params.get("keyway_width").and_then(|v| v.as_f64()).map(|w| w * k_to_m).or(*keyway_width);
-                let new_kd = params.get("keyway_depth").and_then(|v| v.as_f64()).map(|d| d * k_to_m).or(*keyway_depth);
-                let new_hd = params.get("hub_diameter").and_then(|v| v.as_f64()).map(|d| d * k_to_m).or(*hub_diameter);
-                let new_hl = params.get("hub_length").and_then(|v| v.as_f64()).map(|l| l * k_to_m).or(*hub_length);
                 let pos = parse_vec3(params, "position").map(|p| scale_vec3(p, k_to_m)).or(*position);
                 let rot = parse_vec3(params, "rotation_deg")
                     .or_else(|| parse_vec3(params, "rotation_rpy_deg"))
                     .or(*rotation_deg);
 
-                extra_dims_m.extend_from_slice(&[new_m * (new_z as f64), new_fw]);
-
-                FeatureOp::AddSpurGear {
-                    module: new_m,
-                    teeth: new_z,
-                    pressure_angle_deg: new_pa,
-                    face_width: new_fw,
-                    bore_radius: new_bore,
-                    keyway_width: new_kw,
-                    keyway_depth: new_kd,
-                    hub_diameter: new_hd,
-                    hub_length: new_hl,
-                    position: pos,
-                    rotation_deg: rot,
-                }
+                parse_spur_gear_feature_op(
+                    params,
+                    k_to_m,
+                    Some(SpurGearDefaults {
+                        module: *module,
+                        teeth: *teeth,
+                        pressure_angle_deg: *pressure_angle_deg,
+                        face_width: *face_width,
+                        bore_radius: *bore_radius,
+                        keyway_width: *keyway_width,
+                        keyway_depth: *keyway_depth,
+                        hub_diameter: *hub_diameter,
+                        hub_length: *hub_length,
+                    }),
+                    pos,
+                    rot,
+                    &mut extra_dims_m,
+                )?
             }
             FeatureOp::AddRevolve { profile, angle_deg, segments, position, rotation_deg } => {
                 let inner_r_opt = params.get("inner_radius").and_then(|v| v.as_f64());
@@ -8500,5 +8556,227 @@ mod tests {
         assert_eq!(state.parts.get("imported_p5t64").unwrap().name, "Trimmed STL Part");
 
         let _ = std::fs::remove_dir_all(tmp_dir);
+    }
+
+    #[test]
+    fn test_p5_t110_spur_gear_add_and_modify_strict_types_and_ranges() {
+        let mut state = EngineState::new().unwrap();
+        create_part(
+            &json!({
+                "part_id": "gear_p5_t110",
+                "name": "Strict Spur Gear",
+                "material": "steel_structural_aisi1020"
+            }),
+            &mut state,
+        )
+        .unwrap();
+
+        let base_params = || {
+            json!({
+                "module": 2.0,
+                "teeth": 20,
+                "face_width": 15.0,
+                "pressure_angle_deg": 20.0
+            })
+        };
+
+        // 1. add_feature_primitive("spur_gear") rejects invalid ranges, types, and shadowed aliases
+        let add_invalid_cases: Vec<(&str, Value)> = vec![
+            ("pressure_angle_deg", json!({ "module": 2.0, "teeth": 20, "face_width": 15.0, "pressure_angle_deg": 0.0 })),
+            ("pressure_angle_deg", json!({ "module": 2.0, "teeth": 20, "face_width": 15.0, "pressure_angle_deg": -20.0 })),
+            ("pressure_angle_deg", json!({ "module": 2.0, "teeth": 20, "face_width": 15.0, "pressure_angle_deg": 90.0 })),
+            ("pressure_angle_deg", json!({ "module": 2.0, "teeth": 20, "face_width": 15.0, "pressure_angle_deg": 120.0 })),
+            ("pressure_angle_deg", json!({ "module": 2.0, "teeth": 20, "face_width": 15.0, "pressure_angle_deg": "20" })),
+            ("pressure_angle_deg", json!({ "module": 2.0, "teeth": 20, "face_width": 15.0, "pressure_angle_deg": "" })),
+            ("pressure_angle_deg", json!({ "module": 2.0, "teeth": 20, "face_width": 15.0, "pressure_angle_deg": true })),
+            ("pressure_angle_deg", json!({ "module": 2.0, "teeth": 20, "face_width": 15.0, "pressure_angle_deg": [] })),
+            ("pressure_angle_deg", json!({ "module": 2.0, "teeth": 20, "face_width": 15.0, "pressure_angle_deg": {} })),
+            ("pressure_angle_deg", json!({ "module": 2.0, "teeth": 20, "face_width": 15.0, "pressure_angle": 0.0 })),
+            ("pressure_angle_deg", json!({ "module": 2.0, "teeth": 20, "face_width": 15.0, "pressure_angle": 90.0 })),
+            ("pressure_angle", json!({ "module": 2.0, "teeth": 20, "face_width": 15.0, "pressure_angle": "20" })),
+            ("pressure_angle", json!({ "module": 2.0, "teeth": 20, "face_width": 15.0, "pressure_angle_deg": 20.0, "pressure_angle": "bad" })),
+            ("module", json!({ "module": 0.0, "teeth": 20, "face_width": 15.0 })),
+            ("module", json!({ "module": -2.0, "teeth": 20, "face_width": 15.0 })),
+            ("module", json!({ "module": "2.0", "teeth": 20, "face_width": 15.0 })),
+            ("module", json!({ "module": true, "teeth": 20, "face_width": 15.0 })),
+            ("m", json!({ "module": 2.0, "m": "bad", "teeth": 20, "face_width": 15.0 })),
+            ("teeth", json!({ "module": 2.0, "teeth": 0, "face_width": 15.0 })),
+            ("teeth", json!({ "module": 2.0, "teeth": 2, "face_width": 15.0 })),
+            ("teeth", json!({ "module": 2.0, "teeth": 20.5, "face_width": 15.0 })),
+            ("teeth", json!({ "module": 2.0, "teeth": -5, "face_width": 15.0 })),
+            ("teeth", json!({ "module": 2.0, "teeth": "20", "face_width": 15.0 })),
+            ("teeth", json!({ "module": 2.0, "teeth": true, "face_width": 15.0 })),
+            ("z", json!({ "module": 2.0, "teeth": 20, "z": "bad", "face_width": 15.0 })),
+            ("face_width", json!({ "module": 2.0, "teeth": 20, "face_width": 0.0 })),
+            ("face_width", json!({ "module": 2.0, "teeth": 20, "face_width": -15.0 })),
+            ("face_width", json!({ "module": 2.0, "teeth": 20, "face_width": "15" })),
+            ("b", json!({ "module": 2.0, "teeth": 20, "face_width": 15.0, "b": false })),
+            ("bore_radius", json!({ "module": 2.0, "teeth": 20, "face_width": 15.0, "bore_radius": -1.0 })),
+            ("bore_radius", json!({ "module": 2.0, "teeth": 20, "face_width": 15.0, "bore_radius": "5" })),
+            ("bore_diameter", json!({ "module": 2.0, "teeth": 20, "face_width": 15.0, "bore_radius": 5.0, "bore_diameter": "bad" })),
+            ("bore_diameter", json!({ "module": 2.0, "teeth": 20, "face_width": 15.0, "bore_diameter": -10.0 })),
+            ("keyway_width", json!({ "module": 2.0, "teeth": 20, "face_width": 15.0, "keyway_width": -0.5 })),
+            ("keyway_width", json!({ "module": 2.0, "teeth": 20, "face_width": 15.0, "keyway_width": true })),
+            ("keyway_depth", json!({ "module": 2.0, "teeth": 20, "face_width": 15.0, "keyway_depth": [] })),
+            ("hub_diameter", json!({ "module": 2.0, "teeth": 20, "face_width": 15.0, "hub_diameter": -5.0 })),
+            ("hub_diameter", json!({ "module": 2.0, "teeth": 20, "face_width": 15.0, "hub_diameter": {} })),
+            ("hub_length", json!({ "module": 2.0, "teeth": 20, "face_width": 15.0, "hub_length": "10" })),
+        ];
+
+        for (expected_param, bad_params) in add_invalid_cases {
+            let err = add_feature_primitive(
+                &json!({
+                    "part_id": "gear_p5_t110",
+                    "primitive_type": "spur_gear",
+                    "params": bad_params
+                }),
+                &mut state,
+            )
+            .expect_err(&format!("add_feature_primitive must reject params={bad_params}"));
+            let body = err.to_error_body();
+            assert_eq!(body.code, "INVALID_ARGUMENT", "params={bad_params}");
+            assert_eq!(
+                body.param.as_deref(),
+                Some(expected_param),
+                "params={bad_params}"
+            );
+        }
+        assert!(
+            state.parts.get("gear_p5_t110").unwrap().dag.nodes.is_empty(),
+            "failed add_feature_primitive must leave DAG untouched"
+        );
+
+        // 2. Valid add_feature_primitive with explicit `null` optional fields and valid pressure_angle_deg
+        let add_ok = add_feature_primitive(
+            &json!({
+                "part_id": "gear_p5_t110",
+                "primitive_type": "spur_gear",
+                "params": {
+                    "module": 2.0,
+                    "teeth": 20,
+                    "face_width": 15.0,
+                    "pressure_angle_deg": 25.0,
+                    "bore_radius": null,
+                    "bore_diameter": 10.0,
+                    "keyway_width": null,
+                    "keyway_depth": null,
+                    "hub_diameter": null,
+                    "hub_length": null
+                }
+            }),
+            &mut state,
+        )
+        .expect("valid add_feature_primitive spur_gear with null optional fields must succeed");
+        let feature_id = add_ok["feature_id"].as_str().unwrap().to_string();
+        let rev_before = state.parts.get("gear_p5_t110").unwrap().revision;
+
+        // 3. modify_feature(AddSpurGear) rejects non-numeric overrides and out-of-range values
+        let modify_invalid_cases: Vec<(&str, Value)> = vec![
+            ("pressure_angle_deg", json!({ "pressure_angle_deg": 0.0 })),
+            ("pressure_angle_deg", json!({ "pressure_angle_deg": -15.0 })),
+            ("pressure_angle_deg", json!({ "pressure_angle_deg": 90.0 })),
+            ("pressure_angle_deg", json!({ "pressure_angle_deg": 100.0 })),
+            ("pressure_angle_deg", json!({ "pressure_angle_deg": "14.5" })),
+            ("pressure_angle_deg", json!({ "pressure_angle_deg": true })),
+            ("pressure_angle_deg", json!({ "pressure_angle_deg": [] })),
+            ("pressure_angle_deg", json!({ "pressure_angle": 0.0 })),
+            ("pressure_angle", json!({ "pressure_angle": "20" })),
+            ("pressure_angle", json!({ "pressure_angle_deg": 20.0, "pressure_angle": "bad" })),
+            ("module", json!({ "module": 0.0 })),
+            ("module", json!({ "module": -1.0 })),
+            ("module", json!({ "module": "3.0" })),
+            ("m", json!({ "module": 3.0, "m": "bad" })),
+            ("teeth", json!({ "teeth": 2 })),
+            ("teeth", json!({ "teeth": 24.5 })),
+            ("teeth", json!({ "teeth": "24" })),
+            ("z", json!({ "teeth": 24, "z": false })),
+            ("face_width", json!({ "face_width": 0.0 })),
+            ("face_width", json!({ "face_width": "20" })),
+            ("face_width", json!({ "b": -5.0 })),
+            ("bore_radius", json!({ "bore_radius": -2.0 })),
+            ("bore_radius", json!({ "bore_radius": "5" })),
+            ("bore_diameter", json!({ "bore_diameter": "bad" })),
+            ("keyway_width", json!({ "keyway_width": "4" })),
+            ("keyway_depth", json!({ "keyway_depth": -1.0 })),
+            ("hub_diameter", json!({ "hub_diameter": true })),
+            ("hub_length", json!({ "hub_length": -3.0 })),
+        ];
+
+        for (expected_param, bad_override) in modify_invalid_cases {
+            let err = modify_feature(
+                &json!({
+                    "part_id": "gear_p5_t110",
+                    "feature_id": feature_id,
+                    "params": bad_override
+                }),
+                &mut state,
+            )
+            .expect_err(&format!("modify_feature must reject override={bad_override}"));
+            let body = err.to_error_body();
+            assert_eq!(body.code, "INVALID_ARGUMENT", "override={bad_override}");
+            assert_eq!(
+                body.param.as_deref(),
+                Some(expected_param),
+                "override={bad_override}"
+            );
+        }
+        assert_eq!(
+            state.parts.get("gear_p5_t110").unwrap().revision,
+            rev_before,
+            "failed modify_feature calls must not increment revision"
+        );
+
+        // 4. Explicit `null` overrides in modify_feature preserve existing values, while valid overrides update them
+        modify_feature(
+            &json!({
+                "part_id": "gear_p5_t110",
+                "feature_id": feature_id,
+                "params": {
+                    "module": null,
+                    "teeth": null,
+                    "face_width": null,
+                    "pressure_angle_deg": null,
+                    "bore_radius": null,
+                    "bore_diameter": null,
+                    "keyway_width": null,
+                    "keyway_depth": null,
+                    "hub_diameter": null,
+                    "hub_length": null
+                }
+            }),
+            &mut state,
+        )
+        .expect("modify_feature with explicit null fields must preserve existing AddSpurGear");
+
+        let mut mod_ok_params = base_params();
+        mod_ok_params["pressure_angle_deg"] = json!(14.5);
+        modify_feature(
+            &json!({
+                "part_id": "gear_p5_t110",
+                "feature_id": feature_id,
+                "params": mod_ok_params
+            }),
+            &mut state,
+        )
+        .expect("modify_feature with valid pressure_angle_deg=14.5 must succeed");
+
+        let node = state
+            .parts
+            .get("gear_p5_t110")
+            .unwrap()
+            .dag
+            .get_feature(Uuid::parse_str(&feature_id).unwrap())
+            .unwrap();
+        match &node.op {
+            FeatureOp::AddSpurGear {
+                pressure_angle_deg,
+                bore_radius,
+                ..
+            } => {
+                assert!((*pressure_angle_deg - 14.5).abs() < 1e-12);
+                assert!((bore_radius.unwrap() - 0.005).abs() < 1e-9);
+            }
+            other => panic!("Expected AddSpurGear, got {other:?}"),
+        }
     }
 }
