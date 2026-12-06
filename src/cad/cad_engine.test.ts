@@ -38,6 +38,7 @@ import {
 import {
   AI_UNOPTIMIZED_SCENARIOS,
   getBaseBoundingHalfExtents,
+  isEquivalenceVerified,
   optimizeCadFeatureTree,
 } from './query_optimizer';
 import {
@@ -7529,6 +7530,7 @@ describe('MCP-CAD Core Geometry & Topological Verification Suite', () => {
       boolReport.invariantCheck.watertightAfter,
       boolReport.invariantCheck.watertightBefore
     );
+    assert.equal(boolReport.invariantCheck.equivalenceVerified, true);
     assert.ok(
       Math.abs(boolReport.invariantCheck.volumeBeforeM3 - expectedDiffVol) < 1e-6
     );
@@ -10287,6 +10289,117 @@ describe('MCP-CAD Core Geometry & Topological Verification Suite', () => {
       );
       assert.equal(rep.invariantCheck.volumeDeltaPct, 0);
     }
+  });
+
+  it('verifies P5-T113: optimizeCadFeatureTree evaluates equivalenceVerified by preserving watertightness relative to meshBefore', () => {
+    // 1. Direct contract of isEquivalenceVerified across all watertightness transitions
+    assert.equal(
+      isEquivalenceVerified(
+        { isWatertight: true, eulerGenus: 0 },
+        { isWatertight: true, eulerGenus: 0 },
+        0.0
+      ),
+      true
+    );
+    assert.equal(
+      isEquivalenceVerified(
+        { isWatertight: true, eulerGenus: 0 },
+        { isWatertight: false, eulerGenus: 0 },
+        0.0
+      ),
+      false,
+      'Regression from watertight=true to watertight=false must fail equivalenceVerified'
+    );
+    assert.equal(
+      isEquivalenceVerified(
+        { isWatertight: false, eulerGenus: 1 },
+        { isWatertight: false, eulerGenus: 1 },
+        0.0
+      ),
+      true,
+      'Non-watertight BSP input preserved as non-watertight with matching genus/volume must pass'
+    );
+    assert.equal(
+      isEquivalenceVerified(
+        { isWatertight: false, eulerGenus: 1 },
+        { isWatertight: true, eulerGenus: 1 },
+        0.0
+      ),
+      true,
+      'Improvement from watertight=false to watertight=true must pass'
+    );
+    assert.equal(
+      isEquivalenceVerified(
+        { isWatertight: false, eulerGenus: 0 },
+        { isWatertight: false, eulerGenus: 1 },
+        0.0
+      ),
+      false
+    );
+    assert.equal(
+      isEquivalenceVerified(
+        { isWatertight: false, eulerGenus: 0 },
+        { isWatertight: false, eulerGenus: 0 },
+        2.0
+      ),
+      false
+    );
+
+    // 2. End-to-end optimizeCadFeatureTree on boolean_difference + transforms (BSP CSG input)
+    const cutter = createBoxMesh(0.03, 0.03, 0.08, 7850);
+    const csgDag = [
+      {
+        id: 'base_box',
+        name: 'Base Box',
+        type: 'box' as const,
+        params: { width: 0.1, height: 0.06, depth: 0.04 },
+        enabled: true,
+      },
+      {
+        id: 'csg_diff',
+        name: 'Cut Slot',
+        type: 'boolean_difference' as const,
+        params: { tool_part_id: 'slot_cutter', tool_mesh: cutter },
+        enabled: true,
+      },
+      {
+        id: 'tr_1',
+        name: 'Shift +12mm X',
+        type: 'transform' as const,
+        params: { translation: [0.012, 0, 0], rotation_deg: [0, 0, 0], scale: [1, 1, 1] },
+        enabled: true,
+      },
+      {
+        id: 'tr_2',
+        name: 'Shift -12mm X',
+        type: 'transform' as const,
+        params: { translation: [-0.012, 0, 0], rotation_deg: [0, 0, 0], scale: [1, 1, 1] },
+        enabled: true,
+      },
+    ];
+    const csgReport = optimizeCadFeatureTree(
+      'p5_t113_csg_part',
+      'P5-T113 CSG + Transform',
+      csgDag,
+      'standard',
+      7850
+    );
+    assert.ok(
+      csgReport.bestPlan.appliedRules.some((r) => r.ruleId === 'R1_TRANSFORM_FUSION'),
+      'R1 must fuse inverse transforms after boolean_difference'
+    );
+    assert.equal(csgReport.invariantCheck.volumeDeltaPct, 0);
+    assert.equal(
+      csgReport.invariantCheck.genusAfter,
+      csgReport.invariantCheck.genusBefore
+    );
+    assert.equal(csgReport.invariantCheck.watertightBefore, false);
+    assert.equal(csgReport.invariantCheck.watertightAfter, false);
+    assert.equal(
+      csgReport.invariantCheck.equivalenceVerified,
+      true,
+      'equivalenceVerified must be true when BSP CSG watertightness is preserved relative to meshBefore'
+    );
   });
 });
 

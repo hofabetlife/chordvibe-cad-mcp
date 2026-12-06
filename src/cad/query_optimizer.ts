@@ -1053,6 +1053,22 @@ function buildAnalyticalKernelPlan(
 }
 
 /**
+ * Evaluates geometric and topological equivalence between pre- and post-optimization meshes:
+ * volume within 2%, identical Euler genus, and no regression in watertightness relative to `meshBefore`.
+ */
+export function isEquivalenceVerified(
+  meshBefore: { isWatertight: boolean; eulerGenus: number },
+  meshAfter: { isWatertight: boolean; eulerGenus: number },
+  volumeDeltaPct: number
+): boolean {
+  return (
+    (!meshBefore.isWatertight || meshAfter.isWatertight) &&
+    meshAfter.eulerGenus === meshBefore.eulerGenus &&
+    volumeDeltaPct < 2.0
+  );
+}
+
+/**
  * Runs the Cost-Based CAD Query Optimizer (`EXPLAIN ANALYZE` for Solid Modeling DAGs).
  * Generates candidate physical execution plans, scores them with the geometric cost model,
  * verifies volumetric & topological invariants (Volume, Euler Genus, Watertightness),
@@ -1131,10 +1147,11 @@ export function optimizeCadFeatureTree(
       ? Number(((Math.abs(volAfter - volBefore) / volBefore) * 100).toFixed(3))
       : 0;
 
-  const equivalenceVerified =
-    meshAfter.isWatertight &&
-    meshAfter.eulerGenus === meshBefore.eulerGenus &&
-    volumeDeltaPct < 2.0;
+  const equivalenceVerified = isEquivalenceVerified(
+    meshBefore,
+    meshAfter,
+    volumeDeltaPct
+  );
 
   const originalCost = naivePlan.costBreakdown.totalCostScore;
   const optimalCost = bestPlan.costBreakdown.totalCostScore;

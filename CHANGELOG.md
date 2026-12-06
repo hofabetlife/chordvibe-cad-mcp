@@ -5,6 +5,9 @@ All notable changes to `chordvibe-cad-mcp` are documented in this file.
 ## [Unreleased] - 2026-12-06
 
 ### Added & Changed
+- **Evaluate `equivalenceVerified` Relative to `meshBefore.isWatertight` in `optimizeCadFeatureTree` (`P5-T113`)**:
+  - Extracted and exported `isEquivalenceVerified(meshBefore, meshAfter, volumeDeltaPct)` in [`src/cad/query_optimizer.ts`](src/cad/query_optimizer.ts) using `(!meshBefore.isWatertight || meshAfter.isWatertight)` so `optimizeCadFeatureTree` prevents watertightness regressions on watertight inputs without falsely failing geometrically equivalent optimizations on initially non-watertight BSP CSG meshes.
+  - Added `equivalenceVerified` assertion to `verifies P5-T67` and added `verifies P5-T113` in [`src/cad/cad_engine.test.ts`](src/cad/cad_engine.test.ts) covering the `isEquivalenceVerified` truth table and end-to-end `boolean_difference` + `transform` optimization (`npm test`: `197/197 PASS`, `npm run lint`: `0` errors, `npm run build`: PASS).
 - **Preserve Real `boolean_difference` (`params.tool_mesh`) in `R3` & Compute Real AABBs in `getBaseBoundingHalfExtents` (`P5-T112`)**:
   - Updated `buildRuleOptimizedPlan` in [`src/cad/query_optimizer.ts`](src/cad/query_optimizer.ts) with `hasExecutableToolMesh` so `R3_DEMORGAN_CSG_BATCH` only removes marker `boolean_difference` nodes without `params.tool_mesh` when `cut_hole` is present, preserving real 3D CSG subtractions carrying `tool_mesh`.
   - Exported `getBaseBoundingHalfExtents` in [`src/cad/query_optimizer.ts`](src/cad/query_optimizer.ts) and replaced the hardcoded `[0.25, 0.25, 0.25]` fallback for `stl_import` (reading `params.mesh.boundingBox` or `vertices`), `cone`, `revolve`, `spur_gear`, `wheel_rim`, and `helix`/`coil_spring` with real analytical/mesh half-extents so `R2_AABB_DEAD_OP_CULLING` does not drop valid bores on parts larger than `0.5 m`.
