@@ -136,11 +136,20 @@ describe('Server security, port alignment, and asset confinement (P5-T86..P5-T90
     assert.ok(!serverTs.includes('hofabetlife'), 'Personal GitHub identity must not exist in server.ts');
     assert.ok(!serverTs.includes('|| 8081'), 'Legacy port 8081 fallback must be removed');
 
-    const appTsx = fs.readFileSync(path.join(repoRoot, 'src/App.tsx'), 'utf8');
-    assert.ok(
-      !appTsx.includes('raw_stl_spur_gear'),
-      'Static raw_stl_* presets must be removed from Preview dropdown'
-    );
+    const uiPresetSources = [
+      'src/App.tsx',
+      'src/components/PreviewWindowView.tsx',
+      'src/components/StudioIdeView.tsx',
+      'src/hooks/useScenePresets.ts',
+      'src/cad/scene_presets.ts',
+    ];
+    for (const relPath of uiPresetSources) {
+      const content = fs.readFileSync(path.join(repoRoot, relPath), 'utf8');
+      assert.ok(
+        !content.includes('raw_stl_spur_gear'),
+        `Static raw_stl_* presets must be removed from ${relPath}`
+      );
+    }
 
     const sseRs = fs.readFileSync(
       path.join(repoRoot, 'crates/mcp-cad-server/src/sse.rs'),

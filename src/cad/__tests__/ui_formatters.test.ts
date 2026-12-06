@@ -32,6 +32,14 @@ import {
 } from '../native_bridge';
 import { optimizeCadFeatureTree } from '../query_optimizer';
 import { ENGINEERING_WORKBENCHES, FEA_QUICK_LOAD_PRESETS } from '../workbenches';
+import { buildScenePresetData } from '../scene_presets';
+import { DEFAULT_MATERIALS } from '../materials';
+import { DEFAULT_DESTRUCTION_CONFIG } from '../destruction_engine';
+import { createDefaultReferenceViewsState } from '../reference_views';
+import { DEFAULT_SCULPT_BRUSH_CONFIG } from '../sculpt_engine';
+import { PreviewWindowView } from '../../components/PreviewWindowView';
+import { StudioIdeView } from '../../components/StudioIdeView';
+import App from '../../App';
 
 test('formatDagParamLabel maps known snake_case keys to clean Russian labels', () => {
   assert.equal(formatDagParamLabel('angle_deg'), 'Угол вращения');
@@ -414,4 +422,314 @@ test('P5-T77: CadLeftSidebar joint creation form blocks self-connection (partA =
     'utf-8'
   );
   assert.doesNotMatch(leftSidebarSrc, /joint_\$\{Date\.now\(\)/);
+});
+
+test('P5-T97: App.tsx is a thin container (<500 lines) and decomposed presets/views render cleanly in SSR', () => {
+  const repoRoot = process.cwd();
+  const appSrc = fs.readFileSync(path.join(repoRoot, 'src', 'App.tsx'), 'utf-8');
+  const appLineCount = appSrc.split(/\r?\n/).length;
+  assert.ok(
+    appLineCount < 500,
+    `Expected src/App.tsx to be < 500 lines after decomposition, got ${appLineCount}`
+  );
+  for (const expectedRef of [
+    'useLiveSync',
+    'useDestructionSim',
+    'useScenePresets',
+    'useStudioHotkeys',
+    'useSculpting',
+    'useCadWorkspaceActions',
+    'PreviewWindowView',
+    'StudioIdeView',
+  ]) {
+    assert.ok(
+      appSrc.includes(expectedRef),
+      `src/App.tsx must wire ${expectedRef}`
+    );
+  }
+
+  // 1. Pure preset builder preserves key parametric, FEA, destruction, sculpt, and AI-unopt presets
+  const piston = buildScenePresetData('v8_piston', 'draft', DEFAULT_MATERIALS);
+  assert.ok(piston && piston.parts.length === 1 && piston.selectedPartId === 'piston_01');
+  const feaPreset = buildScenePresetData('bracket_fea', 'draft', DEFAULT_MATERIALS);
+  assert.ok(feaPreset && feaPreset.feaResult && feaPreset.renderModeOverride === 'fea_heatmap');
+  const clashPreset = buildScenePresetData('gears_clash_destruction', 'draft', DEFAULT_MATERIALS);
+  assert.ok(
+    clashPreset &&
+      clashPreset.parts.length === 3 &&
+      clashPreset.simulationSubModeOverride === 'destruction' &&
+      clashPreset.destructionConfigOverride?.scenarioMode === 'counter_clash'
+  );
+  const sculptPreset = buildScenePresetData('sculpt_clay_sphere', 'draft', DEFAULT_MATERIALS);
+  assert.ok(sculptPreset && sculptPreset.clearSculptStacks === true);
+  const aiPreset = buildScenePresetData('ai_unopt_bushing', 'draft', DEFAULT_MATERIALS);
+  assert.ok(aiPreset && aiPreset.parts.length === 1);
+  assert.equal(buildScenePresetData('nonexistent_preset_xyz', 'draft', DEFAULT_MATERIALS), null);
+
+  // 2. SSR render of PreviewWindowView, StudioIdeView, and App root
+  const parts = piston.parts;
+  const selectedPart = parts[0];
+  const noop = () => {};
+  const asyncNoop = async () => {};
+  const dummyRef = { current: null };
+  const bakeState = {
+    config: DEFAULT_DESTRUCTION_CONFIG,
+    cache: null,
+    currentFrame: 0,
+    isBaking: false,
+    bakeProgressPct: 0,
+    bakeStageLabel: '',
+    liveSolveStatus: null,
+    isCacheStale: false,
+    canCancelBake: false,
+    nativeBakeError: null,
+  };
+  const visualState = {
+    fieldMode: 'shaded' as const,
+    deformScale: 1 as const,
+    showStressGlow: true,
+    showSparks: true,
+  };
+  const playbackState = {
+    isPlaying: false,
+    playbackSpeed: 0.5 as const,
+    loopEnabled: true,
+    followLiveFrame: true,
+  };
+  const destructionActions = {
+    onChangeFieldMode: noop,
+    onChangeDeformScale: noop,
+    onChangeConfig: noop,
+    onSelectScenario: noop,
+    onBakeCache: noop,
+    onCancelBake: noop,
+    onClearCache: noop,
+    onSeekFrame: noop,
+    onTogglePlay: noop,
+    onStepFrame: noop,
+    onChangeSpeed: noop,
+    onToggleLoop: noop,
+    onToggleStressGlow: noop,
+    onToggleSparks: noop,
+    onToggleFollowLive: noop,
+    onExportCacheJson: noop,
+    onDismissNativeBakeError: noop,
+  };
+  const sceneBundle = {
+    parts,
+    joints: [],
+    materials: DEFAULT_MATERIALS,
+    selectedPartId: selectedPart.id,
+    selectedPart,
+    onSelectPart: noop,
+  };
+  const displayActions = {
+    onChangeRenderMode: noop,
+    onToggleCadEdges: noop,
+    onToggleReferenceGrid: noop,
+    onToggleProjectionMode: noop,
+    onChangeViewportLayout: noop,
+    onToggleViewportLayout: noop,
+    onFitCamera: noop,
+    onChangeQuality: noop,
+  };
+  const feaBundle = {
+    result: null,
+    deformScale: 15,
+    onChangeDeformScale: noop,
+    onRunAnalysis: noop,
+    onRunQuickFea: noop,
+  };
+  const referenceViewsBundle = {
+    state: createDefaultReferenceViewsState(),
+    onChangeState: noop,
+    lastCapturedFrame: null,
+    onNotifyPhotoDropped: noop,
+    onRequestCaptureView: noop,
+  };
+
+  const previewHtml = renderToStaticMarkup(
+    React.createElement(PreviewWindowView, {
+      activePreset: 'v8_piston',
+      liveSnapshot: null,
+      liveSyncEnabled: true,
+      renderMode: 'shaded',
+      projectionMode: 'perspective',
+      viewportLayout: 'single',
+      showCadEdges: false,
+      quality: 'standard',
+      isSimulatingPhysics: false,
+      hasCompiledStlMapping: true,
+      useCompiledRustStl: false,
+      parts,
+      selectedPart,
+      selectedPartId: selectedPart.id,
+      fitTrigger: 1,
+      activeWindowsArtifactUrl: null,
+      isHelpOpen: false,
+      toastBanner: null,
+      sceneBundle,
+      viewportDisplayActions: displayActions,
+      feaBundle,
+      viewportDestructionProps: {
+        cache: null,
+        frameIndex: 0,
+        visual: visualState,
+        onChangeFieldMode: noop,
+        onChangeDeformScale: noop,
+      },
+      viewportCallbacks: { onFpsUpdate: noop, onRegisterCapture: noop },
+      referenceViewsBundle,
+      destructionBakeState: bakeState,
+      destructionPlaybackState: playbackState,
+      destructionVisualState: visualState,
+      destructionActions,
+      captureFnRef: dummyRef,
+      onSelectPreset: asyncNoop,
+      onChangeRenderMode: noop,
+      onToggleProjectionMode: noop,
+      onToggleSimulatingPhysics: noop,
+      onFitCamera: noop,
+      onChangeQuality: noop,
+      onToggleCadEdges: noop,
+      onToggleLiveSync: asyncNoop,
+      onToggleRustStlSource: noop,
+      onExecuteMcpTool: noop,
+      onOpenHelp: noop,
+      onCloseHelp: noop,
+      onOpenSculptingMode: noop,
+      onOpenDestructionMode: noop,
+      onSwitchToStudioIde: noop,
+      onBakeDestructionCache: noop,
+      showToast: noop,
+    })
+  );
+  assert.match(previewHtml, /MCP-CAD/);
+  assert.match(previewHtml, /Поршень ДВС V8/);
+  assert.match(previewHtml, /Студия/);
+  assert.doesNotMatch(previewHtml, /raw_stl_spur_gear/);
+
+  const studioHtml = renderToStaticMarkup(
+    React.createElement(StudioIdeView, {
+      activeWorkbench: 'modeling',
+      activePreset: 'v8_piston',
+      quality: 'standard',
+      renderMode: 'shaded',
+      showCadEdges: false,
+      showReferenceGrid: false,
+      projectionMode: 'perspective',
+      viewportLayout: 'single',
+      parts,
+      selectedPart,
+      selectedPartId: selectedPart.id,
+      materials: DEFAULT_MATERIALS,
+      joints: [],
+      showLeftPanel: true,
+      showRightPanel: true,
+      externalInspectorTab: 'optimizer',
+      liveSyncEnabled: true,
+      liveSyncConnected: false,
+      liveSnapshot: null,
+      isSimulatingPhysics: false,
+      fps: 60,
+      activeToolsCount: TS_MCP_TOOLS_COUNT,
+      fitTrigger: 1,
+      activeWindowsArtifactUrl: null,
+      hasCompiledStlMapping: true,
+      useCompiledRustStl: false,
+      mcpHistory: [],
+      isHoleModalOpen: false,
+      isHelixModalOpen: false,
+      isHelpOpen: false,
+      toastBanner: null,
+      sceneBundle,
+      viewportDisplayActions: displayActions,
+      viewportCallbacks: { onFpsUpdate: noop, onRegisterCapture: noop },
+      physicsBundle: { isSimulating: false, onToggle: noop, onReset: noop, onStep: noop },
+      feaBundle,
+      destructionBundle: {
+        subMode: 'kinematics',
+        onChangeSubMode: noop,
+        bake: bakeState,
+        visual: visualState,
+        playback: playbackState,
+        actions: destructionActions,
+      },
+      destructionBakeState: bakeState,
+      destructionPlaybackState: playbackState,
+      destructionVisualState: visualState,
+      destructionActions,
+      viewportDestructionProps: {
+        cache: null,
+        frameIndex: 0,
+        visual: visualState,
+        onChangeFieldMode: noop,
+        onChangeDeformScale: noop,
+      },
+      rustBridgeBundle: {
+        connected: false,
+        endpointUrl: '',
+        isProbing: false,
+        accuracyLevel: 'standard',
+        onChangeAccuracyLevel: noop,
+        onConnectServer: asyncNoop,
+      },
+      sculptingBundle: {
+        config: DEFAULT_SCULPT_BRUSH_CONFIG,
+        canUndo: false,
+        canRedo: false,
+        strokeCount: 0,
+        onChangeConfig: noop,
+        onSelectBrush: noop,
+        onChangeSymmetry: noop,
+        onChangeDyntopo: noop,
+        onSubdivideMesh: noop,
+        onCreateClayPreset: noop,
+        onCommitStroke: noop,
+        onUndoStroke: noop,
+        onRedoStroke: noop,
+      },
+      referenceViewsBundle,
+      captureFnRef: dummyRef,
+      onSelectWorkbench: noop,
+      onSelectPresetFromDropdown: asyncNoop,
+      onSelectPresetDirect: noop,
+      onChangeQuality: noop,
+      onImportStlFile: noop,
+      onLoadNativeStlUrl: asyncNoop,
+      onToggleLeftPanel: noop,
+      onToggleRightPanel: noop,
+      onSwitchToPreviewWindow: noop,
+      onOpenHelp: noop,
+      onCloseHelp: noop,
+      onToggleLiveSync: asyncNoop,
+      onExecuteMcpTool: noop,
+      onAddPrimitive: noop,
+      onOpenCutHoleModal: noop,
+      onCloseCutHoleModal: noop,
+      onSubmitCutHole: noop,
+      onOpenHelicalModal: noop,
+      onCloseHelicalModal: noop,
+      onSubmitCutHelix: noop,
+      onApplyTwoHoleCsgChain: noop,
+      onToggleRustStlSource: noop,
+      onSelectPart: noop,
+      onTogglePartVisibility: noop,
+      onUpdateDagNodeParams: noop,
+      onToggleDagNode: noop,
+      onDeleteDagNode: noop,
+      onAssignMaterial: noop,
+      onDefineMaterial: noop,
+      onUpdateJointMotor: noop,
+      onAddJoint: noop,
+      onDeleteJoint: noop,
+      showToast: noop,
+    })
+  );
+  assert.match(studioHtml, /Моделирование/);
+  assert.match(studioHtml, /V8 Racing Piston/);
+
+  const appHtml = renderToStaticMarkup(React.createElement(App));
+  assert.match(appHtml, /MCP-CAD/);
+  assert.match(appHtml, /Студия/);
 });

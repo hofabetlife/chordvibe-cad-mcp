@@ -1,12 +1,12 @@
 # MCP-CAD: План работ и реестр задач (Backlog)
 
 > **Единый источник правды по архитектуре и принятым решениям:** Все фундаментальные архитектурные решения, таблицы систем координат примитивов, семантика Solid DAG и контракты 43 инструментов MCP перенесены и подробно описаны в **[`PROJECT_CONTEXT.md`](PROJECT_CONTEXT.md)** (разделы 4, 5 и 8).  
-> **Пошаговые отчёты о выполненных задачах (`P0-T1..T12`, `P1-T1..T4`, `P2-T1..T40`, `P3-T1..T24`, `P4-T0..T10`, `P5-T1..T71`, `P5-T73..T85`):** хранятся в [`docs/agent_tasks/`](docs/agent_tasks/) и сведены в [Разделе 3](#3-архивный-реестр-выполненных-задач-completed-tasks-p0p5).  
+> **Пошаговые отчёты о выполненных задачах (`P0-T1..T12`, `P1-T1..T4`, `P2-T1..T40`, `P3-T1..T24`, `P4-T0..T10`, `P5-T1..T71`, `P5-T73..T90`, `P5-T92..T97`):** хранятся в [`docs/agent_tasks/`](docs/agent_tasks/) и сведены в [Разделе 3](#3-архивный-реестр-выполненных-задач-completed-tasks-p0p5).  
 > **Текущий статус верификации (06.12.2026):**  
-> - **Последняя выполненная задача — `P5-T85`** (строгие хелперы `parse_opt_str_value`/`parse_opt_str`/`parse_opt_bool`/`parse_opt_array` и полная валидация JSON-типов нечисловых опциональных параметров `bake_coupled_simulation` и `query_simulation_frame` в `crates/mcp-cad-server/src/tools/coupled_sim.rs`, unit-тест в `coupled_sim::tests` и JSON-RPC контрактный тест `test_mcp_p5_t85_coupled_sim_strict_json_types` в `crates/mcp-cad-server/tests/mcp_contract_tests.rs`):  
+> - **Последняя выполненная задача — `P5-T97`** (декомпозиция монолитного `src/App.tsx` с `4 492` до `434` строк на чистый построитель `src/cad/scene_presets.ts`, 6 модульных хуков `src/hooks/{useScenePresets,useLiveSync,useDestructionSim,useSculpting,useCadWorkspaceActions,useStudioHotkeys}.ts` и компоненты представлений `src/components/{PreviewWindowView,StudioIdeView}.tsx` с обновлением статических контрактных проверок в `cad_engine.test.ts` / `server_security.test.ts` и SSR-тестом в `ui_formatters.test.ts`):  
 >   - Rust-слой (по `P5-T85`): `cargo test -p mcp-cad-server --lib --no-fail-fast`: **99/99 PASS** (`0 failed`), `cargo test -p mcp-cad-server --test mcp_contract_tests`: **72/72 PASS** (`0 failed`), `cargo clippy -p mcp-cad-server --all-targets`: **0** новых предупреждений (сохраняются 2 предсуществующих в `cad.rs:4868,7900` — `P5-T107`, и 1 в `sculpt_dyntopo.rs:1219` — `P5-T109`); смежные крейты (по `P5-T63`): `mcp-cad-core`: **146/146 PASS**, `mcp-cad-fea`: **78/78**, `mcp-cad-physics`: **47/47**, `mcp-cad-viewer`: **14/14**;  
->   - TS/Frontend-слой (по `P5-T83`): целевой прогон `npx --yes tsx --test --test-name-pattern="verifies P5-T52|verifies P5-T82|verifies P5-T83|verifies P5-T66" src/cad/cad_engine.test.ts`: **4/4 PASS** (`0 failed`); `npm run build` (`vite build`): **PASS** (`0` ошибок); `npm run lint` (`tsc --noEmit`): **0** ошибок в изменённом коде (`2` предсуществующих ошибки в `src/cad/__tests__/rust_scene_sync.test.ts:1239,1302` — заведены как `P5-T106`);  
->   - Общий прогон `npm test` (по `P5-T83`, 15 TS-сьютов): **183/187 PASS** (4 предсуществующих падения счётчиков инструментов/воркбенчей после добавления скульптинга в `cad_engine.test.ts` — заведены как `P5-T105`; ещё 2 сьюта `reference_views.test.ts` `5/5` и `sculpt_engine.test.ts` `11/11` пока не подключены в `package.json` — заведено как `P5-T117`).
+>   - TS/Frontend-слой (по `P5-T97`): целевой прогон `npx --yes tsx --test src/server/__tests__/server_security.test.ts src/cad/__tests__/ui_formatters.test.ts src/cad/__tests__/live_sync_adapter.test.ts`: **28/28 PASS** (`0 failed`); `npm run build` (`vite build`): **PASS** (`0` ошибок); `npm run lint` (`tsc --noEmit`): **0** ошибок в изменённом и новом коде (`2` предсуществующих ошибки в `src/cad/__tests__/rust_scene_sync.test.ts:1239,1302` — заведены как `P5-T106`); живая браузерная smoke-проверка (`http://127.0.0.1:3000/` и `http://127.0.0.1:3000/?view=studio`): **PASS** (`0` console/runtime ошибок);  
+>   - Общий прогон `npm test` (по `P5-T97`, 15 TS-сьютов): **184/188 PASS** (4 предсуществующих падения счётчиков инструментов/воркбенчей после добавления скульптинга в `cad_engine.test.ts` — заведены как `P5-T105`; ещё 2 сьюта `reference_views.test.ts` `5/5` и `sculpt_engine.test.ts` `11/11` пока не подключены в `package.json` — заведено как `P5-T117`).
 
 ---
 
@@ -51,7 +51,7 @@
 | **P5-T94** | P5 TS Tests / CI | Подключение оставшихся пропущенных TS-сьютов `orbit_camera.test.ts` и `ui_formatters.test.ts` (в дополнение к `P5-T72`, итого 15 сьютов с `server_security.test.ts`) в `package.json` `"test"` и CI | P5-T72 | S | `package.json`, `README.md` | ✅ DONE |
 | **P5-T95** | P5 Metadata / Docs | Очистка устаревших ссылок на удалённый `Rapier3D` и `lang="en"` в `index.html` и `metadata.json`, обновление описания МКЭ в `workbenches.ts:27` и `PRD.md`, дополнение `.env.example` | P5-T83 | S | `index.html`, `metadata.json`, `PRD.md`, `.env.example`, `src/cad/` | ✅ DONE |
 | **P5-T96** | P5 Web UI / L10n | Исправление русской локализации UI: опечатка «Кирсча» → «Кирша» (`workbenches.ts`, `CadRibbonToolbar.tsx`, `CadRightSidebar.tsx`), склонение числительных в CBO-оптимизаторе (`pluralizeRu`) и локаль `ru-RU` в `CadStatusBar.tsx` | — | S | `src/components/`, `src/cad/` | ✅ DONE |
-| **P5-T97** | P5 Architecture | Поэтапная декомпозиция монолитного `src/App.tsx` (4 093 строки) на модульные хуки (`useLiveSync`, `useDestructionSim`, `useScenePresets`, `useStudioHotkeys`) и компоненты режимов (`PreviewWindowView`, `StudioIdeView`) | — | L | `src/App.tsx`, `src/` | 📋 TODO |
+| **P5-T97** | P5 Architecture | Поэтапная декомпозиция монолитного `src/App.tsx` (4 093 → 434 строки) на модульные хуки (`useLiveSync`, `useDestructionSim`, `useScenePresets`, `useStudioHotkeys`, `useSculpting`, `useCadWorkspaceActions`) и компоненты режимов (`PreviewWindowView`, `StudioIdeView`) | — | L | `src/App.tsx`, `src/hooks/`, `src/components/`, `src/cad/` | ✅ DONE |
 | **P5-T98** | P5 Web UI / STL | Бесколлизионная генерация `part.id` при повторной загрузке локального STL с тем же именем файла в `handleImportStlFile` (`src/App.tsx`, `src/cad/native_bridge.ts`) | P5-T53 | S | `src/App.tsx`, `src/cad/` | 📋 TODO |
 | **P5-T99** | P5 Live Sync | Защита от двойной трансформации Live-Sync деталей с `dag = [stl_import, transform]` без `params.mesh` при смене материала или качества (`src/App.tsx:1575`, `src/cad/primitives.ts`) | P5-T53 | S | `src/App.tsx`, `src/cad/` | 📋 TODO |
 | **P5-T100** | P5 TS Core | Автоматическое булево объединение (`csgUnionMesh`) последовательных аддитивных примитивов (`node_idx >= 1`) в TS `evaluateFeatureTree` (`src/cad/primitives.ts`) в паритете с Rust `FeatureTree` | P5-T54 | S | `src/cad/` | 📋 TODO |
@@ -72,6 +72,7 @@
 | **P5-T115** | P5 Contract Hygiene | Строгая проверка строкового типа ненулевого `length_unit` в Rust `EngineState::resolve_length_unit` (`state.rs:292-298`) и оставшихся обработчиках TS `mcp_dispatcher.ts` | P5-T76 | S | `mcp-cad-server`, `src/cad/` | 📋 TODO |
 | **P5-T116** | P5 Web UI | Бесколлизионная генерация `id` пользовательского материала с проверкой `materials` и транслитерацией/фолбэком для не-ASCII имён в `handleDefineMaterialSubmit` (`src/components/CadLeftSidebar.tsx:439-443`) | — | S | `src/components/` | 📋 TODO |
 | **P5-T117** | P5 TS Tests / CI | Подключение 2 пропущенных TS-сьютов (`src/cad/reference_views.test.ts` и `src/cad/__tests__/sculpt_engine.test.ts`) в `package.json` `"test"` и синхронизация счётчика сьютов (`17` сьютов) | P5-T94, P5-T105 | S | `package.json`, `README.md` | 📋 TODO |
+| **P5-T118** | P5 Web UI | Фильтрация `null`-значений параметров DAG в `buildDagInspectorEntries` (`src/cad/dag_inspector.ts:157`) для исключения строк вида `Позиция · null` / `Поворот · null` в `CadLeftSidebar` | — | S | `src/cad/`, `src/components/` | 📋 TODO |
 | **P6-T1** | P6 Single Engine | Расширение HTTP/Binary/SSE API в `crates/mcp-cad-server` (`GET /api/state`, `GET /api/events`, `GET /api/parts/:id/mesh`, `GET /api/parts/:id/fea-field`, `POST /api/physics/step`, `GET /api/physics/trajectory`, `POST /api/parts/import-stl-bytes`) и проксирование в `server.ts` | P5-T90 | M | `mcp-cad-server`, `server.ts` | 📋 TODO |
 | **P6-T2** | P6 Single Engine | Перевод моделирования, DAG, CSG, параметрических пресетов и STL I/O в Web Studio на Rust API (отказ от `src/cad/primitives.ts` и `src/cad/csg_bsp.ts`) | P6-T1 | M | `src/App.tsx`, `src/cad/`, `src/components/` | 📋 TODO |
 | **P6-T3** | P6 Single Engine | Перевод линейного/нелинейного МКЭ и тепловой карты напряжений во вьюпорте на Rust API (`run_fea_analysis` + `/api/parts/:id/fea-field`, отказ от `src/cad/fea_solver.ts`) | P6-T1 | M | `src/App.tsx`, `src/cad/`, `src/components/` | 📋 TODO |
@@ -258,18 +259,6 @@
 - **Критерии приёмки**:
   - [x] В интерфейсе отсутствуют опечатка «Кирсча», рассогласованные числительные вида «1 узлов» / «1 отверстий» и английские запятые в счётчике треугольников (подтверждено unit-тестами и в браузере).
 - **Компонент**: `src/cad/workbenches.ts`, `src/components/CadRibbonToolbar.tsx`, `src/components/CadRightSidebar.tsx`, `src/components/CadQueryOptimizerPanel.tsx`, `src/cad/query_optimizer.ts`, `src/components/CadStatusBar.tsx`
-
----
-
-#### P5-T97 [L]: Поэтапная декомпозиция монолитного `src/App.tsx` (4 093 строки)
-- **Проблема**:
-  Файл `src/App.tsx` разросся до 4 093 строк (~142 КБ) и совмещает управление пресетами, Live Sync (SSE/polling), МКЭ-оркестрацию, кинематический цикл, запекание симуляции разрушения, горячие клавиши и оба режима интерфейса («Просмотр» и «Студия»). Высокая связность затрудняет сопровождение и провоцирует регрессии (рассинхронизация состояния, дублирование `useEffect`, расхождения импорта STL как в `P5-T53`).
-- **Что сделать**:
-  1. Вынести изолированные домены состояния в отдельные хуки (`src/hooks/useLiveSync.ts`, `src/hooks/useDestructionSim.ts`, `src/hooks/useScenePresets.ts`, `src/hooks/useStudioHotkeys.ts`).
-  2. Выделить представления `PreviewWindowView` и `StudioIdeView` в отдельные компоненты, сохранив `src/App.tsx` тонким контейнером-оркестратором (< 500 строк).
-- **Критерии приёмки**:
-  - [ ] `src/App.tsx` сокращён без потери функциональности; все 14 TS тест-сьютов, `npm run lint` и `npm run build` проходят без ошибок.
-- **Компонент**: `src/App.tsx`, `src/hooks/`, `src/components/`
 
 ---
 
@@ -523,6 +512,18 @@
 - **Критерии приёмки**:
   - [ ] `npm test` и CI запускают все 17 TS тестовых файлов в `src/` без пропущенных сьютов.
 - **Компонент**: `package.json`, `README.md`
+
+---
+
+#### P5-T118 [S]: Фильтрация `null`-значений параметров DAG в `buildDagInspectorEntries` (`src/cad/dag_inspector.ts:157`)
+- **Проблема**:
+  Выявлено при живой браузерной проверке режима Студии в ходе `P5-T97`: `buildDagInspectorEntries` (`src/cad/dag_inspector.ts:157`) пропускает только `val === undefined`, но не `val === null`. В результате необязательные `null`-поля из Live MCP Sync (например, `position: null`, `rotation_deg: null`) отображаются в инспекторе `CadLeftSidebar` как строки `Позиция · null` / `Поворот · null`.
+- **Что сделать**:
+  1. Пропускать `val === undefined || val === null` в `buildDagInspectorEntries` (`src/cad/dag_inspector.ts:157`).
+  2. Добавить unit-тест в `src/cad/__tests__/dag_inspector.test.ts`.
+- **Критерии приёмки**:
+  - [ ] Незаполненные (`null`) опциональные поля DAG не отображаются в инспекторе `CadLeftSidebar`.
+- **Компонент**: `src/cad/dag_inspector.ts`, `src/cad/__tests__/dag_inspector.test.ts`
 
 ---
 
@@ -833,4 +834,5 @@
 | **P5-T83** | P5 Docs | Актуализация описания нелинейного МКЭ Фазы 5 (`TET10 + fe_snap`, Co-Rotated $J_2$-пластичность, `AL/Mortar` контакт, разрушение, `HHT-α`, ссылка на `docs/PHYSICS_FEA_ACCURACY.md`), честного статуса `clippy` (`0` в `mcp-cad-fea`/`coupled_sim.rs`, предсуществующие в `P5-T107`/`P5-T109`) и команды запуска всех 15 TS-сьютов из `package.json` `"test"` в `README.md` + регрессионный тест `verifies P5-T83` в `src/cad/cad_engine.test.ts` (`4/4` целевых, `npm test` `183/187`, `npm run build` PASS); заведена задача `P5-T117` | §4.3, §7 | [`P5-T83-report.md`](docs/agent_tasks/P5-T83-report.md) |
 | **P5-T84** | P5 Contract / Rust | Маршрутизация префиксов `SIMULATION_NOT_FOUND` и `JOB_NOT_FOUND` в `map_invalid_argument_error` (`crates/mcp-cad-server/src/error.rs`: `code`, `param` = `"simulation_id"`/`"job_id"`, `hint`, `retryable = false`), синхронизация реестра кодов ошибок в `docs/MCP_API_REFERENCE.md`, unit-тест в `error.rs` и JSON-RPC контрактный тест `test_mcp_p5_t84_coupled_sim_not_found_error_codes` в `crates/mcp-cad-server/tests/mcp_contract_tests.rs` (`--lib` `98/98 PASS`, `mcp_contract_tests` `71/71 PASS`, `clippy` `0` новых предупреждений) | §5.3, §7, §8 | [`P5-T84-report.md`](docs/agent_tasks/P5-T84-report.md) |
 | **P5-T85** | P5 Contract / Rust | Строгие хелперы `parse_opt_str_value`/`parse_opt_str`/`parse_opt_bool`/`parse_opt_array` и валидация JSON-типов всех нечисловых опциональных параметров (`action`, `job_id`, `wait_for_new_frame`, `accuracy_level`, `mass_matrix`, `linear_solver`, `mesh_density`, булевых флагов, `async_mode`/`async`, `part_ids`, `fixed_faces`, `loads`, `initial_velocities`, `force_curve.*`, `simulation_id`, `part_id`, `include_mesh_fields`, `include_fragment_meshes`) в `crates/mcp-cad-server/src/tools/coupled_sim.rs` + unit-тест в `coupled_sim::tests` и JSON-RPC контрактный тест `test_mcp_p5_t85_coupled_sim_strict_json_types` в `crates/mcp-cad-server/tests/mcp_contract_tests.rs` (`--lib` `99/99 PASS`, `mcp_contract_tests` `72/72 PASS`, `clippy` `0` новых предупреждений) | §5.3, §7, §8 | [`P5-T85-report.md`](docs/agent_tasks/P5-T85-report.md) |
+| **P5-T97** | P5 Architecture | Декомпозиция монолитного `src/App.tsx` (`4 492` → `434` строк) на чистый построитель `src/cad/scene_presets.ts`, 6 модульных хуков (`useScenePresets`, `useLiveSync`, `useDestructionSim`, `useSculpting`, `useCadWorkspaceActions`, `useStudioHotkeys`) и представления `PreviewWindowView` / `StudioIdeView` с адаптацией статических контрактных тестов (`cad_engine.test.ts`, `server_security.test.ts`), SSR-тестом в `ui_formatters.test.ts` (`28/28` целевых, `184/188` `npm test`, `vite build` PASS) и живой браузерной smoke-проверкой; заведена задача `P5-T118` | §3, §7 | [`P5-T97-report.md`](docs/agent_tasks/P5-T97-report.md) |
 | **TS-FIX-01** | TS Suite | Синхронизация числа пресетов МКЭ (5) и импортов типов в `src/cad/{cad_engine.test.ts, primitives.ts}` | §7 | — |

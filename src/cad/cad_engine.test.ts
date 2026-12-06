@@ -3636,15 +3636,22 @@ describe('MCP-CAD Core Geometry & Topological Verification Suite', () => {
     assert.equal(missingHydrated.parts.length, 1);
     assert.strictEqual(missingHydrated.parts[0], existingPart);
 
-    // 6. Contract check on src/App.tsx: no hardcoded 7850 in handleLoadNativeStlUrl and hydratePartId is wired
-    const appTsx = fs.readFileSync(path.resolve(process.cwd(), 'src/App.tsx'), 'utf8');
+    // 6. Contract check on App.tsx & extracted hooks: no hardcoded 7850 in handleLoadNativeStlUrl and hydratePartId is wired
+    const appUiSources = [
+      'src/App.tsx',
+      'src/hooks/useScenePresets.ts',
+      'src/hooks/useCadWorkspaceActions.ts',
+    ].map((relPath) =>
+      fs.readFileSync(path.resolve(process.cwd(), relPath), 'utf8')
+    );
+    const combinedUiSource = appUiSources.join('\n');
     assert.ok(
-      !appTsx.includes('loadCachedRustStlMesh(stlUrl, 7850)'),
-      'src/App.tsx must not hardcode density 7850 in handleLoadNativeStlUrl'
+      !combinedUiSource.includes('loadCachedRustStlMesh(stlUrl, 7850)'),
+      'App UI modules must not hardcode density 7850 in handleLoadNativeStlUrl'
     );
     assert.ok(
-      appTsx.includes('hydratePartId: String(response.part_id)'),
-      'src/App.tsx must pass hydratePartId when hydrating MCP import_stl results'
+      combinedUiSource.includes('hydratePartId: String(response.part_id)'),
+      'App UI modules must pass hydratePartId when hydrating MCP import_stl results'
     );
   });
 
@@ -6429,14 +6436,14 @@ describe('MCP-CAD Core Geometry & Topological Verification Suite', () => {
     const meshEntry = inspectorEntries.find((e) => e.key === 'mesh');
     assert.ok(meshEntry && meshEntry.kind === 'mesh_summary');
 
-    // Regression guard: src/App.tsx handleImportStlFile uses buildUploadedStlPart
-    const appSource = fs.readFileSync(
-      path.resolve(process.cwd(), 'src/App.tsx'),
+    // Regression guard: handleImportStlFile (in useScenePresets hook) uses buildUploadedStlPart
+    const scenePresetsHookSource = fs.readFileSync(
+      path.resolve(process.cwd(), 'src/hooks/useScenePresets.ts'),
       'utf8'
     );
     assert.ok(
-      appSource.includes('buildUploadedStlPart(file.name, parsedMesh)'),
-      'handleImportStlFile in src/App.tsx must construct uploaded STL parts via buildUploadedStlPart'
+      scenePresetsHookSource.includes('buildUploadedStlPart(file.name, parsedMesh)'),
+      'handleImportStlFile in src/hooks/useScenePresets.ts must construct uploaded STL parts via buildUploadedStlPart'
     );
 
     const makeState = (part: typeof uploadedPart): EngineStateSnapshot => ({
