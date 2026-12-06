@@ -8671,5 +8671,56 @@ describe('MCP-CAD Core Geometry & Topological Verification Suite', () => {
       'docs/MIGRATION_TS_TO_RUST.md must link to existing docs/agent_tasks/P1-T1-report.md'
     );
   });
+
+  it('verifies P5-T83: README.md reflects Phase 5 FEA capabilities, accurate clippy/test status, and all package.json TS suites', () => {
+    const repoRoot = process.cwd();
+    const readme = fs.readFileSync(path.resolve(repoRoot, 'README.md'), 'utf8');
+    const pkg = JSON.parse(fs.readFileSync(path.resolve(repoRoot, 'package.json'), 'utf8')) as {
+      scripts?: { test?: string };
+    };
+
+    // 1. Phase 5 nonlinear FEA coverage in features, architecture diagram, and repo tree
+    assert.ok(
+      !readme.includes('4. **Линейный МКЭ-анализ прочности (Pure-Rust FEA)**'),
+      'README.md must not describe FEA solely as linear TET4'
+    );
+    assert.ok(
+      !readme.includes('# 3D тетраэдризация и линейный МКЭ-солвер'),
+      'README.md repo tree must not describe mcp-cad-fea solely as linear FEA'
+    );
+    for (const token of [
+      'TET10',
+      'fe_snap',
+      'Co-Rotated',
+      'Augmented Lagrangian',
+      'Mortar',
+      'HHT-α',
+      'docs/PHYSICS_FEA_ACCURACY.md',
+    ]) {
+      assert.ok(readme.includes(token), `README.md must document Phase 5 FEA capability '${token}'`);
+    }
+
+    // 2. Honest clippy status while P5-T107 / P5-T109 remain open
+    assert.ok(
+      !readme.includes('**0 ошибок, 0 предупреждений** во всех 5 крейтах workspace'),
+      'README.md must not claim 0 clippy warnings across all 5 crates while P5-T107/P5-T109 exist'
+    );
+    assert.ok(readme.includes('P5-T107') && readme.includes('P5-T109'));
+
+    // 3. Direct tsx command in README.md matches all suites in package.json "test"
+    const pkgTestSuites = (pkg.scripts?.test ?? '')
+      .split(/\s+/)
+      .filter((token) => token.endsWith('.test.ts'));
+    assert.ok(pkgTestSuites.length >= 15, 'package.json "test" must list all 15+ TS suites');
+
+    const tsxLineMatch = readme.match(/^npx tsx --test (.+)$/m);
+    assert.ok(tsxLineMatch, 'README.md must provide a direct npx tsx --test command');
+    const readmeSuites = tsxLineMatch[1].trim().split(/\s+/);
+    assert.deepEqual(
+      readmeSuites,
+      pkgTestSuites,
+      'README.md npx tsx --test command must match package.json "test" suites exactly'
+    );
+  });
 });
 

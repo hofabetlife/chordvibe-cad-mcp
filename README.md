@@ -63,11 +63,12 @@ flowchart LR
    - Управляемые сервоприводы с ограничением по пиковому моменту и скорости (`f64`), точный тензор инерции по замкнутой сетке с учётом полостей и собственный конвейер коллизий (`TriMeshBvh`, GJK/EPA, сухое трение Кулона).
    - Симуляция динамики во времени с прямым извлечением реакций Лагранжа $\boldsymbol{\lambda}$ для квазистатического МКЭ (`get_part_load_cases` $\to$ `run_fea_from_simulation`), анализом подвижности (`analyze_mechanism`), проверкой зазоров и замкнутых контуров (`check_interference`, `sweep_joint`).
 
-4. **Линейный МКЭ-анализ прочности (Pure-Rust FEA)**:
-   - Автоматическая 3D тетраэдризация геометрии (TET4: 4 узла, 12 DoF) с адаптивной увязкой поверхностного меша и разбиением длинных ребер (`refine_mesh_max_edge_length`).
-   - Закон Гука в трехмерном виде через изотропную матрицу упругости $D(E, \nu)$.
-   - Разреженный итерационный решатель (Conjugate Gradient) для уравнения равновесия $K \cdot u = F$.
-   - Вычисление тензора напряжений Коши, эквивалентных напряжений по Мизесу $\sigma_{vM}$ и коэффициента запаса прочности ($FoS = \sigma_{yield} / \max(\sigma_{vM})$).
+4. **Линейный и нелинейный МКЭ-анализ прочности, контакта, разрушения и динамики `HHT-α` (`mcp-cad-fea`, `ADR-005`)**:
+   - Автоматическая 3D тетраэдризация `TET4` (`accuracy_mode = "fast"`) и гранично-согласованная квадратичная сетка `TET10 + fe_snap` (`accuracy_mode = "high"`, 2:1-сбалансированное октодерево, барьер качества $J_s \ge 0.06$, разбиение длинных рёбер `refine_mesh_max_edge_length`, 6-точечное поверхностное интегрирование `T6`, локальное сгущение и исследование сеточной сходимости с экстраполяцией Ричардсона).
+   - Линейная упругость (закон Гука, `PCG`) и нелинейный Co-Rotated FEM ($\mathbf{F} = \mathbf{R}\mathbf{U}$) с $J_2$-пластичностью фон Мизеса (`Radial Return Mapping`, законы упрочнения `Linear`/`PowerLaw`/`Saturation`, упругая разгрузка `springback`).
+   - Деформируемый контакт `Augmented Lagrangian` / `Mortar` с сухим трением Кулона и локальное разрушение (повреждаемость $D \in [0, 1]$ с регуляризацией Бажанта по $G_f/h_e$, критерии Райс–Трейси + Бао–Вежбицкий / Ренкин, режимы `ElementErosion` и `FaceSplitting` с выделением 2-многообразных осколков).
+   - Неявный динамический интегратор `HHT-α` с разреженными решателями (`SparseLdlt`, `IC(0)-PCG`, `SSOR-PCG`) и серверным запеканием / покадровым кэшированием (`bake_coupled_simulation`, `query_simulation_frame`).
+   - Вычисление тензора напряжений Коши, эквивалентных напряжений по Мизесу $\sigma_{vM}$, коэффициента запаса прочности ($FoS = \sigma_{yield} / \max(\sigma_{vM})$), баланса реакций опор и диагностики достоверности (эталоны верификации — в [`docs/PHYSICS_FEA_ACCURACY.md`](docs/PHYSICS_FEA_ACCURACY.md)).
 
 5. **WGPU 3D Визуализация и оффскрин-рендеринг**:
    - Нативное 3D-окно Windows (DirectX 12 / Vulkan) с шейдингом Blinn-Phong, контурной обводкой ребер и горячей клавишей `'Q'` для переключения качества тесселяции (Coarse $\to$ Medium $\to$ Fine) на лету.
@@ -293,7 +294,7 @@ graph TD
     subgraph Engineering Engines Pure Rust
         CORE[mcp-cad-core: DAG FeatureTree, Primitives, Materials, STL]
         PHYSICS[mcp-cad-physics: f64 Index-2 DAE, Joints, Motors, Collisions]
-        FEA[mcp-cad-fea: TET4/TET10 Mesher, Linear Elasticity, von Mises, FoS]
+        FEA[mcp-cad-fea: TET4/TET10+fe_snap, Co-Rotated J2, Contact, Fracture, HHT-α]
         VIEWER[mcp-cad-viewer: WGPU Offscreen Renderer, WGSL Shaders]
     end
 
@@ -316,16 +317,16 @@ graph TD
 
 В репозитории реализован набор юнит-, интеграционных и инвариантных тестов:
 - **Инварианты примитивов и CSG (`mcp-cad-core`)**: Проверка водонепроницаемости (`validate_mesh`), внешней ориентации нормалей, характеристики Эйлера ($\chi = 2 - 2g$), отсутствия вырожденных углов (`Sliver Gate`) и аналитических тождеств объёма.
-- **Аналитическая верификация МКЭ (`mcp-cad-fea`)**: Проверка решения 3D-задач теории упругости на тетраэдрах `TET4` и квадратичных элементах `TET10` (ошибка прогиба консоли `0.25%`) методом сопряжённых градиентов (PCG).
+- **Аналитическая верификация МКЭ (`mcp-cad-fea`)**: Проверка линейной упругости на `TET4`/`TET10` (`docs/FEA_ACCURACY.md`, ошибка прогиба консоли `0.25%`), а также нелинейного конвейера Фазы 5 (`phase5_verification_suite.rs`, [`docs/PHYSICS_FEA_ACCURACY.md`](docs/PHYSICS_FEA_ACCURACY.md): `Co-Rotated J2`, контакт Герца, изгиб зуба шестерни vs ISO 6336-3, локальное разрушение и динамика `HHT-α`).
 - **Верификация кинематики и динамики (`mcp-cad-physics`)**: Проверка собственного `f64` DAE/KKT решателя на свободном падении (`< 1e-12`), асимметричном свободном волчке Эйлера (сохранение $T_{\text{rot}}$ и $\|\mathbf{L}\|$ до `< 1e-13`), 10-оборотной зубчатой передаче с передачей момента (`< 1e-7 Н·м`), замкнутых механизмах, коллизиях с трением Кулона (`< 1e-4` на наклоне $30^\circ$) и передаче реакций в МКЭ.
 - **Контрактное и сквозное E2E тестирование MCP (`mcp-cad-server`)**: Проверка обработки всех 43 инструментов и соответствия схеме MCP 2024-11-05 (`mcp_contract_tests`, `qa_wide_scan`, `gear_kinematic_test`, `bench_suite`).
 
 > [!IMPORTANT]
 > **Требуемая версия Rust и фактическое состояние тестов:**
 > - Для сборки и тестирования используется **Rust `1.91`** (зафиксирован в [`rust-toolchain.toml`](rust-toolchain.toml) с компонентами `rustfmt`, `clippy`; зависимости в `Cargo.lock` требуют `rustc >= 1.89`, проверено на `rustc 1.91.1` и `rustc 1.97.1`).
-> - **Rust Workspace (`441/441 PASS`, `0 failed`, актуально на `P5-T43`)**: тесты всех 5 крейтов (`mcp-cad-core` `137/137`, `mcp-cad-fea` `81/81`, `mcp-cad-physics` `47/47`, `mcp-cad-viewer` `14/14`, `mcp-cad-server` `162/162`: `--lib` `81`, `mcp_contract_tests` `65`, `qa_wide_scan` `13`, `gear_kinematic_test` `2`, `bench_suite` `1`) проходят без ошибок в многопоточном режиме `cargo test --workspace --no-fail-fast` (`qa_wide_scan` изолирован во временный каталог).
-> - **TypeScript / Web Studio (15 TS-сьютов)**: **164/164 PASS** (`npm test`: `src/cad/cad_engine.test.ts`, `src/cad/__tests__/*.test.ts`, `src/server/__tests__/*.test.ts`), `npm run lint` (`tsc --noEmit`) — **0 ошибок**, `npm run build` — **PASS**.
-> - **Clippy (`cargo clippy --workspace --all-targets -- -D warnings`)**: **0 ошибок, 0 предупреждений** во всех 5 крейтах workspace (строгий гейт в CI).
+> - **Rust Workspace (базовая линия `441/441 PASS` на `P5-T43`, актуальные покрейтовые прогоны в [`TASKS.md`](TASKS.md))**: все тесты 5 крейтов (`mcp-cad-core`, `mcp-cad-fea`, `mcp-cad-physics`, `mcp-cad-viewer`, `mcp-cad-server`, включая `mcp_contract_tests`, `qa_wide_scan`, `gear_kinematic_test`, `bench_suite` и `phase5_verification_suite`) выполняются в многопоточном режиме `cargo test --workspace --no-fail-fast` (`qa_wide_scan` изолирован во временный каталог).
+> - **TypeScript / Web Studio (15 TS-сьютов в `npm test`)**: **183/187 PASS** (сохраняются 4 предсуществующих падения счётчиков инструментов/воркбенчей после добавления скульптинга в `src/cad/cad_engine.test.ts` — отслеживаются в `P5-T105`), `npm run lint` (`tsc --noEmit`) — **0** ошибок в продакшн-коде (`2` предсуществующие ошибки в `src/cad/__tests__/rust_scene_sync.test.ts` — `P5-T106`), `npm run build` — **PASS**. Два дополнительных сьюта (`src/cad/reference_views.test.ts` и `src/cad/__tests__/sculpt_engine.test.ts`) пока не включены в `package.json` `"test"` (`P5-T117`).
+> - **Clippy (`cargo clippy --workspace --all-targets -- -D warnings`)**: в `mcp-cad-fea` (`P5-T55`) и `coupled_sim.rs` (`P5-T61`) предупреждений **0**; по всему workspace сохраняются 3 предсуществующих предупреждения в коде скульптинга (`crates/mcp-cad-server/src/tools/cad.rs` — `P5-T107`, `crates/mcp-cad-core/src/sculpt_dyntopo.rs` — `P5-T109`), отслеживаемые в [`TASKS.md`](TASKS.md).
 > - Актуальный источник истины по статусу тестов, точным счётчикам и открытым задачам — [`TASKS.md`](TASKS.md) и [`PROJECT_CONTEXT.md`](PROJECT_CONTEXT.md) (раздел 7; исторические отчёты в каталоге `qa/` устарели).
 
 Запуск всего набора тестов (требуется **Rust $\ge 1.91$**):
@@ -342,8 +343,8 @@ cargo clippy --workspace --all-targets -- -D warnings
 npm run lint
 npm run build
 npm test
-# или напрямую через tsx:
-npx tsx --test src/cad/cad_engine.test.ts src/cad/__tests__/analyze_mechanism.test.ts
+# или напрямую через tsx (все 15 сьютов из package.json "test"):
+npx tsx --test src/cad/cad_engine.test.ts src/cad/__tests__/analyze_mechanism.test.ts src/cad/__tests__/coupled_sim_stream.test.ts src/cad/__tests__/dag_inspector.test.ts src/cad/__tests__/destruction_engine.test.ts src/cad/__tests__/field_colormaps.test.ts src/cad/__tests__/helix_primitive.test.ts src/cad/__tests__/live_sync_adapter.test.ts src/cad/__tests__/orbit_camera.test.ts src/cad/__tests__/ortho_views.test.ts src/cad/__tests__/press_simulation.test.ts src/cad/__tests__/rust_scene_sync.test.ts src/cad/__tests__/ui_formatters.test.ts src/server/__tests__/live_sync_store.test.ts src/server/__tests__/server_security.test.ts
 ```
 
 ---
@@ -370,7 +371,7 @@ chordvibe-cad-mcp/
 └── crates/
     ├── mcp-cad-core/             # Геометрическое ядро, Solid DAG, материалы, STL
     ├── mcp-cad-physics/          # Собственный f64 Index-2 DAE/KKT-решатель динамики, коллизий и шарниров
-    ├── mcp-cad-fea/              # 3D тетраэдризация и линейный МКЭ-солвер
+    ├── mcp-cad-fea/              # Нелинейный МКЭ-солвер (TET4/TET10+fe_snap, Co-Rotated J2, контакт, разрушение, HHT-α)
     ├── mcp-cad-viewer/           # Графический WGPU/WGSL рендерер и снимки
     └── mcp-cad-server/           # MCP JSON-RPC сервер (stdio и HTTP/SSE)
 ```

@@ -1,12 +1,12 @@
 # MCP-CAD: План работ и реестр задач (Backlog)
 
 > **Единый источник правды по архитектуре и принятым решениям:** Все фундаментальные архитектурные решения, таблицы систем координат примитивов, семантика Solid DAG и контракты 43 инструментов MCP перенесены и подробно описаны в **[`PROJECT_CONTEXT.md`](PROJECT_CONTEXT.md)** (разделы 4, 5 и 8).  
-> **Пошаговые отчёты о выполненных задачах (`P0-T1..T12`, `P1-T1..T4`, `P2-T1..T40`, `P3-T1..T24`, `P4-T0..T10`, `P5-T1..T71`, `P5-T73..T82`):** хранятся в [`docs/agent_tasks/`](docs/agent_tasks/) и сведены в [Разделе 3](#3-архивный-реестр-выполненных-задач-completed-tasks-p0p5).  
+> **Пошаговые отчёты о выполненных задачах (`P0-T1..T12`, `P1-T1..T4`, `P2-T1..T40`, `P3-T1..T24`, `P4-T0..T10`, `P5-T1..T71`, `P5-T73..T83`):** хранятся в [`docs/agent_tasks/`](docs/agent_tasks/) и сведены в [Разделе 3](#3-архивный-реестр-выполненных-задач-completed-tasks-p0p5).  
 > **Текущий статус верификации (06.12.2026):**  
-> - **Последняя выполненная задача — `P5-T82`** (устранение битых относительных ссылок в `docs/FACE_NAMING_DESIGN.md:6, 284` и `docs/MIGRATION_TS_TO_RUST.md:5` и расширение проверки `P5-T52` на все `docs/*.md` и `docs/adr/*.md` — `src/cad/cad_engine.test.ts`):  
->   - Rust-слой (по `P5-T75`): `cargo test -p mcp-cad-server --lib --no-fail-fast`: **97/97 PASS** (`0 failed`), `cargo test -p mcp-cad-server --test mcp_contract_tests`: **70/70 PASS** (`0 failed`), `cargo clippy -p mcp-cad-server --all-targets`: **0** новых предупреждений (сохраняются 2 предсуществующих в `cad.rs:4868,7900` — `P5-T107`, и 1 в `sculpt_dyntopo.rs:1219` — `P5-T109`); смежные крейты (по `P5-T63`): `mcp-cad-core`: **146/146 PASS**, `mcp-cad-fea`: **78/78**, `mcp-cad-physics`: **47/47**, `mcp-cad-viewer`: **14/14**;  
->   - TS/Frontend-слой (по `P5-T82`): целевой прогон `npx --yes tsx --test --test-name-pattern="verifies P5-T52|verifies P5-T82" src/cad/cad_engine.test.ts`: **2/2 PASS** (`0 failed`); `npm run build` (`vite build`): **PASS** (`0` ошибок); `npm run lint` (`tsc --noEmit`): **0** ошибок в изменённом коде (`2` предсуществующих ошибки в `src/cad/__tests__/rust_scene_sync.test.ts:1239,1302` — заведены как `P5-T106`);  
->   - Общий прогон `npm test` (по `P5-T82`): **182/186 PASS** (4 предсуществующих падения счётчиков инструментов/воркбенчей после добавления скульптинга в `cad_engine.test.ts` — заведены как `P5-T105`).
+> - **Последняя выполненная задача — `P5-T83`** (актуализация описания нелинейного МКЭ Фазы 5 `TET10`/`fe_snap`/`Co-Rotated J2`/`AL-Mortar`/`HHT-α`, статуса `clippy` и команды запуска всех 15 TS-сьютов из `package.json` `"test"` в [`README.md`](README.md) + регрессионный тест `verifies P5-T83` в `src/cad/cad_engine.test.ts`; заведена `P5-T117`):  
+>   - Rust-слой (по `P5-T75`): `cargo test -p mcp-cad-server --lib --no-fail-fast`: **97/97 PASS** (`0 failed`), `cargo test -p mcp-cad-server --test mcp_contract_tests`: **70/70 PASS** (`0 failed`), `cargo clippy --workspace --all-targets`: **0** новых предупреждений (сохраняются 2 предсуществующих в `cad.rs:4868,7900` — `P5-T107`, и 1 в `sculpt_dyntopo.rs:1219` — `P5-T109`); смежные крейты (по `P5-T63`): `mcp-cad-core`: **146/146 PASS**, `mcp-cad-fea`: **78/78**, `mcp-cad-physics`: **47/47**, `mcp-cad-viewer`: **14/14**;  
+>   - TS/Frontend-слой (по `P5-T83`): целевой прогон `npx --yes tsx --test --test-name-pattern="verifies P5-T52|verifies P5-T82|verifies P5-T83|verifies P5-T66" src/cad/cad_engine.test.ts`: **4/4 PASS** (`0 failed`); `npm run build` (`vite build`): **PASS** (`0` ошибок); `npm run lint` (`tsc --noEmit`): **0** ошибок в изменённом коде (`2` предсуществующих ошибки в `src/cad/__tests__/rust_scene_sync.test.ts:1239,1302` — заведены как `P5-T106`);  
+>   - Общий прогон `npm test` (по `P5-T83`, 15 TS-сьютов): **183/187 PASS** (4 предсуществующих падения счётчиков инструментов/воркбенчей после добавления скульптинга в `cad_engine.test.ts` — заведены как `P5-T105`; ещё 2 сьюта `reference_views.test.ts` `5/5` и `sculpt_engine.test.ts` `11/11` пока не подключены в `package.json` — заведено как `P5-T117`).
 
 ---
 
@@ -37,7 +37,7 @@
 | **P5-T80** | P5 TS Dispatcher | Проброс `is_fixed`, отклонение дублирующего `part_id` (и бесколлизионный авто-ID) в TS `create_part` / `import_stl` и строгая валидация явного пустого/нестрокового `file_path`/`filepath` в TS `import_stl` (`src/cad/mcp_dispatcher.ts`) | P5-T50 | S | `src/cad/` | ✅ DONE |
 | **P5-T81** | P5 TS Dispatcher | Строгая валидация `new_part_id`/`result_id` (отклонение пустых/нестроковых и зарезервированных `"ground"`/`"world"`) в TS `boolean_*` и очистка `selectedPartId` при удалении последней детали в `delete_part` (`src/cad/mcp_dispatcher.ts`) | P5-T50 | S | `src/cad/` | ✅ DONE |
 | **P5-T82** | P5 Docs | Устранение битых относительных ссылок в `docs/FACE_NAMING_DESIGN.md:6, 284` (`../agent_prompts/P1_kernel_migration.md`) и `docs/MIGRATION_TS_TO_RUST.md:5` (`../fix/P1_architecture.md`) и включение этих файлов в тест `P5-T52` | P5-T52 | S | Docs, `src/cad/` | ✅ DONE |
-| **P5-T83** | P5 Docs | Актуализация устаревшего описания FEA (`README.md:66-70, 373`: нелинейный `TET10`/`HHT-α` вместо только линейного `TET4`), статуса `clippy` (`README.md:328`) и команды прогона всех 12 TS-сьютов (`README.md:346`) | P5-T52 | S | `README.md` | 📋 TODO |
+| **P5-T83** | P5 Docs | Актуализация устаревшего описания FEA (`README.md:66-70, 373`: нелинейный `TET10`/`HHT-α` вместо только линейного `TET4`), статуса `clippy` (`README.md:328`) и команды прогона всех 12 TS-сьютов (`README.md:346`) | P5-T52 | S | `README.md` | ✅ DONE |
 | **P5-T84** | P5 Contract / Rust | Маршрутизация префиксов `SIMULATION_NOT_FOUND` и `JOB_NOT_FOUND` в структурированные коды `ErrorBody` (`SIMULATION_NOT_FOUND`, `JOB_NOT_FOUND`) в `crates/mcp-cad-server/src/error.rs` | P5-T51 | S | `mcp-cad-server` | 📋 TODO |
 | **P5-T85** | P5 Contract / Rust | Строгая валидация JSON-типов оставшихся нечисловых опциональных параметров (`action`, `accuracy_level`, `mass_matrix`, `linear_solver`, `mesh_density`, булевых флагов, массивов/объектов и строковых ID) в `crates/mcp-cad-server/src/tools/coupled_sim.rs` | P5-T51 | S | `mcp-cad-server` | 📋 TODO |
 | **P5-T86** | P5 Runtime / Bridge | Синхронизация порта Rust MCP-сервера по умолчанию в `server.ts:18` (`8081` → `8080`) со всем остальным проектом (`main.rs`, `Dockerfile`, `native_bridge.ts`, документация) | — | S | `server.ts` | ✅ DONE |
@@ -71,6 +71,7 @@
 | **P5-T114** | P5 TS Kinematics | Учёт `motorLinearSpeedMs` для призматических шарниров и валидация конечности/порядка `limits` в `evaluateJointLimitStatusTS` (`src/cad/kinematics.ts:543-625`) | P5-T73 | S | `src/cad/` | 📋 TODO |
 | **P5-T115** | P5 Contract Hygiene | Строгая проверка строкового типа ненулевого `length_unit` в Rust `EngineState::resolve_length_unit` (`state.rs:292-298`) и оставшихся обработчиках TS `mcp_dispatcher.ts` | P5-T76 | S | `mcp-cad-server`, `src/cad/` | 📋 TODO |
 | **P5-T116** | P5 Web UI | Бесколлизионная генерация `id` пользовательского материала с проверкой `materials` и транслитерацией/фолбэком для не-ASCII имён в `handleDefineMaterialSubmit` (`src/components/CadLeftSidebar.tsx:439-443`) | — | S | `src/components/` | 📋 TODO |
+| **P5-T117** | P5 TS Tests / CI | Подключение 2 пропущенных TS-сьютов (`src/cad/reference_views.test.ts` и `src/cad/__tests__/sculpt_engine.test.ts`) в `package.json` `"test"` и синхронизация счётчика сьютов (`17` сьютов) | P5-T94, P5-T105 | S | `package.json`, `README.md` | 📋 TODO |
 | **P6-T1** | P6 Single Engine | Расширение HTTP/Binary/SSE API в `crates/mcp-cad-server` (`GET /api/state`, `GET /api/events`, `GET /api/parts/:id/mesh`, `GET /api/parts/:id/fea-field`, `POST /api/physics/step`, `GET /api/physics/trajectory`, `POST /api/parts/import-stl-bytes`) и проксирование в `server.ts` | P5-T90 | M | `mcp-cad-server`, `server.ts` | 📋 TODO |
 | **P6-T2** | P6 Single Engine | Перевод моделирования, DAG, CSG, параметрических пресетов и STL I/O в Web Studio на Rust API (отказ от `src/cad/primitives.ts` и `src/cad/csg_bsp.ts`) | P6-T1 | M | `src/App.tsx`, `src/cad/`, `src/components/` | 📋 TODO |
 | **P6-T3** | P6 Single Engine | Перевод линейного/нелинейного МКЭ и тепловой карты напряжений во вьюпорте на Rust API (`run_fea_analysis` + `/api/parts/:id/fea-field`, отказ от `src/cad/fea_solver.ts`) | P6-T1 | M | `src/App.tsx`, `src/cad/`, `src/components/` | 📋 TODO |
@@ -100,19 +101,6 @@
 - **Критерии приёмки**:
   - [ ] `npm test` и CI покрывают все 12 TS тестовых файлов в репозитории без «молча пропущенных» сьютов.
 - **Компонент**: `package.json`
-
----
-
-#### P5-T83 [S]: Актуализация устаревшего описания FEA, статуса `clippy` и команды запуска TS-тестов в `README.md`
-- **Проблема**:
-  Выявлено при аудите `README.md` в `P5-T52`:
-  1. Раздел `## ✨ Ключевые возможности` (п. 4, `README.md:66-70`) и дерево репозитория (`README.md:373`) описывают `mcp-cad-fea` только как «Линейный МКЭ-анализ прочности (TET4)», не отражая реализованные в Фазе 5 `TET10 + fe_snap`, Co-Rotated $J_2$-пластичность, деформируемый контакт `Augmented Lagrangian / Mortar`, локальное разрушение и динамику `HHT-α`.
-  2. В `README.md:328` заявлено `0` предупреждений `cargo clippy --workspace --all-targets -- -D warnings` (хотя `P5-T55` и `P5-T61` отслеживают предсуществующие предупреждения в `mcp-cad-fea` и `coupled_sim.rs`), а команда на строке `346` перечисляет только 2 из 12 TS-сьютов.
-- **Что сделать**:
-  1. Актуализировать п. 4 раздела возможностей, описание `mcp-cad-fea` в дереве репозитория, примечание о `clippy` и команду прогона всех 12 TS-сьютов в `README.md`.
-- **Критерии приёмки**:
-  - [ ] Описание возможностей, дерева репозитория и команд тестирования в `README.md` полностью соответствует `PROJECT_CONTEXT.md` и `TASKS.md`.
-- **Компонент**: `README.md`
 
 ---
 
@@ -550,6 +538,18 @@
 
 ---
 
+#### P5-T117 [S]: Подключение 2 пропущенных TS-сьютов (`src/cad/reference_views.test.ts` и `src/cad/__tests__/sculpt_engine.test.ts`) в `package.json` `"test"`
+- **Проблема**:
+  Выявлено при аудите `package.json` `"test"` в ходе `P5-T83`: в `src/` присутствуют **17** тестовых файлов `*.test.ts`, однако скрипт `"test"` в `package.json:12` (вызываемый в CI) запускает только **15** из них. Пропущены `src/cad/reference_views.test.ts` (`5/5 PASS`) и `src/cad/__tests__/sculpt_engine.test.ts` (`11/11 PASS`).
+- **Что сделать**:
+  1. Подключить `src/cad/reference_views.test.ts` и `src/cad/__tests__/sculpt_engine.test.ts` в скрипт `"test"` в `package.json` (совместно или после `P5-T105`).
+  2. Синхронизировать количество TS-сьютов (`17`) и прямую команду `npx tsx --test` в `README.md`.
+- **Критерии приёмки**:
+  - [ ] `npm test` и CI запускают все 17 TS тестовых файлов в `src/` без пропущенных сьютов.
+- **Компонент**: `package.json`, `README.md`
+
+---
+
 ### Фаза 6: Устранение двойного движка TS → Rust (Single Source of Truth)
 
 > **Цель Фазы 6 (реализация ADR-001):**  
@@ -854,4 +854,5 @@
 | **P5-T80** | P5 TS Dispatcher | Сохранение/валидация `is_fixed` (`parseOptionalBooleanArg`) и возврат `is_fixed` в TS `create_part`, отклонение дублирующего `part_id`/`id` (`PART_ALREADY_EXISTS`) и бесколлизионная генерация авто-ID (`generateUniqueAutoPartId`/`resolveUniqueDefaultImportPartId`) в TS `create_part`/`import_stl`, строгая валидация явных пустых/пробельных/нестроковых `file_path`/`filepath` в TS `import_stl` (`src/cad/mcp_dispatcher.ts`) + unit-тест `verifies P5-T80` в `src/cad/cad_engine.test.ts` (`4/4` целевых, `npm test` `180/184`, `npm run build` PASS) | §5.3, §7, §8 | [`P5-T80-report.md`](docs/agent_tasks/P5-T80-report.md) |
 | **P5-T81** | P5 TS Dispatcher | Строгая валидация явных `new_part_id`/`result_id` (отклонение пустых/пробельных, нестроковых и зарезервированных `"ground"`/`"world"` ID без обхода через `\|\|`, переиспользование `parseOptionalExplicitPartIdArg`) в TS `boolean_*` и сброс `state.selectedPartId = ''` при удалении последней детали в `delete_part` (`src/cad/mcp_dispatcher.ts`) + unit-тест `verifies P5-T81` в `src/cad/cad_engine.test.ts` (`4/4` целевых, `npm test` `181/185`, `npm run build` PASS) | §5.3, §7 | [`P5-T81-report.md`](docs/agent_tasks/P5-T81-report.md) |
 | **P5-T82** | P5 Docs | Замена битых относительных ссылок `../agent_prompts/P1_kernel_migration.md` в `docs/FACE_NAMING_DESIGN.md:6, 284` и `../fix/P1_architecture.md` в `docs/MIGRATION_TS_TO_RUST.md:5` на актуальные отчёты [`P1-T4-report.md`](docs/agent_tasks/P1-T4-report.md) / [`P1-T1-report.md`](docs/agent_tasks/P1-T1-report.md) (с оформлением исторических путей как кодовых меток), расширение проверки ссылок/якорей `verifies P5-T52` на все `docs/*.md` и `docs/adr/*.md` (`collectRepoMarkdownFiles`/`assertMarkdownDocsLinksResolve`) и регрессионный тест `verifies P5-T82` в `src/cad/cad_engine.test.ts` (`2/2` целевых, `npm test` `182/186`, `npm run build` PASS) | §5.7, §7 | [`P5-T82-report.md`](docs/agent_tasks/P5-T82-report.md) |
+| **P5-T83** | P5 Docs | Актуализация описания нелинейного МКЭ Фазы 5 (`TET10 + fe_snap`, Co-Rotated $J_2$-пластичность, `AL/Mortar` контакт, разрушение, `HHT-α`, ссылка на `docs/PHYSICS_FEA_ACCURACY.md`), честного статуса `clippy` (`0` в `mcp-cad-fea`/`coupled_sim.rs`, предсуществующие в `P5-T107`/`P5-T109`) и команды запуска всех 15 TS-сьютов из `package.json` `"test"` в `README.md` + регрессионный тест `verifies P5-T83` в `src/cad/cad_engine.test.ts` (`4/4` целевых, `npm test` `183/187`, `npm run build` PASS); заведена задача `P5-T117` | §4.3, §7 | [`P5-T83-report.md`](docs/agent_tasks/P5-T83-report.md) |
 | **TS-FIX-01** | TS Suite | Синхронизация числа пресетов МКЭ (5) и импортов типов в `src/cad/{cad_engine.test.ts, primitives.ts}` | §7 | — |
