@@ -1,14 +1,14 @@
 # MCP-CAD: План работ и реестр задач (Backlog)
 
 > **Единый источник правды по архитектуре и принятым решениям:** Все фундаментальные архитектурные решения, таблицы систем координат примитивов, семантика Solid DAG и контракты 43 инструментов MCP перенесены и подробно описаны в **[`PROJECT_CONTEXT.md`](PROJECT_CONTEXT.md)** (разделы 4, 5 и 8).  
-> **Пошаговые отчёты о выполненных задачах (`P0-T1..T12`, `P1-T1..T4`, `P2-T1..T40`, `P3-T1..T24`, `P4-T0..T10`, `P5-T1..T71`, `P5-T73..T90`, `P5-T92..T115`):** хранятся в [`docs/agent_tasks/`](docs/agent_tasks/) и сведены в [Разделе 3](#3-архивный-реестр-выполненных-задач-completed-tasks-p0p5).  
+> **Пошаговые отчёты о выполненных задачах (`P0-T1..T12`, `P1-T1..T4`, `P2-T1..T40`, `P3-T1..T24`, `P4-T0..T10`, `P5-T1..T71`, `P5-T73..T90`, `P5-T92..T116`):** хранятся в [`docs/agent_tasks/`](docs/agent_tasks/) и сведены в [Разделе 3](#3-архивный-реестр-выполненных-задач-completed-tasks-p0p5).  
 > **Текущий статус верификации (06.12.2026):**  
-> - **Последняя выполненная задача — `P5-T115`** (строгий строковый парсинг ненулевого `length_unit` в Rust `LengthUnit::resolve_from_args` / `EngineState::resolve_length_unit` / `resolve_nested_length_unit` / `sse.rs` / `cad.rs` / `recipes.rs` и единый `parseLengthUnitArg` во всех обработчиках TS `src/cad/mcp_dispatcher.ts`):  
+> - **Последняя выполненная задача — `P5-T116`** (бесколлизионная генерация `id` пользовательского материала с кириллической транслитерацией и фолбэком `alloy` в `slugifyMaterialName` / `generateUniqueCustomMaterialId` / `buildCustomMaterialSpec` внутри [`src/components/CadLeftSidebar.tsx`](src/components/CadLeftSidebar.tsx)):  
 >   - **Rust `mcp-cad-server` (по `P5-T115`)**: `--lib` **104/104 PASS** (`0 failed`), `mcp_contract_tests` **76/76 PASS** (`0 failed`);  
 >   - **Rust workspace `clippy` (по `P5-T115`)**: `cargo clippy --workspace --all-targets -- -D warnings`: **0** предупреждений и **0** ошибок во всём workspace (`mcp-cad-core`, `mcp-cad-fea`, `mcp-cad-physics`, `mcp-cad-viewer`, `mcp-cad-server`, exit code `0`);  
 >   - **Покрейтовые Rust-тесты**: `mcp-cad-core` (по `P5-T109`): **146/146 PASS** (`0 failed`: `--lib` `89/89`, `csg_invariants` `10/10`, `dag_tests` `16/16`, `primitive_invariants` `25/25`, `tessellation_tests` `6/6`); `mcp-cad-server` (по `P5-T115`): `--lib` **104/104 PASS**, `mcp_contract_tests` **76/76 PASS**; `mcp-cad-fea` (по `P5-T103`): **94/94 PASS** (`4` предсуществующих `#[ignore]`); `mcp-cad-physics`: **47/47**; `mcp-cad-viewer`: **14/14**;  
->   - **TS/Frontend-слой (по `P5-T115`)**: `npm run lint` (`tsc --noEmit`): **0** ошибок во всём проекте; `npx --yes tsx --test --test-name-pattern="verifies P5-T115" src/cad/cad_engine.test.ts`: **1/1 PASS** (`0 failed`); `npm run build`: **PASS**;  
->   - Общий прогон `npm test` (по `P5-T115`, 15 TS-сьютов): **199/199 PASS (`0 failed`, 100% PASS)**; ещё 2 сьюта `reference_views.test.ts` `5/5` и `sculpt_engine.test.ts` `11/11` пока не подключены в `package.json` — заведено как `P5-T117`.
+>   - **TS/Frontend-слой (по `P5-T116`)**: `npm run lint` (`tsc --noEmit`): **0** ошибок во всём проекте; `npx --yes tsx --test src/cad/__tests__/ui_formatters.test.ts`: **13/13 PASS** (`0 failed`); `npm run build`: **PASS**;  
+>   - Общий прогон `npm test` (по `P5-T116`, 15 TS-сьютов): **200/200 PASS (`0 failed`, 100% PASS)**; ещё 2 сьюта `reference_views.test.ts` `5/5` и `sculpt_engine.test.ts` `11/11` пока не подключены в `package.json` — заведено как `P5-T117`.
 
 ---
 
@@ -72,7 +72,7 @@
 | **P5-T113** | P5 TS Core | Сравнение `meshAfter.isWatertight` с `meshBefore.isWatertight` (вместо требования `meshAfter.isWatertight === true` при негерметичной исходной BSP-сетке) в `optimizeCadFeatureTree` (`src/cad/query_optimizer.ts:1134-1138`) | P5-T67 | S | `src/cad/` | ✅ DONE |
 | **P5-T114** | P5 TS Kinematics | Учёт `motorLinearSpeedMs` для призматических шарниров и валидация конечности/порядка `limits` в `evaluateJointLimitStatusTS` (`src/cad/kinematics.ts:543-625`) | P5-T73 | S | `src/cad/` | ✅ DONE |
 | **P5-T115** | P5 Contract Hygiene | Строгая проверка строкового типа ненулевого `length_unit` в Rust `EngineState::resolve_length_unit` (`state.rs:292-298`) и оставшихся обработчиках TS `mcp_dispatcher.ts` | P5-T76 | S | `mcp-cad-server`, `src/cad/` | ✅ DONE |
-| **P5-T116** | P5 Web UI | Бесколлизионная генерация `id` пользовательского материала с проверкой `materials` и транслитерацией/фолбэком для не-ASCII имён в `handleDefineMaterialSubmit` (`src/components/CadLeftSidebar.tsx:439-443`) | — | S | `src/components/` | 📋 TODO |
+| **P5-T116** | P5 Web UI | Бесколлизионная генерация `id` пользовательского материала с проверкой `materials` и транслитерацией/фолбэком для не-ASCII имён в `handleDefineMaterialSubmit` (`src/components/CadLeftSidebar.tsx`) | — | S | `src/components/` | ✅ DONE |
 | **P5-T117** | P5 TS Tests / CI | Подключение 2 пропущенных TS-сьютов (`src/cad/reference_views.test.ts` и `src/cad/__tests__/sculpt_engine.test.ts`) в `package.json` `"test"` и синхронизация счётчика сьютов (`17` сьютов) | P5-T94, P5-T105 | S | `package.json`, `README.md` | 📋 TODO |
 | **P5-T118** | P5 Web UI | Фильтрация `null`-значений параметров DAG в `buildDagInspectorEntries` (`src/cad/dag_inspector.ts:157`) для исключения строк вида `Позиция · null` / `Поворот · null` в `CadLeftSidebar` | — | S | `src/cad/`, `src/components/` | 📋 TODO |
 | **P5-T119** | P5 Web UI | Бесколлизионная генерация `part.id` при добавлении примитивов в `handleAddPrimitive` (`src/hooks/useScenePresets.ts:279`) с учётом существующих ID в `parts` | P5-T98 | S | `src/hooks/` | 📋 TODO |
@@ -271,18 +271,6 @@
 - **Критерии приёмки**:
   - [x] В интерфейсе отсутствуют опечатка «Кирсча», рассогласованные числительные вида «1 узлов» / «1 отверстий» и английские запятые в счётчике треугольников (подтверждено unit-тестами и в браузере).
 - **Компонент**: `src/cad/workbenches.ts`, `src/components/CadRibbonToolbar.tsx`, `src/components/CadRightSidebar.tsx`, `src/components/CadQueryOptimizerPanel.tsx`, `src/cad/query_optimizer.ts`, `src/components/CadStatusBar.tsx`
-
----
-
-#### P5-T116 [S]: Бесколлизионная генерация `id` пользовательского материала в `handleDefineMaterialSubmit` (`src/components/CadLeftSidebar.tsx:439-443`)
-- **Проблема**:
-  Выявлено при работе над `CadLeftSidebar.tsx` в ходе `P5-T77`: обработчик `handleDefineMaterialSubmit` (`src/components/CadLeftSidebar.tsx:439-443`) формирует идентификатор материала как ``custom_${newMatName.toLowerCase().replace(/[^a-z0-9]+/g, '_')}_${Date.now().toString().slice(-3)}``, что не проверяет существующий список `materials`, подвержено коллизиям по 3 последним цифрам миллисекунд при быстром создании материалов и схлопывает не-ASCII названия (например, `"Свой сплав"`) в `custom___123`.
-- **Что сделать**:
-  1. Заменить генерацию ID в `handleDefineMaterialSubmit` на бесколлизионный helper с проверкой существующих `materials` и корректным фолбэком slug для не-ASCII имён.
-  2. Добавить unit-тест в `src/cad/__tests__/ui_formatters.test.ts`.
-- **Критерии приёмки**:
-  - [ ] `handleDefineMaterialSubmit` гарантирует уникальность `MaterialSpec.id` среди существующих `materials` даже при быстром повторном создании и не-ASCII названиях.
-- **Компонент**: `src/components/CadLeftSidebar.tsx`, `src/cad/__tests__/ui_formatters.test.ts`
 
 ---
 
@@ -756,4 +744,5 @@
 | **P5-T113** | P5 TS Core | Оценка `equivalenceVerified` через экспортируемый helper `isEquivalenceVerified` по условию `(!meshBefore.isWatertight || meshAfter.isWatertight)` (отсутствие регрессии герметичности относительно `meshBefore` без браковки исходно негерметичных BSP CSG-сеток при сохранении рода Эйлера и $\Delta V < 2\%$) в `optimizeCadFeatureTree` (`src/cad/query_optimizer.ts`) + проверка в `verifies P5-T67` и тест `verifies P5-T113` в `src/cad/cad_engine.test.ts` (`5/5` целевых PASS, `npm test`: `197/197 PASS`, `npm run lint`: `0` ошибок, `npm run build`: PASS) | §4.2, §7 | [`P5-T113-report.md`](docs/agent_tasks/P5-T113-report.md) |
 | **P5-T114** | P5 TS Kinematics | Учёт `motorLinearSpeedMs` (с фолбэком на `motorSpeedRpm`) через `getJointMotorSign` для призматических шарниров, проверка конечности 2-элементного кортежа и нормализация `[min, max]` через `normalizeFiniteJointLimits` в `evaluateJointLimitStatusTS` и `isZeroRangeLimits` (`src/cad/kinematics.ts`) + тест `verifies P5-T114` в `src/cad/cad_engine.test.ts` (`2/2` целевых PASS, `npm test`: `198/198 PASS`, `npm run lint`: `0` ошибок, `npm run build`: PASS) | §4.3, §7 | [`P5-T114-report.md`](docs/agent_tasks/P5-T114-report.md) |
 | **P5-T115** | P5 Contract Hygiene | Строгий разбор строкового `length_unit` в Rust `LengthUnit::resolve_from_args` / `EngineState::resolve_length_unit` / `resolve_nested_length_unit` (`state.rs`, `sse.rs` `bake_h`, `cad.rs` `set_units` и вложенные `params`, `recipes.rs`) и единый `parseLengthUnitArg` во всех 12 `length_unit`-обработчиках TS `src/cad/mcp_dispatcher.ts` + unit- и JSON-RPC тесты (`mcp-cad-server --lib`: `104/104 PASS`, `mcp_contract_tests`: `76/76 PASS`, workspace `clippy`: `0` предупреждений, `npm test`: `199/199 PASS`, `npm run lint`: `0` ошибок, `npm run build`: PASS); заведена задача `P5-T128` | §5.3, §7, §8 | [`P5-T115-report.md`](docs/agent_tasks/P5-T115-report.md) |
+| **P5-T116** | P5 Web UI | Транслитерация кириллицы и `NFKD`-нормализация (`slugifyMaterialName` с фолбэком `'alloy'`), бесколлизионный генератор `generateUniqueCustomMaterialId` (`custom_<slug>`, `_2`, `_3`, ... против `materials`) и `buildCustomMaterialSpec` в `src/components/CadLeftSidebar.tsx` (`handleDefineMaterialSubmit`) + unit-тест `P5-T116` в `src/cad/__tests__/ui_formatters.test.ts` (`13/13` целевых PASS, `npm test`: `200/200 PASS`, `npm run lint`: `0` ошибок, `npm run build`: PASS) | §5.5, §7 | [`P5-T116-report.md`](docs/agent_tasks/P5-T116-report.md) |
 | **TS-FIX-01** | TS Suite | Синхронизация числа пресетов МКЭ (5) и импортов типов в `src/cad/{cad_engine.test.ts, primitives.ts}` | §7 | — |

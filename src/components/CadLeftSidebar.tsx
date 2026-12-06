@@ -96,6 +96,126 @@ export function generateUniqueJointId(
   return `joint_${nextIdx}`;
 }
 
+const CYRILLIC_TRANSLIT_MAP: Record<string, string> = {
+  а: 'a',
+  б: 'b',
+  в: 'v',
+  г: 'g',
+  д: 'd',
+  е: 'e',
+  ё: 'yo',
+  ж: 'zh',
+  з: 'z',
+  и: 'i',
+  й: 'y',
+  к: 'k',
+  л: 'l',
+  м: 'm',
+  н: 'n',
+  о: 'o',
+  п: 'p',
+  р: 'r',
+  с: 's',
+  т: 't',
+  у: 'u',
+  ф: 'f',
+  х: 'kh',
+  ц: 'ts',
+  ч: 'ch',
+  ш: 'sh',
+  щ: 'shch',
+  ъ: '',
+  ы: 'y',
+  ь: '',
+  э: 'e',
+  ю: 'yu',
+  я: 'ya',
+  і: 'i',
+  ї: 'yi',
+  є: 'ye',
+  ґ: 'g',
+};
+
+/**
+ * Converts a material name (including Cyrillic and accented Latin characters) into a
+ * clean ASCII slug with a deterministic `'alloy'` fallback when no alphanumeric characters remain.
+ */
+export function slugifyMaterialName(name: string): string {
+  // Transliterate Cyrillic before NFKD normalization so precomposed characters like 'й'/'ё'
+  // do not lose their diacritics (`\u0306`/`\u0308`) prior to lookup.
+  let transliterated = '';
+  for (const ch of name.trim().toLowerCase()) {
+    transliterated += CYRILLIC_TRANSLIT_MAP[ch] ?? ch;
+  }
+  const normalized = transliterated
+    .normalize('NFKD')
+    .replace(/[\u0300-\u036f]/g, '')
+    .toLowerCase();
+  const slug = normalized
+    .replace(/[^a-z0-9]+/g, '_')
+    .replace(/^_+|_+$/g, '');
+  return slug || 'alloy';
+}
+
+/**
+ * Generates a collision-free custom material ID (`custom_<slug>`, `custom_<slug>_2`, ...)
+ * checked against existing materials in the workspace.
+ */
+export function generateUniqueCustomMaterialId(
+  name: string,
+  existingMaterials: readonly Pick<MaterialSpec, 'id'>[]
+): string {
+  const baseId = `custom_${slugifyMaterialName(name)}`;
+  const existingIds = new Set(existingMaterials.map((m) => m.id.trim().toLowerCase()));
+  if (!existingIds.has(baseId)) {
+    return baseId;
+  }
+  let suffix = 2;
+  while (existingIds.has(`${baseId}_${suffix}`)) {
+    suffix += 1;
+  }
+  return `${baseId}_${suffix}`;
+}
+
+export interface CustomMaterialDraft {
+  name: string;
+  density: number;
+  youngsModulusGpa: number;
+  poissonsRatio: number;
+  yieldStrengthMpa: number;
+  colorHex: string;
+  existingMaterials: readonly Pick<MaterialSpec, 'id'>[];
+}
+
+/**
+ * Builds a validated Phase 5 `MaterialSpec` from the custom material form draft
+ * with a collision-free ID checked against `existingMaterials`.
+ */
+export function buildCustomMaterialSpec(draft: CustomMaterialDraft): MaterialSpec {
+  const displayName = draft.name.trim() || 'Свой сплав';
+  const id = generateUniqueCustomMaterialId(displayName, draft.existingMaterials);
+  const rawE = Number(draft.youngsModulusGpa);
+  const rawYield = Number(draft.yieldStrengthMpa);
+  const rawDensity = Number(draft.density);
+  const rawNu = Number(draft.poissonsRatio);
+  const youngsModulus = Math.max(0.1, Number.isFinite(rawE) ? rawE : 200) * 1e9;
+  const yieldStrength = Math.max(1, Number.isFinite(rawYield) ? rawYield : 250) * 1e6;
+  const nonlinear = deriveNonlinearMaterialDefaults(youngsModulus, yieldStrength, 'ductile');
+  return {
+    id,
+    name: displayName,
+    category: 'Custom',
+    density: Math.max(100, Number.isFinite(rawDensity) ? rawDensity : 7850),
+    youngsModulus,
+    poissonsRatio: Math.max(0.05, Math.min(0.49, Number.isFinite(rawNu) ? rawNu : 0.29)),
+    yieldStrength,
+    ...nonlinear,
+    colorHex: draft.colorHex || '#8b95a5',
+    roughness: 0.3,
+    metalness: 0.85,
+  };
+}
+
 /**
  * Validates joint endpoints in the UI form, blocking empty scenes, missing parts, and self-connections.
  */
@@ -438,25 +558,15 @@ export const CadLeftSidebar: React.FC<CadLeftSidebarProps> = ({
 
   const handleDefineMaterialSubmit = (e: React.FormEvent) => {
     e.preventDefault();
-    const id = `custom_${newMatName
-      .toLowerCase()
-      .replace(/[^a-z0-9]+/g, '_')}_${Date.now().toString().slice(-3)}`;
-    const youngsModulus = Math.max(0.1, Number(newMatE)) * 1e9;
-    const yieldStrength = Math.max(1, Number(newMatYield)) * 1e6;
-    const nonlinear = deriveNonlinearMaterialDefaults(youngsModulus, yieldStrength, 'ductile');
-    const spec: MaterialSpec = {
-      id,
-      name: newMatName || 'Свой сплав',
-      category: 'Custom',
-      density: Math.max(100, Number(newMatDensity)),
-      youngsModulus,
-      poissonsRatio: Math.max(0.05, Math.min(0.49, Number(newMatNu))),
-      yieldStrength,
-      ...nonlinear,
+    const spec = buildCustomMaterialSpec({
+      name: newMatName,
+      density: newMatDensity,
+      youngsModulusGpa: newMatE,
+      poissonsRatio: newMatNu,
+      yieldStrengthMpa: newMatYield,
       colorHex: newMatColor,
-      roughness: 0.3,
-      metalness: 0.85,
-    };
+      existingMaterials: materials,
+    });
     onDefineMaterial(spec);
     if (selectedPart) {
       onAssignMaterial(selectedPart.id, spec.id);

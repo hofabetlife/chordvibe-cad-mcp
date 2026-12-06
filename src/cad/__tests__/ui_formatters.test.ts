@@ -7,9 +7,12 @@ import { renderToStaticMarkup } from 'react-dom/server';
 import { QaArtifactPreview } from '../../components/CadRightSidebar';
 import {
   areSameJointEndpoints,
+  buildCustomMaterialSpec,
   buildValidatedJointSpec,
   CreateJointForm,
+  generateUniqueCustomMaterialId,
   generateUniqueJointId,
+  slugifyMaterialName,
   validateNewJointEndpoints,
 } from '../../components/CadLeftSidebar';
 import { createBoxMesh } from '../primitives';
@@ -732,4 +735,78 @@ test('P5-T97: App.tsx is a thin container (<500 lines) and decomposed presets/vi
   const appHtml = renderToStaticMarkup(React.createElement(App));
   assert.match(appHtml, /MCP-CAD/);
   assert.match(appHtml, /Студия/);
+});
+
+test('P5-T116: CadLeftSidebar custom material ID generation transliterates non-ASCII names and avoids collisions', () => {
+  // 1. Slugification with ASCII, Cyrillic transliteration, accented Latin, and deterministic fallback
+  assert.equal(slugifyMaterialName('Inconel 718'), 'inconel_718');
+  assert.equal(slugifyMaterialName('Свой сплав'), 'svoy_splav');
+  assert.equal(slugifyMaterialName('Титан ВТ6'), 'titan_vt6');
+  assert.equal(slugifyMaterialName('Acier Trempé №1'), 'acier_trempe_no1');
+  assert.equal(slugifyMaterialName('!!!'), 'alloy');
+  assert.equal(slugifyMaterialName('   '), 'alloy');
+  assert.equal(slugifyMaterialName('合金'), 'alloy');
+
+  // 2. Collision-free ID generation against existing materials (case-insensitive)
+  assert.equal(generateUniqueCustomMaterialId('Inconel 718', DEFAULT_MATERIALS), 'custom_inconel_718');
+  assert.equal(
+    generateUniqueCustomMaterialId('Inconel 718', [
+      ...DEFAULT_MATERIALS,
+      { id: 'custom_inconel_718' },
+      { id: 'CUSTOM_INCONEL_718_2' },
+    ]),
+    'custom_inconel_718_3'
+  );
+  assert.equal(
+    generateUniqueCustomMaterialId('Свой сплав', [{ id: 'custom_svoy_splav' }]),
+    'custom_svoy_splav_2'
+  );
+  assert.equal(
+    generateUniqueCustomMaterialId('合金', [{ id: 'custom_alloy' }]),
+    'custom_alloy_2'
+  );
+
+  // 3. Rapid sequential creations in buildCustomMaterialSpec never collide
+  const mats = [...DEFAULT_MATERIALS];
+  const seenIds = new Set(mats.map((m) => m.id));
+  for (let i = 0; i < 30; i += 1) {
+    const spec = buildCustomMaterialSpec({
+      name: i % 3 === 0 ? 'Inconel 718' : i % 3 === 1 ? 'Свой сплав' : '合金',
+      density: 8190,
+      youngsModulusGpa: 200,
+      poissonsRatio: 0.29,
+      yieldStrengthMpa: 1035,
+      colorHex: '#8b95a5',
+      existingMaterials: mats,
+    });
+    assert.equal(seenIds.has(spec.id), false, `Duplicate material ID: ${spec.id}`);
+    assert.doesNotMatch(spec.id, /^custom___/);
+    seenIds.add(spec.id);
+    mats.push(spec);
+  }
+  assert.equal(seenIds.size, DEFAULT_MATERIALS.length + 30);
+
+  // 4. Whitespace name falls back cleanly to 'Свой сплав' and NaN numbers clamp safely
+  const blankNameSpec = buildCustomMaterialSpec({
+    name: '   ',
+    density: Number.NaN,
+    youngsModulusGpa: Number.NaN,
+    poissonsRatio: 0.8,
+    yieldStrengthMpa: 0,
+    colorHex: '#123456',
+    existingMaterials: DEFAULT_MATERIALS,
+  });
+  assert.equal(blankNameSpec.name, 'Свой сплав');
+  assert.equal(blankNameSpec.id, 'custom_svoy_splav');
+  assert.equal(blankNameSpec.density, 7850);
+  assert.equal(blankNameSpec.youngsModulus, 200e9);
+  assert.equal(blankNameSpec.poissonsRatio, 0.49);
+  assert.equal(blankNameSpec.yieldStrength, 1e6);
+
+  // 5. Static check: CadLeftSidebar no longer truncates Date.now() to 3 digits for custom material IDs
+  const leftSidebarSrc = fs.readFileSync(
+    path.join(process.cwd(), 'src', 'components', 'CadLeftSidebar.tsx'),
+    'utf-8'
+  );
+  assert.doesNotMatch(leftSidebarSrc, /Date\.now\(\)\.toString\(\)\.slice\(-3\)/);
 });
