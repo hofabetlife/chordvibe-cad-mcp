@@ -1212,13 +1212,12 @@ impl DynamicSculptMesh {
 
     /// Exports compacted active vertices and triangle indices.
     pub fn export_compact_buffers(&self) -> (Vec<Vertex>, Vec<[u32; 3]>) {
-        let v_limit = self.vert_active.len();
-        let mut old_to_compact = vec![None; v_limit];
+        let mut old_to_compact = vec![None; self.vert_active.len()];
         let mut vertices = Vec::with_capacity(self.active_vert_count);
 
-        for v in 0..v_limit {
+        for (v, slot) in old_to_compact.iter_mut().enumerate() {
             if self.vert_active[v] {
-                old_to_compact[v] = Some(vertices.len() as u32);
+                *slot = Some(vertices.len() as u32);
                 vertices.push(Vertex::new(self.pos[v], self.norm[v]));
             }
         }
