@@ -14585,3 +14585,243 @@ async fn test_mcp_p5_t110_spur_gear_add_and_modify_strict_validation() {
     assert!((op["pressure_angle_deg"].as_f64().unwrap() - 14.5).abs() < 1e-9);
     assert!((op["bore_radius"].as_f64().unwrap() - 5.0).abs() < 1e-9);
 }
+
+#[tokio::test]
+async fn test_mcp_p5_t111_export_stl_early_strict_validation_and_sandbox_contract() {
+    let state = EngineState::new()
+        .expect("EngineState initialization failed")
+        .into_shared();
+
+    let parse_content = |resp: &Value| -> Value {
+        let text = resp["result"]["content"][0]["text"]
+            .as_str()
+            .expect("content[0].text must be string");
+        serde_json::from_str(text).expect("content[0].text must be valid JSON")
+    };
+
+    // 0. Verify tools/list schema exposes file_path, angular_tolerance_deg, max_edge_length
+    let list_resp = rpc_call(
+        &state,
+        json!({ "jsonrpc": "2.0", "id": 11100, "method": "tools/list" }),
+    )
+    .await;
+    let export_tool = list_resp["result"]["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|t| t["name"] == "export_stl")
+        .expect("export_stl must be in tools/list");
+    let props = export_tool["inputSchema"]["properties"].as_object().unwrap();
+    for key in [
+        "part_id",
+        "filepath",
+        "file_path",
+        "binary",
+        "quality",
+        "length_unit",
+        "chord_tolerance",
+        "angular_tolerance_deg",
+        "max_edge_length",
+    ] {
+        assert!(props.contains_key(key), "export_stl schema missing property '{key}'");
+    }
+
+    // 1. Create cylinder, add requirements, and run FEA (revision = 1)
+    let _ = rpc_call(
+        &state,
+        json!({
+            "jsonrpc": "2.0",
+            "id": 11101,
+            "method": "tools/call",
+            "params": {
+                "name": "create_part",
+                "arguments": {
+                    "part_id": "part_p5_t111_rpc",
+                    "name": "Export RPC Cylinder",
+                    "material": "aluminum_6061_t6"
+                }
+            }
+        }),
+    )
+    .await;
+    let _ = rpc_call(
+        &state,
+        json!({
+            "jsonrpc": "2.0",
+            "id": 11102,
+            "method": "tools/call",
+            "params": {
+                "name": "add_feature_primitive",
+                "arguments": {
+                    "part_id": "part_p5_t111_rpc",
+                    "primitive_type": "cylinder",
+                    "params": { "radius": 20.0, "height": 40.0 }
+                }
+            }
+        }),
+    )
+    .await;
+    let _ = rpc_call(
+        &state,
+        json!({
+            "jsonrpc": "2.0",
+            "id": 11103,
+            "method": "tools/call",
+            "params": {
+                "name": "set_requirements",
+                "arguments": {
+                    "part_id": "part_p5_t111_rpc",
+                    "auto_check": true,
+                    "requirements": [
+                        { "id": "req_fos", "type": "min_safety_factor", "value": 1.5 },
+                        { "id": "req_mesh", "type": "mesh_valid" }
+                    ]
+                }
+            }
+        }),
+    )
+    .await;
+    let fea_resp = rpc_call(
+        &state,
+        json!({
+            "jsonrpc": "2.0",
+            "id": 11104,
+            "method": "tools/call",
+            "params": {
+                "name": "run_fea_analysis",
+                "arguments": {
+                    "part_id": "part_p5_t111_rpc",
+                    "mesh_density": "coarse",
+                    "fixed": [{ "face": "cap_bottom" }],
+                    "loads": [{ "face": "cap_top", "force": [0.0, 0.0, 500.0] }]
+                }
+            }
+        }),
+    )
+    .await;
+    assert_ne!(fea_resp["result"]["isError"], json!(true));
+
+    let list_before = parse_content(
+        &rpc_call(
+            &state,
+            json!({
+                "jsonrpc": "2.0",
+                "id": 11105,
+                "method": "tools/call",
+                "params": { "name": "list_parts", "arguments": {} }
+            }),
+        )
+        .await,
+    );
+    let tris_before = list_before["parts"][0]["triangles_count"].as_u64().unwrap();
+
+    // 2. Reject invalid types, empty strings, shadowed aliases, and sandbox escapes BEFORE tessellation
+    let valid_out = "./output/never_written_p5_t111_rpc.stl";
+    let invalid_cases = [
+        ("part_id", json!({ "filepath": valid_out })),
+        ("part_id", json!({ "part_id": "   ", "filepath": valid_out })),
+        ("part_id", json!({ "part_id": 123, "filepath": valid_out })),
+        ("filepath", json!({ "part_id": "part_p5_t111_rpc" })),
+        ("filepath", json!({ "part_id": "part_p5_t111_rpc", "filepath": null, "file_path": null })),
+        ("filepath", json!({ "part_id": "part_p5_t111_rpc", "filepath": "" })),
+        ("filepath", json!({ "part_id": "part_p5_t111_rpc", "filepath": 42 })),
+        ("file_path", json!({ "part_id": "part_p5_t111_rpc", "filepath": valid_out, "file_path": "" })),
+        ("file_path", json!({ "part_id": "part_p5_t111_rpc", "filepath": valid_out, "file_path": false })),
+        ("filepath", json!({ "part_id": "part_p5_t111_rpc", "filepath": "../escape_p5_t111_rpc.stl", "quality": "coarse" })),
+        ("file_path", json!({ "part_id": "part_p5_t111_rpc", "filepath": null, "file_path": "../../etc/passwd", "quality": "coarse" })),
+        ("binary", json!({ "part_id": "part_p5_t111_rpc", "filepath": valid_out, "binary": "false" })),
+        ("quality", json!({ "part_id": "part_p5_t111_rpc", "filepath": valid_out, "quality": "ultra" })),
+        ("quality", json!({ "part_id": "part_p5_t111_rpc", "filepath": valid_out, "quality": 7 })),
+        ("chord_tolerance", json!({ "part_id": "part_p5_t111_rpc", "filepath": valid_out, "chord_tolerance": "0.1" })),
+        ("chord_tolerance", json!({ "part_id": "part_p5_t111_rpc", "filepath": valid_out, "chord_tolerance": 0.0 })),
+        ("angular_tolerance_deg", json!({ "part_id": "part_p5_t111_rpc", "filepath": valid_out, "angular_tolerance_deg": -5.0 })),
+        ("max_edge_length", json!({ "part_id": "part_p5_t111_rpc", "filepath": valid_out, "max_edge_length": "2.0" })),
+    ];
+
+    for (idx, (expected_param, bad_args)) in invalid_cases.iter().enumerate() {
+        let resp = rpc_call(
+            &state,
+            json!({
+                "jsonrpc": "2.0",
+                "id": 11110 + idx as i64,
+                "method": "tools/call",
+                "params": {
+                    "name": "export_stl",
+                    "arguments": bad_args
+                }
+            }),
+        )
+        .await;
+        assert_eq!(resp["result"]["isError"], json!(true), "bad_args={bad_args}: {resp:?}");
+        let env = parse_error_envelope(&resp);
+        assert_eq!(env.error.code, "INVALID_ARGUMENT", "bad_args={bad_args}");
+        assert_eq!(env.error.param.as_deref(), Some(*expected_param), "bad_args={bad_args}: {env:?}");
+    }
+
+    // Triangle count, revision, and FEA freshness must be completely untouched
+    let list_mid = parse_content(
+        &rpc_call(
+            &state,
+            json!({
+                "jsonrpc": "2.0",
+                "id": 11150,
+                "method": "tools/call",
+                "params": { "name": "list_parts", "arguments": {} }
+            }),
+        )
+        .await,
+    );
+    assert_eq!(list_mid["parts"][0]["triangles_count"].as_u64().unwrap(), tris_before);
+    assert_eq!(list_mid["parts"][0]["revision"], 1);
+
+    // 3. Valid export via `filepath: null` + `file_path` + `null` optional fields preserves FEA freshness
+    let tmp_dir = std::env::temp_dir().join(format!("mcpcad_p5t111_rpc_{}", uuid::Uuid::new_v4().simple()));
+    let stl_path = tmp_dir.join("p5t111_rpc.stl");
+    let ok_resp = rpc_call(
+        &state,
+        json!({
+            "jsonrpc": "2.0",
+            "id": 11151,
+            "method": "tools/call",
+            "params": {
+                "name": "export_stl",
+                "arguments": {
+                    "part_id": "part_p5_t111_rpc",
+                    "filepath": null,
+                    "file_path": stl_path.to_str().unwrap(),
+                    "binary": null,
+                    "quality": null,
+                    "chord_tolerance": null,
+                    "angular_tolerance_deg": null,
+                    "max_edge_length": null
+                }
+            }
+        }),
+    )
+    .await;
+    assert_ne!(ok_resp["result"]["isError"], json!(true), "ok_resp={ok_resp:?}");
+    let ok_data = parse_content(&ok_resp);
+    assert_eq!(ok_data["revision"], 1);
+    assert_eq!(ok_data["quality_applied"], "fine");
+    assert!(stl_path.exists());
+
+    let check_after = parse_content(
+        &rpc_call(
+            &state,
+            json!({
+                "jsonrpc": "2.0",
+                "id": 11152,
+                "method": "tools/call",
+                "params": {
+                    "name": "check_requirements",
+                    "arguments": { "part_id": "part_p5_t111_rpc" }
+                }
+            }),
+        )
+        .await,
+    );
+    assert_eq!(check_after["status"], "PASS");
+    assert_eq!(check_after["stale"], 0);
+
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+}

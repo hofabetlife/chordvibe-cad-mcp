@@ -719,21 +719,25 @@ pub fn list_tools() -> Vec<ToolDefinition> {
         // 16. export_stl
         ToolDefinition {
             name: "export_stl".to_string(),
-            description: "Exports a CAD part's surface mesh to an STL file (ASCII or compact Binary) after verifying mesh validity. Units: chord_tolerance input is in active length_unit ('mm' by default, or 'm'); STL vertex coordinates written to disk are in internal SI meters (m, stl_vertex_unit='m'). Example: {\"part_id\": \"bracket_1\", \"filepath\": \"./output/bracket.stl\", \"binary\": true, \"quality\": \"fine\"}. Common errors: PART_NOT_FOUND, EMPTY_GEOMETRY, MESH_INVALID (export is blocked if validate_mesh fails), IO_ERROR. Next step: call 'save_project' to persist the parametric DAG alongside the STL.".to_string(),
+            description: "Exports a CAD part's surface mesh to an STL file (ASCII or compact Binary) with adaptive tessellation. Units: chord_tolerance and max_edge_length inputs are in active length_unit ('mm' by default, or 'm'), angular_tolerance_deg is in degrees (deg); STL vertex coordinates written to disk are in internal SI meters (m, stl_vertex_unit='m'). Example: {\"part_id\": \"bracket_1\", \"filepath\": \"./output/bracket.stl\", \"binary\": true, \"quality\": \"fine\"}. Common errors: PART_NOT_FOUND, EMPTY_GEOMETRY, INVALID_ARGUMENT (empty/non-string part_id or filepath/file_path, path outside workspace sandbox, non-boolean binary, unknown quality preset, non-positive tolerances), IO_ERROR. Next step: call 'save_project' to persist the parametric DAG alongside the STL.".to_string(),
             input_schema: json!({
                 "type": "object",
                 "properties": {
                     "part_id": {
                         "type": "string",
-                        "description": "Target part ID"
+                        "description": "Target non-empty part ID"
                     },
                     "filepath": {
                         "type": "string",
-                        "description": "Destination file path on disk (e.g. ./output/bracket.stl)"
+                        "description": "Non-empty destination file path within the workspace sandbox (or alias 'file_path', e.g. ./output/bracket.stl)"
+                    },
+                    "file_path": {
+                        "type": "string",
+                        "description": "Non-empty destination file path within the workspace sandbox (alias for 'filepath')"
                     },
                     "binary": {
                         "type": "boolean",
-                        "description": "Export in compact Binary STL format if true; ASCII if false (default: true)"
+                        "description": "Export in compact Binary STL format if true; ASCII if false (default: true; non-boolean values are rejected with INVALID_ARGUMENT)"
                     },
                     "quality": {
                         "type": "string",
@@ -747,7 +751,15 @@ pub fn list_tools() -> Vec<ToolDefinition> {
                     },
                     "chord_tolerance": {
                         "type": "number",
-                        "description": "Optional maximum chordal deviation (sagitta tolerance) in active length_unit (mm by default, e.g. 0.05 for 0.05 mm, or m)"
+                        "description": "Optional positive maximum chordal deviation (sagitta tolerance) in active length_unit (mm by default, e.g. 0.05 for 0.05 mm, or m)"
+                    },
+                    "angular_tolerance_deg": {
+                        "type": "number",
+                        "description": "Optional positive maximum angular deflection between adjacent segments in degrees (deg)"
+                    },
+                    "max_edge_length": {
+                        "type": "number",
+                        "description": "Optional positive maximum polygon edge length in active length_unit (mm by default, or m)"
                     }
                 },
                 "required": ["part_id", "filepath"]

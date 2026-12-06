@@ -1,13 +1,13 @@
 # MCP-CAD: План работ и реестр задач (Backlog)
 
 > **Единый источник правды по архитектуре и принятым решениям:** Все фундаментальные архитектурные решения, таблицы систем координат примитивов, семантика Solid DAG и контракты 43 инструментов MCP перенесены и подробно описаны в **[`PROJECT_CONTEXT.md`](PROJECT_CONTEXT.md)** (разделы 4, 5 и 8).  
-> **Пошаговые отчёты о выполненных задачах (`P0-T1..T12`, `P1-T1..T4`, `P2-T1..T40`, `P3-T1..T24`, `P4-T0..T10`, `P5-T1..T71`, `P5-T73..T90`, `P5-T92..T110`):** хранятся в [`docs/agent_tasks/`](docs/agent_tasks/) и сведены в [Разделе 3](#3-архивный-реестр-выполненных-задач-completed-tasks-p0p5).  
+> **Пошаговые отчёты о выполненных задачах (`P0-T1..T12`, `P1-T1..T4`, `P2-T1..T40`, `P3-T1..T24`, `P4-T0..T10`, `P5-T1..T71`, `P5-T73..T90`, `P5-T92..T111`):** хранятся в [`docs/agent_tasks/`](docs/agent_tasks/) и сведены в [Разделе 3](#3-архивный-реестр-выполненных-задач-completed-tasks-p0p5).  
 > **Текущий статус верификации (06.12.2026):**  
-> - **Последняя выполненная задача — `P5-T110`** (строгая валидация типов и диапазонов `spur_gear`, включая `0.0 < pressure_angle_deg < 90.0`, в `add_feature_primitive` и `modify_feature` в `crates/mcp-cad-server/src/tools/cad.rs`):  
->   - **Rust `mcp-cad-server` (по `P5-T110`)**: `--lib` **102/102 PASS** (`0 failed`), `mcp_contract_tests` **74/74 PASS** (`0 failed`), `cargo clippy -p mcp-cad-server --all-targets -- -D warnings`: **0** предупреждений и **0** ошибок (exit code `0`);  
->   - **Rust workspace `clippy` (по `P5-T109`)**: `cargo clippy --workspace --all-targets -- -D warnings`: **0** предупреждений и **0** ошибок во всём workspace (`mcp-cad-core`, `mcp-cad-fea`, `mcp-cad-physics`, `mcp-cad-viewer`, `mcp-cad-server`, exit code `0`);  
->   - **Покрейтовые Rust-тесты**: `mcp-cad-core` (по `P5-T109`): **146/146 PASS** (`0 failed`: `--lib` `89/89`, `csg_invariants` `10/10`, `dag_tests` `16/16`, `primitive_invariants` `25/25`, `tessellation_tests` `6/6`); `mcp-cad-server` (по `P5-T110`): `--lib` **102/102 PASS**, `mcp_contract_tests` **74/74 PASS**; `mcp-cad-fea` (по `P5-T103`): **94/94 PASS** (`4` предсуществующих `#[ignore]`); `mcp-cad-physics`: **47/47**; `mcp-cad-viewer`: **14/14**;  
->   - **TS/Frontend-слой (по `P5-T108` / `P5-T110` docs)**: `npm run lint` (`tsc --noEmit`): **0** ошибок во всём проекте; `npx --yes tsx --test --test-name-pattern="verifies P5-T52|verifies P5-T83" src/cad/cad_engine.test.ts`: **2/2 PASS** (`0 failed`); `npm run build`: **PASS**;  
+> - **Последняя выполненная задача — `P5-T111`** (ранняя строгая валидация `part_id`, `filepath`/`file_path`, `binary`, `quality`, `chord_tolerance`, `angular_tolerance_deg`, `max_edge_length` и проверка sandbox до тесселяции в Rust `export_stl` в `crates/mcp-cad-server/src/tools/cad.rs`, удаление неиспользуемого `tools/export.rs`):  
+>   - **Rust `mcp-cad-server` (по `P5-T111`)**: `--lib` **103/103 PASS** (`0 failed`), `mcp_contract_tests` **75/75 PASS** (`0 failed`);  
+>   - **Rust workspace `clippy` (по `P5-T111`)**: `cargo clippy --workspace --all-targets -- -D warnings`: **0** предупреждений и **0** ошибок во всём workspace (`mcp-cad-core`, `mcp-cad-fea`, `mcp-cad-physics`, `mcp-cad-viewer`, `mcp-cad-server`, exit code `0`);  
+>   - **Покрейтовые Rust-тесты**: `mcp-cad-core` (по `P5-T109`): **146/146 PASS** (`0 failed`: `--lib` `89/89`, `csg_invariants` `10/10`, `dag_tests` `16/16`, `primitive_invariants` `25/25`, `tessellation_tests` `6/6`); `mcp-cad-server` (по `P5-T111`): `--lib` **103/103 PASS**, `mcp_contract_tests` **75/75 PASS**; `mcp-cad-fea` (по `P5-T103`): **94/94 PASS** (`4` предсуществующих `#[ignore]`); `mcp-cad-physics`: **47/47**; `mcp-cad-viewer`: **14/14**;  
+>   - **TS/Frontend-слой (по `P5-T108` / `P5-T111` docs)**: `npm run lint` (`tsc --noEmit`): **0** ошибок во всём проекте; `npx --yes tsx --test --test-name-pattern="verifies P5-T52|verifies P5-T83|verifies P5-T39" src/cad/cad_engine.test.ts`: **3/3 PASS** (`0 failed`); `npm run build`: **PASS**;  
 >   - Общий прогон `npm test` (по `P5-T108`, 15 TS-сьютов): **195/195 PASS (`0 failed`, 100% PASS)**; ещё 2 сьюта `reference_views.test.ts` `5/5` и `sculpt_engine.test.ts` `11/11` пока не подключены в `package.json` — заведено как `P5-T117`.
 
 ---
@@ -67,7 +67,7 @@
 | **P5-T108** | P5 TS Materials / Dispatcher | Строгая проверка JSON-типов ненулевых опциональных параметров Фазы 5 (`ultimate_strength_*`, `hardening_modulus_pa`, `fracture_strain`, `fracture_energy_j_m2`, `friction_coeff`) и строкового типа `name` в TS `normalizeMaterialSpec` / `define_material` (`src/cad/materials.ts`, `src/cad/mcp_dispatcher.ts`) в паритете с Rust `P5-T60` | P5-T59, P5-T60 | S | `src/cad/` | ✅ DONE |
 | **P5-T109** | P5 Rust Hygiene | Устранение предсуществующего предупреждения `clippy::needless_range_loop` в `crates/mcp-cad-core/src/sculpt_dyntopo.rs:1219` (`export_compact_buffers`) | — | S | `mcp-cad-core` | ✅ DONE |
 | **P5-T110** | P5 Contract Hygiene | Строгая валидация типов и диапазона `pressure_angle_deg` в `(0.0, 90.0)` для `spur_gear` в Rust `add_feature_primitive` и `modify_feature` (`crates/mcp-cad-server/src/tools/cad.rs`) | P5-T62 | S | `mcp-cad-server` | ✅ DONE |
-| **P5-T111** | P5 Contract Hygiene | Ранняя строгая валидация `filepath`/`file_path`, `binary`, `quality`, `chord_tolerance`, `angular_tolerance_deg`, `max_edge_length` до тесселяции в Rust `export_stl` (`cad.rs`) и удаление неиспользуемого `tools/export.rs` | P5-T64 | S | `mcp-cad-server` | 📋 TODO |
+| **P5-T111** | P5 Contract Hygiene | Ранняя строгая валидация `filepath`/`file_path`, `binary`, `quality`, `chord_tolerance`, `angular_tolerance_deg`, `max_edge_length` до тесселяции в Rust `export_stl` (`cad.rs`) и удаление неиспользуемого `tools/export.rs` | P5-T64 | S | `mcp-cad-server` | ✅ DONE |
 | **P5-T112** | P5 TS Core | Защита узлов `boolean_difference` с реальным `params.tool_mesh` от безусловного удаления в `R3` при наличии `cut_hole` и расчёт реального AABB для `stl_import`/`cone`/`revolve`/`spur_gear` в `getBaseBoundingHalfExtents` (`src/cad/query_optimizer.ts:310-337, 659-665`) | P5-T67 | S | `src/cad/` | 📋 TODO |
 | **P5-T113** | P5 TS Core | Сравнение `meshAfter.isWatertight` с `meshBefore.isWatertight` (вместо требования `meshAfter.isWatertight === true` при негерметичной исходной BSP-сетке) в `optimizeCadFeatureTree` (`src/cad/query_optimizer.ts:924-927`) | P5-T67 | S | `src/cad/` | 📋 TODO |
 | **P5-T114** | P5 TS Kinematics | Учёт `motorLinearSpeedMs` для призматических шарниров и валидация конечности/порядка `limits` в `evaluateJointLimitStatusTS` (`src/cad/kinematics.ts:543-625`) | P5-T73 | S | `src/cad/` | 📋 TODO |
@@ -83,6 +83,7 @@
 | **P5-T124** | P5 Contract Hygiene | Строгая валидация JSON-типов и допустимых диапазонов опциональных параметров в Rust `sculpt_stroke` и `subdivide_mesh` (`crates/mcp-cad-server/src/tools/cad.rs:4830-5050`) вместо тихого фолбэка/зажима `.and_then(...)` | P5-T105 | S | `mcp-cad-server` | 📋 TODO |
 | **P5-T125** | P5 TS Materials / Dispatcher | Строгий парсинг `parseStrictFiniteNumber` (и проверка затенённых алиасов) для базовых физических параметров (`density`, `youngs_modulus_*`, `poissons_ratio`, `yield_strength_*`) в TS `normalizeMaterialSpec` / `define_material` (`src/cad/materials.ts`, `src/cad/mcp_dispatcher.ts`) | P5-T108 | S | `src/cad/` | 📋 TODO |
 | **P5-T126** | P5 Core | Синхронизация верхней границы `pressure_angle_deg` (`< 90.0` вместо `< 89.0`) в `create_spur_gear_with_settings` (`crates/mcp-cad-core/src/primitives.rs:2345`) с контрактом `(0.0, 90.0)` в `cad.rs` | P5-T110 | S | `mcp-cad-core` | 📋 TODO |
+| **P5-T127** | P5 Contract Hygiene | Строгая валидация JSON-типов и непустых строк (`part_id`, `quality`, `chord_tolerance`, `angular_tolerance_deg`, `max_edge_length`) в Rust `tessellate_part` (`crates/mcp-cad-server/src/tools/cad.rs:3196-3230`) | P5-T111 | S | `mcp-cad-server` | 📋 TODO |
 | **P6-T1** | P6 Single Engine | Расширение HTTP/Binary/SSE API в `crates/mcp-cad-server` (`GET /api/state`, `GET /api/events`, `GET /api/parts/:id/mesh`, `GET /api/parts/:id/fea-field`, `POST /api/physics/step`, `GET /api/physics/trajectory`, `POST /api/parts/import-stl-bytes`) и проксирование в `server.ts` | P5-T90 | M | `mcp-cad-server`, `server.ts` | 📋 TODO |
 | **P6-T2** | P6 Single Engine | Перевод моделирования, DAG, CSG, параметрических пресетов и STL I/O в Web Studio на Rust API (отказ от `src/cad/primitives.ts` и `src/cad/csg_bsp.ts`) | P6-T1 | M | `src/App.tsx`, `src/cad/`, `src/components/` | 📋 TODO |
 | **P6-T3** | P6 Single Engine | Перевод линейного/нелинейного МКЭ и тепловой карты напряжений во вьюпорте на Rust API (`run_fea_analysis` + `/api/parts/:id/fea-field`, отказ от `src/cad/fea_solver.ts`) | P6-T1 | M | `src/App.tsx`, `src/cad/`, `src/components/` | 📋 TODO |
@@ -272,21 +273,6 @@
 
 ---
 
-#### P5-T111 [S]: Ранняя строгая валидация параметров и пути в Rust `export_stl` (`cad.rs`) и очистка неиспользуемого `tools/export.rs`
-- **Проблема**:
-  Выявлено при аудите родственного STL-обработчика `cad::export_stl` (`crates/mcp-cad-server/src/tools/cad.rs:2991-3140`) в `P5-T64`:
-  1. Проверка безопасности пути `resolve_workspace_path` вызывается только **после** дорогостоящей операции `part.tessellate(&settings)`, `filepath: null` с валидным `file_path` отклоняется как отсутствующий путь, а затенённый пустой `file_path` не проверяется.
-  2. Опциональные параметры `binary`, `quality`, `chord_tolerance`, `angular_tolerance_deg` и `max_edge_length` используют мягкий `.and_then(...)` вместо `parse_opt_*_strict`, молча игнорируя невалидные типы (например, `binary: "false"`, `chord_tolerance: "0.1"`).
-  3. В `crates/mcp-cad-server/src/tools/` остаётся неподключённый устаревший файл `export.rs` без `mod export;` в `tools/mod.rs`.
-- **Что сделать**:
-  1. Перевести `export_stl` в `cad.rs` на строгий разбор `filepath`/`file_path`, `binary`, `quality`, `chord_tolerance`, `angular_tolerance_deg`, `max_edge_length` и выполнять `resolve_workspace_path` до `part.tessellate(&settings)`.
-  2. Удалить или заархивировать неиспользуемый `crates/mcp-cad-server/src/tools/export.rs`, покрыв `export_stl` unit- и контрактными тестами.
-- **Критерии приёмки**:
-  - [ ] Невалидные по типу/пустые аргументы и пути вне sandbox в `export_stl` отклоняются с `INVALID_ARGUMENT` до тесселяции сетки, без регрессии `part.revision` и `P2-T24`.
-- **Компонент**: `crates/mcp-cad-server/src/tools/cad.rs`, `crates/mcp-cad-server/src/tools/export.rs`, `crates/mcp-cad-server/tests/mcp_contract_tests.rs`
-
----
-
 #### P5-T112 [S]: Защита `boolean_difference` с `params.tool_mesh` в `R3` и реальный AABB в `getBaseBoundingHalfExtents` (`src/cad/query_optimizer.ts`)
 - **Проблема**:
   Выявлено при аудите `src/cad/query_optimizer.ts` в ходе `P5-T67`:
@@ -470,6 +456,18 @@
 - **Критерии приёмки**:
   - [ ] Диапазон допустимых значений `pressure_angle_deg` в `create_spur_gear_with_settings` полностью согласован с `cad.rs` (`0.0 < pressure_angle_deg < 90.0`) без молчаливой подмены на `20.0°`.
 - **Компонент**: `crates/mcp-cad-core/src/primitives.rs`
+
+---
+
+#### P5-T127 [S]: Строгая валидация JSON-типов и непустых строк в Rust `tessellate_part` (`cad.rs:3196-3230`)
+- **Проблема**:
+  Выявлено при работе над родственным обработчиком `export_stl` в ходе `P5-T111`: соседний инструмент `cad::tessellate_part` (`crates/mcp-cad-server/src/tools/cad.rs:3196-3230`) по-прежнему использует мягкое приведение `.and_then(|v| v.as_str())` и `.and_then(|v| v.as_f64())` для `part_id`, `quality`, `chord_tolerance`, `angular_tolerance_deg` и `max_edge_length`, из-за чего невалидные ненулевые JSON-типы (`quality: 123`, `chord_tolerance: "0.1"`) молча игнорируются с откатом к значениям по умолчанию, а пустые/пробельные строки `part_id`/`quality` не отклоняются на входе.
+- **Что сделать**:
+  1. Перевести `tessellate_part` (`crates/mcp-cad-server/src/tools/cad.rs`) на `parse_opt_str_strict` (с проверкой `!trimmed.is_empty()` для `part_id` и `quality`) и `parse_opt_f64_strict` для `chord_tolerance`, `angular_tolerance_deg`, `max_edge_length`.
+  2. Добавить unit- и JSON-RPC контрактные тесты в `cad.rs` и `crates/mcp-cad-server/tests/mcp_contract_tests.rs`.
+- **Критерии приёмки**:
+  - [ ] Невалидные по типу или пустые ненулевые аргументы (`part_id`, `quality`, `chord_tolerance`, `angular_tolerance_deg`, `max_edge_length`) в `tessellate_part` отклоняются с `INVALID_ARGUMENT` до вызова `part.tessellate(&settings)` и без изменения `part.revision`.
+- **Компонент**: `crates/mcp-cad-server/src/tools/cad.rs`, `crates/mcp-cad-server/tests/mcp_contract_tests.rs`
 
 ---
 
@@ -794,4 +792,5 @@
 | **P5-T108** | P5 TS Materials / Dispatcher | Распространение `parseStrictFiniteNumber` и проверки затенённых алиасов (`resolveOptionalStrictNumberGroup`) на все опциональные параметры Фазы 5 (`ultimate_strength_*`, `hardening_modulus_*`, `fracture_strain`, `fracture_energy_j_m2`, `friction_coeff`, `failure_mode`) и строгая валидация нестрокового/пустого/пробельного `name` в `normalizeMaterialSpec` / `validateMaterialSpec` (`src/cad/materials.ts`) и TS `define_material` (`src/cad/mcp_dispatcher.ts`) в паритете с Rust `P5-T60` + тест `verifies P5-T108` в `src/cad/cad_engine.test.ts` (`8/8` целевых PASS, `npm test`: `195/195 PASS`, `npm run lint`: `0` ошибок, `npm run build`: PASS); заведена задача `P5-T125` | §5.3, §7 | [`P5-T108-report.md`](docs/agent_tasks/P5-T108-report.md) |
 | **P5-T109** | P5 Rust Hygiene | Устранение последнего предсуществующего предупреждения `clippy::needless_range_loop` в `DynamicSculptMesh::export_compact_buffers` (`crates/mcp-cad-core/src/sculpt_dyntopo.rs`: замена цикла `for v in 0..v_limit` на `old_to_compact.iter_mut().enumerate()`), синхронизация статуса `clippy` в `README.md` и `TASKS.md` (`cargo clippy --workspace --all-targets -- -D warnings`: `0` предупреждений и ошибок во всём workspace, `cargo test -p mcp-cad-core --no-fail-fast`: `146/146 PASS`) | §7 | [`P5-T109-report.md`](docs/agent_tasks/P5-T109-report.md) |
 | **P5-T110** | P5 Contract Hygiene | Строгий парсинг (`parse_opt_f64_aliases_strict`, `parse_opt_u64_aliases_strict`, `parse_opt_nonneg_f64_strict`) и валидация диапазонов (`0.0 < pressure_angle_deg < 90.0`, `module > 0`, `teeth >= 3`, `face_width > 0`, опциональные размеры `>= 0`) для `spur_gear` через общий `parse_spur_gear_feature_op` в `add_feature_primitive` и `modify_feature` (`crates/mcp-cad-server/src/tools/cad.rs`), уточнение схемы `mod.rs` и `docs/MCP_API_REFERENCE.md` §4/§6, unit- и JSON-RPC контрактные тесты (`--lib`: `102/102 PASS`, `mcp_contract_tests`: `74/74 PASS`, `clippy`: `0` предупреждений); заведена задача `P5-T126` | §5.3, §7, §8 | [`P5-T110-report.md`](docs/agent_tasks/P5-T110-report.md) |
+| **P5-T111** | P5 Contract Hygiene | Ранняя строгая валидация `part_id`, `filepath`/`file_path` (вкл. `filepath: null` → `file_path` и затенённые алиасы), `binary`, `quality`, `chord_tolerance`, `angular_tolerance_deg`, `max_edge_length` и проверка `resolve_workspace_path` до `part.tessellate` в `cad::export_stl`, уточнение `param` в `resolve_tessellation_settings`, удаление неиспользуемого `crates/mcp-cad-server/src/tools/export.rs`, синхронизация схемы `mod.rs` и `docs/MCP_API_REFERENCE.md` §19 / `docs/MIGRATION_TS_TO_RUST.md`, unit- и JSON-RPC контрактные тесты (`--lib`: `103/103 PASS`, `mcp_contract_tests`: `75/75 PASS`, workspace `clippy`: `0` предупреждений); заведена задача `P5-T127` | §5.3, §7, §8 | [`P5-T111-report.md`](docs/agent_tasks/P5-T111-report.md) |
 | **TS-FIX-01** | TS Suite | Синхронизация числа пресетов МКЭ (5) и импортов типов в `src/cad/{cad_engine.test.ts, primitives.ts}` | §7 | — |

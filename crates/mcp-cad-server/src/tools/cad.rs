@@ -2983,21 +2983,21 @@ fn resolve_tessellation_settings(
     if let Some(c) = chord_tolerance {
         if !c.is_finite() || c <= 0.0 {
             return Err(ServerError::InvalidArgument(
-                "chord_tolerance must be greater than 0".to_string(),
+                "'chord_tolerance' must be greater than 0".to_string(),
             ));
         }
     }
     if let Some(a) = angular_tolerance_deg {
         if !a.is_finite() || a <= 0.0 {
             return Err(ServerError::InvalidArgument(
-                "angular_tolerance_deg must be greater than 0".to_string(),
+                "'angular_tolerance_deg' must be greater than 0".to_string(),
             ));
         }
     }
     if let Some(m) = max_edge_length {
         if !m.is_finite() || m <= 0.0 {
             return Err(ServerError::InvalidArgument(
-                "max_edge_length must be greater than 0".to_string(),
+                "'max_edge_length' must be greater than 0".to_string(),
             ));
         }
     }
@@ -3012,7 +3012,7 @@ fn resolve_tessellation_settings(
             "fine" => TessellationSettings::fine(),
             other if quality_opt.is_some() => {
                 return Err(ServerError::InvalidArgument(format!(
-                    "Unknown quality preset '{other}'. Supported: coarse, medium, fine"
+                    "Unknown 'quality' preset '{other}'. Supported: coarse, medium, fine"
                 )));
             }
             _ => TessellationSettings::fine(),
@@ -3030,7 +3030,7 @@ fn resolve_tessellation_settings(
             "medium" => Ok((TessellationSettings::medium(), "medium".to_string())),
             "fine" => Ok((TessellationSettings::fine(), "fine".to_string())),
             other => Err(ServerError::InvalidArgument(format!(
-                "Unknown quality preset '{other}'. Supported: coarse, medium, fine"
+                "Unknown 'quality' preset '{other}'. Supported: coarse, medium, fine"
             ))),
         }
     }
@@ -3038,42 +3038,62 @@ fn resolve_tessellation_settings(
 
 /// `export_stl`: Exports a part's boundary surface mesh to an STL file (ASCII or Binary) with adaptive tessellation.
 pub fn export_stl(args: &Value, state: &mut EngineState) -> Result<Value, ServerError> {
-    let part_id = args
-        .get("part_id")
-        .and_then(|v| v.as_str())
-        .ok_or_else(|| ServerError::InvalidArgument("Missing required argument 'part_id'".to_string()))?;
+    let part_id = match parse_opt_str_strict(args, "part_id")? {
+        Some(raw_id) => {
+            let trimmed = raw_id.trim();
+            if trimmed.is_empty() {
+                return Err(ServerError::InvalidArgument(
+                    "Argument 'part_id' cannot be empty".to_string(),
+                ));
+            }
+            trimmed
+        }
+        None => {
+            return Err(ServerError::InvalidArgument(
+                "Missing required argument 'part_id'".to_string(),
+            ));
+        }
+    };
 
-    let filepath = args
-        .get("filepath")
-        .or_else(|| args.get("file_path"))
-        .and_then(|v| v.as_str())
-        .ok_or_else(|| ServerError::InvalidArgument("Missing required argument 'filepath'".to_string()))?;
+    let mut resolved_filepath: Option<(&str, &str)> = None;
+    for field in ["filepath", "file_path"] {
+        if let Some(raw_fp) = parse_opt_str_strict(args, field)? {
+            let trimmed = raw_fp.trim();
+            if trimmed.is_empty() {
+                return Err(ServerError::InvalidArgument(format!(
+                    "Argument '{field}' cannot be empty"
+                )));
+            }
+            if resolved_filepath.is_none() {
+                resolved_filepath = Some((field, trimmed));
+            }
+        }
+    }
+    let (filepath_param, filepath) = resolved_filepath.ok_or_else(|| {
+        ServerError::InvalidArgument("Missing required argument 'filepath'".to_string())
+    })?;
 
-    let binary = args
-        .get("binary")
-        .and_then(|v| v.as_bool())
-        .unwrap_or(true);
+    let binary = parse_opt_bool_strict(args, "binary")?.unwrap_or(true);
 
-    let quality = args
-        .get("quality")
-        .and_then(|v| v.as_str());
+    let quality = match parse_opt_str_strict(args, "quality")? {
+        Some(raw_q) => {
+            let trimmed = raw_q.trim();
+            if trimmed.is_empty() {
+                return Err(ServerError::InvalidArgument(
+                    "Argument 'quality' cannot be empty".to_string(),
+                ));
+            }
+            Some(trimmed)
+        }
+        None => None,
+    };
 
     let unit = state.resolve_length_unit(args)?;
     let k_to_m = unit.to_meters_factor();
 
-    let chord_tolerance = args
-        .get("chord_tolerance")
-        .and_then(|v| v.as_f64())
-        .map(|c| c * k_to_m);
-
-    let angular_tolerance_deg = args
-        .get("angular_tolerance_deg")
-        .and_then(|v| v.as_f64());
-
-    let max_edge_length = args
-        .get("max_edge_length")
-        .and_then(|v| v.as_f64())
-        .map(|m| m * k_to_m);
+    let chord_tolerance = parse_opt_f64_strict(args, "chord_tolerance")?.map(|c| c * k_to_m);
+    let angular_tolerance_deg = parse_opt_f64_strict(args, "angular_tolerance_deg")?;
+    let max_edge_length = parse_opt_f64_strict(args, "max_edge_length")?.map(|m| m * k_to_m);
 
     let (settings, quality_applied) = resolve_tessellation_settings(
         quality,
@@ -3082,6 +3102,9 @@ pub fn export_stl(args: &Value, state: &mut EngineState) -> Result<Value, Server
         max_edge_length,
         "fine",
     )?;
+
+    // Validate workspace sandbox path BEFORE mutating or tessellating the part mesh.
+    let resolved_path = crate::path_safety::resolve_workspace_path(filepath, filepath_param)?;
 
     let (triangles_count, part_revision) = {
         let part = state
@@ -3120,15 +3143,6 @@ pub fn export_stl(args: &Value, state: &mut EngineState) -> Result<Value, Server
             ));
         }
 
-        let resolved_path = match crate::path_safety::resolve_workspace_path(filepath, "filepath") {
-            Ok(p) => p,
-            Err(e) => {
-                part.mesh = prev_mesh;
-                part.cached_mesh = prev_cached_mesh;
-                part.cached_settings = prev_cached_settings;
-                return Err(e);
-            }
-        };
         let path = resolved_path.as_path();
         if let Some(parent) = path.parent() {
             if !parent.as_os_str().is_empty() {
@@ -8778,5 +8792,187 @@ mod tests {
             }
             other => panic!("Expected AddSpurGear, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn test_p5_t111_export_stl_early_strict_validation_and_sandbox_before_tessellation() {
+        let mut state = EngineState::new().expect("EngineState init");
+
+        create_part(
+            &json!({
+                "part_id": "export_p5_t111",
+                "name": "Export Strict Test Cylinder",
+                "material": "aluminum_6061_t6"
+            }),
+            &mut state,
+        )
+        .unwrap();
+
+        add_feature_primitive(
+            &json!({
+                "part_id": "export_p5_t111",
+                "primitive_type": "cylinder",
+                "params": { "radius": 20.0, "height": 40.0 }
+            }),
+            &mut state,
+        )
+        .unwrap();
+
+        crate::tools::requirements::set_requirements(
+            &json!({
+                "part_id": "export_p5_t111",
+                "auto_check": true,
+                "requirements": [
+                    { "id": "req_fos", "type": "min_safety_factor", "value": 1.5 },
+                    { "id": "req_mesh", "type": "mesh_valid" }
+                ]
+            }),
+            &mut state,
+        )
+        .unwrap();
+
+        crate::tools::fea::run_fea_analysis(
+            &json!({
+                "part_id": "export_p5_t111",
+                "mesh_density": "coarse",
+                "fixed": [{ "face": "cap_bottom" }],
+                "loads": [{ "face": "cap_top", "force": [0.0, 0.0, 500.0] }]
+            }),
+            &mut state,
+        )
+        .unwrap();
+
+        let (rev_before, tris_before, cached_settings_before) = {
+            let p = state.parts.get("export_p5_t111").unwrap();
+            (p.revision, p.mesh().triangle_count(), p.cached_settings.clone())
+        };
+        assert_eq!(rev_before, 1);
+
+        let valid_out = "./output/never_written_p5_t111.stl";
+        let invalid_cases: Vec<(&str, Value)> = vec![
+            ("part_id", json!({ "filepath": valid_out })),
+            ("part_id", json!({ "part_id": null, "filepath": valid_out })),
+            ("part_id", json!({ "part_id": "", "filepath": valid_out })),
+            ("part_id", json!({ "part_id": "   ", "filepath": valid_out })),
+            ("part_id", json!({ "part_id": 123, "filepath": valid_out })),
+            ("filepath", json!({ "part_id": "export_p5_t111" })),
+            ("filepath", json!({ "part_id": "export_p5_t111", "filepath": null, "file_path": null })),
+            ("filepath", json!({ "part_id": "export_p5_t111", "filepath": "" })),
+            ("filepath", json!({ "part_id": "export_p5_t111", "filepath": "  \t\n" })),
+            ("filepath", json!({ "part_id": "export_p5_t111", "filepath": 42 })),
+            ("filepath", json!({ "part_id": "export_p5_t111", "filepath": true })),
+            ("file_path", json!({ "part_id": "export_p5_t111", "file_path": "" })),
+            ("file_path", json!({ "part_id": "export_p5_t111", "file_path": "   " })),
+            ("file_path", json!({ "part_id": "export_p5_t111", "file_path": false })),
+            ("file_path", json!({ "part_id": "export_p5_t111", "filepath": valid_out, "file_path": "" })),
+            ("file_path", json!({ "part_id": "export_p5_t111", "filepath": valid_out, "file_path": 99 })),
+            // Sandbox escapes (with quality: "coarse" to verify tessellation was NOT run)
+            ("filepath", json!({ "part_id": "export_p5_t111", "filepath": "../escape_p5_t111.stl", "quality": "coarse" })),
+            ("filepath", json!({ "part_id": "export_p5_t111", "filepath": "../../etc/passwd", "quality": "coarse" })),
+            ("filepath", json!({ "part_id": "export_p5_t111", "filepath": "output/bad\0.stl", "quality": "coarse" })),
+            ("file_path", json!({ "part_id": "export_p5_t111", "filepath": null, "file_path": "../escape_p5_t111.stl", "quality": "coarse" })),
+            // Strict boolean `binary`
+            ("binary", json!({ "part_id": "export_p5_t111", "filepath": valid_out, "binary": "false" })),
+            ("binary", json!({ "part_id": "export_p5_t111", "filepath": valid_out, "binary": "true" })),
+            ("binary", json!({ "part_id": "export_p5_t111", "filepath": valid_out, "binary": 0 })),
+            ("binary", json!({ "part_id": "export_p5_t111", "filepath": valid_out, "binary": 1 })),
+            ("binary", json!({ "part_id": "export_p5_t111", "filepath": valid_out, "binary": [] })),
+            // Strict string/enum `quality`
+            ("quality", json!({ "part_id": "export_p5_t111", "filepath": valid_out, "quality": "" })),
+            ("quality", json!({ "part_id": "export_p5_t111", "filepath": valid_out, "quality": "   " })),
+            ("quality", json!({ "part_id": "export_p5_t111", "filepath": valid_out, "quality": 123 })),
+            ("quality", json!({ "part_id": "export_p5_t111", "filepath": valid_out, "quality": true })),
+            ("quality", json!({ "part_id": "export_p5_t111", "filepath": valid_out, "quality": "ultra" })),
+            ("quality", json!({ "part_id": "export_p5_t111", "filepath": valid_out, "quality": "ultra", "chord_tolerance": 0.1 })),
+            // Strict numeric/positive tolerances
+            ("chord_tolerance", json!({ "part_id": "export_p5_t111", "filepath": valid_out, "chord_tolerance": "0.1" })),
+            ("chord_tolerance", json!({ "part_id": "export_p5_t111", "filepath": valid_out, "chord_tolerance": true })),
+            ("chord_tolerance", json!({ "part_id": "export_p5_t111", "filepath": valid_out, "chord_tolerance": 0.0 })),
+            ("chord_tolerance", json!({ "part_id": "export_p5_t111", "filepath": valid_out, "chord_tolerance": -0.05 })),
+            ("angular_tolerance_deg", json!({ "part_id": "export_p5_t111", "filepath": valid_out, "angular_tolerance_deg": "5.0" })),
+            ("angular_tolerance_deg", json!({ "part_id": "export_p5_t111", "filepath": valid_out, "angular_tolerance_deg": false })),
+            ("angular_tolerance_deg", json!({ "part_id": "export_p5_t111", "filepath": valid_out, "angular_tolerance_deg": 0.0 })),
+            ("angular_tolerance_deg", json!({ "part_id": "export_p5_t111", "filepath": valid_out, "angular_tolerance_deg": -2.0 })),
+            ("max_edge_length", json!({ "part_id": "export_p5_t111", "filepath": valid_out, "max_edge_length": "1.0" })),
+            ("max_edge_length", json!({ "part_id": "export_p5_t111", "filepath": valid_out, "max_edge_length": [] })),
+            ("max_edge_length", json!({ "part_id": "export_p5_t111", "filepath": valid_out, "max_edge_length": 0.0 })),
+            ("max_edge_length", json!({ "part_id": "export_p5_t111", "filepath": valid_out, "max_edge_length": -1.0 })),
+        ];
+
+        for (expected_param, payload) in &invalid_cases {
+            let err = export_stl(payload, &mut state)
+                .expect_err(&format!("export_stl must reject payload={payload}"));
+            let body = err.to_error_body();
+            assert_eq!(body.code, "INVALID_ARGUMENT", "payload={payload}");
+            assert_eq!(
+                body.param.as_deref(),
+                Some(*expected_param),
+                "payload={payload}: {body:?}"
+            );
+
+            let p = state.parts.get("export_p5_t111").unwrap();
+            assert_eq!(p.revision, rev_before, "revision changed on failed export_stl: {payload}");
+            assert_eq!(
+                p.mesh().triangle_count(),
+                tris_before,
+                "part.tessellate must not run before validation/sandbox check: {payload}"
+            );
+            assert_eq!(
+                p.cached_settings,
+                cached_settings_before,
+                "part.cached_settings must remain untouched on invalid export_stl: {payload}"
+            );
+        }
+
+        // Valid export with `filepath: null`, `file_path` alias, and `null` optional fields
+        let tmp_dir = std::env::temp_dir().join(format!("mcpcad_p5t111_{}", Uuid::new_v4().simple()));
+        let bin_path = tmp_dir.join("alias_bin.stl");
+        let ok_alias = export_stl(
+            &json!({
+                "part_id": "  export_p5_t111  ",
+                "filepath": null,
+                "file_path": bin_path.to_str().unwrap(),
+                "binary": null,
+                "quality": null,
+                "chord_tolerance": null,
+                "angular_tolerance_deg": null,
+                "max_edge_length": null
+            }),
+            &mut state,
+        )
+        .expect("export_stl with filepath: null and valid file_path must succeed");
+        assert_eq!(ok_alias["part_id"], "export_p5_t111");
+        assert_eq!(ok_alias["revision"], 1);
+        assert_eq!(ok_alias["quality_applied"], "fine");
+        assert!(bin_path.exists());
+
+        // Valid ASCII export with custom tolerances
+        let ascii_path = tmp_dir.join("custom_ascii.stl");
+        let ok_ascii = export_stl(
+            &json!({
+                "part_id": "export_p5_t111",
+                "filepath": ascii_path.to_str().unwrap(),
+                "binary": false,
+                "chord_tolerance": 0.05,
+                "angular_tolerance_deg": 5.0,
+                "max_edge_length": 4.0
+            }),
+            &mut state,
+        )
+        .expect("export_stl with binary=false and custom tolerances must succeed");
+        assert_eq!(ok_ascii["revision"], 1);
+        assert_eq!(ok_ascii["quality_applied"], "custom");
+        let ascii_text = std::fs::read_to_string(&ascii_path).unwrap();
+        assert!(ascii_text.starts_with("solid "));
+
+        let check_after = crate::tools::requirements::check_requirements(
+            &json!({ "part_id": "export_p5_t111" }),
+            &state,
+        )
+        .unwrap();
+        assert_eq!(check_after["status"], "PASS");
+        assert_eq!(check_after["stale"], 0);
+
+        let _ = std::fs::remove_dir_all(&tmp_dir);
     }
 }
