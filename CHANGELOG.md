@@ -5,6 +5,10 @@ All notable changes to `chordvibe-cad-mcp` are documented in this file.
 ## [Unreleased] - 2026-12-06
 
 ### Added & Changed
+- **Auto-Union Sequential Additive Primitives in TS `evaluateFeatureTree` (`P5-T100`)**:
+  - Updated `evaluateFeatureTree` in [`src/cad/primitives.ts`](src/cad/primitives.ts) so additive primitive nodes (`box`, `cylinder`, `sphere`, `cone`, `polygon_prism`, `spur_gear`, `revolve`, `wheel_rim`, `helix`/`coil_spring`, `stl_import`, `sculpt_clay_sphere`, `sculpt_bust_blank`) construct `primMesh`, apply per-node `position`/`rotation_deg` locally to `primMesh`, flush any `pendingHoles` on `currentMesh`, and automatically combine via `csgUnionMesh(currentMesh, primMesh, density)` (with `basePrimitiveNode = null`) when `currentMesh !== null`, matching Rust `FeatureTree` semantics (`PROJECT_CONTEXT.md` §4.2).
+  - Restricted `stl_import` `existingMesh` fallback in `evaluateFeatureTree` to the root (`!currentMesh`) case so subsequent `stl_import` nodes without `params.mesh` never re-union the existing mesh onto itself.
+  - Added regression test `verifies P5-T100` in [`src/cad/cad_engine.test.ts`](src/cad/cad_engine.test.ts) (`5/5` targeted PASS, `188/192` `npm test` with 4 pre-existing `P5-T105` mismatches, `npm run build` PASS).
 - **Prevent Double Transformation of Live-Sync `stl_import` Parts Without `params.mesh` (`P5-T99`)**:
   - Added optional `isBakedLiveSyncMesh?: boolean` to `MeshGeometryData` in [`src/types/cad.ts`](src/types/cad.ts) and pure helper `markBakedLiveSyncMesh` in [`src/cad/live_sync_adapter.ts`](src/cad/live_sync_adapter.ts).
   - Updated `applyLiveSnapshot` in [`src/hooks/useLiveSync.ts`](src/hooks/useLiveSync.ts) to mark STL meshes hydrated or cached from `/api/live-sync/stl/...` with `markBakedLiveSyncMesh`.

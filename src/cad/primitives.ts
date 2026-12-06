@@ -3018,34 +3018,31 @@ export function evaluateFeatureTree(
 
   for (const node of enabledNodes) {
     const p = node.params || {};
+    let primMesh: MeshGeometryData | null = null;
     switch (node.type) {
       case 'box': {
         const w = Number(p.width ?? 0.08);
         const h = Number(p.height ?? 0.04);
         const d = Number(p.depth ?? 0.05);
-        currentMesh = createBoxMesh(w, h, d, density);
-        basePrimitiveNode = node;
+        primMesh = createBoxMesh(w, h, d, density);
         break;
       }
       case 'cylinder': {
         const r = Number(p.radius ?? 0.025);
         const h = Number(p.height ?? 0.08);
-        currentMesh = createCylinderMesh(r, h, quality, density);
-        basePrimitiveNode = node;
+        primMesh = createCylinderMesh(r, h, quality, density);
         break;
       }
       case 'sphere': {
         const r = Number(p.radius ?? 0.035);
-        currentMesh = createSphereMesh(r, quality, density);
-        basePrimitiveNode = node;
+        primMesh = createSphereMesh(r, quality, density);
         break;
       }
       case 'cone': {
         const rb = Number(p.radius_bottom ?? p.radiusBottom ?? 0.03);
         const rt = Number(p.radius_top ?? p.radiusTop ?? 0.0);
         const h = Number(p.height ?? 0.06);
-        currentMesh = createConeMesh(rb, rt, h, quality, density);
-        basePrimitiveNode = node;
+        primMesh = createConeMesh(rb, rt, h, quality, density);
         break;
       }
       case 'polygon_prism': {
@@ -3066,7 +3063,7 @@ export function evaluateFeatureTree(
         const boreR = Number(p.bore_radius ?? p.boreRadius ?? 0);
         const threadPitch = Number(p.thread_pitch ?? p.threadPitch ?? 0);
         const threadDepth = Number(p.thread_depth ?? p.threadDepth ?? 0);
-        currentMesh = createPolygonPrismMesh(
+        primMesh = createPolygonPrismMesh(
           sides,
           outerR,
           h,
@@ -3076,7 +3073,6 @@ export function evaluateFeatureTree(
           threadPitch,
           threadDepth
         );
-        basePrimitiveNode = node;
         break;
       }
       case 'spur_gear': {
@@ -3089,7 +3085,7 @@ export function evaluateFeatureTree(
         const hubL = Number(p.hub_length ?? p.hubLength ?? 0.01);
         const kwW = Number(p.keyway_width ?? p.keywayWidth ?? 0.004);
         const kwD = Number(p.keyway_depth ?? p.keywayDepth ?? 0.0018);
-        currentMesh = createSpurGearMesh(
+        primMesh = createSpurGearMesh(
           teeth,
           mod,
           pa,
@@ -3101,7 +3097,6 @@ export function evaluateFeatureTree(
           kwD,
           density
         );
-        basePrimitiveNode = node;
         break;
       }
       case 'revolve': {
@@ -3113,7 +3108,7 @@ export function evaluateFeatureTree(
           }
           const angleDeg = Number(p.angle_deg ?? p.angleDeg ?? 360);
           const innerR = Number(p.inner_radius ?? p.innerRadius ?? 0);
-          currentMesh = createRevolveMesh(
+          primMesh = createRevolveMesh(
             p.profile as [number, number][],
             angleDeg,
             quality,
@@ -3123,9 +3118,8 @@ export function evaluateFeatureTree(
         } else {
           const bulbD = Number(p.bulb_diameter ?? 0.06);
           const totalH = Number(p.total_height ?? 0.11);
-          currentMesh = createLightbulbRevolveMesh(bulbD, totalH, density);
+          primMesh = createLightbulbRevolveMesh(bulbD, totalH, density);
         }
-        basePrimitiveNode = node;
         break;
       }
       case 'wheel_rim': {
@@ -3144,7 +3138,7 @@ export function evaluateFeatureTree(
         const flangeD = Number(p.flange_diameter ?? rimD * 1.08);
         const spokeThickness = Number(p.spoke_thickness ?? 0.018 * sWidth);
         const offset = Number(p.offset_et ?? p.offset ?? 0.035 * sWidth);
-        currentMesh = createWheelRimMesh(
+        primMesh = createWheelRimMesh(
           rimD,
           rimW,
           spokes,
@@ -3158,7 +3152,6 @@ export function evaluateFeatureTree(
           spokeThickness,
           offset
         );
-        basePrimitiveNode = node;
         break;
       }
       case 'helix':
@@ -3213,7 +3206,7 @@ export function evaluateFeatureTree(
         const startsVal = Math.max(1, Math.round(Number(p.starts ?? 1)));
         const isRightHand = p.is_right_hand !== undefined ? Boolean(p.is_right_hand) : true;
 
-        currentMesh = createHelixMesh(
+        primMesh = createHelixMesh(
           helixR,
           wireR,
           finalPitch,
@@ -3230,9 +3223,8 @@ export function evaluateFeatureTree(
           const rot: [number, number, number] = Array.isArray(p.rotation_deg)
             ? [Number(p.rotation_deg[0]), Number(p.rotation_deg[1]), Number(p.rotation_deg[2])]
             : [0, 0, 0];
-          currentMesh = applyTransformToMesh(currentMesh, pos, rot, [1, 1, 1], density);
+          primMesh = applyTransformToMesh(primMesh, pos, rot, [1, 1, 1], density);
         }
-        basePrimitiveNode = node;
         break;
       }
       case 'cut_hole': {
@@ -3339,15 +3331,17 @@ export function evaluateFeatureTree(
         const sourceMesh =
           importedMesh && importedMesh.vertices && importedMesh.vertices.length > 0
             ? importedMesh
-            : existingMesh && existingMesh.vertices && existingMesh.vertices.length > 0
+            : !currentMesh &&
+                existingMesh &&
+                existingMesh.vertices &&
+                existingMesh.vertices.length > 0
               ? existingMesh
               : null;
         if (sourceMesh) {
-          currentMesh = rescaleMeshForDensity(sourceMesh, density);
+          primMesh = rescaleMeshForDensity(sourceMesh, density);
         } else if (!currentMesh) {
-          currentMesh = createBoxMesh(0.05, 0.05, 0.05, density);
+          primMesh = createBoxMesh(0.05, 0.05, 0.05, density);
         }
-        basePrimitiveNode = node;
         break;
       }
       case 'transform': {
@@ -3400,15 +3394,13 @@ export function evaluateFeatureTree(
       case 'sculpt_clay_sphere': {
         const radius = Number(p.radius ?? 0.035);
         const subdivisions = Number(p.subdivisions ?? 4);
-        currentMesh = createSculptClaySphereMesh(radius, subdivisions, density);
-        basePrimitiveNode = node;
+        primMesh = createSculptClaySphereMesh(radius, subdivisions, density);
         break;
       }
       case 'sculpt_bust_blank': {
         const scale = Number(p.scale ?? 0.036);
         const subdivisions = Number(p.subdivisions ?? 4);
-        currentMesh = createSculptBustBlankMesh(scale, subdivisions, density);
-        basePrimitiveNode = node;
+        primMesh = createSculptBustBlankMesh(scale, subdivisions, density);
         break;
       }
       case 'subdivide_mesh': {
@@ -3494,24 +3486,38 @@ export function evaluateFeatureTree(
         break;
     }
 
-    if (
-      currentMesh &&
-      basePrimitiveNode === node &&
-      node.type !== 'helix' &&
-      (node.type as string) !== 'coil_spring' &&
-      (Array.isArray(p.position) || Array.isArray(p.rotation_deg))
-    ) {
-      const pos: [number, number, number] = Array.isArray(p.position)
-        ? [Number(p.position[0]), Number(p.position[1]), Number(p.position[2])]
-        : [0, 0, 0];
-      const rot: [number, number, number] = Array.isArray(p.rotation_deg)
-        ? [Number(p.rotation_deg[0]), Number(p.rotation_deg[1]), Number(p.rotation_deg[2])]
-        : [0, 0, 0];
+    if (primMesh) {
       if (
-        pos[0] !== 0 || pos[1] !== 0 || pos[2] !== 0 ||
-        rot[0] !== 0 || rot[1] !== 0 || rot[2] !== 0
+        node.type !== 'helix' &&
+        (node.type as string) !== 'coil_spring' &&
+        (Array.isArray(p.position) || Array.isArray(p.rotation_deg))
       ) {
-        currentMesh = applyTransformToMesh(currentMesh, pos, rot, [1, 1, 1], density);
+        const pos: [number, number, number] = Array.isArray(p.position)
+          ? [Number(p.position[0]), Number(p.position[1]), Number(p.position[2])]
+          : [0, 0, 0];
+        const rot: [number, number, number] = Array.isArray(p.rotation_deg)
+          ? [Number(p.rotation_deg[0]), Number(p.rotation_deg[1]), Number(p.rotation_deg[2])]
+          : [0, 0, 0];
+        if (
+          pos[0] !== 0 || pos[1] !== 0 || pos[2] !== 0 ||
+          rot[0] !== 0 || rot[1] !== 0 || rot[2] !== 0
+        ) {
+          primMesh = applyTransformToMesh(primMesh, pos, rot, [1, 1, 1], density);
+        }
+      }
+
+      if (currentMesh) {
+        if (pendingHoles.length > 0) {
+          if (basePrimitiveNode?.type !== 'revolve') {
+            currentMesh = applyHolesToMesh(currentMesh, pendingHoles, density);
+          }
+          pendingHoles.length = 0;
+        }
+        currentMesh = csgUnionMesh(currentMesh, primMesh, density);
+        basePrimitiveNode = null;
+      } else {
+        currentMesh = primMesh;
+        basePrimitiveNode = node;
       }
     }
   }

@@ -8990,5 +8990,248 @@ describe('MCP-CAD Core Geometry & Topological Verification Suite', () => {
       'useScenePresets.ts quality handlers must pass p.mesh to evaluateFeatureTree'
     );
   });
+
+  it('verifies P5-T100: evaluateFeatureTree and sequential add_feature_primitive calls automatically union additive primitives via csgUnionMesh', () => {
+    const steelDensity = 7850;
+    const initialState: EngineStateSnapshot = {
+      parts: [],
+      selectedPartId: '',
+      joints: [],
+      materials: [...DEFAULT_MATERIALS],
+      feaResult: null,
+      physicsFrames: [],
+      quality: 'standard',
+      renderMode: 'shaded',
+    };
+
+    // 1. Sequential add_feature_primitive calls on the same part_id (box + cylinder)
+    const boxW = 0.06;
+    const boxH = 0.02;
+    const boxD = 0.06;
+    const cylR = 0.015;
+    const cylH = 0.04;
+    const cylY = 0.02; // spans y in [0, 0.04], overlapping box y in [-0.01, 0.01] on [0, 0.01]
+
+    const s1 = executeMcpToolOnEngineState(initialState, 'add_feature_primitive', {
+      part_id: 'multi_prim_p5_t100',
+      primitive_type: 'box',
+      params: { width: boxW, height: boxH, depth: boxD },
+    });
+    const boxOnlyVol = s1.response.volume_m3 as number;
+    const expectedBoxVol = boxW * boxH * boxD;
+    assert.ok(Math.abs(boxOnlyVol - expectedBoxVol) < 1e-7);
+
+    const s2 = executeMcpToolOnEngineState(s1.nextState, 'add_feature_primitive', {
+      part_id: 'multi_prim_p5_t100',
+      primitive_type: 'cylinder',
+      params: { radius: cylR, height: cylH, position: [0, cylY, 0] },
+    });
+    const combinedPart = s2.nextState.parts.find(
+      (p) => p.id === 'multi_prim_p5_t100'
+    );
+    assert.ok(combinedPart, 'multi-primitive part must exist');
+    assert.equal(combinedPart.dag.length, 2);
+
+    const singleCyl = createCylinderMesh(cylR, cylH, 'standard', steelDensity);
+    const singleOverlap = createCylinderMesh(cylR, 0.01, 'standard', steelDensity);
+    const expectedUnionVol = expectedBoxVol + singleCyl.volume - singleOverlap.volume;
+
+    assert.ok(
+      combinedPart.mesh.volume > expectedBoxVol &&
+        combinedPart.mesh.volume > singleCyl.volume,
+      `Union volume (${combinedPart.mesh.volume}) must exceed both box (${expectedBoxVol}) and cylinder (${singleCyl.volume})`
+    );
+    assert.ok(
+      Math.abs(combinedPart.mesh.volume - expectedUnionVol) < expectedUnionVol * 0.03,
+      `Union volume (${combinedPart.mesh.volume}) must match analytical union (${expectedUnionVol})`
+    );
+    // Bounding box must preserve both box X/Z extents and cylinder +Y protrusion
+    assert.ok(Math.abs(combinedPart.mesh.boundingBox.min[0] - -0.03) < 1e-4);
+    assert.ok(Math.abs(combinedPart.mesh.boundingBox.max[0] - 0.03) < 1e-4);
+    assert.ok(Math.abs(combinedPart.mesh.boundingBox.min[1] - -0.01) < 1e-4);
+    assert.ok(Math.abs(combinedPart.mesh.boundingBox.max[1] - 0.04) < 1e-4);
+    assert.ok(Math.abs(combinedPart.mesh.boundingBox.min[2] - -0.03) < 1e-4);
+    assert.ok(Math.abs(combinedPart.mesh.boundingBox.max[2] - 0.03) < 1e-4);
+
+    // 2. Local position/rotation_deg on node_idx >= 1 transforms only the new primitive, not prior geometry
+    const shiftedThree = evaluateFeatureTree(
+      [
+        {
+          id: 'p_box',
+          name: 'Base Box',
+          type: 'box',
+          params: { width: 0.04, height: 0.04, depth: 0.04 },
+          enabled: true,
+        },
+        {
+          id: 'p_sphere',
+          name: 'Side Sphere',
+          type: 'sphere',
+          params: { radius: 0.015, position: [0.05, 0, 0] },
+          enabled: true,
+        },
+        {
+          id: 'p_cone',
+          name: 'Rotated Cone',
+          type: 'cone',
+          params: {
+            radius_bottom: 0.012,
+            radius_top: 0,
+            height: 0.03,
+            position: [-0.04, 0, 0],
+            rotation_deg: [0, 0, 90],
+          },
+          enabled: true,
+        },
+      ],
+      'standard',
+      steelDensity
+    );
+    const singleSphere = createSphereMesh(0.015, 'standard', steelDensity);
+    const singleCone = createConeMesh(0.012, 0, 0.03, 'standard', steelDensity);
+    const expectedThreeVol = 0.04 ** 3 + singleSphere.volume + singleCone.volume;
+    assert.ok(
+      shiftedThree.boundingBox.max[0] > 0.064 &&
+        shiftedThree.boundingBox.min[0] < -0.05,
+      'Local position/rotation_deg on later primitives must extend union bounds symmetrically'
+    );
+    assert.ok(
+      Math.abs(shiftedThree.volume - expectedThreeVol) < expectedThreeVol * 0.03,
+      `Disjoint box+sphere+cone union volume (${shiftedThree.volume}) must match sum (${expectedThreeVol})`
+    );
+
+    // 3. Pending cut_hole before a second additive primitive is flushed prior to csgUnionMesh
+    const holeThenSecondPrim = evaluateFeatureTree(
+      [
+        {
+          id: 'n1',
+          name: 'Plate',
+          type: 'box',
+          params: { width: 0.08, height: 0.04, depth: 0.04 },
+          enabled: true,
+        },
+        {
+          id: 'n2',
+          name: 'Off-Center Bore',
+          type: 'cut_hole',
+          params: {
+            position: [-0.02, 0, 0],
+            normal: [0, 0, -1],
+            radius: 0.008,
+            depth: 0.06,
+          },
+          enabled: true,
+        },
+        {
+          id: 'n3',
+          name: 'End Boss',
+          type: 'box',
+          params: { width: 0.02, height: 0.04, depth: 0.04, position: [0.05, 0, 0] },
+          enabled: true,
+        },
+      ],
+      'standard',
+      steelDensity
+    );
+    const holedPlateOnly = evaluateFeatureTree(
+      [
+        {
+          id: 'n1',
+          name: 'Plate',
+          type: 'box',
+          params: { width: 0.08, height: 0.04, depth: 0.04 },
+          enabled: true,
+        },
+        {
+          id: 'n2',
+          name: 'Off-Center Bore',
+          type: 'cut_hole',
+          params: {
+            position: [-0.02, 0, 0],
+            normal: [0, 0, -1],
+            radius: 0.008,
+            depth: 0.06,
+          },
+          enabled: true,
+        },
+      ],
+      'standard',
+      steelDensity
+    );
+    const expectedHoledUnionVol = holedPlateOnly.volume + 0.02 * 0.04 * 0.04;
+    assert.ok(
+      holeThenSecondPrim.boundingBox.max[0] > 0.059 &&
+        Math.abs(holeThenSecondPrim.volume - expectedHoledUnionVol) <
+          expectedHoledUnionVol * 0.03,
+      `Pending hole before second primitive must be preserved: got ${holeThenSecondPrim.volume}, expected ${expectedHoledUnionVol}`
+    );
+
+    // 4. Centered cut_hole after [box, cylinder] must NOT reset the mesh via cylinder's single-primitive annular shortcut
+    const boxCylThenCenteredHole = evaluateFeatureTree(
+      [
+        {
+          id: 'bc1',
+          name: 'Wide Plate',
+          type: 'box',
+          params: { width: 0.1, height: 0.02, depth: 0.04 },
+          enabled: true,
+        },
+        {
+          id: 'bc2',
+          name: 'Center Boss',
+          type: 'cylinder',
+          params: { radius: 0.015, height: 0.04, position: [0, 0.01, 0] },
+          enabled: true,
+        },
+        {
+          id: 'bc3',
+          name: 'Center Through Hole',
+          type: 'cut_hole',
+          params: {
+            position: [0, 0, 0],
+            normal: [0, -1, 0],
+            radius: 0.006,
+            depth: 0.08,
+          },
+          enabled: true,
+        },
+      ],
+      'standard',
+      steelDensity
+    );
+    assert.ok(
+      boxCylThenCenteredHole.boundingBox.max[0] > 0.049 &&
+        boxCylThenCenteredHole.boundingBox.min[0] < -0.049,
+      'Centered cut_hole after box + cylinder must preserve the box wings instead of replacing with annular revolve'
+    );
+    assert.ok(
+      boxCylThenCenteredHole.boundingBox.max[1] > 0.029,
+      'Centered cut_hole after box + cylinder must preserve the cylinder boss height'
+    );
+
+    // 5. Disabled additive primitive is ignored
+    const disabledSecond = evaluateFeatureTree(
+      [
+        {
+          id: 'd1',
+          name: 'Base',
+          type: 'box',
+          params: { width: 0.04, height: 0.04, depth: 0.04 },
+          enabled: true,
+        },
+        {
+          id: 'd2',
+          name: 'Disabled Boss',
+          type: 'cylinder',
+          params: { radius: 0.02, height: 0.08, position: [0.05, 0, 0] },
+          enabled: false,
+        },
+      ],
+      'standard',
+      steelDensity
+    );
+    assert.ok(Math.abs(disabledSecond.volume - 0.04 ** 3) < 1e-9);
+    assert.ok(Math.abs(disabledSecond.boundingBox.max[0] - 0.02) < 1e-6);
+  });
 });
 
