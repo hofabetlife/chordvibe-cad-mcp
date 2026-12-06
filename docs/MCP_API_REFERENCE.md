@@ -225,6 +225,8 @@
 | `PROJECT_SCHEMA_MISMATCH` | Проект / Схема | Несовместимая версия схемы проекта (поддерживается `1.0.0`) | `schema_version` | `false` |
 | `FACE_NOT_FOUND` | Топология / Грани | Именованная грань или фильтр `face_selector` не совпали ни с одной гранью детали | `face_selector` | `false` |
 | `AMBIGUOUS_FACE_SELECTOR` | Топология / Грани | Неквалифицированное имя/алиас совпало более чем с одной гранью (требуется `feat_N:<role>` или `face_id`) | `face_selector` | `false` |
+| `SIMULATION_NOT_FOUND` | Сопряж. МКЭ | Кэшированная или активная сопряжённая симуляция с `simulation_id` не найдена (или ещё не запускалась) | `simulation_id` | `false` |
+| `JOB_NOT_FOUND` | Сопряж. МКЭ | Задача предрасчёта `bake_coupled_simulation` с указанным `job_id` не найдена | `job_id` | `false` |
 | `INTERNAL_ERROR` | Движок | Непредвиденная внутренняя ошибка ядра сервера | `null` | `false` |
 
 #### 2. Протокольные ошибки JSON-RPC 2.0 (верхнеуровневое поле `"error"`)

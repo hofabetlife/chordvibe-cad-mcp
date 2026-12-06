@@ -252,6 +252,18 @@ impl From<&ServerError> for ErrorBody {
 /// Helper that inspects `InvalidArgument` / `InvalidParameter` messages
 /// and derives high-level structured codes, identified parameter names, hints, and details.
 fn map_invalid_argument_error(full_message: String, msg: &str) -> ErrorBody {
+    // 0. Coupled simulation / bake job not found prefixes
+    if msg.starts_with("SIMULATION_NOT_FOUND") || msg.contains("SIMULATION_NOT_FOUND:") {
+        return ErrorBody::new("SIMULATION_NOT_FOUND", full_message)
+            .with_param("simulation_id")
+            .with_hint("Run 'bake_coupled_simulation' first to create a cached simulation, or omit 'simulation_id' to query the latest cached simulation.");
+    }
+    if msg.starts_with("JOB_NOT_FOUND") || msg.contains("JOB_NOT_FOUND:") {
+        return ErrorBody::new("JOB_NOT_FOUND", full_message)
+            .with_param("job_id")
+            .with_hint("Verify 'job_id' from a 'bake_coupled_simulation' call, or omit 'job_id' to inspect or cancel the latest bake job.");
+    }
+
     // 1. Unknown primitive_type
     if msg.contains("Unknown primitive_type") {
         return ErrorBody::new("INVALID_PRIMITIVE_TYPE", full_message)
@@ -1127,5 +1139,41 @@ mod tests {
         assert_eq!(body.code, "FRAME_OUT_OF_RANGE");
         assert_eq!(body.param.as_deref(), Some("frame_index"));
         assert!(body.hint.unwrap().contains("frame_index"));
+    }
+
+    #[test]
+    fn test_p5_t84_to_error_body_simulation_and_job_not_found() {
+        let sim_messages = [
+            "SIMULATION_NOT_FOUND: No cached coupled simulation with id 'sim_missing'. Run 'bake_coupled_simulation' first.",
+            "SIMULATION_NOT_FOUND: No cached coupled simulation exists yet. Run 'bake_coupled_simulation' first.",
+            "SIMULATION_NOT_FOUND: No cached coupled simulation with id 'Unknown material'. Run 'bake_coupled_simulation' first.",
+        ];
+        for msg in sim_messages {
+            let err = ServerError::InvalidArgument(msg.to_string());
+            let body = err.to_error_body();
+            assert_eq!(body.code, "SIMULATION_NOT_FOUND", "Failed for message: {msg}");
+            assert_eq!(body.param.as_deref(), Some("simulation_id"));
+            assert!(!body.retryable);
+            let hint = body.hint.as_deref().expect("Hint must be present");
+            assert!(hint.contains("bake_coupled_simulation"));
+            assert!(hint.contains("simulation_id"));
+        }
+
+        let job_messages = [
+            "JOB_NOT_FOUND: No coupled simulation bake job matches the requested job_id.",
+            "JOB_NOT_FOUND: Provide 'job_id' to cancel an active bake job.",
+            "JOB_NOT_FOUND: No bake job with job_id 'job_missing'",
+            "JOB_NOT_FOUND: No bake job with job_id 'Part with id already exists'",
+        ];
+        for msg in job_messages {
+            let err = ServerError::InvalidArgument(msg.to_string());
+            let body = err.to_error_body();
+            assert_eq!(body.code, "JOB_NOT_FOUND", "Failed for message: {msg}");
+            assert_eq!(body.param.as_deref(), Some("job_id"));
+            assert!(!body.retryable);
+            let hint = body.hint.as_deref().expect("Hint must be present");
+            assert!(hint.contains("job_id"));
+            assert!(hint.contains("bake_coupled_simulation"));
+        }
     }
 }

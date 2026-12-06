@@ -5,6 +5,10 @@ All notable changes to `chordvibe-cad-mcp` are documented in this file.
 ## [Unreleased] - 2026-12-06
 
 ### Added & Changed
+- **Route `SIMULATION_NOT_FOUND` and `JOB_NOT_FOUND` Prefixes to Structured `ErrorBody` Codes (`P5-T84`)**:
+  - Updated `map_invalid_argument_error` in [`crates/mcp-cad-server/src/error.rs`](crates/mcp-cad-server/src/error.rs) to map `SIMULATION_NOT_FOUND` (`param: "simulation_id"`) and `JOB_NOT_FOUND` (`param: "job_id"`) before generic message heuristics, returning exact machine-readable `ErrorBody` codes and actionable hints instead of falling back to `INVALID_ARGUMENT`.
+  - Documented `SIMULATION_NOT_FOUND` and `JOB_NOT_FOUND` in the stable error code registry in [`docs/MCP_API_REFERENCE.md`](docs/MCP_API_REFERENCE.md).
+  - Added unit test `test_p5_t84_to_error_body_simulation_and_job_not_found` in `error.rs` and JSON-RPC contract test `test_mcp_p5_t84_coupled_sim_not_found_error_codes` in [`crates/mcp-cad-server/tests/mcp_contract_tests.rs`](crates/mcp-cad-server/tests/mcp_contract_tests.rs) (`mcp-cad-server --lib`: `98/98 PASS`, `mcp_contract_tests`: `71/71 PASS`, `clippy`: `0` new warnings).
 - **Update `README.md` Phase 5 FEA Description, Clippy Status, and 15-Suite TS Test Command (`P5-T83`)**:
   - Updated [`README.md`](README.md) (key features §4, architecture diagram `FEA`, verification summary, and repository tree) to reflect Phase 5 nonlinear `mcp-cad-fea` capabilities (`TET4`/`TET10 + fe_snap`, Co-Rotated $J_2$ plasticity, `Augmented Lagrangian`/`Mortar` contact, local fracture, `HHT-α` dynamics, and [`docs/PHYSICS_FEA_ACCURACY.md`](docs/PHYSICS_FEA_ACCURACY.md)).
   - Aligned the `clippy` and TypeScript test status notes (`0` warnings in `mcp-cad-fea`/`coupled_sim.rs`, 3 pre-existing sculpting warnings tracked under `P5-T107`/`P5-T109`, and `183/187` across the 15 TS suites wired in `package.json` `"test"` with 4 pre-existing `P5-T105` count mismatches and 2 remaining unwired suites filed as `P5-T117`) and updated the direct `npx tsx --test` command to list all 15 suites from `package.json`.

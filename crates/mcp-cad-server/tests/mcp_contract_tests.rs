@@ -13703,3 +13703,206 @@ async fn test_mcp_p5_t75_create_joint_null_gear_params_and_transactional_physics
         }
     }
 }
+
+#[tokio::test]
+async fn test_mcp_p5_t84_coupled_sim_not_found_error_codes() {
+    let state = EngineState::new()
+        .expect("EngineState initialization failed")
+        .into_shared();
+
+    // 1. Before any bake exists: query_simulation_frame and bake_coupled_simulation(status/cancel)
+    //    must return structured SIMULATION_NOT_FOUND / JOB_NOT_FOUND codes.
+    let empty_cases = [
+        (
+            "query_simulation_frame",
+            json!({}),
+            "SIMULATION_NOT_FOUND",
+            "simulation_id",
+        ),
+        (
+            "query_simulation_frame",
+            json!({ "simulation_id": "nonexistent_sim_p5t84" }),
+            "SIMULATION_NOT_FOUND",
+            "simulation_id",
+        ),
+        (
+            "bake_coupled_simulation",
+            json!({ "action": "status" }),
+            "JOB_NOT_FOUND",
+            "job_id",
+        ),
+        (
+            "bake_coupled_simulation",
+            json!({ "action": "status", "job_id": "nonexistent_job_p5t84" }),
+            "JOB_NOT_FOUND",
+            "job_id",
+        ),
+        (
+            "bake_coupled_simulation",
+            json!({ "action": "cancel" }),
+            "JOB_NOT_FOUND",
+            "job_id",
+        ),
+        (
+            "bake_coupled_simulation",
+            json!({ "action": "cancel", "job_id": "nonexistent_job_p5t84" }),
+            "JOB_NOT_FOUND",
+            "job_id",
+        ),
+    ];
+
+    for (idx, (tool_name, args, expected_code, expected_param)) in
+        empty_cases.into_iter().enumerate()
+    {
+        let resp = rpc_call(
+            &state,
+            json!({
+                "jsonrpc": "2.0",
+                "id": 9995 + idx as i64,
+                "method": "tools/call",
+                "params": {
+                    "name": tool_name,
+                    "arguments": args
+                }
+            }),
+        )
+        .await;
+        assert_eq!(
+            resp["result"]["isError"], true,
+            "{tool_name}({args}) must return isError=true: {resp:?}"
+        );
+        let env: Value = serde_json::from_str(
+            resp["result"]["content"][0]["text"]
+                .as_str()
+                .expect("error text"),
+        )
+        .expect("ErrorEnvelope JSON");
+        assert_eq!(env["error"]["code"], expected_code);
+        assert_eq!(env["error"]["param"], expected_param);
+        assert_eq!(env["error"]["retryable"], false);
+        assert!(
+            !env["error"]["hint"]
+                .as_str()
+                .unwrap_or_default()
+                .is_empty(),
+            "hint must be non-empty"
+        );
+    }
+
+    // 2. Create a part and run a quick bake so cached simulation & job records exist,
+    //    then confirm explicit mismatched simulation_id / job_id still return exact codes.
+    let _ = parse_content(
+        &rpc_call(
+            &state,
+            json!({
+                "jsonrpc": "2.0",
+                "id": 10010,
+                "method": "tools/call",
+                "params": {
+                    "name": "create_part",
+                    "arguments": {
+                        "part_id": "p5t84_beam",
+                        "name": "P5T84Beam",
+                        "material": "steel_structural_aisi1020"
+                    }
+                }
+            }),
+        )
+        .await,
+    );
+    let _ = parse_content(
+        &rpc_call(
+            &state,
+            json!({
+                "jsonrpc": "2.0",
+                "id": 10011,
+                "method": "tools/call",
+                "params": {
+                    "name": "add_feature_primitive",
+                    "arguments": {
+                        "part_id": "p5t84_beam",
+                        "primitive_type": "box",
+                        "params": { "width": 100.0, "height": 20.0, "depth": 20.0 }
+                    }
+                }
+            }),
+        )
+        .await,
+    );
+    let bake = parse_content(
+        &rpc_call(
+            &state,
+            json!({
+                "jsonrpc": "2.0",
+                "id": 10012,
+                "method": "tools/call",
+                "params": {
+                    "name": "bake_coupled_simulation",
+                    "arguments": {
+                        "action": "bake",
+                        "accuracy_level": "standard",
+                        "part_ids": ["p5t84_beam"],
+                        "duration_s": 0.002,
+                        "dt_ms": 1.0,
+                        "enable_contact": false,
+                        "enable_plasticity": false,
+                        "enable_fracture": false,
+                        "fixed_faces": [{ "part_id": "p5t84_beam", "face": "min_x" }],
+                        "loads": [{ "part_id": "p5t84_beam", "face": "max_x", "force": [0.0, -50.0, 0.0] }],
+                        "wait_timeout_ms": 30000
+                    }
+                }
+            }),
+        )
+        .await,
+    );
+    assert_eq!(bake["status"], "completed");
+
+    let populated_cases = [
+        (
+            "query_simulation_frame",
+            json!({ "simulation_id": "wrong_sim_id_p5t84" }),
+            "SIMULATION_NOT_FOUND",
+            "simulation_id",
+        ),
+        (
+            "bake_coupled_simulation",
+            json!({ "action": "status", "job_id": "wrong_job_id_p5t84" }),
+            "JOB_NOT_FOUND",
+            "job_id",
+        ),
+        (
+            "bake_coupled_simulation",
+            json!({ "action": "cancel", "job_id": "wrong_job_id_p5t84" }),
+            "JOB_NOT_FOUND",
+            "job_id",
+        ),
+    ];
+
+    for (idx, (tool_name, args, expected_code, expected_param)) in
+        populated_cases.into_iter().enumerate()
+    {
+        let resp = rpc_call(
+            &state,
+            json!({
+                "jsonrpc": "2.0",
+                "id": 10020 + idx as i64,
+                "method": "tools/call",
+                "params": {
+                    "name": tool_name,
+                    "arguments": args
+                }
+            }),
+        )
+        .await;
+        assert_eq!(resp["result"]["isError"], true);
+        let env: Value = serde_json::from_str(
+            resp["result"]["content"][0]["text"]
+                .as_str()
+                .expect("error text"),
+        )
+        .expect("ErrorEnvelope JSON");
+        assert_eq!(env["error"]["code"], expected_code);
+        assert_eq!(env["error"]["param"], expected_param);
+    }
+}
