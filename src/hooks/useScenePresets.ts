@@ -1,4 +1,4 @@
-import { useCallback, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import {
   CadPart,
   DagNodeType,
@@ -25,6 +25,7 @@ import {
   parseStlBuffer,
 } from '../cad/primitives';
 import {
+  appendUploadedStlPart,
   buildStandaloneNativeStlPart,
   buildUploadedStlPart,
   GOLDEN_WINDOWS_MAPPINGS,
@@ -42,6 +43,7 @@ export interface UseScenePresetsOptions {
   activePreset: string;
   setActivePreset: React.Dispatch<React.SetStateAction<string>>;
   parts: CadPart[];
+  partsRef?: React.MutableRefObject<CadPart[]>;
   materials: MaterialSpec[];
   materialsRef: React.MutableRefObject<MaterialSpec[]>;
   quality: QualityPreset;
@@ -70,6 +72,7 @@ export function useScenePresets({
   activePreset,
   setActivePreset,
   parts,
+  partsRef,
   materials,
   materialsRef,
   quality,
@@ -87,6 +90,11 @@ export function useScenePresets({
   showToast,
 }: UseScenePresetsOptions) {
   const [useCompiledRustStl, setUseCompiledRustStl] = useState<boolean>(false);
+  const pendingImportIdsRef = useRef<Set<string>>(new Set());
+
+  useEffect(() => {
+    pendingImportIdsRef.current.clear();
+  }, [parts]);
 
   // Load Native Windows Rust STL from /output/*.stl centered at [0, 0, 0]
   // or asynchronously hydrate a specific MCP `import_stl` part without wiping the scene.
@@ -241,8 +249,19 @@ export function useScenePresets({
       try {
         const buffer = await file.arrayBuffer();
         const parsedMesh = parseStlBuffer(buffer, 7850, 1.0);
-        const newPart = buildUploadedStlPart(file.name, parsedMesh);
-        setParts((prev) => [...prev, newPart]);
+        const currentParts = partsRef?.current ?? parts;
+        const knownIds = new Set<string>(currentParts.map((p) => p.id));
+        for (const id of pendingImportIdsRef.current) {
+          knownIds.add(id);
+        }
+        const newPart = buildUploadedStlPart(
+          file.name,
+          parsedMesh,
+          undefined,
+          knownIds
+        );
+        pendingImportIdsRef.current.add(newPart.id);
+        setParts((prev) => appendUploadedStlPart(prev, newPart));
         setSelectedPartId(newPart.id);
         setFitTrigger((c) => c + 1);
         showToast(
@@ -252,7 +271,7 @@ export function useScenePresets({
         showToast(err.message || 'Failed to parse STL file', 'error');
       }
     },
-    [setFitTrigger, setParts, setSelectedPartId, showToast]
+    [parts, partsRef, setFitTrigger, setParts, setSelectedPartId, showToast]
   );
 
   const handleAddPrimitive = useCallback(

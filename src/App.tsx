@@ -163,6 +163,7 @@ export function App() {
     activePreset,
     setActivePreset,
     parts,
+    partsRef,
     materials,
     materialsRef,
     quality,

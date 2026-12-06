@@ -44,11 +44,13 @@ import {
   GOLDEN_WINDOWS_MAPPINGS,
   RUST_MCP_TOOLS_COUNT,
   TS_MCP_TOOLS_COUNT,
+  appendUploadedStlPart,
   buildStandaloneNativeStlPart,
   buildUploadedStlPart,
   getWindowsWgpuArtifactUrl,
   hydrateImportedStlPartInScene,
   resolveNativeStlMaterialSpec,
+  resolveUniquePartId,
 } from './native_bridge';
 import { detectPressAssembly } from './press_simulation';
 import { ENGINEERING_WORKBENCHES } from './workbenches';
@@ -6442,7 +6444,9 @@ describe('MCP-CAD Core Geometry & Topological Verification Suite', () => {
       'utf8'
     );
     assert.ok(
-      scenePresetsHookSource.includes('buildUploadedStlPart(file.name, parsedMesh)'),
+      /buildUploadedStlPart\(\s*file\.name,\s*parsedMesh/.test(
+        scenePresetsHookSource
+      ),
       'handleImportStlFile in src/hooks/useScenePresets.ts must construct uploaded STL parts via buildUploadedStlPart'
     );
 
@@ -8727,6 +8731,93 @@ describe('MCP-CAD Core Geometry & Topological Verification Suite', () => {
       readmeSuites,
       pkgTestSuites,
       'README.md npx tsx --test command must match package.json "test" suites exactly'
+    );
+  });
+
+  it('verifies P5-T98: buildUploadedStlPart and handleImportStlFile generate collision-free part IDs on repeated STL uploads', () => {
+    const rawBlock = createBoxMesh(0.08, 0.05, 0.04, 7850);
+    const stlBuffer = exportMeshToStlBinary(rawBlock, 'p5_t98_block');
+    const parsedMesh = parseStlBuffer(stlBuffer, 7850, 1.0);
+
+    // 1. resolveUniquePartId suffix behavior
+    assert.equal(resolveUniquePartId('custom_bracket', []), 'custom_bracket');
+    assert.equal(
+      resolveUniquePartId('custom_bracket', ['custom_bracket']),
+      'custom_bracket_2'
+    );
+    assert.equal(
+      resolveUniquePartId('custom_bracket', ['custom_bracket', 'custom_bracket_2']),
+      'custom_bracket_3'
+    );
+    assert.equal(
+      resolveUniquePartId('custom_bracket', ['custom_bracket', 'custom_bracket_3']),
+      'custom_bracket_2'
+    );
+
+    // 2. Repeated buildUploadedStlPart calls with the same file name produce distinct IDs while keeping display name & params.mesh
+    const part1 = buildUploadedStlPart('custom_bracket.stl', parsedMesh, undefined, []);
+    const part2 = buildUploadedStlPart('custom_bracket.stl', parsedMesh, undefined, [
+      part1.id,
+    ]);
+    const part3 = buildUploadedStlPart('custom_bracket.stl', parsedMesh, undefined, [
+      part1.id,
+      part2.id,
+    ]);
+    assert.deepEqual(
+      [part1.id, part2.id, part3.id],
+      ['custom_bracket', 'custom_bracket_2', 'custom_bracket_3']
+    );
+    assert.equal(part2.name, 'custom_bracket.stl');
+    assert.equal(part2.dag[0].params.filename, 'custom_bracket.stl');
+    assert.equal(part2.dag[0].params.mesh, parsedMesh);
+
+    // Fallback ID also respects existingIds when filename stem is empty
+    const fallbackDup = buildUploadedStlPart(
+      '.stl',
+      parsedMesh,
+      'fallback_stl',
+      ['fallback_stl']
+    );
+    assert.equal(fallbackDup.id, 'fallback_stl_2');
+
+    // 3. appendUploadedStlPart guards against concurrent stale-ID collisions without overwriting existing parts
+    const first = buildUploadedStlPart('bracket.stl', parsedMesh);
+    const secondDuplicateCandidate = buildUploadedStlPart('bracket.stl', parsedMesh);
+    assert.equal(first.id, 'bracket');
+    assert.equal(secondDuplicateCandidate.id, 'bracket');
+
+    let scene = appendUploadedStlPart([], first);
+    scene = appendUploadedStlPart(scene, secondDuplicateCandidate);
+    scene = appendUploadedStlPart(
+      scene,
+      buildUploadedStlPart('bracket.stl', parsedMesh)
+    );
+    assert.deepEqual(
+      scene.map((p) => p.id),
+      ['bracket', 'bracket_2', 'bracket_3']
+    );
+    assert.strictEqual(scene[0], first);
+
+    // 4. Static regression guard on useScenePresets.ts & App.tsx wiring
+    const scenePresetsSrc = fs.readFileSync(
+      path.resolve(process.cwd(), 'src/hooks/useScenePresets.ts'),
+      'utf8'
+    );
+    assert.ok(
+      scenePresetsSrc.includes('appendUploadedStlPart(prev, newPart)'),
+      'handleImportStlFile must append uploaded STL parts via appendUploadedStlPart'
+    );
+    assert.ok(
+      scenePresetsSrc.includes('knownIds'),
+      'handleImportStlFile must pass existing part IDs into buildUploadedStlPart'
+    );
+    const appSrc = fs.readFileSync(
+      path.resolve(process.cwd(), 'src/App.tsx'),
+      'utf8'
+    );
+    assert.ok(
+      appSrc.includes('partsRef,'),
+      'src/App.tsx must pass partsRef to useScenePresets'
     );
   });
 });

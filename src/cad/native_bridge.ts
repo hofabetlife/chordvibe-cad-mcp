@@ -283,18 +283,44 @@ export function buildStandaloneNativeStlPart(
 }
 
 /**
+ * Resolves a collision-free part ID by appending `_2`, `_3`, ... when `baseId`
+ * already exists in `existingIds`.
+ */
+export function resolveUniquePartId(
+  baseId: string,
+  existingIds?: Iterable<string>
+): string {
+  const normalizedBase = baseId.trim() || `stl_${Date.now()}`;
+  if (!existingIds) {
+    return normalizedBase;
+  }
+  const taken = existingIds instanceof Set ? existingIds : new Set(existingIds);
+  if (!taken.has(normalizedBase)) {
+    return normalizedBase;
+  }
+  let suffix = 2;
+  while (taken.has(`${normalizedBase}_${suffix}`)) {
+    suffix += 1;
+  }
+  return `${normalizedBase}_${suffix}`;
+}
+
+/**
  * Builds a `CadPart` for a user-uploaded local `.stl` file (`handleImportStlFile`),
  * preserving the original `parsedMesh` inside `node_stl.params.mesh` so subsequent
  * DAG evaluations (material reassignment, `transform_part`, `cut_hole`, `modify_feature`)
- * never double-transform or lose the imported STL geometry (P5-T53).
+ * never double-transform or lose the imported STL geometry (P5-T53), and resolving a
+ * collision-free `part.id` against `existingIds` when provided (P5-T98).
  */
 export function buildUploadedStlPart(
   fileName: string,
   parsedMesh: MeshGeometryData,
-  fallbackId?: string
+  fallbackId?: string,
+  existingIds?: Iterable<string>
 ): CadPart {
-  const partId =
-    fileName.replace(/\.stl$/i, '') || fallbackId || `stl_${Date.now()}`;
+  const basePartId =
+    fileName.replace(/\.stl$/i, '').trim() || fallbackId || `stl_${Date.now()}`;
+  const partId = resolveUniquePartId(basePartId, existingIds);
   return {
     id: partId,
     name: fileName,
@@ -318,6 +344,24 @@ export function buildUploadedStlPart(
     rotation: [0, 0, 0],
     scale: [1, 1, 1],
   };
+}
+
+/**
+ * Purely appends an uploaded STL part to `prevParts`, re-checking `part.id`
+ * uniqueness against `prevParts` so rapid or concurrent uploads never collide on
+ * React keys or overwrite an existing part (P5-T98).
+ */
+export function appendUploadedStlPart(
+  prevParts: readonly CadPart[],
+  newPart: CadPart
+): CadPart[] {
+  const uniqueId = resolveUniquePartId(
+    newPart.id,
+    prevParts.map((p) => p.id)
+  );
+  const resolvedPart =
+    uniqueId === newPart.id ? newPart : { ...newPart, id: uniqueId };
+  return [...prevParts, resolvedPart];
 }
 
 /**

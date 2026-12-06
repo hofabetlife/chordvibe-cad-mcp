@@ -1,12 +1,12 @@
 # MCP-CAD: План работ и реестр задач (Backlog)
 
 > **Единый источник правды по архитектуре и принятым решениям:** Все фундаментальные архитектурные решения, таблицы систем координат примитивов, семантика Solid DAG и контракты 43 инструментов MCP перенесены и подробно описаны в **[`PROJECT_CONTEXT.md`](PROJECT_CONTEXT.md)** (разделы 4, 5 и 8).  
-> **Пошаговые отчёты о выполненных задачах (`P0-T1..T12`, `P1-T1..T4`, `P2-T1..T40`, `P3-T1..T24`, `P4-T0..T10`, `P5-T1..T71`, `P5-T73..T90`, `P5-T92..T97`):** хранятся в [`docs/agent_tasks/`](docs/agent_tasks/) и сведены в [Разделе 3](#3-архивный-реестр-выполненных-задач-completed-tasks-p0p5).  
+> **Пошаговые отчёты о выполненных задачах (`P0-T1..T12`, `P1-T1..T4`, `P2-T1..T40`, `P3-T1..T24`, `P4-T0..T10`, `P5-T1..T71`, `P5-T73..T90`, `P5-T92..T98`):** хранятся в [`docs/agent_tasks/`](docs/agent_tasks/) и сведены в [Разделе 3](#3-архивный-реестр-выполненных-задач-completed-tasks-p0p5).  
 > **Текущий статус верификации (06.12.2026):**  
-> - **Последняя выполненная задача — `P5-T97`** (декомпозиция монолитного `src/App.tsx` с `4 492` до `434` строк на чистый построитель `src/cad/scene_presets.ts`, 6 модульных хуков `src/hooks/{useScenePresets,useLiveSync,useDestructionSim,useSculpting,useCadWorkspaceActions,useStudioHotkeys}.ts` и компоненты представлений `src/components/{PreviewWindowView,StudioIdeView}.tsx` с обновлением статических контрактных проверок в `cad_engine.test.ts` / `server_security.test.ts` и SSR-тестом в `ui_formatters.test.ts`):  
+> - **Последняя выполненная задача — `P5-T98`** (бесколлизионная генерация `part.id` при повторном импорте локального `.stl`: `resolveUniquePartId` и `appendUploadedStlPart` в `src/cad/native_bridge.ts`, учёт `partsRef`/`pendingImportIdsRef` в `handleImportStlFile` в `src/hooks/useScenePresets.ts`, проброс `partsRef` из `src/App.tsx` и регрессионный тест `verifies P5-T98` в `src/cad/cad_engine.test.ts`):  
 >   - Rust-слой (по `P5-T85`): `cargo test -p mcp-cad-server --lib --no-fail-fast`: **99/99 PASS** (`0 failed`), `cargo test -p mcp-cad-server --test mcp_contract_tests`: **72/72 PASS** (`0 failed`), `cargo clippy -p mcp-cad-server --all-targets`: **0** новых предупреждений (сохраняются 2 предсуществующих в `cad.rs:4868,7900` — `P5-T107`, и 1 в `sculpt_dyntopo.rs:1219` — `P5-T109`); смежные крейты (по `P5-T63`): `mcp-cad-core`: **146/146 PASS**, `mcp-cad-fea`: **78/78**, `mcp-cad-physics`: **47/47**, `mcp-cad-viewer`: **14/14**;  
->   - TS/Frontend-слой (по `P5-T97`): целевой прогон `npx --yes tsx --test src/server/__tests__/server_security.test.ts src/cad/__tests__/ui_formatters.test.ts src/cad/__tests__/live_sync_adapter.test.ts`: **28/28 PASS** (`0 failed`); `npm run build` (`vite build`): **PASS** (`0` ошибок); `npm run lint` (`tsc --noEmit`): **0** ошибок в изменённом и новом коде (`2` предсуществующих ошибки в `src/cad/__tests__/rust_scene_sync.test.ts:1239,1302` — заведены как `P5-T106`); живая браузерная smoke-проверка (`http://127.0.0.1:3000/` и `http://127.0.0.1:3000/?view=studio`): **PASS** (`0` console/runtime ошибок);  
->   - Общий прогон `npm test` (по `P5-T97`, 15 TS-сьютов): **184/188 PASS** (4 предсуществующих падения счётчиков инструментов/воркбенчей после добавления скульптинга в `cad_engine.test.ts` — заведены как `P5-T105`; ещё 2 сьюта `reference_views.test.ts` `5/5` и `sculpt_engine.test.ts` `11/11` пока не подключены в `package.json` — заведено как `P5-T117`).
+>   - TS/Frontend-слой (по `P5-T98`): целевые прогоны `npx --yes tsx --test --test-name-pattern="verifies P5-T98|verifies P5-T53|verifies P5-T33|verifies P5-T52|verifies P5-T82" src/cad/cad_engine.test.ts`: **5/5 PASS**, `src/cad/__tests__/ui_formatters.test.ts` + `src/server/__tests__/server_security.test.ts`: **19/19 PASS**; `npm run build` (`vite build`): **PASS** (`0` ошибок); `npm run lint` (`tsc --noEmit`): **0** ошибок в изменённом и новом коде (`2` предсуществующих ошибки в `src/cad/__tests__/rust_scene_sync.test.ts:1239,1302` — заведены как `P5-T106`);  
+>   - Общий прогон `npm test` (по `P5-T98`, 15 TS-сьютов): **185/189 PASS** (4 предсуществующих падения счётчиков инструментов/воркбенчей после добавления скульптинга в `cad_engine.test.ts` — заведены как `P5-T105`; ещё 2 сьюта `reference_views.test.ts` `5/5` и `sculpt_engine.test.ts` `11/11` пока не подключены в `package.json` — заведено как `P5-T117`).
 
 ---
 
@@ -52,7 +52,7 @@
 | **P5-T95** | P5 Metadata / Docs | Очистка устаревших ссылок на удалённый `Rapier3D` и `lang="en"` в `index.html` и `metadata.json`, обновление описания МКЭ в `workbenches.ts:27` и `PRD.md`, дополнение `.env.example` | P5-T83 | S | `index.html`, `metadata.json`, `PRD.md`, `.env.example`, `src/cad/` | ✅ DONE |
 | **P5-T96** | P5 Web UI / L10n | Исправление русской локализации UI: опечатка «Кирсча» → «Кирша» (`workbenches.ts`, `CadRibbonToolbar.tsx`, `CadRightSidebar.tsx`), склонение числительных в CBO-оптимизаторе (`pluralizeRu`) и локаль `ru-RU` в `CadStatusBar.tsx` | — | S | `src/components/`, `src/cad/` | ✅ DONE |
 | **P5-T97** | P5 Architecture | Поэтапная декомпозиция монолитного `src/App.tsx` (4 093 → 434 строки) на модульные хуки (`useLiveSync`, `useDestructionSim`, `useScenePresets`, `useStudioHotkeys`, `useSculpting`, `useCadWorkspaceActions`) и компоненты режимов (`PreviewWindowView`, `StudioIdeView`) | — | L | `src/App.tsx`, `src/hooks/`, `src/components/`, `src/cad/` | ✅ DONE |
-| **P5-T98** | P5 Web UI / STL | Бесколлизионная генерация `part.id` при повторной загрузке локального STL с тем же именем файла в `handleImportStlFile` (`src/App.tsx`, `src/cad/native_bridge.ts`) | P5-T53 | S | `src/App.tsx`, `src/cad/` | 📋 TODO |
+| **P5-T98** | P5 Web UI / STL | Бесколлизионная генерация `part.id` при повторной загрузке локального STL с тем же именем файла в `handleImportStlFile` (`src/hooks/useScenePresets.ts`, `src/cad/native_bridge.ts`, `src/App.tsx`) | P5-T53 | S | `src/hooks/`, `src/cad/`, `src/App.tsx` | ✅ DONE |
 | **P5-T99** | P5 Live Sync | Защита от двойной трансформации Live-Sync деталей с `dag = [stl_import, transform]` без `params.mesh` при смене материала или качества (`src/App.tsx:1575`, `src/cad/primitives.ts`) | P5-T53 | S | `src/App.tsx`, `src/cad/` | 📋 TODO |
 | **P5-T100** | P5 TS Core | Автоматическое булево объединение (`csgUnionMesh`) последовательных аддитивных примитивов (`node_idx >= 1`) в TS `evaluateFeatureTree` (`src/cad/primitives.ts`) в паритете с Rust `FeatureTree` | P5-T54 | S | `src/cad/` | 📋 TODO |
 | **P5-T101** | P5 TS Core | Сброс `basePrimitiveNode = null` после `case 'transform'` в `evaluateFeatureTree` (`src/cad/primitives.ts`) для сохранения трансформации при последующем `cut_hole`/`cut_helical_groove` | P5-T54 | S | `src/cad/` | 📋 TODO |
@@ -73,6 +73,7 @@
 | **P5-T116** | P5 Web UI | Бесколлизионная генерация `id` пользовательского материала с проверкой `materials` и транслитерацией/фолбэком для не-ASCII имён в `handleDefineMaterialSubmit` (`src/components/CadLeftSidebar.tsx:439-443`) | — | S | `src/components/` | 📋 TODO |
 | **P5-T117** | P5 TS Tests / CI | Подключение 2 пропущенных TS-сьютов (`src/cad/reference_views.test.ts` и `src/cad/__tests__/sculpt_engine.test.ts`) в `package.json` `"test"` и синхронизация счётчика сьютов (`17` сьютов) | P5-T94, P5-T105 | S | `package.json`, `README.md` | 📋 TODO |
 | **P5-T118** | P5 Web UI | Фильтрация `null`-значений параметров DAG в `buildDagInspectorEntries` (`src/cad/dag_inspector.ts:157`) для исключения строк вида `Позиция · null` / `Поворот · null` в `CadLeftSidebar` | — | S | `src/cad/`, `src/components/` | 📋 TODO |
+| **P5-T119** | P5 Web UI | Бесколлизионная генерация `part.id` при добавлении примитивов в `handleAddPrimitive` (`src/hooks/useScenePresets.ts:279`) с учётом существующих ID в `parts` | P5-T98 | S | `src/hooks/` | 📋 TODO |
 | **P6-T1** | P6 Single Engine | Расширение HTTP/Binary/SSE API в `crates/mcp-cad-server` (`GET /api/state`, `GET /api/events`, `GET /api/parts/:id/mesh`, `GET /api/parts/:id/fea-field`, `POST /api/physics/step`, `GET /api/physics/trajectory`, `POST /api/parts/import-stl-bytes`) и проксирование в `server.ts` | P5-T90 | M | `mcp-cad-server`, `server.ts` | 📋 TODO |
 | **P6-T2** | P6 Single Engine | Перевод моделирования, DAG, CSG, параметрических пресетов и STL I/O в Web Studio на Rust API (отказ от `src/cad/primitives.ts` и `src/cad/csg_bsp.ts`) | P6-T1 | M | `src/App.tsx`, `src/cad/`, `src/components/` | 📋 TODO |
 | **P6-T3** | P6 Single Engine | Перевод линейного/нелинейного МКЭ и тепловой карты напряжений во вьюпорте на Rust API (`run_fea_analysis` + `/api/parts/:id/fea-field`, отказ от `src/cad/fea_solver.ts`) | P6-T1 | M | `src/App.tsx`, `src/cad/`, `src/components/` | 📋 TODO |
@@ -259,18 +260,6 @@
 - **Критерии приёмки**:
   - [x] В интерфейсе отсутствуют опечатка «Кирсча», рассогласованные числительные вида «1 узлов» / «1 отверстий» и английские запятые в счётчике треугольников (подтверждено unit-тестами и в браузере).
 - **Компонент**: `src/cad/workbenches.ts`, `src/components/CadRibbonToolbar.tsx`, `src/components/CadRightSidebar.tsx`, `src/components/CadQueryOptimizerPanel.tsx`, `src/cad/query_optimizer.ts`, `src/components/CadStatusBar.tsx`
-
----
-
-#### P5-T98 [S]: Бесколлизионная генерация `part.id` при повторной загрузке локального STL в `handleImportStlFile` (`src/App.tsx`, `src/cad/native_bridge.ts`)
-- **Проблема**:
-  Выявлено при аудите `handleImportStlFile` в `P5-T53`: `buildUploadedStlPart` формирует `partId = fileName.replace(/\.stl$/i, '')`, а `handleImportStlFile` (`src/App.tsx:2729`) добавляет новую деталь через `setParts((prev) => [...prev, newPart])` без проверки уникальности `id` среди `prev`. При повторной загрузке файла с тем же именем в сцене появляются две детали с одинаковым `part.id`, что вызывает коллизии React-ключей и неоднозначность поиска `parts.find(p => p.id === ...)`.
-- **Что сделать**:
-  1. Передавать существующие идентификаторы (`existingIds`) в `buildUploadedStlPart` (или резолвить уникальный суффикс `partId_2`, `partId_3`, ...) внутри `setParts((prev) => ...)` в `handleImportStlFile`.
-  2. Добавить unit-тест в `src/cad/cad_engine.test.ts`.
-- **Критерии приёмки**:
-  - [ ] Повторный импорт STL с тем же именем файла создаёт уникальный `part.id` без коллизии React-ключей и без затирания существующей детали.
-- **Компонент**: `src/App.tsx`, `src/cad/native_bridge.ts`, `src/cad/cad_engine.test.ts`
 
 ---
 
@@ -524,6 +513,18 @@
 - **Критерии приёмки**:
   - [ ] Незаполненные (`null`) опциональные поля DAG не отображаются в инспекторе `CadLeftSidebar`.
 - **Компонент**: `src/cad/dag_inspector.ts`, `src/cad/__tests__/dag_inspector.test.ts`
+
+---
+
+#### P5-T119 [S]: Бесколлизионная генерация `part.id` в `handleAddPrimitive` (`src/hooks/useScenePresets.ts:279`)
+- **Проблема**:
+  Выявлено при работе над `useScenePresets.ts` в ходе `P5-T98`: обработчик `handleAddPrimitive` (`src/hooks/useScenePresets.ts:279`) формирует идентификатор нового примитива как ``${type}_${parts.length + 1}`` без проверки существующих ID в `parts`. Если в сцене есть `box_1` и `box_2`, после удаления `box_1` добавление нового бокса (`parts.length + 1 === 2`) создаёт дублирующий `id = 'box_2'`.
+- **Что сделать**:
+  1. Использовать общий helper `resolveUniquePartId` (либо цикл проверки по `existingIds` внутри `setParts((prev) => ...)`) в `handleAddPrimitive`.
+  2. Добавить unit-тест в `src/cad/cad_engine.test.ts`.
+- **Критерии приёмки**:
+  - [ ] Добавление примитива через `handleAddPrimitive` гарантирует уникальность `part.id` даже после удаления произвольных деталей из сцены.
+- **Компонент**: `src/hooks/useScenePresets.ts`, `src/cad/native_bridge.ts`, `src/cad/cad_engine.test.ts`
 
 ---
 
@@ -835,4 +836,5 @@
 | **P5-T84** | P5 Contract / Rust | Маршрутизация префиксов `SIMULATION_NOT_FOUND` и `JOB_NOT_FOUND` в `map_invalid_argument_error` (`crates/mcp-cad-server/src/error.rs`: `code`, `param` = `"simulation_id"`/`"job_id"`, `hint`, `retryable = false`), синхронизация реестра кодов ошибок в `docs/MCP_API_REFERENCE.md`, unit-тест в `error.rs` и JSON-RPC контрактный тест `test_mcp_p5_t84_coupled_sim_not_found_error_codes` в `crates/mcp-cad-server/tests/mcp_contract_tests.rs` (`--lib` `98/98 PASS`, `mcp_contract_tests` `71/71 PASS`, `clippy` `0` новых предупреждений) | §5.3, §7, §8 | [`P5-T84-report.md`](docs/agent_tasks/P5-T84-report.md) |
 | **P5-T85** | P5 Contract / Rust | Строгие хелперы `parse_opt_str_value`/`parse_opt_str`/`parse_opt_bool`/`parse_opt_array` и валидация JSON-типов всех нечисловых опциональных параметров (`action`, `job_id`, `wait_for_new_frame`, `accuracy_level`, `mass_matrix`, `linear_solver`, `mesh_density`, булевых флагов, `async_mode`/`async`, `part_ids`, `fixed_faces`, `loads`, `initial_velocities`, `force_curve.*`, `simulation_id`, `part_id`, `include_mesh_fields`, `include_fragment_meshes`) в `crates/mcp-cad-server/src/tools/coupled_sim.rs` + unit-тест в `coupled_sim::tests` и JSON-RPC контрактный тест `test_mcp_p5_t85_coupled_sim_strict_json_types` в `crates/mcp-cad-server/tests/mcp_contract_tests.rs` (`--lib` `99/99 PASS`, `mcp_contract_tests` `72/72 PASS`, `clippy` `0` новых предупреждений) | §5.3, §7, §8 | [`P5-T85-report.md`](docs/agent_tasks/P5-T85-report.md) |
 | **P5-T97** | P5 Architecture | Декомпозиция монолитного `src/App.tsx` (`4 492` → `434` строк) на чистый построитель `src/cad/scene_presets.ts`, 6 модульных хуков (`useScenePresets`, `useLiveSync`, `useDestructionSim`, `useSculpting`, `useCadWorkspaceActions`, `useStudioHotkeys`) и представления `PreviewWindowView` / `StudioIdeView` с адаптацией статических контрактных тестов (`cad_engine.test.ts`, `server_security.test.ts`), SSR-тестом в `ui_formatters.test.ts` (`28/28` целевых, `184/188` `npm test`, `vite build` PASS) и живой браузерной smoke-проверкой; заведена задача `P5-T118` | §3, §7 | [`P5-T97-report.md`](docs/agent_tasks/P5-T97-report.md) |
+| **P5-T98** | P5 Web UI / STL | Бесколлизионная генерация `part.id` при повторном импорте локального STL (`resolveUniquePartId` и `appendUploadedStlPart` в `src/cad/native_bridge.ts`, учёт `partsRef`/`pendingImportIdsRef` в `handleImportStlFile` в `src/hooks/useScenePresets.ts`, проброс `partsRef` из `src/App.tsx`) + тест `verifies P5-T98` в `src/cad/cad_engine.test.ts` (`5/5` целевых, `185/189` `npm test`, `vite build` PASS); заведена задача `P5-T119` | §5.5, §7 | [`P5-T98-report.md`](docs/agent_tasks/P5-T98-report.md) |
 | **TS-FIX-01** | TS Suite | Синхронизация числа пресетов МКЭ (5) и импортов типов в `src/cad/{cad_engine.test.ts, primitives.ts}` | §7 | — |
