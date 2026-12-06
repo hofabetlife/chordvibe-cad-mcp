@@ -309,29 +309,233 @@ function cloneDag(dag: DagNode[]): DagNode[] {
   }));
 }
 
-function getBaseBoundingHalfExtents(rootNode: DagNode | undefined): [number, number, number] {
+function finiteOr(val: unknown, fallback: number): number {
+  if (val === undefined || val === null) return fallback;
+  const n = Number(val);
+  return Number.isFinite(n) ? n : fallback;
+}
+
+function hasExecutableToolMesh(raw: unknown): boolean {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return false;
+  const obj = raw as { vertices?: unknown; indices?: unknown };
+  const vLen =
+    ArrayBuffer.isView(obj.vertices) && 'length' in obj.vertices
+      ? Number((obj.vertices as Float32Array).length)
+      : Array.isArray(obj.vertices)
+        ? obj.vertices.length
+        : 0;
+  const iLen =
+    ArrayBuffer.isView(obj.indices) && 'length' in obj.indices
+      ? Number((obj.indices as Uint32Array).length)
+      : Array.isArray(obj.indices)
+        ? obj.indices.length
+        : 0;
+  return vLen >= 9 && iLen >= 3;
+}
+
+function getStlMeshHalfExtents(rawMesh: unknown): [number, number, number] | null {
+  if (!rawMesh || typeof rawMesh !== 'object' || Array.isArray(rawMesh)) return null;
+  const mesh = rawMesh as {
+    boundingBox?: { min?: unknown; max?: unknown };
+    vertices?: unknown;
+  };
+  const bb = mesh.boundingBox;
+  if (
+    bb &&
+    Array.isArray(bb.min) &&
+    Array.isArray(bb.max) &&
+    bb.min.length >= 3 &&
+    bb.max.length >= 3 &&
+    bb.min.slice(0, 3).every((v) => typeof v === 'number' && Number.isFinite(v)) &&
+    bb.max.slice(0, 3).every((v) => typeof v === 'number' && Number.isFinite(v))
+  ) {
+    return [
+      Math.max(Math.abs(bb.min[0] as number), Math.abs(bb.max[0] as number)),
+      Math.max(Math.abs(bb.min[1] as number), Math.abs(bb.max[1] as number)),
+      Math.max(Math.abs(bb.min[2] as number), Math.abs(bb.max[2] as number)),
+    ];
+  }
+
+  const rawVerts = mesh.vertices;
+  const verts =
+    ArrayBuffer.isView(rawVerts) || Array.isArray(rawVerts)
+      ? (rawVerts as ArrayLike<number>)
+      : null;
+  if (verts && verts.length >= 3) {
+    let hx = 0;
+    let hy = 0;
+    let hz = 0;
+    let foundFinite = false;
+    for (let i = 0; i + 2 < verts.length; i += 3) {
+      const x = Number(verts[i]);
+      const y = Number(verts[i + 1]);
+      const z = Number(verts[i + 2]);
+      if (Number.isFinite(x) && Number.isFinite(y) && Number.isFinite(z)) {
+        hx = Math.max(hx, Math.abs(x));
+        hy = Math.max(hy, Math.abs(y));
+        hz = Math.max(hz, Math.abs(z));
+        foundFinite = true;
+      }
+    }
+    if (foundFinite) return [hx, hy, hz];
+  }
+  return null;
+}
+
+/**
+ * Computes conservative origin-symmetric bounding half-extents [hx, hy, hz] in meters
+ * for the root DAG primitive or imported STL mesh used by R2 AABB culling.
+ */
+export function getBaseBoundingHalfExtents(
+  rootNode: DagNode | undefined
+): [number, number, number] {
   if (!rootNode) return [0.05, 0.05, 0.05];
   const p = rootNode.params || {};
   switch (rootNode.type) {
     case 'box':
       return [
-        Number(p.width ?? 0.08) * 0.5,
-        Number(p.height ?? 0.04) * 0.5,
-        Number(p.depth ?? 0.05) * 0.5,
+        Math.abs(finiteOr(p.width, 0.08)) * 0.5,
+        Math.abs(finiteOr(p.height, 0.04)) * 0.5,
+        Math.abs(finiteOr(p.depth, 0.05)) * 0.5,
       ];
     case 'cylinder': {
-      const r = Number(p.radius ?? 0.025);
-      const h = Number(p.height ?? 0.08);
+      const r = Math.abs(finiteOr(p.radius, 0.025));
+      const h = Math.abs(finiteOr(p.height, 0.08));
       return [r, h * 0.5, r];
     }
     case 'polygon_prism': {
-      const r = Number(p.outer_radius ?? 0.01);
-      const h = Number(p.height ?? 0.01);
+      const r = Math.abs(finiteOr(p.outer_radius ?? p.outerRadius ?? p.radius ?? p.r, 0.01));
+      const h = Math.abs(finiteOr(p.height, 0.01));
       return [r, h * 0.5, r];
     }
     case 'sphere': {
-      const r = Number(p.radius ?? 0.035);
+      const r = Math.abs(finiteOr(p.radius, 0.035));
       return [r, r, r];
+    }
+    case 'cone': {
+      const rb = Math.abs(finiteOr(p.radius_bottom ?? p.radiusBottom, 0.03));
+      const rt = Math.abs(finiteOr(p.radius_top ?? p.radiusTop, 0.0));
+      const h = Math.abs(finiteOr(p.height, 0.06));
+      const r = Math.max(rb, rt);
+      return [r, h * 0.5, r];
+    }
+    case 'revolve': {
+      if (Array.isArray(p.profile) && p.profile.length > 0) {
+        let maxR = Math.abs(finiteOr(p.inner_radius ?? p.innerRadius, 0));
+        let maxAbsZ = 0;
+        for (const pt of p.profile) {
+          if (Array.isArray(pt) && pt.length >= 2) {
+            const r = Number(pt[0]);
+            const z = Number(pt[1]);
+            if (Number.isFinite(r)) maxR = Math.max(maxR, Math.abs(r));
+            if (Number.isFinite(z)) maxAbsZ = Math.max(maxAbsZ, Math.abs(z));
+          }
+        }
+        return [maxR, maxR, maxAbsZ];
+      }
+      const bulbD = Math.abs(finiteOr(p.bulb_diameter, 0.06));
+      const totalH = Math.abs(finiteOr(p.total_height, 0.11));
+      const r = bulbD * 0.5;
+      return [r, r, totalH * 0.5];
+    }
+    case 'spur_gear': {
+      const teeth = Math.max(3, finiteOr(p.teeth, 20));
+      const modMm = Math.abs(finiteOr(p.module ?? p.module_mm, 2.0));
+      const outerR = (teeth * 0.5 + 1.0) * modMm * 0.001;
+      const fw = Math.abs(finiteOr(p.face_width ?? p.faceWidth, 0.015));
+      const bore = Math.abs(finiteOr(p.bore_diameter ?? p.boreDiameter, 0.012));
+      const hubD = Math.abs(finiteOr(p.hub_diameter ?? p.hubDiameter, 0.025));
+      const hubL = Math.abs(finiteOr(p.hub_length ?? p.hubLength, 0.01));
+      const hasHub = hubL > 1e-5 && hubD > bore * 1.05;
+      return [outerR, outerR, fw * 0.5 + (hasHub ? hubL : 0)];
+    }
+    case 'wheel_rim': {
+      const rimD = Math.abs(finiteOr(p.rim_diameter ?? p.diameter, 0.4572));
+      const rimW = Math.abs(finiteOr(p.rim_width ?? p.width, 0.2032));
+      const flangeD = Math.abs(finiteOr(p.flange_diameter, rimD * 1.08));
+      const rMax = Math.max(rimD * 0.5 * 1.04, flangeD * 0.5);
+      return [rMax, rMax, rimW * 0.5];
+    }
+    case 'helix':
+    case ('coil_spring' as DagNode['type']): {
+      const meanD =
+        p.mean_diameter !== undefined ? Number(p.mean_diameter) * 0.5 : undefined;
+      const coilD =
+        p.coil_diameter !== undefined ? Number(p.coil_diameter) * 0.5 : undefined;
+      const helixR = Math.abs(
+        finiteOr(p.helix_radius ?? p.coil_radius ?? p.mean_radius ?? meanD ?? coilD, 0.0175)
+      );
+      const wireD =
+        p.wire_diameter !== undefined ? Number(p.wire_diameter) * 0.5 : undefined;
+      const tubeD =
+        p.tube_diameter !== undefined ? Number(p.tube_diameter) * 0.5 : undefined;
+      const wireR = Math.abs(
+        finiteOr(
+          p.wire_radius ?? p.tube_radius ?? p.groove_radius ?? p.radius ?? wireD ?? tubeD,
+          0.0025
+        )
+      );
+      const pitchRaw = p.pitch !== undefined ? Number(p.pitch) : undefined;
+      const heightRaw =
+        p.height !== undefined
+          ? Number(p.height)
+          : p.free_length !== undefined
+            ? Number(p.free_length)
+            : undefined;
+      const turnsRaw =
+        p.turns !== undefined
+          ? Number(p.turns)
+          : p.active_coils !== undefined
+            ? Number(p.active_coils)
+            : undefined;
+      let finalPitch =
+        pitchRaw !== undefined && Number.isFinite(pitchRaw) ? pitchRaw : 0.012;
+      let finalHeight =
+        heightRaw !== undefined && Number.isFinite(heightRaw) ? heightRaw : undefined;
+      if (
+        finalHeight === undefined &&
+        turnsRaw !== undefined &&
+        Number.isFinite(turnsRaw)
+      ) {
+        finalHeight = finalPitch * turnsRaw;
+      } else if (
+        pitchRaw === undefined &&
+        finalHeight !== undefined &&
+        turnsRaw !== undefined &&
+        Number.isFinite(turnsRaw) &&
+        turnsRaw > 0
+      ) {
+        finalPitch = finalHeight / turnsRaw;
+      }
+      const resolvedHeight = Math.abs(
+        finalHeight ??
+          finalPitch *
+            (turnsRaw !== undefined && Number.isFinite(turnsRaw) ? turnsRaw : 5)
+      );
+      const rMax = helixR + wireR;
+      const halfY = resolvedHeight * 0.5 + wireR;
+      const pos: [number, number, number] = Array.isArray(p.position)
+        ? [
+            Math.abs(finiteOr(p.position[0], 0)),
+            Math.abs(finiteOr(p.position[1], 0)),
+            Math.abs(finiteOr(p.position[2], 0)),
+          ]
+        : [0, 0, 0];
+      const hasRotation =
+        Array.isArray(p.rotation_deg) &&
+        Math.hypot(
+          finiteOr(p.rotation_deg[0], 0),
+          finiteOr(p.rotation_deg[1], 0),
+          finiteOr(p.rotation_deg[2], 0)
+        ) > 1e-6;
+      if (hasRotation) {
+        const bound = Math.hypot(rMax, halfY);
+        return [bound + pos[0], bound + pos[1], bound + pos[2]];
+      }
+      return [rMax + pos[0], halfY + pos[1], rMax + pos[2]];
+    }
+    case 'stl_import': {
+      return getStlMeshHalfExtents(p.mesh) ?? [0.25, 0.25, 0.25];
     }
     default:
       return [0.25, 0.25, 0.25];
@@ -661,7 +865,11 @@ function buildRuleOptimizedPlan(
   const hasCutHole = nonTransforms.some((n) => n.type === 'cut_hole');
 
   for (const node of nonTransforms) {
-    if (node.type === 'boolean_difference' && hasCutHole) {
+    if (
+      node.type === 'boolean_difference' &&
+      hasCutHole &&
+      !hasExecutableToolMesh(node.params?.tool_mesh)
+    ) {
       removedByDeMorgan++;
       continue;
     }

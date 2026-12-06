@@ -37,6 +37,7 @@ import {
 } from './mcp_dispatcher';
 import {
   AI_UNOPTIMIZED_SCENARIOS,
+  getBaseBoundingHalfExtents,
   optimizeCadFeatureTree,
 } from './query_optimizer';
 import {
@@ -9891,6 +9892,400 @@ describe('MCP-CAD Core Geometry & Topological Verification Suite', () => {
         `Expected define_material to reject ${JSON.stringify(overrideFields)}`
       );
       assert.equal(state.materials.length, beforeCount);
+    }
+  });
+
+  it('verifies P5-T112: R3 preserves boolean_difference with params.tool_mesh when cut_hole is present and getBaseBoundingHalfExtents computes real AABBs', () => {
+    // 1. R3 must preserve boolean_difference that carries a real params.tool_mesh even when cut_hole is present
+    const cutterMesh = createBoxMesh(0.03, 0.06, 0.02, 7850);
+    const dagWithRealToolAndHole = [
+      {
+        id: 'base_box',
+        name: 'Base Block',
+        type: 'box' as const,
+        params: { width: 0.12, height: 0.06, depth: 0.08 },
+        enabled: true,
+      },
+      {
+        id: 'real_csg_diff',
+        name: 'Real CSG Slot Cut',
+        type: 'boolean_difference' as const,
+        params: { tool_part_id: 'slot_cutter', tool_mesh: cutterMesh },
+        enabled: true,
+      },
+      {
+        id: 'side_hole',
+        name: 'Side Bore',
+        type: 'cut_hole' as const,
+        params: { position: [0.035, 0, 0], normal: [0, -1, 0], radius: 0.006, depth: 0.06 },
+        enabled: true,
+      },
+    ];
+
+    const reportRealOnly = optimizeCadFeatureTree(
+      'p5_t112_real_csg',
+      'Real CSG + Hole',
+      dagWithRealToolAndHole,
+      'standard',
+      7850
+    );
+    const preservedDiff = reportRealOnly.bestPlan.dag.find((n) => n.id === 'real_csg_diff');
+    assert.ok(preservedDiff, 'R3 must keep boolean_difference with real params.tool_mesh');
+    assert.ok(preservedDiff.params.tool_mesh.vertices instanceof Float32Array);
+    assert.ok(preservedDiff.params.tool_mesh.indices instanceof Uint32Array);
+    assert.equal(reportRealOnly.bestPlan.dag.length, 3);
+    assert.equal(reportRealOnly.invariantCheck.volumeDeltaPct, 0);
+    assert.equal(reportRealOnly.invariantCheck.genusAfter, reportRealOnly.invariantCheck.genusBefore);
+    assert.equal(
+      reportRealOnly.invariantCheck.watertightAfter,
+      reportRealOnly.invariantCheck.watertightBefore
+    );
+
+    // 2. When both a marker boolean_difference (no tool_mesh) and a real one exist with cut_holes,
+    // R3 drops ONLY the marker and keeps the real boolean_difference
+    const dagMixed = [
+      {
+        id: 'base_box',
+        name: 'Base Block',
+        type: 'box' as const,
+        params: { width: 0.14, height: 0.06, depth: 0.08 },
+        enabled: true,
+      },
+      {
+        id: 'marker_csg_diff',
+        name: 'Marker CSG (no tool_mesh)',
+        type: 'boolean_difference' as const,
+        params: { tool_part_id: 'legacy_marker' },
+        enabled: true,
+      },
+      {
+        id: 'real_csg_diff',
+        name: 'Real CSG Slot Cut',
+        type: 'boolean_difference' as const,
+        params: { tool_part_id: 'slot_cutter', tool_mesh: cutterMesh },
+        enabled: true,
+      },
+      {
+        id: 'hole_left',
+        name: 'Left Bore',
+        type: 'cut_hole' as const,
+        params: { position: [-0.04, 0, 0], normal: [0, -1, 0], radius: 0.006, depth: 0.06 },
+        enabled: true,
+      },
+      {
+        id: 'hole_right',
+        name: 'Right Bore',
+        type: 'cut_hole' as const,
+        params: { position: [0.04, 0, 0], normal: [0, -1, 0], radius: 0.006, depth: 0.06 },
+        enabled: true,
+      },
+    ];
+    const reportMixed = optimizeCadFeatureTree(
+      'p5_t112_mixed_csg',
+      'Mixed CSG + Holes',
+      dagMixed,
+      'standard',
+      7850
+    );
+    assert.equal(
+      reportMixed.bestPlan.dag.some((n) => n.id === 'marker_csg_diff'),
+      false,
+      'Marker boolean_difference without tool_mesh should still be eliminated by R3'
+    );
+    assert.equal(
+      reportMixed.bestPlan.dag.some((n) => n.id === 'real_csg_diff'),
+      true,
+      'Real boolean_difference with tool_mesh must be preserved in mixed DAG'
+    );
+    const r3Rule = reportMixed.bestPlan.appliedRules.find(
+      (r) => r.ruleId === 'R3_DEMORGAN_CSG_BATCH'
+    );
+    assert.ok(r3Rule);
+    assert.equal(r3Rule.nodesRemoved, 1);
+    assert.equal(reportMixed.invariantCheck.volumeDeltaPct, 0);
+
+    // 3. Direct unit checks for getBaseBoundingHalfExtents on stl_import and all parametric types
+    const largeStlRaw = createBoxMesh(0.84, 0.2, 0.7, 7850);
+    const largeStlMesh = parseStlBuffer(exportMeshToStlBinary(largeStlRaw, 'p5_t112_large_stl'), 7850, 1.0);
+    const stlExtents = getBaseBoundingHalfExtents({
+      id: 'stl_1',
+      name: 'Large STL',
+      type: 'stl_import',
+      params: { mesh: largeStlMesh },
+      enabled: true,
+    });
+    assert.ok(Math.abs(stlExtents[0] - 0.42) < 1e-5);
+    assert.ok(Math.abs(stlExtents[1] - 0.1) < 1e-5);
+    assert.ok(Math.abs(stlExtents[2] - 0.35) < 1e-5);
+
+    const shiftedStlExtents = getBaseBoundingHalfExtents({
+      id: 'stl_shifted',
+      name: 'Shifted STL',
+      type: 'stl_import',
+      params: { mesh: { boundingBox: { min: [0.1, -0.1, 0.1], max: [0.9, 0.1, 0.8] } } },
+      enabled: true,
+    });
+    assert.deepEqual(shiftedStlExtents, [0.9, 0.1, 0.8]);
+
+    const vertsOnlyStlExtents = getBaseBoundingHalfExtents({
+      id: 'stl_verts',
+      name: 'Verts-only STL',
+      type: 'stl_import',
+      params: { mesh: { vertices: new Float32Array([-0.6, -0.2, -0.4, 0.5, 0.3, 0.55]) } },
+      enabled: true,
+    });
+    assert.ok(Math.abs(vertsOnlyStlExtents[0] - 0.6) < 1e-5);
+    assert.ok(Math.abs(vertsOnlyStlExtents[1] - 0.3) < 1e-5);
+    assert.ok(Math.abs(vertsOnlyStlExtents[2] - 0.55) < 1e-5);
+
+    assert.deepEqual(
+      getBaseBoundingHalfExtents({
+        id: 'stl_empty',
+        name: 'Empty STL',
+        type: 'stl_import',
+        params: {},
+        enabled: true,
+      }),
+      [0.25, 0.25, 0.25]
+    );
+
+    assert.deepEqual(
+      getBaseBoundingHalfExtents({
+        id: 'cone_1',
+        name: 'Large Cone',
+        type: 'cone',
+        params: { radius_bottom: 0.42, radius_top: 0.15, height: 0.8 },
+        enabled: true,
+      }),
+      [0.42, 0.4, 0.42]
+    );
+
+    assert.deepEqual(
+      getBaseBoundingHalfExtents({
+        id: 'revolve_1',
+        name: 'Large Revolve',
+        type: 'revolve',
+        params: {
+          profile: [
+            [0.45, -0.35],
+            [0.45, 0.35],
+          ],
+          angle_deg: 360,
+        },
+        enabled: true,
+      }),
+      [0.45, 0.45, 0.35]
+    );
+
+    assert.deepEqual(
+      getBaseBoundingHalfExtents({
+        id: 'revolve_bulb',
+        name: 'Large Bulb Revolve',
+        type: 'revolve',
+        params: { bulb_diameter: 0.8, total_height: 0.7 },
+        enabled: true,
+      }),
+      [0.4, 0.4, 0.35]
+    );
+
+    const gearExtents = getBaseBoundingHalfExtents({
+      id: 'gear_1',
+      name: 'Large Gear',
+      type: 'spur_gear',
+      params: {
+        teeth: 40,
+        module: 20,
+        face_width: 0.6,
+        bore_diameter: 0.05,
+        hub_diameter: 0.2,
+        hub_length: 0.1,
+      },
+      enabled: true,
+    });
+    assert.ok(Math.abs(gearExtents[0] - 0.42) < 1e-9);
+    assert.ok(Math.abs(gearExtents[1] - 0.42) < 1e-9);
+    assert.ok(Math.abs(gearExtents[2] - 0.4) < 1e-9);
+
+    const rimExtents = getBaseBoundingHalfExtents({
+      id: 'rim_1',
+      name: 'Large Rim',
+      type: 'wheel_rim',
+      params: { rim_diameter: 0.7, rim_width: 0.65 },
+      enabled: true,
+    });
+    assert.ok(Math.abs(rimExtents[0] - 0.378) < 1e-9);
+    assert.ok(Math.abs(rimExtents[1] - 0.378) < 1e-9);
+    assert.ok(Math.abs(rimExtents[2] - 0.325) < 1e-9);
+
+    const helixExtents = getBaseBoundingHalfExtents({
+      id: 'helix_1',
+      name: 'Large Helix',
+      type: 'helix',
+      params: { helix_radius: 0.36, wire_radius: 0.02, pitch: 0.2, height: 0.8 },
+      enabled: true,
+    });
+    assert.ok(Math.abs(helixExtents[0] - 0.38) < 1e-9);
+    assert.ok(Math.abs(helixExtents[1] - 0.42) < 1e-9);
+    assert.ok(Math.abs(helixExtents[2] - 0.38) < 1e-9);
+
+    // 4. End-to-end optimizeCadFeatureTree must NOT cull valid cut_holes (> 0.27m from origin)
+    // on large (> 0.5m) stl_import / cone / revolve / spur_gear / wheel_rim / helix parts,
+    // while still culling genuinely out-of-bounds holes.
+    const stlLargeHoleReport = optimizeCadFeatureTree(
+      'p5_t112_stl_large',
+      'Large STL + Valid & OOB Holes',
+      [
+        {
+          id: 'stl_root',
+          name: 'Large STL',
+          type: 'stl_import',
+          params: { mesh: largeStlMesh },
+          enabled: true,
+        },
+        {
+          id: 'valid_hole',
+          name: 'Valid Bore (>0.25m)',
+          type: 'cut_hole',
+          params: { position: [0.34, 0, 0.29], normal: [0, -1, 0], radius: 0.015, depth: 0.2 },
+          enabled: true,
+        },
+        {
+          id: 'oob_hole',
+          name: 'Out-of-Bounds Bore',
+          type: 'cut_hole',
+          params: { position: [0.85, 0, 0], normal: [0, -1, 0], radius: 0.01, depth: 0.2 },
+          enabled: true,
+        },
+      ],
+      'standard',
+      7850
+    );
+    assert.equal(
+      stlLargeHoleReport.bestPlan.dag.some((n) => n.id === 'valid_hole'),
+      true,
+      'Valid hole at [0.34, 0, 0.29] on 0.84x0.7m STL must NOT be culled by R2'
+    );
+    assert.equal(
+      stlLargeHoleReport.bestPlan.dag.some((n) => n.id === 'oob_hole'),
+      false,
+      'Genuinely out-of-bounds hole at [0.85, 0, 0] must still be culled by R2'
+    );
+    assert.equal(stlLargeHoleReport.invariantCheck.volumeDeltaPct, 0);
+
+    const largeParametricCases: Array<{
+      id: string;
+      root: {
+        id: string;
+        name: string;
+        type: 'cone' | 'revolve' | 'spur_gear' | 'wheel_rim' | 'helix';
+        params: Record<string, unknown>;
+        enabled: true;
+      };
+      holePos: [number, number, number];
+    }> = [
+      {
+        id: 'cone',
+        root: {
+          id: 'large_cone',
+          name: 'Large Cone',
+          type: 'cone',
+          params: { radius_bottom: 0.42, radius_top: 0.15, height: 0.8 },
+          enabled: true,
+        },
+        holePos: [0.34, 0, 0.32],
+      },
+      {
+        id: 'revolve',
+        root: {
+          id: 'large_revolve',
+          name: 'Large Revolve',
+          type: 'revolve',
+          params: {
+            profile: [
+              [0.45, -0.35],
+              [0.45, 0.35],
+            ],
+            angle_deg: 360,
+          },
+          enabled: true,
+        },
+        holePos: [0.35, 0, 0.3],
+      },
+      {
+        id: 'spur_gear',
+        root: {
+          id: 'large_gear',
+          name: 'Large Spur Gear',
+          type: 'spur_gear',
+          params: {
+            teeth: 40,
+            module: 20,
+            face_width: 0.7,
+            bore_diameter: 0.05,
+            hub_diameter: 0.2,
+            hub_length: 0,
+          },
+          enabled: true,
+        },
+        holePos: [0.34, 0, 0.3],
+      },
+      {
+        id: 'wheel_rim',
+        root: {
+          id: 'large_rim',
+          name: 'Large Wheel Rim',
+          type: 'wheel_rim',
+          params: { rim_diameter: 0.7, rim_width: 0.65 },
+          enabled: true,
+        },
+        holePos: [0.32, 0, 0.29],
+      },
+      {
+        id: 'helix',
+        root: {
+          id: 'large_helix',
+          name: 'Large Helix',
+          type: 'helix',
+          params: { helix_radius: 0.36, wire_radius: 0.02, pitch: 0.2, height: 0.8 },
+          enabled: true,
+        },
+        holePos: [0.32, 0, 0.3],
+      },
+    ];
+
+    for (const testCase of largeParametricCases) {
+      const rep = optimizeCadFeatureTree(
+        `p5_t112_${testCase.id}`,
+        `Large ${testCase.id}`,
+        [
+          testCase.root,
+          {
+            id: 'valid_hole',
+            name: 'Valid Hole (>0.25m)',
+            type: 'cut_hole',
+            params: {
+              position: testCase.holePos,
+              normal: [0, -1, 0],
+              radius: 0.015,
+              depth: 0.8,
+            },
+            enabled: true,
+          },
+        ],
+        'standard',
+        7850
+      );
+      assert.equal(
+        rep.bestPlan.dag.some((n) => n.id === 'valid_hole'),
+        true,
+        `Valid hole on large ${testCase.id} must NOT be culled by R2`
+      );
+      assert.equal(
+        rep.bestPlan.appliedRules.some((r) => r.ruleId === 'R2_AABB_DEAD_OP_CULLING'),
+        false,
+        `R2_AABB_DEAD_OP_CULLING must not fire on valid hole for large ${testCase.id}`
+      );
+      assert.equal(rep.invariantCheck.volumeDeltaPct, 0);
     }
   });
 });

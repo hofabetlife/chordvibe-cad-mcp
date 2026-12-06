@@ -5,6 +5,10 @@ All notable changes to `chordvibe-cad-mcp` are documented in this file.
 ## [Unreleased] - 2026-12-06
 
 ### Added & Changed
+- **Preserve Real `boolean_difference` (`params.tool_mesh`) in `R3` & Compute Real AABBs in `getBaseBoundingHalfExtents` (`P5-T112`)**:
+  - Updated `buildRuleOptimizedPlan` in [`src/cad/query_optimizer.ts`](src/cad/query_optimizer.ts) with `hasExecutableToolMesh` so `R3_DEMORGAN_CSG_BATCH` only removes marker `boolean_difference` nodes without `params.tool_mesh` when `cut_hole` is present, preserving real 3D CSG subtractions carrying `tool_mesh`.
+  - Exported `getBaseBoundingHalfExtents` in [`src/cad/query_optimizer.ts`](src/cad/query_optimizer.ts) and replaced the hardcoded `[0.25, 0.25, 0.25]` fallback for `stl_import` (reading `params.mesh.boundingBox` or `vertices`), `cone`, `revolve`, `spur_gear`, `wheel_rim`, and `helix`/`coil_spring` with real analytical/mesh half-extents so `R2_AABB_DEAD_OP_CULLING` does not drop valid bores on parts larger than `0.5 m`.
+  - Added regression test `verifies P5-T112` in [`src/cad/cad_engine.test.ts`](src/cad/cad_engine.test.ts) (`2/2` targeted PASS, `npm test`: `196/196 PASS`, `npm run lint`: `0` errors, `npm run build`: PASS).
 - **Early Strict Validation & Sandbox Check Before Tessellation in `export_stl` and Remove Unused `tools/export.rs` (`P5-T111`)**:
   - Updated `export_stl` in [`crates/mcp-cad-server/src/tools/cad.rs`](crates/mcp-cad-server/src/tools/cad.rs) to strictly parse `part_id`, `filepath`/`file_path` (supporting `filepath: null` fallback to `file_path` while validating all non-null aliases against empty/non-string values), `binary`, `quality`, `chord_tolerance`, `angular_tolerance_deg`, and `max_edge_length` via `parse_opt_*_strict`, and to execute `resolve_workspace_path` **before** `part.tessellate(&settings)`.
   - Quoted `'chord_tolerance'`, `'angular_tolerance_deg'`, `'max_edge_length'`, and `'quality'` in `resolve_tessellation_settings` error messages so `ErrorBody.param` accurately attributes invalid tessellation parameters.
