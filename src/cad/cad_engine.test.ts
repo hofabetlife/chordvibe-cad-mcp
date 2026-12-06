@@ -47,14 +47,17 @@ import {
   GOLDEN_WINDOWS_MAPPINGS,
   RUST_MCP_TOOLS_COUNT,
   TS_MCP_TOOLS_COUNT,
+  appendPartWithUniqueId,
   appendUploadedStlPart,
   buildStandaloneNativeStlPart,
   buildUploadedStlPart,
   getWindowsWgpuArtifactUrl,
   hydrateImportedStlPartInScene,
+  resolveIndexedPartId,
   resolveNativeStlMaterialSpec,
   resolveUniquePartId,
 } from './native_bridge';
+import { buildPrimitivePart } from '../hooks/useScenePresets';
 import { detectPressAssembly } from './press_simulation';
 import { ENGINEERING_WORKBENCHES } from './workbenches';
 import { buildDagInspectorEntries } from './dag_inspector';
@@ -10747,6 +10750,64 @@ describe('MCP-CAD Core Geometry & Topological Verification Suite', () => {
       tsxLineMatch[1].trim().split(/\s+/),
       pkgTestSuites,
       'README.md npx tsx --test command must match all 17 suites in package.json "test"'
+    );
+  });
+
+  it('verifies P5-T119: handleAddPrimitive and buildPrimitivePart generate collision-free part IDs after arbitrary deletions', () => {
+    // 1. resolveIndexedPartId skips existing IDs when startIndex collides (e.g., after deleting box_1)
+    assert.equal(resolveIndexedPartId('box', []), 'box_1');
+    assert.equal(resolveIndexedPartId('box', ['box_2'], 2), 'box_3');
+    assert.equal(resolveIndexedPartId('box', ['box_2', 'box_3'], 2), 'box_4');
+    assert.equal(resolveIndexedPartId('cylinder', ['box_2'], 2), 'cylinder_2');
+
+    // 2. Reproduce P5-T119 scenario: add box_1 & box_2, delete box_1, then add another box
+    const firstBox = buildPrimitivePart('box', 'standard', []);
+    assert.equal(firstBox.id, 'box_1');
+    assert.equal(firstBox.name, 'BOX #1');
+
+    const secondBox = buildPrimitivePart('box', 'standard', [firstBox]);
+    assert.equal(secondBox.id, 'box_2');
+    assert.equal(secondBox.name, 'BOX #2');
+
+    const afterDeleteBox1 = [secondBox];
+    const thirdBox = buildPrimitivePart('box', 'standard', afterDeleteBox1);
+    assert.equal(thirdBox.id, 'box_3');
+    assert.equal(thirdBox.name, 'BOX #3');
+    assert.equal(thirdBox.dag[0].type, 'box');
+    assert.ok(thirdBox.mesh.triangleCount > 0);
+
+    // 3. Rapid consecutive additions in the same render tick via extraExistingIds avoid collisions
+    const rapidBoxA = buildPrimitivePart('box', 'standard', afterDeleteBox1);
+    const rapidBoxB = buildPrimitivePart('box', 'standard', afterDeleteBox1, [
+      rapidBoxA.id,
+    ]);
+    assert.deepEqual([rapidBoxA.id, rapidBoxB.id], ['box_3', 'box_4']);
+
+    // 4. appendPartWithUniqueId guards against stale duplicate IDs inside React state updaters
+    const staleDuplicateBox = { ...secondBox, name: 'Stale Duplicate' };
+    const appendedScene = appendPartWithUniqueId(afterDeleteBox1, staleDuplicateBox);
+    assert.deepEqual(
+      appendedScene.map((p) => p.id),
+      ['box_2', 'box_2_2']
+    );
+    assert.strictEqual(appendedScene[0], secondBox);
+
+    // 5. Static regression guard on useScenePresets.ts handleAddPrimitive wiring
+    const scenePresetsSrc = fs.readFileSync(
+      path.resolve(process.cwd(), 'src/hooks/useScenePresets.ts'),
+      'utf8'
+    );
+    assert.ok(
+      scenePresetsSrc.includes('buildPrimitivePart('),
+      'handleAddPrimitive must build primitive parts via buildPrimitivePart'
+    );
+    assert.ok(
+      scenePresetsSrc.includes('appendPartWithUniqueId(prev, newPart)'),
+      'handleAddPrimitive must append primitive parts via appendPartWithUniqueId'
+    );
+    assert.ok(
+      !scenePresetsSrc.includes('`${type}_${parts.length + 1}`'),
+      'handleAddPrimitive must not generate unguarded `${type}_${parts.length + 1}` IDs'
     );
   });
 });

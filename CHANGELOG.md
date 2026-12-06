@@ -5,6 +5,10 @@ All notable changes to `chordvibe-cad-mcp` are documented in this file.
 ## [Unreleased] - 2026-12-06
 
 ### Added & Changed
+- **Collision-Free Primitive `part.id` Generation in `handleAddPrimitive` (`P5-T119`)**:
+  - Added `resolveIndexedPartId` and `appendPartWithUniqueId` in [`src/cad/native_bridge.ts`](src/cad/native_bridge.ts) (delegating `appendUploadedStlPart` to `appendPartWithUniqueId`) so indexed part IDs skip existing collisions and React state updaters defensively re-verify `part.id` uniqueness.
+  - Extracted `buildPrimitivePart` in [`src/hooks/useScenePresets.ts`](src/hooks/useScenePresets.ts) and updated `handleAddPrimitive` to resolve IDs against `partsRef?.current ?? parts` and `pendingImportIdsRef.current`, synchronize display names (`<TYPE> #<n>`) with the resolved suffix, and append via `appendPartWithUniqueId`.
+  - Added unit test `verifies P5-T119` in [`src/cad/cad_engine.test.ts`](src/cad/cad_engine.test.ts) (`2/2` targeted PASS, `npm test`: `219/219 PASS`, `0 failed`, `npm run lint`: `0` errors, `npm run build`: PASS).
 - **Filter Out `null` Optional DAG Parameters in `buildDagInspectorEntries` (`P5-T118`)**:
   - Updated `buildDagInspectorEntries` in [`src/cad/dag_inspector.ts`](src/cad/dag_inspector.ts) to skip both `undefined` and `null` parameter values uniformly (removing the redundant inner `val === null` guard for binary mesh keys), preventing unset Live MCP Sync fields such as `position: null` and `rotation_deg: null` from appearing as `Позиция · null` / `Поворот · null` in `CadLeftSidebar`.
   - Added unit test `skips all null optional DAG parameters such as position and rotation_deg (P5-T118)` in [`src/cad/__tests__/dag_inspector.test.ts`](src/cad/__tests__/dag_inspector.test.ts) (`8/8` targeted PASS, `npm test`: `218/218 PASS`, `0 failed`, `npm run lint`: `0` errors, `npm run build`: PASS).

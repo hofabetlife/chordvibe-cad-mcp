@@ -25,6 +25,7 @@ import {
   parseStlBuffer,
 } from '../cad/primitives';
 import {
+  appendPartWithUniqueId,
   appendUploadedStlPart,
   buildStandaloneNativeStlPart,
   buildUploadedStlPart,
@@ -32,6 +33,7 @@ import {
   hydrateImportedStlPartInScene,
   loadCachedRustStlMesh,
   type NativeStlLoadOptions,
+  resolveIndexedPartId,
   resolveNativeStlMaterialSpec,
 } from '../cad/native_bridge';
 import {
@@ -62,6 +64,119 @@ export interface UseScenePresetsOptions {
   }) => void;
   onClearSculptStacks: () => void;
   showToast: (text: string, type?: 'success' | 'error') => void;
+}
+
+/**
+ * Builds a primitive `CadPart` with a collision-free `id` resolved against
+ * `existingParts` and any `extraExistingIds` (P5-T119).
+ */
+export function buildPrimitivePart(
+  type: DagNodeType,
+  quality: QualityPreset,
+  existingParts: readonly CadPart[],
+  extraExistingIds?: Iterable<string>
+): CadPart {
+  const takenIds = new Set<string>(existingParts.map((p) => p.id));
+  if (extraExistingIds) {
+    for (const id of extraExistingIds) {
+      takenIds.add(id);
+    }
+  }
+  const id = resolveIndexedPartId(type, takenIds, existingParts.length + 1);
+  const suffixMatch = id.match(/_(\d+)$/);
+  const displayIndex = suffixMatch
+    ? Number(suffixMatch[1])
+    : existingParts.length + 1;
+
+  let mesh = createBoxMesh(0.06, 0.04, 0.04);
+  let params: Record<string, any> = { width: 0.06, height: 0.04, depth: 0.04 };
+
+  if (type === 'cylinder') {
+    mesh = createCylinderMesh(0.025, 0.07, quality);
+    params = { radius: 0.025, height: 0.07 };
+  } else if (type === 'sphere') {
+    mesh = createSphereMesh(0.032, quality);
+    params = { radius: 0.032 };
+  } else if (type === 'cone') {
+    mesh = createConeMesh(0.03, 0.008, 0.065, quality);
+    params = { radius_bottom: 0.03, radius_top: 0.008, height: 0.065 };
+  } else if (type === 'polygon_prism') {
+    mesh = createPolygonPrismMesh(6, 0.009815, 0.008, 0.0008);
+    params = {
+      sides: 6,
+      width_across_flats: 0.017,
+      height: 0.008,
+      chamfer_radius: 0.0008,
+    };
+  } else if (type === 'spur_gear') {
+    mesh = createSpurGearMesh(20, 2.0, 20, 0.012, 0.01, 0.022, 0.006, 0.003, 0.0015);
+    params = {
+      teeth: 20,
+      module: 2.0,
+      pressure_angle_deg: 20,
+      face_width: 0.012,
+      bore_diameter: 0.01,
+      hub_diameter: 0.022,
+      hub_length: 0.006,
+      keyway_width: 0.003,
+      keyway_depth: 0.0015,
+    };
+  } else if (type === 'revolve') {
+    const profile: [number, number][] = [
+      [0.01, -0.02],
+      [0.03, -0.02],
+      [0.03, 0.02],
+      [0.01, 0.02],
+    ];
+    mesh = createRevolveMesh(profile, 180, quality);
+    params = { profile, angle_deg: 180 };
+  } else if (type === 'wheel_rim') {
+    mesh = createWheelRimMesh(0.4, 0.18, 5, 0.12, 0.06, 5, 0.09, 0.014, 0.022, 0.025);
+    params = {
+      rim_diameter: 0.4,
+      rim_width: 0.18,
+      spoke_count: 5,
+      hub_diameter: 0.12,
+      hub_bore_diameter: 0.06,
+      bolt_holes_count: 5,
+      bolt_circle_diameter: 0.09,
+      bolt_hole_diameter: 0.014,
+      spoke_thickness: 0.022,
+      offset: 0.025,
+    };
+  } else if (type === 'helix') {
+    mesh = createHelixMesh(0.0175, 0.0025, 0.012, 0.06, 1, true, quality);
+    params = {
+      helix_radius: 0.0175,
+      wire_radius: 0.0025,
+      pitch: 0.012,
+      height: 0.06,
+      turns: 5,
+      starts: 1,
+      is_right_hand: true,
+    };
+  }
+
+  const offset = (existingParts.length % 3) * 0.065;
+  return {
+    id,
+    name: `${type.toUpperCase()} #${displayIndex}`,
+    materialId: 'steel_1045',
+    dag: [
+      {
+        id: `node_${Date.now()}`,
+        name: `Base ${type}`,
+        type,
+        params,
+        enabled: true,
+      },
+    ],
+    mesh,
+    visible: true,
+    position: [offset, 0, 0],
+    rotation: [0, 0, 0],
+    scale: [1, 1, 1],
+  };
 }
 
 /**
@@ -276,102 +391,19 @@ export function useScenePresets({
 
   const handleAddPrimitive = useCallback(
     (type: DagNodeType) => {
-      const id = `${type}_${parts.length + 1}`;
-      let mesh = createBoxMesh(0.06, 0.04, 0.04);
-      let params: Record<string, any> = { width: 0.06, height: 0.04, depth: 0.04 };
-
-      if (type === 'cylinder') {
-        mesh = createCylinderMesh(0.025, 0.07, quality);
-        params = { radius: 0.025, height: 0.07 };
-      } else if (type === 'sphere') {
-        mesh = createSphereMesh(0.032, quality);
-        params = { radius: 0.032 };
-      } else if (type === 'cone') {
-        mesh = createConeMesh(0.03, 0.008, 0.065, quality);
-        params = { radius_bottom: 0.03, radius_top: 0.008, height: 0.065 };
-      } else if (type === 'polygon_prism') {
-        mesh = createPolygonPrismMesh(6, 0.009815, 0.008, 0.0008);
-        params = {
-          sides: 6,
-          width_across_flats: 0.017,
-          height: 0.008,
-          chamfer_radius: 0.0008,
-        };
-      } else if (type === 'spur_gear') {
-        mesh = createSpurGearMesh(20, 2.0, 20, 0.012, 0.01, 0.022, 0.006, 0.003, 0.0015);
-        params = {
-          teeth: 20,
-          module: 2.0,
-          pressure_angle_deg: 20,
-          face_width: 0.012,
-          bore_diameter: 0.01,
-          hub_diameter: 0.022,
-          hub_length: 0.006,
-          keyway_width: 0.003,
-          keyway_depth: 0.0015,
-        };
-      } else if (type === 'revolve') {
-        const profile: [number, number][] = [
-          [0.01, -0.02],
-          [0.03, -0.02],
-          [0.03, 0.02],
-          [0.01, 0.02],
-        ];
-        mesh = createRevolveMesh(profile, 180, quality);
-        params = { profile, angle_deg: 180 };
-      } else if (type === 'wheel_rim') {
-        mesh = createWheelRimMesh(0.4, 0.18, 5, 0.12, 0.06, 5, 0.09, 0.014, 0.022, 0.025);
-        params = {
-          rim_diameter: 0.4,
-          rim_width: 0.18,
-          spoke_count: 5,
-          hub_diameter: 0.12,
-          hub_bore_diameter: 0.06,
-          bolt_holes_count: 5,
-          bolt_circle_diameter: 0.09,
-          bolt_hole_diameter: 0.014,
-          spoke_thickness: 0.022,
-          offset: 0.025,
-        };
-      } else if (type === 'helix') {
-        mesh = createHelixMesh(0.0175, 0.0025, 0.012, 0.06, 1, true, quality);
-        params = {
-          helix_radius: 0.0175,
-          wire_radius: 0.0025,
-          pitch: 0.012,
-          height: 0.06,
-          turns: 5,
-          starts: 1,
-          is_right_hand: true,
-        };
-      }
-
-      const offset = (parts.length % 3) * 0.065;
-      const newPart: CadPart = {
-        id,
-        name: `${type.toUpperCase()} #${parts.length + 1}`,
-        materialId: 'steel_1045',
-        dag: [
-          {
-            id: `node_${Date.now()}`,
-            name: `Base ${type}`,
-            type,
-            params,
-            enabled: true,
-          },
-        ],
-        mesh,
-        visible: true,
-        position: [offset, 0, 0],
-        rotation: [0, 0, 0],
-        scale: [1, 1, 1],
-      };
-
-      setParts((prev) => [...prev, newPart]);
+      const currentParts = partsRef?.current ?? parts;
+      const newPart = buildPrimitivePart(
+        type,
+        quality,
+        currentParts,
+        pendingImportIdsRef.current
+      );
+      pendingImportIdsRef.current.add(newPart.id);
+      setParts((prev) => appendPartWithUniqueId(prev, newPart));
       setSelectedPartId(newPart.id);
       setFitTrigger((c) => c + 1);
     },
-    [parts.length, quality, setFitTrigger, setParts, setSelectedPartId]
+    [parts, partsRef, quality, setFitTrigger, setParts, setSelectedPartId]
   );
 
   const handleChangeQuality = useCallback(

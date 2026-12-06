@@ -306,6 +306,29 @@ export function resolveUniquePartId(
 }
 
 /**
+ * Resolves a collision-free indexed part ID (`<prefix>_<n>`) starting at
+ * `startIndex` (default `1`) against `existingIds`, delegating final
+ * uniqueness verification to `resolveUniquePartId` (P5-T119).
+ */
+export function resolveIndexedPartId(
+  prefix: string,
+  existingIds?: Iterable<string>,
+  startIndex = 1
+): string {
+  const normalizedPrefix = prefix.trim() || 'part';
+  const taken = existingIds
+    ? existingIds instanceof Set
+      ? existingIds
+      : new Set(existingIds)
+    : new Set<string>();
+  let index = Number.isFinite(startIndex) ? Math.max(1, Math.floor(startIndex)) : 1;
+  while (taken.has(`${normalizedPrefix}_${index}`)) {
+    index += 1;
+  }
+  return resolveUniquePartId(`${normalizedPrefix}_${index}`, taken);
+}
+
+/**
  * Builds a `CadPart` for a user-uploaded local `.stl` file (`handleImportStlFile`),
  * preserving the original `parsedMesh` inside `node_stl.params.mesh` so subsequent
  * DAG evaluations (material reassignment, `transform_part`, `cut_hole`, `modify_feature`)
@@ -347,11 +370,11 @@ export function buildUploadedStlPart(
 }
 
 /**
- * Purely appends an uploaded STL part to `prevParts`, re-checking `part.id`
- * uniqueness against `prevParts` so rapid or concurrent uploads never collide on
- * React keys or overwrite an existing part (P5-T98).
+ * Purely appends `newPart` to `prevParts`, re-checking `part.id` uniqueness
+ * against `prevParts` so rapid or concurrent additions never collide on React
+ * keys or overwrite an existing part (P5-T98, P5-T119).
  */
-export function appendUploadedStlPart(
+export function appendPartWithUniqueId(
   prevParts: readonly CadPart[],
   newPart: CadPart
 ): CadPart[] {
@@ -362,6 +385,18 @@ export function appendUploadedStlPart(
   const resolvedPart =
     uniqueId === newPart.id ? newPart : { ...newPart, id: uniqueId };
   return [...prevParts, resolvedPart];
+}
+
+/**
+ * Purely appends an uploaded STL part to `prevParts`, re-checking `part.id`
+ * uniqueness against `prevParts` so rapid or concurrent uploads never collide on
+ * React keys or overwrite an existing part (P5-T98).
+ */
+export function appendUploadedStlPart(
+  prevParts: readonly CadPart[],
+  newPart: CadPart
+): CadPart[] {
+  return appendPartWithUniqueId(prevParts, newPart);
 }
 
 /**

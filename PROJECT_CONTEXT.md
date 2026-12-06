@@ -306,7 +306,9 @@ graph TD
    - Любая ошибка параметров возвращается как `Result<T, CadError / ServerError>` и преобразуется в структурированный JSON `ErrorEnvelope`.
 2. **Чистота потока `stdout` в режиме `stdio`**:
    - В режиме `--mode stdio` поток `stdout` используется **исключительно** для сообщений JSON-RPC 2.0. Любой вывод логов (`tracing`, `eprintln!`) направляется строго в `std::io::stderr`.
-3. **Статус автоматического тестирования (актуализировано в `P5-T118` от 06.12.2026)**:
+3. **Статус автоматического тестирования (актуализировано в `P5-T119` от 07.12.2026)**:
+   - **Проверено в `P5-T119` (бесколлизионная генерация `part.id` в `handleAddPrimitive` / `buildPrimitivePart` в `src/hooks/useScenePresets.ts`, `resolveIndexedPartId` / `appendPartWithUniqueId` в `src/cad/native_bridge.ts` и тест `verifies P5-T119` в `src/cad/cad_engine.test.ts`):**
+     - `npm test` (все **17** TypeScript-сьютов из `package.json` `"test"`): **219/219 PASS** (`0 failed`); `npm run lint` (`tsc --noEmit`): **0** ошибок; `npm run build` (`vite build`): **PASS** (`0` ошибок).
    - **Проверено в `P5-T118` (фильтрация `null`-значений необязательных параметров DAG в `buildDagInspectorEntries` в `src/cad/dag_inspector.ts` и unit-тест в `src/cad/__tests__/dag_inspector.test.ts`):**
      - `npm test` (все **17** TypeScript-сьютов из `package.json` `"test"`): **218/218 PASS** (`0 failed`); `npm run lint` (`tsc --noEmit`): **0** ошибок; `npm run build` (`vite build`): **PASS** (`0` ошибок).
    - **Проверено в `P5-T117` (подключение 2 пропущенных TS-сьютов `src/cad/reference_views.test.ts` (`5/5`) и `src/cad/__tests__/sculpt_engine.test.ts` (`11/11`) в `package.json` `"test"`, синхронизация счётчика 17 TS-сьютов в `README.md` и регрессионный тест `verifies P5-T117` в `src/cad/cad_engine.test.ts`):**
