@@ -4865,7 +4865,7 @@ pub fn sculpt_stroke(args: &Value, state: &mut EngineState) -> Result<Value, Ser
         .get("strength")
         .and_then(|v| v.as_f64())
         .unwrap_or(0.55);
-    if !strength.is_finite() || strength < 0.0 || strength > 2.0 {
+    if !strength.is_finite() || !(0.0..=2.0).contains(&strength) {
         return Err(ServerError::InvalidArgument("Sculpt brush 'strength' must be in [0.0, 2.0]".to_string()));
     }
 
@@ -7897,7 +7897,7 @@ mod tests {
         .unwrap();
         assert!(stroke_res["triangles_count"].as_u64().unwrap() >= 1280);
 
-        let tree_res = get_feature_tree(&json!({ "part_id": "clay_1" }), &mut state).unwrap();
+        let tree_res = get_feature_tree(&json!({ "part_id": "clay_1" }), &state).unwrap();
         let features = tree_res["dag"].as_array().unwrap();
         assert_eq!(features.len(), 3);
     }

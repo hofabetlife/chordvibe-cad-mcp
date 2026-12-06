@@ -5,6 +5,9 @@ All notable changes to `chordvibe-cad-mcp` are documented in this file.
 ## [Unreleased] - 2026-12-06
 
 ### Added & Changed
+- **Eliminate 2 Pre-Existing Clippy Warnings in Sculpting Handlers (`P5-T107`)**:
+  - Replaced `strength < 0.0 || strength > 2.0` with `!(0.0..=2.0).contains(&strength)` (`clippy::manual_range_contains`) in `sculpt_stroke` ([`crates/mcp-cad-server/src/tools/cad.rs`](crates/mcp-cad-server/src/tools/cad.rs)).
+  - Replaced `&mut state` with `&state` (`clippy::unnecessary_mut_passed`) in `get_feature_tree` call inside `test_sculpt_clay_sphere_subdivide_and_stroke_handlers` ([`crates/mcp-cad-server/src/tools/cad.rs`](crates/mcp-cad-server/src/tools/cad.rs)), achieving `0` warnings under `cargo clippy -p mcp-cad-server --all-targets --no-deps -- -D warnings` (`--lib`: `101/101 PASS`, `mcp_contract_tests`: `73/73 PASS`).
 - **Fix TypeScript `tsc --noEmit` Errors in Sculpt Sync Test (`P5-T106`)**:
   - Updated `sculptPart.mesh` in [`src/cad/__tests__/rust_scene_sync.test.ts`](src/cad/__tests__/rust_scene_sync.test.ts) (`buildRustSceneSyncPlan maps sculpt clay blanks, subdivide_mesh, and sculpt_stroke cleanly`) to use `makeDummyMesh(0.02)` conforming to `MeshGeometryData` (`vertices`, `volume`, `mass`, `surfaceArea`, `weldedVertexCount`, topology/inertia/face fields) instead of legacy `positions`/`volumeM3`/`massKg`/`surfaceAreaM2` fields.
   - Replaced the incomplete `as DestructionSimConfig` cast with a strongly typed `DestructionSimConfig` literal containing all required fields (`scenarioMode`, `durationSec`, `fps`, `motorRpmLeft`, `motorRpmRight`, `impactTorqueNm`, `brittleness`, `shardCountPerPart`, `gravityY`, `restitution`, `seed`).
