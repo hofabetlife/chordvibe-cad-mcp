@@ -8414,5 +8414,197 @@ describe('MCP-CAD Core Geometry & Topological Verification Suite', () => {
       /INVALID_ARGUMENT: import_stl requires a valid \.stl file_path/
     );
   });
+
+  it('verifies P5-T81: boolean_* reject empty/whitespace/non-string/reserved new_part_id/result_id and delete_part clears selectedPartId on last part', () => {
+    const makePairState = (): EngineStateSnapshot => {
+      let s: EngineStateSnapshot = {
+        parts: [],
+        selectedPartId: '',
+        joints: [],
+        materials: [...DEFAULT_MATERIALS],
+        feaResult: null,
+        physicsFrames: [],
+        quality: 'standard',
+        renderMode: 'shaded',
+      };
+      s = executeMcpToolOnEngineState(s, 'create_part', { part_id: 'base_part' }).nextState;
+      s = executeMcpToolOnEngineState(s, 'create_part', { part_id: 'tool_part' }).nextState;
+      s = executeMcpToolOnEngineState(s, 'transform_part', {
+        part_id: 'tool_part',
+        translation: [15, 0, 0],
+        length_unit: 'mm',
+      }).nextState;
+      s.selectedPartId = 'base_part';
+      return s;
+    };
+
+    const emptyStrings = ['', '   ', '\t\n'];
+    const nonStrings: unknown[] = [null, 123, false, true, {}, []];
+    const reservedVariants = ['ground', 'GROUND', '  ground  ', 'world', 'WORLD', '\tWorld\n'];
+    const boolTools = ['boolean_difference', 'boolean_union', 'boolean_intersection'] as const;
+
+    for (const tool of boolTools) {
+      const baseState = makePairState();
+      for (const bad of emptyStrings) {
+        assert.throws(
+          () =>
+            executeMcpToolOnEngineState(baseState, tool, {
+              target_part_id: 'base_part',
+              tool_part_id: 'tool_part',
+              new_part_id: bad,
+            }),
+          /INVALID_ARGUMENT: Argument 'new_part_id' cannot be empty/,
+          `${tool} must reject empty/whitespace new_part_id=${JSON.stringify(bad)}`
+        );
+        assert.throws(
+          () =>
+            executeMcpToolOnEngineState(baseState, tool, {
+              target_part_id: 'base_part',
+              tool_part_id: 'tool_part',
+              result_id: bad,
+            }),
+          /INVALID_ARGUMENT: Argument 'result_id' cannot be empty/,
+          `${tool} must reject empty/whitespace result_id=${JSON.stringify(bad)}`
+        );
+      }
+
+      for (const bad of nonStrings) {
+        assert.throws(
+          () =>
+            executeMcpToolOnEngineState(baseState, tool, {
+              target_part_id: 'base_part',
+              tool_part_id: 'tool_part',
+              new_part_id: bad,
+            }),
+          /INVALID_ARGUMENT: Argument 'new_part_id' must be a non-empty string/,
+          `${tool} must reject non-string new_part_id=${JSON.stringify(bad)}`
+        );
+        assert.throws(
+          () =>
+            executeMcpToolOnEngineState(baseState, tool, {
+              target_part_id: 'base_part',
+              tool_part_id: 'tool_part',
+              result_id: bad,
+            }),
+          /INVALID_ARGUMENT: Argument 'result_id' must be a non-empty string/,
+          `${tool} must reject non-string result_id=${JSON.stringify(bad)}`
+        );
+      }
+
+      for (const reserved of reservedVariants) {
+        assert.throws(
+          () =>
+            executeMcpToolOnEngineState(baseState, tool, {
+              target_part_id: 'base_part',
+              tool_part_id: 'tool_part',
+              new_part_id: reserved,
+            }),
+          /INVALID_ARGUMENT: Part id '.*' is reserved/,
+          `${tool} must reject reserved new_part_id=${JSON.stringify(reserved)}`
+        );
+        assert.throws(
+          () =>
+            executeMcpToolOnEngineState(baseState, tool, {
+              target_part_id: 'base_part',
+              tool_part_id: 'tool_part',
+              result_id: reserved,
+            }),
+          /INVALID_ARGUMENT: Part id '.*' is reserved/,
+          `${tool} must reject reserved result_id=${JSON.stringify(reserved)}`
+        );
+      }
+
+      // Shadowed invalid alias must not be bypassed by valid primary or fallback
+      assert.throws(
+        () =>
+          executeMcpToolOnEngineState(baseState, tool, {
+            target_part_id: 'base_part',
+            tool_part_id: 'tool_part',
+            new_part_id: 'valid_result',
+            result_id: '',
+          }),
+        /INVALID_ARGUMENT: Argument 'result_id' cannot be empty/
+      );
+      assert.throws(
+        () =>
+          executeMcpToolOnEngineState(baseState, tool, {
+            target_part_id: 'base_part',
+            tool_part_id: 'tool_part',
+            new_part_id: 123,
+            result_id: 'valid_result',
+          }),
+        /INVALID_ARGUMENT: Argument 'new_part_id' must be a non-empty string/
+      );
+      assert.throws(
+        () =>
+          executeMcpToolOnEngineState(baseState, tool, {
+            target_part_id: 'base_part',
+            tool_part_id: 'tool_part',
+            new_part_id: 'valid_result',
+            result_id: 'GROUND',
+          }),
+        /INVALID_ARGUMENT: Part id 'GROUND' is reserved/
+      );
+      assert.equal(baseState.parts.length, 2);
+    }
+
+    // Valid trimmed new_part_id / result_id and omitted target_part_id fallback
+    const trimmedNewRes = executeMcpToolOnEngineState(makePairState(), 'boolean_difference', {
+      target_part_id: 'base_part',
+      tool_part_id: 'tool_part',
+      new_part_id: '  trimmed_diff_res  ',
+    });
+    assert.equal(trimmedNewRes.response.result_id, 'trimmed_diff_res');
+    assert.equal(trimmedNewRes.response.part_id, 'trimmed_diff_res');
+    assert.equal(trimmedNewRes.nextState.selectedPartId, 'trimmed_diff_res');
+    assert.ok(trimmedNewRes.nextState.parts.some((p) => p.id === 'trimmed_diff_res'));
+
+    const trimmedAliasRes = executeMcpToolOnEngineState(makePairState(), 'boolean_union', {
+      target_part_id: 'base_part',
+      tool_part_id: 'tool_part',
+      result_id: '  trimmed_union_res  ',
+    });
+    assert.equal(trimmedAliasRes.response.result_id, 'trimmed_union_res');
+    assert.ok(trimmedAliasRes.nextState.parts.some((p) => p.id === 'trimmed_union_res'));
+
+    const omittedResultRes = executeMcpToolOnEngineState(makePairState(), 'boolean_intersection', {
+      tool_part_id: 'tool_part',
+    });
+    assert.equal(omittedResultRes.response.result_id, 'base_part');
+    assert.equal(omittedResultRes.response.part_id, 'base_part');
+    assert.ok(omittedResultRes.nextState.parts.some((p) => p.id === 'base_part'));
+
+    // delete_part clears selectedPartId when the last remaining part is deleted
+    const twoPartState = makePairState();
+    const afterDeleteNonSelected = executeMcpToolOnEngineState(twoPartState, 'delete_part', {
+      part_id: 'tool_part',
+    }).nextState;
+    assert.equal(afterDeleteNonSelected.parts.length, 1);
+    assert.equal(afterDeleteNonSelected.selectedPartId, 'base_part');
+
+    const afterDeleteLastExplicit = executeMcpToolOnEngineState(
+      afterDeleteNonSelected,
+      'delete_part',
+      { part_id: 'base_part' }
+    );
+    assert.equal(afterDeleteLastExplicit.response.deleted_part_id, 'base_part');
+    assert.equal(afterDeleteLastExplicit.nextState.parts.length, 0);
+    assert.equal(afterDeleteLastExplicit.nextState.selectedPartId, '');
+
+    const afterDeleteSelectedSwitch = executeMcpToolOnEngineState(twoPartState, 'delete_part', {
+      part_id: 'base_part',
+    }).nextState;
+    assert.equal(afterDeleteSelectedSwitch.parts.length, 1);
+    assert.equal(afterDeleteSelectedSwitch.selectedPartId, 'tool_part');
+
+    const afterDeleteLastActive = executeMcpToolOnEngineState(
+      afterDeleteSelectedSwitch,
+      'delete_part',
+      {}
+    );
+    assert.equal(afterDeleteLastActive.response.deleted_part_id, 'tool_part');
+    assert.equal(afterDeleteLastActive.nextState.parts.length, 0);
+    assert.equal(afterDeleteLastActive.nextState.selectedPartId, '');
+  });
 });
 

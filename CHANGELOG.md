@@ -5,6 +5,10 @@ All notable changes to `chordvibe-cad-mcp` are documented in this file.
 ## [Unreleased] - 2026-12-02
 
 ### Added & Changed
+- **Strictly Validate `new_part_id`/`result_id` in TS `boolean_*` & Clear `selectedPartId` on Last-Part `delete_part` (`P5-T81`)**:
+  - Extracted shared `parseOptionalExplicitPartIdArg` in [`src/cad/mcp_dispatcher.ts`](src/cad/mcp_dispatcher.ts) (reused by `resolveOptionalPartIdArg` and `boolean_difference`/`boolean_union`/`boolean_intersection`) so explicit `new_part_id` and `result_id` reject empty, whitespace, non-string, reserved (`"ground"`/`"world"`), and shadowed invalid alias values with `INVALID_ARGUMENT`, while omitted values resolve cleanly to `partA.id`.
+  - Updated `case 'delete_part'` in [`src/cad/mcp_dispatcher.ts`](src/cad/mcp_dispatcher.ts) to reset `state.selectedPartId = ''` when deleting the last remaining part (`state.parts.length === 0`).
+  - Added regression test `verifies P5-T81` in [`src/cad/cad_engine.test.ts`](src/cad/cad_engine.test.ts) (`4/4` targeted PASS, `npm test` `181/185` with zero new failures, `npm run build` PASS).
 - **Persist `is_fixed`, Reject Duplicate `part_id` with Collision-Free Auto-IDs, and Strictly Validate `import_stl` File Paths in TS Dispatcher (`P5-T80`)**:
   - Updated `case 'create_part'` in [`src/cad/mcp_dispatcher.ts`](src/cad/mcp_dispatcher.ts) to validate `is_fixed` via `parseOptionalBooleanArg`, persist `newPart.isFixed`, return `is_fixed` in the tool response, reject duplicate `part_id`/`id` with `PART_ALREADY_EXISTS`, and generate collision-free `part_<digits>` auto-IDs (`generateUniqueAutoPartId`) across same-millisecond calls.
   - Updated `case 'import_stl'` in [`src/cad/mcp_dispatcher.ts`](src/cad/mcp_dispatcher.ts) to distinguish omitted `file_path`/`filepath` (defaulting to `'output/spur_gear.stl'`) from explicit empty, whitespace, non-string, or shadowed invalid alias values (`INVALID_ARGUMENT`), validate `is_fixed` strictly, reject duplicate `part_id`/`id` with `PART_ALREADY_EXISTS`, and generate collision-free default IDs (`imported_stl_part`, `imported_stl_part_2`, ... via `resolveUniqueDefaultImportPartId`).

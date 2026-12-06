@@ -606,26 +606,30 @@ function parseOptionalBooleanArg(
   return raw;
 }
 
+function parseOptionalExplicitPartIdArg(
+  params: Record<string, any>,
+  keys: readonly string[]
+): string | undefined {
+  let chosen: string | undefined;
+  for (const key of keys) {
+    if (params[key] !== undefined) {
+      const parsed = parseExplicitNonEmptyStringArg(params[key], key);
+      assertNotReservedPartId(parsed);
+      if (chosen === undefined) {
+        chosen = parsed;
+      }
+    }
+  }
+  return chosen;
+}
+
 function resolveOptionalPartIdArg(
   params: Record<string, any>,
-  defaultId: string | (() => string)
+  defaultId: string | (() => string),
+  keys: readonly string[] = ['part_id', 'id']
 ): string {
-  const explicitPartId =
-    params.part_id !== undefined
-      ? parseExplicitNonEmptyStringArg(params.part_id, 'part_id')
-      : undefined;
-  if (explicitPartId !== undefined) {
-    assertNotReservedPartId(explicitPartId);
-  }
-  const explicitId =
-    params.id !== undefined
-      ? parseExplicitNonEmptyStringArg(params.id, 'id')
-      : undefined;
-  if (explicitId !== undefined) {
-    assertNotReservedPartId(explicitId);
-  }
+  const explicitId = parseOptionalExplicitPartIdArg(params, keys);
   const resolvedId =
-    explicitPartId ??
     explicitId ??
     (typeof defaultId === 'function' ? defaultId() : defaultId);
   assertNotReservedPartId(resolvedId);
@@ -791,8 +795,8 @@ export function executeMcpToolOnEngineState(
       state.joints = state.joints.filter(
         (j) => j.partA !== target.id && j.partB !== target.id
       );
-      if (state.selectedPartId === target.id && state.parts.length > 0) {
-        state.selectedPartId = state.parts[0].id;
+      if (state.selectedPartId === target.id) {
+        state.selectedPartId = state.parts.length > 0 ? state.parts[0].id : '';
       }
       response = { status: 'deleted', part_id: target.id, deleted_part_id: target.id };
       break;
@@ -1121,7 +1125,10 @@ export function executeMcpToolOnEngineState(
         params.target_part_id || params.part_a_id || params.part_a;
       const partBId =
         params.tool_part_id || params.part_b_id || params.part_b;
-      const resultId = String(params.new_part_id || params.result_id || partAId);
+      const explicitResultId = parseOptionalExplicitPartIdArg(params, [
+        'new_part_id',
+        'result_id',
+      ]);
 
       const rawUnit = params.length_unit ? String(params.length_unit).toLowerCase() : 'mm';
       if (rawUnit !== 'mm' && rawUnit !== 'm') {
@@ -1130,10 +1137,11 @@ export function executeMcpToolOnEngineState(
       const kFromM = rawUnit === 'mm' ? 1000.0 : 1.0;
 
       const partA = resolveTargetPart(state, partAId);
+      const resultId = explicitResultId ?? partA.id;
       if (!partBId) {
         throw new Error(`CSG ${toolName} requires tool_part_id / part_b`);
       }
-      if (partA.id === partBId && !params.new_part_id && !params.result_id) {
+      if (partA.id === partBId && !explicitResultId) {
         throw new Error('target_part_id and tool_part_id must be different parts');
       }
       const partB = state.parts.find((p) => p.id === partBId);
