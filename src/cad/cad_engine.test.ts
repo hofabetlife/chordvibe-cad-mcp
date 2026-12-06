@@ -6199,9 +6199,17 @@ describe('MCP-CAD Core Geometry & Topological Verification Suite', () => {
     assert.equal(viaStlIdAlias.nextState.parts[0].name, 'stl_alias_p5t50');
   });
 
-  it('verifies P5-T52: README.md navigation anchors, test badge, and internal anchors / local links across key Markdown docs resolve cleanly', () => {
-    const repoRoot = process.cwd();
+  const collectRepoMarkdownFiles = (repoRoot: string, relDir: string): string[] =>
+    fs
+      .readdirSync(path.resolve(repoRoot, relDir), { withFileTypes: true })
+      .filter((entry) => entry.isFile() && entry.name.endsWith('.md'))
+      .map((entry) => `${relDir}/${entry.name}`)
+      .sort();
 
+  const assertMarkdownDocsLinksResolve = (
+    repoRoot: string,
+    relDocPaths: string[]
+  ): { totalInternalAnchorsChecked: number; totalLocalLinksChecked: number } => {
     const toGfmSlug = (headingText: string): string =>
       headingText
         .trim()
@@ -6242,33 +6250,12 @@ describe('MCP-CAD Core Geometry & Topological Verification Suite', () => {
     };
 
     const mdLinkRe = /(?<!!)\[((?:`[^`]*`|[^[\]])+)\]\(([^)\s]+)(?:\s+"[^"]*")?\)/g;
-
-    const keyMarkdownDocs = [
-      'README.md',
-      'PROJECT_CONTEXT.md',
-      'TASKS.md',
-      'SKILL.md',
-      'CHANGELOG.md',
-      'PRD.md',
-      'docs/PROGRESS.md',
-      'docs/MCP_API_REFERENCE.md',
-      'docs/AGENT_GUIDE.md',
-      'docs/ARCHITECTURE.md',
-      'docs/DECISIONS.md',
-      'docs/UNITS.md',
-      'docs/FEA_ACCURACY.md',
-      'docs/PHYSICS_FEA_ACCURACY.md',
-      'docs/BENCH_BASELINE_RUST.md',
-      'docs/CLAUDE_DESKTOP_SETUP.md',
-      'docs/ANTIGRAVITY_SETUP.md',
-    ];
-
     let totalInternalAnchorsChecked = 0;
     let totalLocalLinksChecked = 0;
 
-    for (const relDocPath of keyMarkdownDocs) {
+    for (const relDocPath of relDocPaths) {
       const absDocPath = path.resolve(repoRoot, relDocPath);
-      assert.ok(fs.existsSync(absDocPath), `Expected key Markdown doc to exist: ${relDocPath}`);
+      assert.ok(fs.existsSync(absDocPath), `Expected Markdown doc to exist: ${relDocPath}`);
       const content = fs.readFileSync(absDocPath, 'utf8');
       const ownSlugs = getSlugsForFile(absDocPath);
       const lines = content.split(/\r?\n/);
@@ -6316,6 +6303,45 @@ describe('MCP-CAD Core Geometry & Topological Verification Suite', () => {
         }
       }
     }
+
+    return { totalInternalAnchorsChecked, totalLocalLinksChecked };
+  };
+
+  it('verifies P5-T52: README.md navigation anchors, test badge, and internal anchors / local links across key Markdown docs resolve cleanly', () => {
+    const repoRoot = process.cwd();
+
+    const keyMarkdownDocs = [
+      'README.md',
+      'PROJECT_CONTEXT.md',
+      'TASKS.md',
+      'SKILL.md',
+      'CHANGELOG.md',
+      'PRD.md',
+      'docs/PROGRESS.md',
+      'docs/MCP_API_REFERENCE.md',
+      'docs/AGENT_GUIDE.md',
+      'docs/ARCHITECTURE.md',
+      'docs/DECISIONS.md',
+      'docs/UNITS.md',
+      'docs/FEA_ACCURACY.md',
+      'docs/PHYSICS_FEA_ACCURACY.md',
+      'docs/BENCH_BASELINE_RUST.md',
+      'docs/CLAUDE_DESKTOP_SETUP.md',
+      'docs/ANTIGRAVITY_SETUP.md',
+    ];
+
+    const allDocsToCheck = Array.from(
+      new Set([
+        ...keyMarkdownDocs,
+        'docs/FACE_NAMING_DESIGN.md',
+        'docs/MIGRATION_TS_TO_RUST.md',
+        ...collectRepoMarkdownFiles(repoRoot, 'docs'),
+        ...collectRepoMarkdownFiles(repoRoot, 'docs/adr'),
+      ])
+    );
+
+    const { totalInternalAnchorsChecked, totalLocalLinksChecked } =
+      assertMarkdownDocsLinksResolve(repoRoot, allDocsToCheck);
 
     assert.ok(
       totalInternalAnchorsChecked >= 60,
@@ -8605,6 +8631,45 @@ describe('MCP-CAD Core Geometry & Topological Verification Suite', () => {
     assert.equal(afterDeleteLastActive.response.deleted_part_id, 'tool_part');
     assert.equal(afterDeleteLastActive.nextState.parts.length, 0);
     assert.equal(afterDeleteLastActive.nextState.selectedPartId, '');
+  });
+
+  it('verifies P5-T82: all docs/*.md and docs/adr/*.md links/anchors resolve without broken P1_kernel_migration or P1_architecture paths', () => {
+    const repoRoot = process.cwd();
+    const docsFiles = collectRepoMarkdownFiles(repoRoot, 'docs');
+    const adrFiles = collectRepoMarkdownFiles(repoRoot, 'docs/adr');
+
+    assert.ok(docsFiles.includes('docs/FACE_NAMING_DESIGN.md'));
+    assert.ok(docsFiles.includes('docs/MIGRATION_TS_TO_RUST.md'));
+    assert.ok(adrFiles.includes('docs/adr/0001-geometry-kernel.md'));
+    assert.ok(adrFiles.includes('docs/adr/0002-fe-mesher.md'));
+
+    assertMarkdownDocsLinksResolve(repoRoot, [...docsFiles, ...adrFiles]);
+
+    const faceNamingDoc = fs.readFileSync(
+      path.resolve(repoRoot, 'docs/FACE_NAMING_DESIGN.md'),
+      'utf8'
+    );
+    assert.ok(
+      !faceNamingDoc.includes('](../agent_prompts/P1_kernel_migration.md)'),
+      'docs/FACE_NAMING_DESIGN.md must not contain broken ../agent_prompts/P1_kernel_migration.md link'
+    );
+    assert.ok(
+      faceNamingDoc.includes('[`docs/agent_tasks/P1-T4-report.md`](agent_tasks/P1-T4-report.md)'),
+      'docs/FACE_NAMING_DESIGN.md must link to existing docs/agent_tasks/P1-T4-report.md'
+    );
+
+    const migrationDoc = fs.readFileSync(
+      path.resolve(repoRoot, 'docs/MIGRATION_TS_TO_RUST.md'),
+      'utf8'
+    );
+    assert.ok(
+      !migrationDoc.includes('](../fix/P1_architecture.md)'),
+      'docs/MIGRATION_TS_TO_RUST.md must not contain broken ../fix/P1_architecture.md link'
+    );
+    assert.ok(
+      migrationDoc.includes('[`docs/agent_tasks/P1-T1-report.md`](agent_tasks/P1-T1-report.md)'),
+      'docs/MIGRATION_TS_TO_RUST.md must link to existing docs/agent_tasks/P1-T1-report.md'
+    );
   });
 });
 

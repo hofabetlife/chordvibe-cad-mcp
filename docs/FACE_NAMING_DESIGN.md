@@ -3,7 +3,7 @@
 - **Статус:** Proposed (`[DECISION]` — содержит варианты по умолчанию, согласованные с `ADR-0001` и `UNITS.md`)
 - **Дата:** 2026-11-06
 - **Задача:** `P2-T5` (вход для `P2-T6`, `P2-T7`, `P2-T8`, `P1-K4`, `P3-T7`)
-- **Связанные документы:** [`docs/adr/0001-geometry-kernel.md`](adr/0001-geometry-kernel.md), [`agent_prompts/P1_kernel_migration.md`](../agent_prompts/P1_kernel_migration.md), [`docs/UNITS.md`](UNITS.md)
+- **Связанные документы:** [`docs/adr/0001-geometry-kernel.md`](adr/0001-geometry-kernel.md), [`docs/agent_tasks/P1-T4-report.md`](agent_tasks/P1-T4-report.md) (`agent_prompts/P1_kernel_migration.md`), [`docs/UNITS.md`](UNITS.md)
 
 ---
 
@@ -281,7 +281,7 @@ pub struct TriangleMesh {
 
 ### 4.3. Прохождение через CSG — Вариант с `manifold-rust v0.19.2` (`ADR-0001` / `P1-K4`)
 
-При выполнении миграции булева ядра на `manifold-rust v0.19.2` (задачи `P1-K1..P1-K4` из [`agent_prompts/P1_kernel_migration.md`](../agent_prompts/P1_kernel_migration.md)):
+При выполнении миграции булева ядра на `manifold-rust v0.19.2` (задачи `P1-K1..P1-K4` из `agent_prompts/P1_kernel_migration.md`, см. [`docs/agent_tasks/P1-T4-report.md`](agent_tasks/P1-T4-report.md)):
 1. Перед вызовом `mesh_to_manifold` идентификаторы `b.face_ids` аналогично сдвигаются на `offset = max_id_a`.
 2. В `MeshGLP::<f64, u32>` передаётся `face_id: mesh.face_ids.clone()`.
 3. Библиотека `manifold-rust` (`face_op_triangulate.rs`, `boolean_result_assemble.rs`) автоматически присваивает каждому результирующему треугольнику точный `face_id` родительского треугольника операнда $A$ или $B$.

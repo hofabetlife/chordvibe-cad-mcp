@@ -1,12 +1,12 @@
 # MCP-CAD: План работ и реестр задач (Backlog)
 
 > **Единый источник правды по архитектуре и принятым решениям:** Все фундаментальные архитектурные решения, таблицы систем координат примитивов, семантика Solid DAG и контракты 43 инструментов MCP перенесены и подробно описаны в **[`PROJECT_CONTEXT.md`](PROJECT_CONTEXT.md)** (разделы 4, 5 и 8).  
-> **Пошаговые отчёты о выполненных задачах (`P0-T1..T12`, `P1-T1..T4`, `P2-T1..T40`, `P3-T1..T24`, `P4-T0..T10`, `P5-T1..T71`, `P5-T73..T81`):** хранятся в [`docs/agent_tasks/`](docs/agent_tasks/) и сведены в [Разделе 3](#3-архивный-реестр-выполненных-задач-completed-tasks-p0p5).  
+> **Пошаговые отчёты о выполненных задачах (`P0-T1..T12`, `P1-T1..T4`, `P2-T1..T40`, `P3-T1..T24`, `P4-T0..T10`, `P5-T1..T71`, `P5-T73..T82`):** хранятся в [`docs/agent_tasks/`](docs/agent_tasks/) и сведены в [Разделе 3](#3-архивный-реестр-выполненных-задач-completed-tasks-p0p5).  
 > **Текущий статус верификации (06.12.2026):**  
-> - **Последняя выполненная задача — `P5-T81`** (строгая валидация `new_part_id`/`result_id` в TS `boolean_*` и очистка `selectedPartId` при удалении последней детали в `delete_part` — `src/cad/mcp_dispatcher.ts` + тест `verifies P5-T81` в `src/cad/cad_engine.test.ts`):  
+> - **Последняя выполненная задача — `P5-T82`** (устранение битых относительных ссылок в `docs/FACE_NAMING_DESIGN.md:6, 284` и `docs/MIGRATION_TS_TO_RUST.md:5` и расширение проверки `P5-T52` на все `docs/*.md` и `docs/adr/*.md` — `src/cad/cad_engine.test.ts`):  
 >   - Rust-слой (по `P5-T75`): `cargo test -p mcp-cad-server --lib --no-fail-fast`: **97/97 PASS** (`0 failed`), `cargo test -p mcp-cad-server --test mcp_contract_tests`: **70/70 PASS** (`0 failed`), `cargo clippy -p mcp-cad-server --all-targets`: **0** новых предупреждений (сохраняются 2 предсуществующих в `cad.rs:4868,7900` — `P5-T107`, и 1 в `sculpt_dyntopo.rs:1219` — `P5-T109`); смежные крейты (по `P5-T63`): `mcp-cad-core`: **146/146 PASS**, `mcp-cad-fea`: **78/78**, `mcp-cad-physics`: **47/47**, `mcp-cad-viewer`: **14/14**;  
->   - TS/Frontend-слой (по `P5-T81`): целевой прогон `npx --yes tsx --test --test-name-pattern="verifies P5-T81|verifies P5-T80|verifies P5-T50|verifies P2-T26" src/cad/cad_engine.test.ts`: **4/4 PASS** (`0 failed`); `npm run build` (`vite build`): **PASS** (`0` ошибок); `npm run lint` (`tsc --noEmit`): **0** ошибок в изменённом коде (`2` предсуществующих ошибки в `src/cad/__tests__/rust_scene_sync.test.ts:1239,1302` — заведены как `P5-T106`);  
->   - Общий прогон `npm test` (по `P5-T81`): **181/185 PASS** (4 предсуществующих падения счётчиков инструментов/воркбенчей после добавления скульптинга в `cad_engine.test.ts` — заведены как `P5-T105`).
+>   - TS/Frontend-слой (по `P5-T82`): целевой прогон `npx --yes tsx --test --test-name-pattern="verifies P5-T52|verifies P5-T82" src/cad/cad_engine.test.ts`: **2/2 PASS** (`0 failed`); `npm run build` (`vite build`): **PASS** (`0` ошибок); `npm run lint` (`tsc --noEmit`): **0** ошибок в изменённом коде (`2` предсуществующих ошибки в `src/cad/__tests__/rust_scene_sync.test.ts:1239,1302` — заведены как `P5-T106`);  
+>   - Общий прогон `npm test` (по `P5-T82`): **182/186 PASS** (4 предсуществующих падения счётчиков инструментов/воркбенчей после добавления скульптинга в `cad_engine.test.ts` — заведены как `P5-T105`).
 
 ---
 
@@ -36,7 +36,7 @@
 | **P5-T79** | P5 Rust Scene Sync | Исключение принудительной перезаписи моторов (`set_joint_motor`) для пассивных межзвенных и вторичных шарниров в `buildRustSceneSyncPlan` (`src/cad/rust_scene_sync.ts:866-909`) | P5-T49 | S | `src/cad/` | ✅ DONE |
 | **P5-T80** | P5 TS Dispatcher | Проброс `is_fixed`, отклонение дублирующего `part_id` (и бесколлизионный авто-ID) в TS `create_part` / `import_stl` и строгая валидация явного пустого/нестрокового `file_path`/`filepath` в TS `import_stl` (`src/cad/mcp_dispatcher.ts`) | P5-T50 | S | `src/cad/` | ✅ DONE |
 | **P5-T81** | P5 TS Dispatcher | Строгая валидация `new_part_id`/`result_id` (отклонение пустых/нестроковых и зарезервированных `"ground"`/`"world"`) в TS `boolean_*` и очистка `selectedPartId` при удалении последней детали в `delete_part` (`src/cad/mcp_dispatcher.ts`) | P5-T50 | S | `src/cad/` | ✅ DONE |
-| **P5-T82** | P5 Docs | Устранение битых относительных ссылок в `docs/FACE_NAMING_DESIGN.md:6, 284` (`../agent_prompts/P1_kernel_migration.md`) и `docs/MIGRATION_TS_TO_RUST.md:5` (`../fix/P1_architecture.md`) и включение этих файлов в тест `P5-T52` | P5-T52 | S | Docs, `src/cad/` | 📋 TODO |
+| **P5-T82** | P5 Docs | Устранение битых относительных ссылок в `docs/FACE_NAMING_DESIGN.md:6, 284` (`../agent_prompts/P1_kernel_migration.md`) и `docs/MIGRATION_TS_TO_RUST.md:5` (`../fix/P1_architecture.md`) и включение этих файлов в тест `P5-T52` | P5-T52 | S | Docs, `src/cad/` | ✅ DONE |
 | **P5-T83** | P5 Docs | Актуализация устаревшего описания FEA (`README.md:66-70, 373`: нелинейный `TET10`/`HHT-α` вместо только линейного `TET4`), статуса `clippy` (`README.md:328`) и команды прогона всех 12 TS-сьютов (`README.md:346`) | P5-T52 | S | `README.md` | 📋 TODO |
 | **P5-T84** | P5 Contract / Rust | Маршрутизация префиксов `SIMULATION_NOT_FOUND` и `JOB_NOT_FOUND` в структурированные коды `ErrorBody` (`SIMULATION_NOT_FOUND`, `JOB_NOT_FOUND`) в `crates/mcp-cad-server/src/error.rs` | P5-T51 | S | `mcp-cad-server` | 📋 TODO |
 | **P5-T85** | P5 Contract / Rust | Строгая валидация JSON-типов оставшихся нечисловых опциональных параметров (`action`, `accuracy_level`, `mass_matrix`, `linear_solver`, `mesh_density`, булевых флагов, массивов/объектов и строковых ID) в `crates/mcp-cad-server/src/tools/coupled_sim.rs` | P5-T51 | S | `mcp-cad-server` | 📋 TODO |
@@ -100,20 +100,6 @@
 - **Критерии приёмки**:
   - [ ] `npm test` и CI покрывают все 12 TS тестовых файлов в репозитории без «молча пропущенных» сьютов.
 - **Компонент**: `package.json`
-
----
-
-#### P5-T82 [S]: Устранение битых относительных ссылок в `docs/FACE_NAMING_DESIGN.md:6, 284` и `docs/MIGRATION_TS_TO_RUST.md:5` и расширение проверки `P5-T52` на все `docs/*.md`
-- **Проблема**:
-  Выявлено при сквозном аудите Markdown-ссылок репозитория в `P5-T52`:
-  1. В `docs/FACE_NAMING_DESIGN.md:6` и `docs/FACE_NAMING_DESIGN.md:284` относительные ссылки указывают на отсутствующий файл `../agent_prompts/P1_kernel_migration.md`.
-  2. В `docs/MIGRATION_TS_TO_RUST.md:5` относительная ссылка указывает на отсутствующий файл `../fix/P1_architecture.md`.
-- **Что сделать**:
-  1. Заменить битые ссылки на актуальные отчёты (`docs/agent_tasks/P1-T4-report.md`, `docs/agent_tasks/P1-T1-report.md`) или оформить исторические пути как кодовые метки без битых ссылок.
-  2. Добавить `docs/FACE_NAMING_DESIGN.md` и `docs/MIGRATION_TS_TO_RUST.md` (а также `docs/adr/*.md`) в автоматический контрактный тест ссылок/якорей в `src/cad/cad_engine.test.ts`.
-- **Критерии приёмки**:
-  - [ ] 100% внутренних якорей и локальных ссылок во всех файлах `docs/*.md` и `docs/adr/*.md` разрешаются в существующие заголовки и файлы репозитория.
-- **Компонент**: `docs/FACE_NAMING_DESIGN.md`, `docs/MIGRATION_TS_TO_RUST.md`, `src/cad/cad_engine.test.ts`
 
 ---
 
@@ -867,4 +853,5 @@
 | **P5-T79** | P5 Rust Scene Sync | Ограничение переопределения приводов `DestructionSimConfig` (`counter_clash`/`torque_overload`) первичными grounded-шарнирами ведущих/ведомых звеньев (`selectPrimaryGroundedJointIndices`) без принудительного включения `set_joint_motor` на пассивных межзвенных и вторичных шарнирах и с сохранением параметров явно включённых межзвенных/вторичных моторов (`src/cad/rust_scene_sync.ts`) + unit-тест `P5-T79` в `src/cad/__tests__/rust_scene_sync.test.ts` (`14/14` целевых, `npm test` `179/183`, `npm run build` PASS) | §5.1, §7 | [`P5-T79-report.md`](docs/agent_tasks/P5-T79-report.md) |
 | **P5-T80** | P5 TS Dispatcher | Сохранение/валидация `is_fixed` (`parseOptionalBooleanArg`) и возврат `is_fixed` в TS `create_part`, отклонение дублирующего `part_id`/`id` (`PART_ALREADY_EXISTS`) и бесколлизионная генерация авто-ID (`generateUniqueAutoPartId`/`resolveUniqueDefaultImportPartId`) в TS `create_part`/`import_stl`, строгая валидация явных пустых/пробельных/нестроковых `file_path`/`filepath` в TS `import_stl` (`src/cad/mcp_dispatcher.ts`) + unit-тест `verifies P5-T80` в `src/cad/cad_engine.test.ts` (`4/4` целевых, `npm test` `180/184`, `npm run build` PASS) | §5.3, §7, §8 | [`P5-T80-report.md`](docs/agent_tasks/P5-T80-report.md) |
 | **P5-T81** | P5 TS Dispatcher | Строгая валидация явных `new_part_id`/`result_id` (отклонение пустых/пробельных, нестроковых и зарезервированных `"ground"`/`"world"` ID без обхода через `\|\|`, переиспользование `parseOptionalExplicitPartIdArg`) в TS `boolean_*` и сброс `state.selectedPartId = ''` при удалении последней детали в `delete_part` (`src/cad/mcp_dispatcher.ts`) + unit-тест `verifies P5-T81` в `src/cad/cad_engine.test.ts` (`4/4` целевых, `npm test` `181/185`, `npm run build` PASS) | §5.3, §7 | [`P5-T81-report.md`](docs/agent_tasks/P5-T81-report.md) |
+| **P5-T82** | P5 Docs | Замена битых относительных ссылок `../agent_prompts/P1_kernel_migration.md` в `docs/FACE_NAMING_DESIGN.md:6, 284` и `../fix/P1_architecture.md` в `docs/MIGRATION_TS_TO_RUST.md:5` на актуальные отчёты [`P1-T4-report.md`](docs/agent_tasks/P1-T4-report.md) / [`P1-T1-report.md`](docs/agent_tasks/P1-T1-report.md) (с оформлением исторических путей как кодовых меток), расширение проверки ссылок/якорей `verifies P5-T52` на все `docs/*.md` и `docs/adr/*.md` (`collectRepoMarkdownFiles`/`assertMarkdownDocsLinksResolve`) и регрессионный тест `verifies P5-T82` в `src/cad/cad_engine.test.ts` (`2/2` целевых, `npm test` `182/186`, `npm run build` PASS) | §5.7, §7 | [`P5-T82-report.md`](docs/agent_tasks/P5-T82-report.md) |
 | **TS-FIX-01** | TS Suite | Синхронизация числа пресетов МКЭ (5) и импортов типов в `src/cad/{cad_engine.test.ts, primitives.ts}` | §7 | — |

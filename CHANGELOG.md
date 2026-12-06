@@ -2,9 +2,12 @@
 
 All notable changes to `chordvibe-cad-mcp` are documented in this file.
 
-## [Unreleased] - 2026-12-02
+## [Unreleased] - 2026-12-06
 
 ### Added & Changed
+- **Fix Broken Relative Links in Design Docs & Extend `P5-T52` Link Audit to All `docs/*.md` and `docs/adr/*.md` (`P5-T82`)**:
+  - Replaced broken `../agent_prompts/P1_kernel_migration.md` links in [`docs/FACE_NAMING_DESIGN.md`](docs/FACE_NAMING_DESIGN.md) (`:6, :284`) with [`docs/agent_tasks/P1-T4-report.md`](docs/agent_tasks/P1-T4-report.md) (preserving `agent_prompts/P1_kernel_migration.md` as a code label) and replaced broken `../fix/P1_architecture.md` in [`docs/MIGRATION_TS_TO_RUST.md`](docs/MIGRATION_TS_TO_RUST.md) with [`docs/agent_tasks/P1-T1-report.md`](docs/agent_tasks/P1-T1-report.md) (preserving `fix/P1_architecture.md` as a code label).
+  - Extracted shared `collectRepoMarkdownFiles` and `assertMarkdownDocsLinksResolve` helpers in [`src/cad/cad_engine.test.ts`](src/cad/cad_engine.test.ts), extended `verifies P5-T52` to cover all `docs/*.md` and `docs/adr/*.md` files dynamically, and added regression test `verifies P5-T82` (`2/2` targeted PASS, `npm test` `182/186` with zero new failures, `npm run build` PASS).
 - **Strictly Validate `new_part_id`/`result_id` in TS `boolean_*` & Clear `selectedPartId` on Last-Part `delete_part` (`P5-T81`)**:
   - Extracted shared `parseOptionalExplicitPartIdArg` in [`src/cad/mcp_dispatcher.ts`](src/cad/mcp_dispatcher.ts) (reused by `resolveOptionalPartIdArg` and `boolean_difference`/`boolean_union`/`boolean_intersection`) so explicit `new_part_id` and `result_id` reject empty, whitespace, non-string, reserved (`"ground"`/`"world"`), and shadowed invalid alias values with `INVALID_ARGUMENT`, while omitted values resolve cleanly to `partA.id`.
   - Updated `case 'delete_part'` in [`src/cad/mcp_dispatcher.ts`](src/cad/mcp_dispatcher.ts) to reset `state.selectedPartId = ''` when deleting the last remaining part (`state.parts.length === 0`).

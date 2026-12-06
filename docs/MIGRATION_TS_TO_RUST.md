@@ -2,7 +2,7 @@
 
 > **Статус документа**: Утверждённый архитектурный аудит и пошаговый план миграции (`P1-T1`)
 > **Дата аудита**: 2026-04-20
-> **Связанные документы**: [`docs/DECISIONS.md` (ADR-001, ADR-002)](DECISIONS.md), [`fix/P1_architecture.md`](../fix/P1_architecture.md), [`TASKS.md`](../TASKS.md)
+> **Связанные документы**: [`docs/DECISIONS.md` (ADR-001, ADR-002)](DECISIONS.md), [`docs/agent_tasks/P1-T1-report.md`](agent_tasks/P1-T1-report.md) (`fix/P1_architecture.md`), [`TASKS.md`](../TASKS.md)
 
 ---
 
