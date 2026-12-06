@@ -154,14 +154,11 @@ export function buildDagInspectorEntries(
 
   const entries: DagInspectorEntry[] = [];
   for (const [key, val] of Object.entries(params)) {
-    if (val === undefined) {
+    if (val === undefined || val === null) {
       continue;
     }
 
     if (INTERNAL_BINARY_MESH_KEYS.has(key) || isBinaryMeshGeometry(val)) {
-      if (val === null) {
-        continue;
-      }
       const meshInfo = formatMeshGeometrySummary(val);
       if (meshInfo) {
         entries.push({

@@ -5,6 +5,9 @@ All notable changes to `chordvibe-cad-mcp` are documented in this file.
 ## [Unreleased] - 2026-12-06
 
 ### Added & Changed
+- **Filter Out `null` Optional DAG Parameters in `buildDagInspectorEntries` (`P5-T118`)**:
+  - Updated `buildDagInspectorEntries` in [`src/cad/dag_inspector.ts`](src/cad/dag_inspector.ts) to skip both `undefined` and `null` parameter values uniformly (removing the redundant inner `val === null` guard for binary mesh keys), preventing unset Live MCP Sync fields such as `position: null` and `rotation_deg: null` from appearing as `Позиция · null` / `Поворот · null` in `CadLeftSidebar`.
+  - Added unit test `skips all null optional DAG parameters such as position and rotation_deg (P5-T118)` in [`src/cad/__tests__/dag_inspector.test.ts`](src/cad/__tests__/dag_inspector.test.ts) (`8/8` targeted PASS, `npm test`: `218/218 PASS`, `0 failed`, `npm run lint`: `0` errors, `npm run build`: PASS).
 - **Wire Remaining 2 TS Test Suites (`reference_views.test.ts`, `sculpt_engine.test.ts`) into `npm test` & Sync 17-Suite Count (`P5-T117`)**:
   - Added [`src/cad/reference_views.test.ts`](src/cad/reference_views.test.ts) (`5/5`) and [`src/cad/__tests__/sculpt_engine.test.ts`](src/cad/__tests__/sculpt_engine.test.ts) (`11/11`) to `"test"` in [`package.json`](package.json) so `npm test` and CI execute all 17 `*.test.ts` files under `src/` without skipped suites.
   - Updated [`README.md`](README.md) (Tests badge `TS 217/217`, 17-suite summary, and direct `npx tsx --test` command) and [`PROJECT_CONTEXT.md`](PROJECT_CONTEXT.md) (§7.3).

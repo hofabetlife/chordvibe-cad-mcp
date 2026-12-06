@@ -110,6 +110,27 @@ describe('DAG Node Inspector Parameter Formatting (P5-T42)', () => {
     ]);
   });
 
+  it('skips all null optional DAG parameters such as position and rotation_deg (P5-T118)', () => {
+    const entries = buildDagInspectorEntries({
+      width: 0.08,
+      height: 0,
+      depth: 0.04,
+      position: null,
+      rotation_deg: null,
+      axis: null,
+      through: false,
+      tool_mesh: null,
+      unused: undefined,
+    });
+
+    assert.deepEqual(entries, [
+      { kind: 'number', key: 'width', value: 0.08 },
+      { kind: 'number', key: 'height', value: 0 },
+      { kind: 'number', key: 'depth', value: 0.04 },
+      { kind: 'readonly', key: 'through', displayValue: 'false' },
+    ]);
+  });
+
   it('derives triangle and vertex counts from typed-array lengths when metadata counts are absent', () => {
     const minimalMesh = {
       vertices: new Float32Array(27), // 9 vertices
