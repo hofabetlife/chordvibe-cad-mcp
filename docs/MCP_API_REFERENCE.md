@@ -61,6 +61,9 @@
    - [41. `apply_recipe`](#41-apply_recipe)
    - [42. `bake_coupled_simulation`](#42-bake_coupled_simulation)
    - [43. `query_simulation_frame`](#43-query_simulation_frame)
+10. [Группа 9: Цифровой скульптинг (Z-Sculpt)](#группа-9-цифровой-скульптинг-z-sculpt)
+   - [44. `sculpt_stroke`](#44-sculpt_stroke)
+   - [45. `subdivide_mesh`](#45-subdivide_mesh)
 
 ---
 
@@ -2441,6 +2444,99 @@
       "frame_index": 10,
       "include_mesh_fields": true,
       "include_fragment_meshes": true
+    }
+  }
+}
+```
+
+---
+
+## Группа 9: Цифровой скульптинг (Z-Sculpt)
+
+### 44. `sculpt_stroke`
+
+Применяет органический мазок цифровой скульптурной кисти (`standard`, `clay_buildup`, `inflate`, `smooth`, `flatten`, `crease`, `move`, `snake_hook`) с зеркальной симметрией по осям X/Y/Z или радиальной симметрией и опциональной локальной адаптивной перестройкой топологии (**Dynamic Topology / Dyntopo** — разбиение, схлопывание и переброс диагоналей рёбер) прямо в параметрическом дереве `FeatureTree` детали с сохранением замкнутого 2-многообразия.
+
+#### Входные параметры
+| Параметр | Тип | Обязательный | Описание |
+|---|---|:---:|---|
+| `part_id` | `string` | **Да** | Идентификатор целевой детали для скульптинга (`PART_NOT_FOUND`, если деталь не найдена) |
+| `brush` | `"standard" \| "clay_buildup" \| "inflate" \| "smooth" \| "flatten" \| "crease" \| "move" \| "snake_hook"` | Нет | Режим скульптурной кисти (по умолчанию `"standard"`) |
+| `radius` | `number` | Нет | Радиус действия кисти в активной `length_unit` (`"mm"` по умолчанию или `"m"`; должен быть конечным `> 0`) |
+| `radius_mm` | `number` | Нет | Явный радиус кисти всегда в миллиметрах (`mm`, по умолчанию `12.0`, если не заданы ни `radius`, ни `radius_mm`) |
+| `strength` | `number` | Нет | Безразмерная интенсивность кисти в диапазоне `[0.0, 2.0]` (по умолчанию `0.55`) |
+| `invert` | `boolean` | Нет | Инверсия направления смещения (`ZSub` вырезание вместо `ZAdd` наращивания, по умолчанию `false`) |
+| `falloff` | `"smooth" \| "linear" \| "sharp" \| "plateau"` | Нет | Радиальный профиль затухания кисти от центра к границе радиуса (по умолчанию `"smooth"`) |
+| `symmetry_x` | `boolean` | Нет | Зеркальная симметрия мазка относительно плоскости YZ (`X = 0`, по умолчанию `false`) |
+| `symmetry_y` | `boolean` | Нет | Зеркальная симметрия мазка относительно плоскости XZ (`Y = 0`, по умолчанию `false`) |
+| `symmetry_z` | `boolean` | Нет | Зеркальная симметрия мазка относительно плоскости XY (`Z = 0`, по умолчанию `false`) |
+| `radial_count` | `integer` | Нет | Число секторов радиальной симметрии вокруг оси (безразмерное целое `>= 1`, зажимается в `1..32`, по умолчанию `1`) |
+| `auto_subdivide` | `boolean` | Нет | Предварительное локальное измельчение грубых треугольников в зоне кисти перед Dyntopo (по умолчанию `true`) |
+| `dyntopo_enabled` | `boolean` | Нет | Включение локального ремешинга Dynamic Topology (split/collapse/flip рёбер во время мазка, по умолчанию `true`) |
+| `dyntopo_mode` | `"relative" \| "constant"` | Нет | Режим расчёта целевой длины ребра Dyntopo: `"relative"` (относительно радиуса кисти, по умолчанию) или `"constant"` (постоянный мировой размер) |
+| `dyntopo_detail_ratio` | `number` | Нет | Относительная целевая длина ребра как доля радиуса кисти (безразмерная `> 0`, по умолчанию `0.22`) |
+| `dyntopo_constant_detail` | `number` | Нет | Постоянная целевая длина ребра Dyntopo в активной `length_unit` (`"mm"` по умолчанию или `"m"`, `> 0`) |
+| `dyntopo_constant_mm` | `number` | Нет | Опциональная постоянная целевая длина ребра Dyntopo всегда в миллиметрах (`mm`, по умолчанию `1.8`) |
+| `dyntopo_split_factor` | `number` | Нет | Верхний множитель длины ребра для разбиения в Dyntopo (безразмерный, по умолчанию `1.48`) |
+| `dyntopo_collapse_factor` | `number` | Нет | Нижний множитель длины ребра для схлопывания в Dyntopo (безразмерный, по умолчанию `0.48`) |
+| `points` | `array` | Нет | Упорядоченный массив сэмплов траектории `[{"position": [x, y, z], "normal"?: [nx, ny, nz], "delta"?: [dx, dy, dz]}]` (`position` и `delta` в активной `length_unit`, `normal` — безразмерная единичная нормаль; при отсутствии или пустом массиве выполняется одиночный штамп по верхнему центру `bounding_box`) |
+| `length_unit` | `"mm" \| "m"` | Нет | Локальное переопределение единицы длины для этого вызова (по умолчанию активная `length_unit` сессии) |
+
+#### Выходные поля
+- `part_id`, `feature_id`, `revision`, `triangles_count`, `vertices_count`, `dyntopo_enabled`, `bounding_box` (`min`, `max`, `dimensions`), `volume`, `volume_m3`, `length_unit`, `units` (а также `requirements_status` / `failed_requirements` при включённом `auto_check`).
+
+#### Пример запроса
+```json
+{
+  "jsonrpc": "2.0",
+  "id": 44,
+  "method": "tools/call",
+  "params": {
+    "name": "sculpt_stroke",
+    "arguments": {
+      "part_id": "clay_1",
+      "brush": "clay_buildup",
+      "radius_mm": 12.0,
+      "strength": 0.6,
+      "symmetry_x": true,
+      "dyntopo_enabled": true,
+      "points": [
+        { "position": [16.0, 0.0, 31.0], "normal": [0.46, 0.0, 0.88], "delta": [1.5, 0.0, 3.0] }
+      ]
+    }
+  }
+}
+```
+
+---
+
+### 45. `subdivide_mesh`
+
+Выполняет глобальное водонепроницаемое 1-в-4 подразделение всех треугольников детали по серединам рёбер с опциональным объёмосохраняющим сглаживанием Таубина в параметрическом дереве `FeatureTree`.
+
+#### Входные параметры
+| Параметр | Тип | Обязательный | Описание |
+|---|---|:---:|---|
+| `part_id` | `string` | **Да** | Идентификатор целевой детали для подразделения (`PART_NOT_FOUND`, если деталь не найдена) |
+| `iterations` | `integer` | Нет | Число проходов 1-в-4 подразделения (безразмерное целое в `1..=3`, по умолчанию `1`) |
+| `smooth_factor` | `number` | Нет | Безразмерный коэффициент объёмосохраняющего сглаживания Таубина в диапазоне `[0.0, 1.0]` (по умолчанию `0.12`) |
+| `length_unit` | `"mm" \| "m"` | Нет | Локальное переопределение единицы длины для возвращаемых `bounding_box` и `volume` (по умолчанию активная `length_unit` сессии) |
+
+#### Выходные поля
+- `part_id`, `feature_id`, `revision`, `iterations`, `smooth_factor`, `triangles_count`, `vertices_count`, `bounding_box` (`min`, `max`, `dimensions`), `volume`, `volume_m3`, `length_unit`, `units` (а также `requirements_status` / `failed_requirements` при включённом `auto_check`).
+
+#### Пример запроса
+```json
+{
+  "jsonrpc": "2.0",
+  "id": 45,
+  "method": "tools/call",
+  "params": {
+    "name": "subdivide_mesh",
+    "arguments": {
+      "part_id": "clay_1",
+      "iterations": 1,
+      "smooth_factor": 0.12
     }
   }
 }

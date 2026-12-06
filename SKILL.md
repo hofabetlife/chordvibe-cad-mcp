@@ -1,7 +1,7 @@
 ---
 name: mcp-cad
 description: >-
-  Operational guide for AI agents using the MCP-CAD Engine server (43 tools):
+  Operational guide for AI agents using the MCP-CAD Engine server (45 tools):
   parametric 3D CAD (FeatureTree DAG, CSG), mesh topology verification, named
   faces, static FEA (TET4/TET10), rigid-body kinematics/dynamics (f64 DAE),
   coupled nonlinear dynamics (HHT-alpha, plasticity, contact, fracture),

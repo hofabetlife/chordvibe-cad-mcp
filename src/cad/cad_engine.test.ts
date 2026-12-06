@@ -520,10 +520,10 @@ describe('MCP-CAD Core Geometry & Topological Verification Suite', () => {
       buildBoundaryConditionsFromPreset,
     } = await import('./workbenches');
 
-    assert.equal(ENGINEERING_WORKBENCHES.length, 4);
+    assert.equal(ENGINEERING_WORKBENCHES.length, 5);
     assert.deepEqual(
       ENGINEERING_WORKBENCHES.map((w) => w.id),
-      ['modeling', 'fea', 'simulation', 'optimizer']
+      ['modeling', 'sculpting', 'fea', 'simulation', 'optimizer']
     );
 
     const feaMeta = getWorkbenchMetadata('fea');
@@ -540,12 +540,14 @@ describe('MCP-CAD Core Geometry & Topological Verification Suite', () => {
   });
 
 
-  it('verifies BUG-015: 31 TS MCP tools catalog including validate_mesh, mechanism tools, and gear joint schema parity', () => {
-    assert.equal(MCP_TOOLS_CATALOG.length, 31);
+  it('verifies BUG-015: 33 TS MCP tools catalog including validate_mesh, mechanism tools, sculpting tools, and gear joint schema parity', () => {
+    assert.equal(MCP_TOOLS_CATALOG.length, 33);
     assert.ok(MCP_TOOLS_CATALOG.some((t) => t.name === 'validate_mesh'));
     assert.ok(MCP_TOOLS_CATALOG.some((t) => t.name === 'analyze_mechanism'));
     assert.ok(MCP_TOOLS_CATALOG.some((t) => t.name === 'check_interference'));
     assert.ok(MCP_TOOLS_CATALOG.some((t) => t.name === 'sweep_joint'));
+    assert.ok(MCP_TOOLS_CATALOG.some((t) => t.name === 'sculpt_stroke'));
+    assert.ok(MCP_TOOLS_CATALOG.some((t) => t.name === 'subdivide_mesh'));
 
     const initialState: EngineStateSnapshot = {
       parts: [],
@@ -1105,16 +1107,16 @@ describe('MCP-CAD Core Geometry & Topological Verification Suite', () => {
     assert.ok(emptyMesh.volume < 1e-7 || emptyMesh.triangleCount === 0);
   });
 
-  it('verifies BUG-021: 43 Rust / 31 TS MCP tools documentation & contract parity across README, setup guides, architecture, PROJECT_CONTEXT, and API reference', () => {
-    // 1. Verify exactly 31 tools in TS catalog with unique names (28 baseline + 3 P3-T9/T10 kinematics tools)
-    assert.equal(MCP_TOOLS_CATALOG.length, 31, 'Catalog must contain exactly 31 TS tools');
+  it('verifies BUG-021: 45 Rust / 33 TS MCP tools documentation & contract parity across README, setup guides, architecture, PROJECT_CONTEXT, and API reference', () => {
+    // 1. Verify exactly 33 tools in TS catalog with unique names (28 baseline + 3 kinematics + 2 sculpting tools)
+    assert.equal(MCP_TOOLS_CATALOG.length, 33, 'Catalog must contain exactly 33 TS tools');
     const catalogNames = new Set(MCP_TOOLS_CATALOG.map((t) => t.name));
-    assert.equal(catalogNames.size, 31, 'All 31 tool names must be unique');
-    assert.equal(TS_MCP_TOOLS_COUNT, 31, 'TS_MCP_TOOLS_COUNT must equal 31');
-    assert.equal(RUST_MCP_TOOLS_COUNT, 43, 'RUST_MCP_TOOLS_COUNT must equal 43');
-    assert.equal(DEFAULT_BRIDGE_STATUS.activeToolsCount, 31, 'DEFAULT_BRIDGE_STATUS must report 31 TS tools in hybrid mode');
+    assert.equal(catalogNames.size, 33, 'All 33 tool names must be unique');
+    assert.equal(TS_MCP_TOOLS_COUNT, 33, 'TS_MCP_TOOLS_COUNT must equal 33');
+    assert.equal(RUST_MCP_TOOLS_COUNT, 45, 'RUST_MCP_TOOLS_COUNT must equal 45');
+    assert.equal(DEFAULT_BRIDGE_STATUS.activeToolsCount, 33, 'DEFAULT_BRIDGE_STATUS must report 33 TS tools in hybrid mode');
 
-    // Expected 28 baseline tools + 3 kinematics tools in TS catalog
+    // Expected 28 baseline tools + 3 kinematics tools + 2 sculpting tools in TS catalog
     const EXPECTED_28_TOOLS = [
       'create_part',
       'list_parts',
@@ -1145,14 +1147,16 @@ describe('MCP-CAD Core Geometry & Topological Verification Suite', () => {
       'import_stl',
       'optimize_feature_tree',
     ];
-    const EXPECTED_31_TS_TOOLS = [
+    const EXPECTED_33_TS_TOOLS = [
       ...EXPECTED_28_TOOLS,
       'analyze_mechanism',
       'check_interference',
       'sweep_joint',
+      'sculpt_stroke',
+      'subdivide_mesh',
     ];
-    const EXPECTED_43_RUST_TOOLS = [
-      ...EXPECTED_31_TS_TOOLS,
+    const EXPECTED_45_RUST_TOOLS = [
+      ...EXPECTED_33_TS_TOOLS,
       'set_units',
       'save_project',
       'load_project',
@@ -1167,15 +1171,15 @@ describe('MCP-CAD Core Geometry & Topological Verification Suite', () => {
       'query_simulation_frame',
     ];
 
-    for (const tool of EXPECTED_31_TS_TOOLS) {
+    for (const tool of EXPECTED_33_TS_TOOLS) {
       assert.ok(catalogNames.has(tool), `Missing tool '${tool}' in MCP catalog`);
     }
 
-    // 2. Automated Contract check against README.md (all 43 Rust MCP tools)
+    // 2. Automated Contract check against README.md (all 45 Rust MCP tools)
     const readmeContent = fs.readFileSync(path.resolve(process.cwd(), 'README.md'), 'utf-8');
-    assert.ok(readmeContent.includes('43 Tools'), 'README.md must state 43 Tools');
-    assert.ok(readmeContent.includes('43 инструмент'), 'README.md must state 43 инструмент');
-    for (const tool of EXPECTED_43_RUST_TOOLS) {
+    assert.ok(readmeContent.includes('45 Tools'), 'README.md must state 45 Tools');
+    assert.ok(readmeContent.includes('45 инструмент'), 'README.md must state 45 инструмент');
+    for (const tool of EXPECTED_45_RUST_TOOLS) {
       assert.ok(
         readmeContent.includes(`\`${tool}\``),
         `README.md missing documented entry for tool '${tool}'`
@@ -1185,10 +1189,10 @@ describe('MCP-CAD Core Geometry & Topological Verification Suite', () => {
     assert.ok(readmeContent.includes('gear'), 'README must document gear joint');
     assert.ok(readmeContent.includes('debug_mode'), 'README must document debug_mode parameter');
 
-    // 3. Automated Contract check against docs/CLAUDE_DESKTOP_SETUP.md (all 43 Rust MCP tools)
+    // 3. Automated Contract check against docs/CLAUDE_DESKTOP_SETUP.md (all 45 Rust MCP tools)
     const claudeContent = fs.readFileSync(path.resolve(process.cwd(), 'docs/CLAUDE_DESKTOP_SETUP.md'), 'utf-8');
-    assert.ok(claudeContent.includes('43 инженерных инструмента'), 'Claude setup must state 43 tools');
-    for (const tool of EXPECTED_43_RUST_TOOLS) {
+    assert.ok(claudeContent.includes('45 инженерных инструментов'), 'Claude setup must state 45 tools');
+    for (const tool of EXPECTED_45_RUST_TOOLS) {
       assert.ok(
         claudeContent.includes(`\`${tool}\``),
         `docs/CLAUDE_DESKTOP_SETUP.md missing tool '${tool}'`
@@ -1198,23 +1202,23 @@ describe('MCP-CAD Core Geometry & Topological Verification Suite', () => {
     // 4. Automated Contract check against docs/ANTIGRAVITY_SETUP.md
     const antigravityContent = fs.readFileSync(path.resolve(process.cwd(), 'docs/ANTIGRAVITY_SETUP.md'), 'utf-8');
     assert.ok(
-      antigravityContent.includes('43 инженерного инструмента') || antigravityContent.includes('43 инженерных инструментов') || antigravityContent.includes('43 инженерных инструмента'),
-      'Antigravity setup must state 43 tools'
+      antigravityContent.includes('45 инженерных инструментов'),
+      'Antigravity setup must state 45 tools'
     );
 
     // 5. Automated Contract check against docs/ARCHITECTURE.md
     const archContent = fs.readFileSync(path.resolve(process.cwd(), 'docs/ARCHITECTURE.md'), 'utf-8');
-    assert.ok(archContent.includes('43 инструмента MCP') || archContent.includes('43 инструментов MCP'), 'ARCHITECTURE.md must state 43 MCP tools');
-    assert.ok(archContent.includes('43 строгого JSON-Schema') || archContent.includes('43 строгих JSON-Schema'), 'ARCHITECTURE.md must state 43 JSON-Schema tool definitions');
+    assert.ok(archContent.includes('45 инструмента MCP') || archContent.includes('45 инструментов MCP'), 'ARCHITECTURE.md must state 45 MCP tools');
+    assert.ok(archContent.includes('45 строгого JSON-Schema') || archContent.includes('45 строгих JSON-Schema'), 'ARCHITECTURE.md must state 45 JSON-Schema tool definitions');
     assert.ok(archContent.includes('Gear'), 'ARCHITECTURE.md must document Gear joint');
     assert.ok(archContent.includes('WheelRim'), 'ARCHITECTURE.md must document WheelRim primitive');
     assert.ok(archContent.includes('SpurGear'), 'ARCHITECTURE.md must document SpurGear primitive');
     assert.ok(archContent.includes('src/cad'), 'ARCHITECTURE.md must document TypeScript CAD layer');
 
-    // 6. Automated Contract check against docs/MCP_API_REFERENCE.md and PROJECT_CONTEXT.md (all 43 Rust tools)
+    // 6. Automated Contract check against docs/MCP_API_REFERENCE.md and PROJECT_CONTEXT.md (all 45 Rust tools)
     const apiRefContent = fs.readFileSync(path.resolve(process.cwd(), 'docs/MCP_API_REFERENCE.md'), 'utf-8');
     const projectCtxContent = fs.readFileSync(path.resolve(process.cwd(), 'PROJECT_CONTEXT.md'), 'utf-8');
-    for (const tool of EXPECTED_43_RUST_TOOLS) {
+    for (const tool of EXPECTED_45_RUST_TOOLS) {
       assert.ok(
         apiRefContent.includes(`\`${tool}\``),
         `docs/MCP_API_REFERENCE.md missing tool '${tool}'`
@@ -1225,11 +1229,12 @@ describe('MCP-CAD Core Geometry & Topological Verification Suite', () => {
       );
     }
 
-    // 7. Verify TS workbenches metadata reflects current tool counts without stale hardcoded counts ('28', '41 Rust')
+    // 7. Verify TS workbenches metadata reflects current tool counts without stale hardcoded counts ('28', '41 Rust', '43 Rust')
     const optimizerBench = ENGINEERING_WORKBENCHES.find((w) => w.id === 'optimizer');
     assert.ok(optimizerBench);
     assert.ok(!optimizerBench.subtitle.includes('28'), 'Optimizer workbench subtitle must not contain stale 28 count');
     assert.ok(!optimizerBench.subtitle.includes('41 Rust'), 'Optimizer workbench subtitle must not contain stale 41 Rust count');
+    assert.ok(!optimizerBench.subtitle.includes('43 Rust'), 'Optimizer workbench subtitle must not contain stale 43 Rust count');
     assert.ok(
       optimizerBench.subtitle.includes(`${RUST_MCP_TOOLS_COUNT} Rust`),
       `Optimizer workbench subtitle must include "${RUST_MCP_TOOLS_COUNT} Rust"`
@@ -3221,7 +3226,7 @@ describe('MCP-CAD Core Geometry & Topological Verification Suite', () => {
     assert.equal(okRes.response.youngs_modulus_gpa, 410);
   });
 
-  it('verifies P5-T32: docs/MCP_API_REFERENCE.md TOC contains working anchor links for all 43 documented MCP tools', () => {
+  it('verifies P5-T32: docs/MCP_API_REFERENCE.md TOC contains working anchor links for all 45 documented MCP tools', () => {
     const modRs = fs.readFileSync(
       path.resolve(process.cwd(), 'crates/mcp-cad-server/src/tools/mod.rs'),
       'utf8'
@@ -3242,8 +3247,8 @@ describe('MCP-CAD Core Geometry & Topological Verification Suite', () => {
     );
     assert.equal(
       rustToolNames.length,
-      43,
-      `Expected 43 Rust MCP tools in list_tools(), found ${rustToolNames.length}`
+      45,
+      `Expected 45 Rust MCP tools in list_tools(), found ${rustToolNames.length}`
     );
 
     // 2. Isolate the "## Оглавление" block in docs/MCP_API_REFERENCE.md
@@ -3264,11 +3269,11 @@ describe('MCP-CAD Core Geometry & Topological Verification Suite', () => {
 
     assert.equal(
       tocEntries.length,
-      43,
-      `Expected 43 tool links in docs/MCP_API_REFERENCE.md TOC, found ${tocEntries.length}`
+      45,
+      `Expected 45 tool links in docs/MCP_API_REFERENCE.md TOC, found ${tocEntries.length}`
     );
 
-    // Verify sequential numbering 1..43 and explicit presence of 42 and 43
+    // Verify sequential numbering 1..45 and explicit presence of 42..45
     for (let i = 0; i < tocEntries.length; i++) {
       assert.equal(
         tocEntries[i].index,
@@ -3286,10 +3291,20 @@ describe('MCP-CAD Core Geometry & Topological Verification Suite', () => {
       name: 'query_simulation_frame',
       anchor: '43-query_simulation_frame',
     });
+    assert.deepEqual(tocEntries[43], {
+      index: 44,
+      name: 'sculpt_stroke',
+      anchor: '44-sculpt_stroke',
+    });
+    assert.deepEqual(tocEntries[44], {
+      index: 45,
+      name: 'subdivide_mesh',
+      anchor: '45-subdivide_mesh',
+    });
 
     // 3. Verify 1:1 parity between TOC tool names and Rust ToolDefinition catalog
     const tocToolSet = new Set(tocEntries.map((e) => e.name));
-    assert.equal(tocToolSet.size, 43, 'Duplicate tool names found in TOC');
+    assert.equal(tocToolSet.size, 45, 'Duplicate tool names found in TOC');
     for (const rustName of rustToolNames) {
       assert.ok(
         tocToolSet.has(rustName),
@@ -3342,8 +3357,8 @@ describe('MCP-CAD Core Geometry & Topological Verification Suite', () => {
 
     assert.equal(
       toolHeadings.size,
-      43,
-      `Expected 43 tool section headings in docs/MCP_API_REFERENCE.md, found ${toolHeadings.size}`
+      45,
+      `Expected 45 tool section headings in docs/MCP_API_REFERENCE.md, found ${toolHeadings.size}`
     );
 
     for (const entry of tocEntries) {
@@ -3358,17 +3373,17 @@ describe('MCP-CAD Core Geometry & Topological Verification Suite', () => {
       );
     }
 
-    // 5. P5-T40: Verify EVERY markdown anchor link inside ## Оглавление (including ## groups and ### subsections)
+    // 5. P5-T40 / P5-T105: Verify EVERY markdown anchor link inside ## Оглавление (including ## groups and ### subsections)
     const mdAnchorLinkRe = /\[((?:`[^`]*`|[^[\]])+)\]\(#([^)]+)\)/g;
     const allTocLinks = Array.from(
       tocSection.matchAll(mdAnchorLinkRe),
       (m) => ({ label: m[1], anchor: m[2] })
     );
-    // 1 Общие положения + 2 subsections (Контракт единиц измерения, Ошибки) + 8 groups + 43 tools = 54 links
+    // 1 Общие положения + 2 subsections (Контракт единиц измерения, Ошибки) + 9 groups + 45 tools = 57 links
     assert.equal(
       allTocLinks.length,
-      54,
-      `Expected 54 total anchor links in docs/MCP_API_REFERENCE.md TOC, found ${allTocLinks.length}`
+      57,
+      `Expected 57 total anchor links in docs/MCP_API_REFERENCE.md TOC, found ${allTocLinks.length}`
     );
     for (const link of allTocLinks) {
       assert.ok(
@@ -3453,8 +3468,8 @@ describe('MCP-CAD Core Geometry & Topological Verification Suite', () => {
     }
 
     assert.ok(
-      internalLinks.length >= 54,
-      `Expected at least 54 internal anchor links in docs/MCP_API_REFERENCE.md, found ${internalLinks.length}`
+      internalLinks.length >= 57,
+      `Expected at least 57 internal anchor links in docs/MCP_API_REFERENCE.md, found ${internalLinks.length}`
     );
     for (const link of internalLinks) {
       assert.ok(
@@ -4720,7 +4735,7 @@ describe('MCP-CAD Core Geometry & Topological Verification Suite', () => {
 
     const { section: querySection, table: queryTable } = parseSectionParamTable(
       '### 43. `query_simulation_frame`',
-      null
+      '## Группа 9: Цифровой скульптинг (Z-Sculpt)'
     );
     assert.equal(
       queryTable.size,
@@ -6372,8 +6387,8 @@ describe('MCP-CAD Core Geometry & Topological Verification Suite', () => {
     // Specific regression assertions for P5-T52:
     const readme = fs.readFileSync(path.resolve(repoRoot, 'README.md'), 'utf8');
     assert.ok(
-      readme.includes('[Инструменты MCP](#-сводная-таблица-инструментов-mcp-43-tools)'),
-      'README.md must link to the 43-tools MCP table anchor'
+      readme.includes('[Инструменты MCP](#-сводная-таблица-инструментов-mcp-45-tools)'),
+      'README.md must link to the 45-tools MCP table anchor'
     );
     assert.ok(
       readme.includes(
@@ -6382,8 +6397,9 @@ describe('MCP-CAD Core Geometry & Topological Verification Suite', () => {
       'README.md must link to the full AI-Native CAD Experience heading anchor'
     );
     assert.ok(
-      !readme.includes('#-сводная-таблица-инструментов-mcp-41-tools'),
-      'README.md must not retain legacy broken 41-tools anchor'
+      !readme.includes('#-сводная-таблица-инструментов-mcp-41-tools') &&
+        !readme.includes('#-сводная-таблица-инструментов-mcp-43-tools'),
+      'README.md must not retain legacy 41-tools or 43-tools anchors'
     );
     assert.ok(
       !readme.includes('(#-ai-native-cad-experience)'),
@@ -9538,6 +9554,152 @@ describe('MCP-CAD Core Geometry & Topological Verification Suite', () => {
         mcpPart.mesh.eulerGenus >= 1,
       `MCP transform_part -> cut_hole must preserve translation/scale and drill hole, got bbox=${JSON.stringify(mcpPart.mesh.boundingBox)}`
     );
+  });
+
+  it('verifies P5-T105: docs/MCP_API_REFERENCE.md §44 sculpt_stroke and §45 subdivide_mesh match Rust mod.rs schemas 1:1', () => {
+    const modRs = fs.readFileSync(
+      path.resolve(process.cwd(), 'crates/mcp-cad-server/src/tools/mod.rs'),
+      'utf8'
+    );
+    const apiRef = fs.readFileSync(
+      path.resolve(process.cwd(), 'docs/MCP_API_REFERENCE.md'),
+      'utf8'
+    );
+
+    const extractRustToolSchema = (
+      toolName: string
+    ): { properties: Record<string, any>; required: string[] } => {
+      const marker = `name: "${toolName}".to_string(),`;
+      const start = modRs.indexOf(marker);
+      assert.ok(start !== -1, `Could not locate '${toolName}' in mod.rs`);
+      const schemaIdx = modRs.indexOf('input_schema: json!({', start);
+      assert.ok(schemaIdx !== -1, `Could not locate input_schema for '${toolName}'`);
+      const jsonStart = modRs.indexOf('{', schemaIdx);
+      let depth = 0;
+      let inStr = false;
+      let escaped = false;
+      let jsonEnd = -1;
+      for (let i = jsonStart; i < modRs.length; i++) {
+        const ch = modRs[i];
+        if (inStr) {
+          if (escaped) {
+            escaped = false;
+          } else if (ch === '\\') {
+            escaped = true;
+          } else if (ch === '"') {
+            inStr = false;
+          }
+          continue;
+        }
+        if (ch === '"') {
+          inStr = true;
+        } else if (ch === '{') {
+          depth++;
+        } else if (ch === '}') {
+          depth--;
+          if (depth === 0) {
+            jsonEnd = i + 1;
+            break;
+          }
+        }
+      }
+      assert.ok(jsonEnd > jsonStart, `Unbalanced json! block for '${toolName}'`);
+      const parsed = JSON.parse(modRs.slice(jsonStart, jsonEnd)) as {
+        properties?: Record<string, any>;
+        required?: string[];
+      };
+      return {
+        properties: parsed.properties ?? {},
+        required: parsed.required ?? [],
+      };
+    };
+
+    const splitRow = (line: string): string[] => {
+      const inner = line.trim().replace(/^\|/, '').replace(/\|$/, '');
+      const cells: string[] = [];
+      let buf = '';
+      for (let i = 0; i < inner.length; i++) {
+        if (inner[i] === '\\' && inner[i + 1] === '|') {
+          buf += '|';
+          i++;
+        } else if (inner[i] === '|') {
+          cells.push(buf.trim());
+          buf = '';
+        } else {
+          buf += inner[i];
+        }
+      }
+      cells.push(buf.trim());
+      return cells;
+    };
+
+    const verifyDocSection = (
+      toolName: string,
+      heading: string,
+      nextHeading: string | null,
+      expectedCount: number
+    ) => {
+      const schema = extractRustToolSchema(toolName);
+      const propKeys = Object.keys(schema.properties);
+      assert.equal(
+        propKeys.length,
+        expectedCount,
+        `Expected ${expectedCount} schema properties in mod.rs '${toolName}', got ${propKeys.length}`
+      );
+
+      const start = apiRef.indexOf(heading);
+      assert.ok(start !== -1, `Missing '${heading}' in docs/MCP_API_REFERENCE.md`);
+      const end = nextHeading ? apiRef.indexOf(nextHeading, start) : apiRef.length;
+      assert.ok(end > start, `Could not isolate '${heading}'`);
+      const section = apiRef.slice(start, end);
+
+      const headerIdx = section.indexOf('#### Входные параметры');
+      assert.ok(headerIdx !== -1, `Missing '#### Входные параметры' in '${heading}'`);
+      const tableLines = section
+        .slice(headerIdx)
+        .split('\n')
+        .filter((l) => l.trim().startsWith('|'));
+      const rows = new Map<string, { type: string; required: string; desc: string }>();
+      for (const line of tableLines.slice(2)) {
+        const cols = splitRow(line);
+        assert.equal(cols.length, 4, `Expected 4 columns in '${heading}' row: ${line}`);
+        const names = Array.from(cols[0].matchAll(/`([a-z0-9_]+)`/g), (m) => m[1]);
+        assert.equal(names.length, 1, `Expected 1 param in row: ${cols[0]}`);
+        rows.set(names[0], { type: cols[1], required: cols[2], desc: cols[3] });
+      }
+
+      assert.equal(rows.size, propKeys.length, `Row count mismatch in '${heading}'`);
+      for (const key of propKeys) {
+        assert.ok(rows.has(key), `Missing parameter '${key}' in '${heading}'`);
+        const isReq = schema.required.includes(key);
+        const reqCell = rows.get(key)!.required;
+        if (isReq) {
+          assert.ok(reqCell.includes('Да'), `Expected '${key}' required in '${heading}'`);
+        } else {
+          assert.equal(reqCell, 'Нет', `Expected '${key}' optional in '${heading}'`);
+        }
+      }
+
+      const jsonMatch = section.match(/```json\n([\s\S]*?)\n```/);
+      assert.ok(jsonMatch, `Missing JSON request example in '${heading}'`);
+      const parsed = JSON.parse(jsonMatch[1]) as {
+        jsonrpc: string;
+        method: string;
+        params: { name: string; arguments: Record<string, unknown> };
+      };
+      assert.equal(parsed.jsonrpc, '2.0');
+      assert.equal(parsed.method, 'tools/call');
+      assert.equal(parsed.params.name, toolName);
+      for (const argKey of Object.keys(parsed.params.arguments)) {
+        assert.ok(
+          Object.prototype.hasOwnProperty.call(schema.properties, argKey),
+          `Example for '${toolName}' uses unknown parameter '${argKey}'`
+        );
+      }
+    };
+
+    verifyDocSection('sculpt_stroke', '### 44. `sculpt_stroke`', '### 45. `subdivide_mesh`', 21);
+    verifyDocSection('subdivide_mesh', '### 45. `subdivide_mesh`', null, 4);
   });
 });
 

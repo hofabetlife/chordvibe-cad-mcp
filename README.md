@@ -6,14 +6,14 @@
 [![Platform](https://img.shields.io/badge/platform-Windows%20x64%20%7C%20Linux-blue.svg?logo=windows&logoColor=white)](https://www.microsoft.com/windows)
 [![Dependencies](https://img.shields.io/badge/dependencies-Zero%20C%2B%2B%20%2F%20Pure%20Rust-brightgreen.svg)](Cargo.toml)
 [![Protocol](https://img.shields.io/badge/MCP-2024--11--05-blueviolet.svg)](https://modelcontextprotocol.io)
-[![Tests](https://img.shields.io/badge/tests-Rust%20441%2F441%20%7C%20TS%20141%2F141-brightgreen.svg)](TASKS.md)
+[![Tests](https://img.shields.io/badge/tests-Rust%20441%2F441%20%7C%20TS%20194%2F194-brightgreen.svg)](TASKS.md)
 [![License](https://img.shields.io/badge/license-MIT%20%2F%20Apache--2.0-blue.svg)](LICENSE)
 
 **Первая в мире автономная инженерная среда 3D CAD/CAE на чистом Rust под Windows, спроектированная под прямое управление ИИ-агентами по протоколу Model Context Protocol (MCP).**
 
 [Быстрый старт](#-быстрый-старт-quick-start) •
 [Подключение к ИИ](#-подключение-к-популярным-ии-клиентам) •
-[Инструменты MCP](#-сводная-таблица-инструментов-mcp-43-tools) •
+[Инструменты MCP](#-сводная-таблица-инструментов-mcp-45-tools) •
 [AI-Native Возможности](#-ai-native-cad-experience-новые-горизонты-для-ии-агентов) •
 [Архитектура](#-архитектура-системы) •
 [Примеры промптов](#-готовые-промпты-для-ии-агентов)
@@ -169,7 +169,7 @@ docker run --rm -p 8080:8080 mcp-cad-server
    - **Name**: `cad-engine`
    - **Type**: `command`
    - **Command**: `C:\Users\<username>\Documents\chordvibe-cad-mcp\target\release\mcp-cad-server.exe --mode stdio`
-4. Нажмите **Save**. Зеленый индикатор подтвердит доступность всех 43 инструментов (полный Rust MCP).
+4. Нажмите **Save**. Зеленый индикатор подтвердит доступность всех 45 инструментов (полный Rust MCP).
 
 ---
 
@@ -208,7 +208,7 @@ MCP-CAD Engine спроектирован специально для преод
 
 ---
 
-## 🛠️ Сводная таблица инструментов MCP (43 Tools)
+## 🛠️ Сводная таблица инструментов MCP (45 Tools)
 
 | № | Имя инструмента | Входные параметры | Выходные данные | Назначение |
 |:---:|---|---|---|---|
@@ -255,9 +255,11 @@ MCP-CAD Engine спроектирован специально для преод
 | **41** | `apply_recipe` | `recipe: "flanged_bushing"\|"stepped_shaft"\|"gear_transmission"`, `params?: obj`, `length_unit?: "mm"\|"m"` | `{ status: "recipe_applied", recipe: str, created_parts: [str], created_joints: [str], details: obj, ... }` | Атомарно построить типовой узел/сборку из параметрического рецепта с проверкой `validate_mesh` |
 | **42** | `bake_coupled_simulation` | `action?: "bake"\|"status"\|"cancel"`, `accuracy_level?: "standard"\|"high"\|"ultra"`, `part_ids?: [str]`, `duration_s?: num`, `dt_ms?: num`, `hht_alpha?: num`, `async_mode?: bool` | `{ status: str, job_id: str, simulation_id: str, frame_count: int, cfl_ratio_max: num, max_energy_drift_pct: num, ... }` | Запустить, проверить статус или отменить серверное запекание сопряжённой неявной динамики `HHT-α` с прогрессом по SSE |
 | **43** | `query_simulation_frame` | `simulation_id?: str`, `frame_index?: int`, `time_s?: num`, `part_id?: str`, `include_mesh_fields?: bool` | `{ simulation_id: str, frame_index: int, time_s: num, parts: [...], detached_fragments: [...], contact_forces: [...], energy_balance: obj }` | Получить компактный кэшированный кадр сопряжённой симуляции ($\mathbf{x}(t)$, $\sigma_{vM}$, $\bar{\varepsilon}_p$, $D$, осколки, баланс энергий) |
+| **44** | `sculpt_stroke` | `part_id: str`, `brush?: str`, `radius?: num`, `radius_mm?: num`, `strength?: num`, `invert?: bool`, `falloff?: str`, `symmetry_x/y/z?: bool`, `dyntopo_enabled?: bool`, `points?: [...]` | `{ part_id: str, feature_id: str, revision: int, triangles_count: int, vertices_count: int, dyntopo_enabled: bool, bounding_box: obj, volume: num }` | Нанести мазок цифровой кисти Z-Sculpt с симметрией и адаптивной топологией Dyntopo в DAG детали |
+| **45** | `subdivide_mesh` | `part_id: str`, `iterations?: int`, `smooth_factor?: num`, `length_unit?: "mm"\|"m"` | `{ part_id: str, feature_id: str, revision: int, iterations: int, smooth_factor: num, triangles_count: int, vertices_count: int, bounding_box: obj, volume: num }` | Выполнить глобальное 1-в-4 подразделение сетки с объёмосохраняющим сглаживанием Таубина |
 
 > [!TIP]
-> Полная документация с примерами JSON-RPC запросов и ответов для всех 43 инструментов представлена в документе [Справочник API инструментов MCP](docs/MCP_API_REFERENCE.md).
+> Полная документация с примерами JSON-RPC запросов и ответов для всех 45 инструментов представлена в документе [Справочник API инструментов MCP](docs/MCP_API_REFERENCE.md).
 
 ---
 
@@ -319,13 +321,13 @@ graph TD
 - **Инварианты примитивов и CSG (`mcp-cad-core`)**: Проверка водонепроницаемости (`validate_mesh`), внешней ориентации нормалей, характеристики Эйлера ($\chi = 2 - 2g$), отсутствия вырожденных углов (`Sliver Gate`) и аналитических тождеств объёма.
 - **Аналитическая верификация МКЭ (`mcp-cad-fea`)**: Проверка линейной упругости на `TET4`/`TET10` (`docs/FEA_ACCURACY.md`, ошибка прогиба консоли `0.25%`), а также нелинейного конвейера Фазы 5 (`phase5_verification_suite.rs`, [`docs/PHYSICS_FEA_ACCURACY.md`](docs/PHYSICS_FEA_ACCURACY.md): `Co-Rotated J2`, контакт Герца, изгиб зуба шестерни vs ISO 6336-3, локальное разрушение и динамика `HHT-α`).
 - **Верификация кинематики и динамики (`mcp-cad-physics`)**: Проверка собственного `f64` DAE/KKT решателя на свободном падении (`< 1e-12`), асимметричном свободном волчке Эйлера (сохранение $T_{\text{rot}}$ и $\|\mathbf{L}\|$ до `< 1e-13`), 10-оборотной зубчатой передаче с передачей момента (`< 1e-7 Н·м`), замкнутых механизмах, коллизиях с трением Кулона (`< 1e-4` на наклоне $30^\circ$) и передаче реакций в МКЭ.
-- **Контрактное и сквозное E2E тестирование MCP (`mcp-cad-server`)**: Проверка обработки всех 43 инструментов и соответствия схеме MCP 2024-11-05 (`mcp_contract_tests`, `qa_wide_scan`, `gear_kinematic_test`, `bench_suite`).
+- **Контрактное и сквозное E2E тестирование MCP (`mcp-cad-server`)**: Проверка обработки всех 45 инструментов и соответствия схеме MCP 2024-11-05 (`mcp_contract_tests`, `qa_wide_scan`, `gear_kinematic_test`, `bench_suite`).
 
 > [!IMPORTANT]
 > **Требуемая версия Rust и фактическое состояние тестов:**
 > - Для сборки и тестирования используется **Rust `1.91`** (зафиксирован в [`rust-toolchain.toml`](rust-toolchain.toml) с компонентами `rustfmt`, `clippy`; зависимости в `Cargo.lock` требуют `rustc >= 1.89`, проверено на `rustc 1.91.1` и `rustc 1.97.1`).
 > - **Rust Workspace (базовая линия `441/441 PASS` на `P5-T43`, актуальные покрейтовые прогоны в [`TASKS.md`](TASKS.md))**: все тесты 5 крейтов (`mcp-cad-core`, `mcp-cad-fea`, `mcp-cad-physics`, `mcp-cad-viewer`, `mcp-cad-server`, включая `mcp_contract_tests`, `qa_wide_scan`, `gear_kinematic_test`, `bench_suite` и `phase5_verification_suite`) выполняются в многопоточном режиме `cargo test --workspace --no-fail-fast` (`qa_wide_scan` изолирован во временный каталог).
-> - **TypeScript / Web Studio (15 TS-сьютов в `npm test`)**: **183/187 PASS** (сохраняются 4 предсуществующих падения счётчиков инструментов/воркбенчей после добавления скульптинга в `src/cad/cad_engine.test.ts` — отслеживаются в `P5-T105`), `npm run lint` (`tsc --noEmit`) — **0** ошибок в продакшн-коде (`2` предсуществующие ошибки в `src/cad/__tests__/rust_scene_sync.test.ts` — `P5-T106`), `npm run build` — **PASS**. Два дополнительных сьюта (`src/cad/reference_views.test.ts` и `src/cad/__tests__/sculpt_engine.test.ts`) пока не включены в `package.json` `"test"` (`P5-T117`).
+> - **TypeScript / Web Studio (15 TS-сьютов в `npm test`)**: **194/194 PASS** (`0 failed`), `npm run lint` (`tsc --noEmit`) — **0** ошибок в продакшн-коде (`2` предсуществующие ошибки в `src/cad/__tests__/rust_scene_sync.test.ts` — `P5-T106`), `npm run build` — **PASS**. Два дополнительных сьюта (`src/cad/reference_views.test.ts` и `src/cad/__tests__/sculpt_engine.test.ts`) пока не включены в `package.json` `"test"` (`P5-T117`).
 > - **Clippy (`cargo clippy --workspace --all-targets -- -D warnings`)**: в `mcp-cad-fea` (`P5-T55`) и `coupled_sim.rs` (`P5-T61`) предупреждений **0**; по всему workspace сохраняются 3 предсуществующих предупреждения в коде скульптинга (`crates/mcp-cad-server/src/tools/cad.rs` — `P5-T107`, `crates/mcp-cad-core/src/sculpt_dyntopo.rs` — `P5-T109`), отслеживаемые в [`TASKS.md`](TASKS.md).
 > - Актуальный источник истины по статусу тестов, точным счётчикам и открытым задачам — [`TASKS.md`](TASKS.md) и [`PROJECT_CONTEXT.md`](PROJECT_CONTEXT.md) (раздел 7; исторические отчёты в каталоге `qa/` устарели).
 
