@@ -13906,3 +13906,200 @@ async fn test_mcp_p5_t84_coupled_sim_not_found_error_codes() {
         assert_eq!(env["error"]["param"], expected_param);
     }
 }
+
+#[tokio::test]
+async fn test_mcp_p5_t85_coupled_sim_strict_json_types() {
+    let state = EngineState::new()
+        .expect("EngineState initialization failed")
+        .into_shared();
+
+    let _ = parse_content(
+        &rpc_call(
+            &state,
+            json!({
+                "jsonrpc": "2.0",
+                "id": 10030,
+                "method": "tools/call",
+                "params": {
+                    "name": "create_part",
+                    "arguments": {
+                        "part_id": "p5t85_beam",
+                        "name": "P5T85Beam",
+                        "material": "steel_structural_aisi1020"
+                    }
+                }
+            }),
+        )
+        .await,
+    );
+    let _ = parse_content(
+        &rpc_call(
+            &state,
+            json!({
+                "jsonrpc": "2.0",
+                "id": 10031,
+                "method": "tools/call",
+                "params": {
+                    "name": "add_feature_primitive",
+                    "arguments": {
+                        "part_id": "p5t85_beam",
+                        "primitive_type": "box",
+                        "params": { "width": 80.0, "height": 20.0, "depth": 20.0 }
+                    }
+                }
+            }),
+        )
+        .await,
+    );
+
+    let invalid_cases = [
+        (
+            "bake_coupled_simulation",
+            json!({ "action": 123 }),
+            "action",
+        ),
+        (
+            "bake_coupled_simulation",
+            json!({ "action": "status", "job_id": 123 }),
+            "job_id",
+        ),
+        (
+            "bake_coupled_simulation",
+            json!({ "action": "status", "wait_for_new_frame": "true" }),
+            "wait_for_new_frame",
+        ),
+        (
+            "bake_coupled_simulation",
+            json!({ "action": "cancel", "job_id": false }),
+            "job_id",
+        ),
+        (
+            "bake_coupled_simulation",
+            json!({ "part_ids": "p5t85_beam" }),
+            "part_ids",
+        ),
+        (
+            "bake_coupled_simulation",
+            json!({ "part_ids": ["p5t85_beam"], "accuracy_level": 1 }),
+            "accuracy_level",
+        ),
+        (
+            "bake_coupled_simulation",
+            json!({ "part_ids": ["p5t85_beam"], "mass_matrix": true }),
+            "mass_matrix",
+        ),
+        (
+            "bake_coupled_simulation",
+            json!({ "part_ids": ["p5t85_beam"], "linear_solver": 42 }),
+            "linear_solver",
+        ),
+        (
+            "bake_coupled_simulation",
+            json!({ "part_ids": ["p5t85_beam"], "mesh_density": true }),
+            "mesh_density",
+        ),
+        (
+            "bake_coupled_simulation",
+            json!({ "part_ids": ["p5t85_beam"], "enable_fracture": "false" }),
+            "enable_fracture",
+        ),
+        (
+            "bake_coupled_simulation",
+            json!({ "part_ids": ["p5t85_beam"], "enable_plasticity": 0 }),
+            "enable_plasticity",
+        ),
+        (
+            "bake_coupled_simulation",
+            json!({ "part_ids": ["p5t85_beam"], "enable_contact": "true" }),
+            "enable_contact",
+        ),
+        (
+            "bake_coupled_simulation",
+            json!({ "part_ids": ["p5t85_beam"], "corotated": "true" }),
+            "corotated",
+        ),
+        (
+            "bake_coupled_simulation",
+            json!({ "part_ids": ["p5t85_beam"], "use_physics_joints": 1 }),
+            "use_physics_joints",
+        ),
+        (
+            "bake_coupled_simulation",
+            json!({ "part_ids": ["p5t85_beam"], "async_mode": "true" }),
+            "async_mode",
+        ),
+        (
+            "bake_coupled_simulation",
+            json!({ "part_ids": ["p5t85_beam"], "fixed_faces": "min_x" }),
+            "fixed_faces",
+        ),
+        (
+            "bake_coupled_simulation",
+            json!({ "part_ids": ["p5t85_beam"], "loads": "max_x" }),
+            "loads",
+        ),
+        (
+            "bake_coupled_simulation",
+            json!({ "part_ids": ["p5t85_beam"], "initial_velocities": "fast" }),
+            "initial_velocities",
+        ),
+        (
+            "bake_coupled_simulation",
+            json!({ "part_ids": ["p5t85_beam"], "force_curve": "constant" }),
+            "force_curve",
+        ),
+        (
+            "bake_coupled_simulation",
+            json!({ "part_ids": ["p5t85_beam"], "force_curve": { "type": 123 } }),
+            "force_curve.type",
+        ),
+        (
+            "query_simulation_frame",
+            json!({ "simulation_id": 123 }),
+            "simulation_id",
+        ),
+        (
+            "query_simulation_frame",
+            json!({ "part_id": true }),
+            "part_id",
+        ),
+        (
+            "query_simulation_frame",
+            json!({ "include_mesh_fields": "false" }),
+            "include_mesh_fields",
+        ),
+        (
+            "query_simulation_frame",
+            json!({ "include_fragment_meshes": 0 }),
+            "include_fragment_meshes",
+        ),
+    ];
+
+    for (idx, (tool_name, args, expected_param)) in invalid_cases.into_iter().enumerate() {
+        let resp = rpc_call(
+            &state,
+            json!({
+                "jsonrpc": "2.0",
+                "id": 10040 + idx as i64,
+                "method": "tools/call",
+                "params": {
+                    "name": tool_name,
+                    "arguments": args
+                }
+            }),
+        )
+        .await;
+        assert_eq!(
+            resp["result"]["isError"], true,
+            "{tool_name}({args}) must fail with INVALID_ARGUMENT: {resp:?}"
+        );
+        let env: Value = serde_json::from_str(
+            resp["result"]["content"][0]["text"]
+                .as_str()
+                .expect("error text"),
+        )
+        .expect("ErrorEnvelope JSON");
+        assert_eq!(env["error"]["code"], "INVALID_ARGUMENT");
+        assert_eq!(env["error"]["param"], expected_param);
+    }
+}

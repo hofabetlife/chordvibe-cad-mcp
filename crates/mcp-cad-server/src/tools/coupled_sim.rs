@@ -808,6 +808,56 @@ fn parse_opt_u64(args: &Value, field: &str) -> Result<Option<u64>, ServerError> 
     })
 }
 
+/// Strictly parses an optional string from a JSON value (`None` or `Value::Null` => `Ok(None)`).
+fn parse_opt_str_value<'a>(
+    val: Option<&'a Value>,
+    field: &str,
+) -> Result<Option<&'a str>, ServerError> {
+    let Some(v) = val else {
+        return Ok(None);
+    };
+    if v.is_null() {
+        return Ok(None);
+    }
+    v.as_str()
+        .map(Some)
+        .ok_or_else(|| ServerError::InvalidArgument(format!("Invalid '{field}': must be a string")))
+}
+
+/// Strictly parses an optional string argument by key (`None` or `Value::Null` => `Ok(None)`).
+fn parse_opt_str<'a>(args: &'a Value, field: &str) -> Result<Option<&'a str>, ServerError> {
+    parse_opt_str_value(args.get(field), field)
+}
+
+/// Strictly parses an optional boolean argument by key (`None` or `Value::Null` => `Ok(None)`).
+fn parse_opt_bool(args: &Value, field: &str) -> Result<Option<bool>, ServerError> {
+    let Some(v) = args.get(field) else {
+        return Ok(None);
+    };
+    if v.is_null() {
+        return Ok(None);
+    }
+    v.as_bool().map(Some).ok_or_else(|| {
+        ServerError::InvalidArgument(format!("Invalid '{field}': must be a boolean"))
+    })
+}
+
+/// Strictly parses an optional JSON array argument by key (`None` or `Value::Null` => `Ok(None)`).
+fn parse_opt_array<'a>(
+    args: &'a Value,
+    field: &str,
+) -> Result<Option<&'a Vec<Value>>, ServerError> {
+    let Some(v) = args.get(field) else {
+        return Ok(None);
+    };
+    if v.is_null() {
+        return Ok(None);
+    }
+    v.as_array()
+        .map(Some)
+        .ok_or_else(|| ServerError::InvalidArgument(format!("Invalid '{field}': must be an array")))
+}
+
 /// Parses optional `TimeForceCurve` from JSON object (`type`: `constant` | `ramp` | `pulse` | `sine`).
 fn parse_force_curve(v: Option<&Value>) -> Result<TimeForceCurve, ServerError> {
     let Some(val) = v else {
@@ -816,41 +866,42 @@ fn parse_force_curve(v: Option<&Value>) -> Result<TimeForceCurve, ServerError> {
     if val.is_null() {
         return Ok(TimeForceCurve::Constant(1.0));
     }
-    let kind = val
-        .get("type")
-        .and_then(|s| s.as_str())
+    let obj = val.as_object().ok_or_else(|| {
+        ServerError::InvalidArgument("Invalid 'force_curve': must be an object".to_string())
+    })?;
+    let kind = parse_opt_str_value(obj.get("type"), "force_curve.type")?
         .unwrap_or("constant")
         .trim()
         .to_ascii_lowercase();
     match kind.as_str() {
         "constant" => {
-            let amp = val.get("amplitude").and_then(|x| x.as_f64()).unwrap_or(1.0);
+            let amp =
+                parse_opt_f64_value(obj.get("amplitude"), "force_curve.amplitude")?.unwrap_or(1.0);
             Ok(TimeForceCurve::Constant(amp))
         }
         "ramp" => {
-            let dur = val
-                .get("duration_s")
-                .and_then(|x| x.as_f64())
-                .filter(|x| x.is_finite() && *x > 0.0)
+            let dur = parse_opt_f64_value(obj.get("duration_s"), "force_curve.duration_s")?
+                .filter(|x| *x > 0.0)
                 .ok_or_else(|| {
                     ServerError::InvalidArgument(
-                        "Invalid 'force_curve' ramp: positive 'duration_s' is required".to_string(),
+                        "Invalid 'force_curve.duration_s': positive 'duration_s' is required"
+                            .to_string(),
                     )
                 })?;
             Ok(TimeForceCurve::Ramp { duration_s: dur })
         }
         "pulse" => {
-            let start_s = val.get("start_s").and_then(|x| x.as_f64()).unwrap_or(0.0);
-            let end_s = val
-                .get("end_s")
-                .and_then(|x| x.as_f64())
-                .filter(|x| x.is_finite() && *x > start_s)
+            let start_s =
+                parse_opt_f64_value(obj.get("start_s"), "force_curve.start_s")?.unwrap_or(0.0);
+            let end_s = parse_opt_f64_value(obj.get("end_s"), "force_curve.end_s")?
+                .filter(|x| *x > start_s)
                 .ok_or_else(|| {
                     ServerError::InvalidArgument(
-                        "Invalid 'force_curve' pulse: 'end_s' must be > 'start_s'".to_string(),
+                        "Invalid 'force_curve.end_s': 'end_s' must be > 'start_s'".to_string(),
                     )
                 })?;
-            let amplitude = val.get("amplitude").and_then(|x| x.as_f64()).unwrap_or(1.0);
+            let amplitude =
+                parse_opt_f64_value(obj.get("amplitude"), "force_curve.amplitude")?.unwrap_or(1.0);
             Ok(TimeForceCurve::Pulse {
                 start_s,
                 end_s,
@@ -858,18 +909,19 @@ fn parse_force_curve(v: Option<&Value>) -> Result<TimeForceCurve, ServerError> {
             })
         }
         "sine" => {
-            let frequency_hz = val
-                .get("frequency_hz")
-                .and_then(|x| x.as_f64())
-                .filter(|x| x.is_finite() && *x > 0.0)
-                .ok_or_else(|| {
-                    ServerError::InvalidArgument(
-                        "Invalid 'force_curve' sine: positive 'frequency_hz' is required"
-                            .to_string(),
-                    )
-                })?;
-            let amplitude = val.get("amplitude").and_then(|x| x.as_f64()).unwrap_or(1.0);
-            let phase_rad = val.get("phase_rad").and_then(|x| x.as_f64()).unwrap_or(0.0);
+            let frequency_hz =
+                parse_opt_f64_value(obj.get("frequency_hz"), "force_curve.frequency_hz")?
+                    .filter(|x| *x > 0.0)
+                    .ok_or_else(|| {
+                        ServerError::InvalidArgument(
+                            "Invalid 'force_curve.frequency_hz': positive 'frequency_hz' is required"
+                                .to_string(),
+                        )
+                    })?;
+            let amplitude =
+                parse_opt_f64_value(obj.get("amplitude"), "force_curve.amplitude")?.unwrap_or(1.0);
+            let phase_rad =
+                parse_opt_f64_value(obj.get("phase_rad"), "force_curve.phase_rad")?.unwrap_or(0.0);
             Ok(TimeForceCurve::Sine {
                 frequency_hz,
                 amplitude,
@@ -1141,7 +1193,7 @@ pub fn prepare_coupled_bake_from_parts_with_physics(
     physics_world: Option<&PhysicsWorld>,
     unit: LengthUnit,
 ) -> Result<PreparedCoupledBake, ServerError> {
-    let accuracy_level = match args.get("accuracy_level").and_then(|v| v.as_str()) {
+    let accuracy_level = match parse_opt_str(args, "accuracy_level")? {
         Some(s) => CoupledAccuracyLevel::parse(s)?,
         None => CoupledAccuracyLevel::Standard,
     };
@@ -1232,19 +1284,9 @@ pub fn prepare_coupled_bake_from_parts_with_physics(
         None => None,
     };
 
-    let overlap_mode_str = match args.get("initial_overlap_mode") {
-        None => "offset".to_string(),
-        Some(v) if v.is_null() => "offset".to_string(),
-        Some(v) => v
-            .as_str()
-            .map(|s| s.trim().to_ascii_lowercase())
-            .ok_or_else(|| {
-                ServerError::InvalidArgument(
-                    "Invalid 'initial_overlap_mode': must be a string ('offset', 'ramp_in', or 'strict')"
-                        .to_string(),
-                )
-            })?,
-    };
+    let overlap_mode_str = parse_opt_str(args, "initial_overlap_mode")?
+        .map(|s| s.trim().to_ascii_lowercase())
+        .unwrap_or_else(|| "offset".to_string());
     options.initial_overlap_mode = match overlap_mode_str.as_str() {
         "offset" => InitialContactOverlapMode::Offset,
         "ramp_in" => {
@@ -1261,7 +1303,7 @@ pub fn prepare_coupled_bake_from_parts_with_physics(
         }
     };
 
-    if let Some(mm) = args.get("mass_matrix").and_then(|v| v.as_str()) {
+    if let Some(mm) = parse_opt_str(args, "mass_matrix")? {
         options.mass_matrix_kind = match mm.trim().to_ascii_lowercase().as_str() {
             "consistent" => MassMatrixKind::Consistent,
             "lumped" => MassMatrixKind::Lumped,
@@ -1273,7 +1315,7 @@ pub fn prepare_coupled_bake_from_parts_with_physics(
         };
     }
 
-    if let Some(ls) = args.get("linear_solver").and_then(|v| v.as_str()) {
+    if let Some(ls) = parse_opt_str(args, "linear_solver")? {
         options.linear_solver = match ls.trim().to_ascii_lowercase().as_str() {
             "auto" => LinearSolverKind::Auto,
             "ldlt" | "sparse_direct" | "direct" => LinearSolverKind::SparseDirectLdlt,
@@ -1288,25 +1330,19 @@ pub fn prepare_coupled_bake_from_parts_with_physics(
         };
     }
 
-    if let Some(b) = args.get("enable_plasticity").and_then(|v| v.as_bool()) {
+    if let Some(b) = parse_opt_bool(args, "enable_plasticity")? {
         options.enable_plasticity = b;
     }
-    if let Some(b) = args.get("enable_fracture").and_then(|v| v.as_bool()) {
+    if let Some(b) = parse_opt_bool(args, "enable_fracture")? {
         options.enable_fracture = b;
     }
-    if let Some(b) = args.get("corotated").and_then(|v| v.as_bool()) {
+    if let Some(b) = parse_opt_bool(args, "corotated")? {
         options.corotated = b;
     }
 
-    let enable_contact = args
-        .get("enable_contact")
-        .and_then(|v| v.as_bool())
-        .unwrap_or(true);
+    let enable_contact = parse_opt_bool(args, "enable_contact")?.unwrap_or(true);
 
-    let use_physics_joints = args
-        .get("use_physics_joints")
-        .and_then(|v| v.as_bool())
-        .unwrap_or(true);
+    let use_physics_joints = parse_opt_bool(args, "use_physics_joints")?.unwrap_or(true);
 
     let gravity = match args.get("gravity") {
         Some(v) if !v.is_null() => parse_vec3(v, "gravity")?,
@@ -1315,16 +1351,14 @@ pub fn prepare_coupled_bake_from_parts_with_physics(
 
     let force_curve = parse_force_curve(args.get("force_curve"))?;
 
-    let async_mode_explicit = args
-        .get("async_mode")
-        .or_else(|| args.get("async"))
-        .and_then(|v| v.as_bool());
+    let async_mode_val = parse_opt_bool(args, "async_mode")?;
+    let async_alias_val = parse_opt_bool(args, "async")?;
+    let async_mode_explicit = async_mode_val.or(async_alias_val);
     let async_mode = async_mode_explicit.unwrap_or(false);
     let wait_timeout_ms = parse_opt_u64(args, "wait_timeout_ms")?.map(|ms| ms.min(120_000));
 
     // Select parts to include
-    let selected_ids: Vec<String> = if let Some(arr) = args.get("part_ids").and_then(|v| v.as_array())
-    {
+    let selected_ids: Vec<String> = if let Some(arr) = parse_opt_array(args, "part_ids")? {
         if arr.is_empty() {
             return Err(ServerError::InvalidArgument(
                 "Invalid 'part_ids': array must contain at least one part ID".to_string(),
@@ -1364,7 +1398,7 @@ pub fn prepare_coupled_bake_from_parts_with_physics(
     // Per-part fixed faces map: accepts either simple strings ["min_x"] (applied to first part)
     // or objects [{"part_id": "p1", "face": "min_x", "tolerance": 1.0}] (tolerance in active length_unit).
     let mut fixed_by_part: HashMap<String, Vec<(String, Option<f64>)>> = HashMap::new();
-    if let Some(arr) = args.get("fixed_faces").and_then(|v| v.as_array()) {
+    if let Some(arr) = parse_opt_array(args, "fixed_faces")? {
         for item in arr {
             if let Some(face_str) = item.as_str() {
                 fixed_by_part
@@ -1372,17 +1406,14 @@ pub fn prepare_coupled_bake_from_parts_with_physics(
                     .or_default()
                     .push((face_str.to_string(), None));
             } else if let Some(obj) = item.as_object() {
-                let pid = obj
-                    .get("part_id")
-                    .and_then(|v| v.as_str())
+                let pid = parse_opt_str_value(obj.get("part_id"), "fixed_faces[].part_id")?
                     .unwrap_or(&selected_ids[0])
                     .to_string();
-                let face_str = obj
-                    .get("face")
-                    .and_then(|v| v.as_str())
+                let face_str = parse_opt_str_value(obj.get("face"), "fixed_faces[].face")?
                     .ok_or_else(|| {
                         ServerError::InvalidArgument(
-                            "Each object in 'fixed_faces' must specify 'face'".to_string(),
+                            "Invalid 'fixed_faces[].face': each object in 'fixed_faces' must specify 'face'"
+                                .to_string(),
                         )
                     })?;
                 let tol = match parse_opt_f64_value(
@@ -1401,32 +1432,38 @@ pub fn prepare_coupled_bake_from_parts_with_physics(
                     .entry(pid)
                     .or_default()
                     .push((face_str.to_string(), tol));
+            } else {
+                return Err(ServerError::InvalidArgument(
+                    "Invalid 'fixed_faces[]': each entry must be a face string or an object {\"face\": ..., \"part_id\": ..., \"tolerance\": ...}"
+                        .to_string(),
+                ));
             }
         }
     }
 
     // Per-part loads: [{"part_id": ..., "face": "max_x", "force": [fx, fy, fz], "tolerance": 1.0}] (tolerance in active length_unit)
     let mut loads_by_part: HashMap<String, Vec<PartFaceLoadSpec>> = HashMap::new();
-    if let Some(arr) = args.get("loads").and_then(|v| v.as_array()) {
+    if let Some(arr) = parse_opt_array(args, "loads")? {
         for item in arr {
-            let pid = item
-                .get("part_id")
-                .and_then(|v| v.as_str())
+            let obj = item.as_object().ok_or_else(|| {
+                ServerError::InvalidArgument(
+                    "Invalid 'loads[]': each entry must be an object".to_string(),
+                )
+            })?;
+            let pid = parse_opt_str_value(obj.get("part_id"), "loads[].part_id")?
                 .unwrap_or(&selected_ids[0])
                 .to_string();
-            let face = item
-                .get("face")
-                .and_then(|v| v.as_str())
+            let face = parse_opt_str_value(obj.get("face"), "loads[].face")?
                 .unwrap_or("max_x")
                 .to_string();
-            let force_val = item.get("force").ok_or_else(|| {
+            let force_val = obj.get("force").ok_or_else(|| {
                 ServerError::InvalidArgument(
                     "Each entry in 'loads' must specify 'force': [fx, fy, fz] in Newtons"
                         .to_string(),
                 )
             })?;
             let force = parse_vec3(force_val, "loads[].force")?;
-            let tolerance_m = match parse_opt_f64_value(item.get("tolerance"), "loads[].tolerance")?
+            let tolerance_m = match parse_opt_f64_value(obj.get("tolerance"), "loads[].tolerance")?
             {
                 Some(t) if t > 0.0 => Some(t * tol_scale),
                 Some(t) => {
@@ -1456,12 +1493,15 @@ pub fn prepare_coupled_bake_from_parts_with_physics(
             }
         } else if let Some(arr) = iv.as_array() {
             for item in arr {
-                let pid = item
-                    .get("part_id")
-                    .and_then(|v| v.as_str())
+                let obj = item.as_object().ok_or_else(|| {
+                    ServerError::InvalidArgument(
+                        "Invalid 'initial_velocities[]': each entry must be an object".to_string(),
+                    )
+                })?;
+                let pid = parse_opt_str_value(obj.get("part_id"), "initial_velocities[].part_id")?
                     .unwrap_or(&selected_ids[0])
                     .to_string();
-                let vel_val = item.get("velocity").ok_or_else(|| {
+                let vel_val = obj.get("velocity").ok_or_else(|| {
                     ServerError::InvalidArgument(
                         "Each entry in 'initial_velocities' must specify 'velocity': [vx, vy, vz] in m/s"
                             .to_string(),
@@ -1469,11 +1509,17 @@ pub fn prepare_coupled_bake_from_parts_with_physics(
                 })?;
                 init_vel_by_part.insert(pid, parse_vec3(vel_val, "initial_velocities[].velocity")?);
             }
+        } else if !iv.is_null() {
+            return Err(ServerError::InvalidArgument(
+                "Invalid 'initial_velocities': expected an object {\"part_id\": [vx, vy, vz]} or array [{\"part_id\": ..., \"velocity\": [vx, vy, vz]}]"
+                    .to_string(),
+            ));
         }
     }
 
     let (default_density, acc_mode) = accuracy_level.mesh_preset();
-    let mesh_density = match args.get("mesh_density").and_then(|v| v.as_str()) {
+    let mesh_density_opt = parse_opt_str(args, "mesh_density")?;
+    let mesh_density = match mesh_density_opt.map(|s| s.trim().to_ascii_lowercase()).as_deref() {
         Some("coarse") => MeshDensity::Coarse,
         Some("medium") => MeshDensity::Medium,
         Some("fine") => MeshDensity::Fine,
@@ -1537,7 +1583,7 @@ pub fn prepare_coupled_bake_from_parts_with_physics(
             acc_mode
         };
         let part_mesh_density = if is_gear_part
-            && args.get("mesh_density").is_none()
+            && mesh_density_opt.is_none()
             && matches!(mesh_density, MeshDensity::Coarse)
         {
             let dims = part.bounding_box().dimensions();
@@ -2655,16 +2701,11 @@ pub fn query_cached_frame_from_manager(
     manager: &SharedCoupledSimManager,
     unit: LengthUnit,
 ) -> Result<Value, ServerError> {
-    let sim_id_opt = args.get("simulation_id").and_then(|v| v.as_str());
-    let part_filter = args.get("part_id").and_then(|v| v.as_str());
-    let include_mesh_fields = args
-        .get("include_mesh_fields")
-        .and_then(|v| v.as_bool())
-        .unwrap_or(true);
-    let include_fragment_meshes = args
-        .get("include_fragment_meshes")
-        .and_then(|v| v.as_bool())
-        .unwrap_or(include_mesh_fields);
+    let sim_id_opt = parse_opt_str(args, "simulation_id")?;
+    let part_filter = parse_opt_str(args, "part_id")?;
+    let include_mesh_fields = parse_opt_bool(args, "include_mesh_fields")?.unwrap_or(true);
+    let include_fragment_meshes =
+        parse_opt_bool(args, "include_fragment_meshes")?.unwrap_or(include_mesh_fields);
 
     let m = manager.read();
     let res_opt = m.with_simulation_record(sim_id_opt, |record| -> Result<Value, ServerError> {
@@ -2924,23 +2965,18 @@ pub fn query_cached_frame_from_manager(
 /// Supports `action`: `"bake"` (default), `"status"`, or `"cancel"`.
 pub fn bake_coupled_simulation(args: &Value, state: &mut EngineState) -> Result<Value, ServerError> {
     let unit = state.resolve_length_unit(args)?;
-    let action = args
-        .get("action")
-        .and_then(|v| v.as_str())
+    let action = parse_opt_str(args, "action")?
         .unwrap_or("bake")
         .trim()
         .to_ascii_lowercase();
 
     match action.as_str() {
         "status" => {
-            let job_id = args.get("job_id").and_then(|v| v.as_str());
+            let job_id = parse_opt_str(args, "job_id")?;
             let wait_ms = parse_opt_u64(args, "wait_timeout_ms")?
                 .unwrap_or(30_000)
                 .min(120_000);
-            let wait_for_new_frame = args
-                .get("wait_for_new_frame")
-                .and_then(|v| v.as_bool())
-                .unwrap_or(false);
+            let wait_for_new_frame = parse_opt_bool(args, "wait_for_new_frame")?.unwrap_or(false);
 
             let initial_status = {
                 let m = state.coupled_sim.read();
@@ -3016,9 +3052,7 @@ pub fn bake_coupled_simulation(args: &Value, state: &mut EngineState) -> Result<
             }))
         }
         "cancel" => {
-            let job_id = args
-                .get("job_id")
-                .and_then(|v| v.as_str())
+            let job_id = parse_opt_str(args, "job_id")?
                 .map(str::to_string)
                 .or_else(|| {
                     let m = state.coupled_sim.read();
@@ -3508,6 +3542,275 @@ mod tests {
             assert_eq!(body.code, "INVALID_ARGUMENT");
             assert_eq!(body.param.as_deref(), Some(param));
         }
+    }
+
+    #[test]
+    fn test_p5_t85_strict_non_numeric_json_types_in_bake_and_query() {
+        let parts = sample_beam_parts();
+
+        // 1. String, boolean, and composite parameters in prepare_coupled_bake_from_parts
+        let invalid_prepare_cases: Vec<(&str, Value, &str)> = vec![
+            ("accuracy_level", json!(123), "accuracy_level"),
+            ("accuracy_level", json!(true), "accuracy_level"),
+            ("accuracy_level", json!(["standard"]), "accuracy_level"),
+            ("mass_matrix", json!(123), "mass_matrix"),
+            ("mass_matrix", json!(false), "mass_matrix"),
+            ("mass_matrix", json!({}), "mass_matrix"),
+            ("linear_solver", json!(123), "linear_solver"),
+            ("linear_solver", json!(true), "linear_solver"),
+            ("linear_solver", json!(["auto"]), "linear_solver"),
+            ("mesh_density", json!(123), "mesh_density"),
+            ("mesh_density", json!(false), "mesh_density"),
+            ("mesh_density", json!(["coarse"]), "mesh_density"),
+            ("enable_plasticity", json!("false"), "enable_plasticity"),
+            ("enable_plasticity", json!(0), "enable_plasticity"),
+            ("enable_plasticity", json!([]), "enable_plasticity"),
+            ("enable_fracture", json!("false"), "enable_fracture"),
+            ("enable_fracture", json!(1), "enable_fracture"),
+            ("enable_fracture", json!({}), "enable_fracture"),
+            ("enable_contact", json!("true"), "enable_contact"),
+            ("enable_contact", json!(0), "enable_contact"),
+            ("corotated", json!("true"), "corotated"),
+            ("corotated", json!(1), "corotated"),
+            ("use_physics_joints", json!("false"), "use_physics_joints"),
+            ("use_physics_joints", json!(0), "use_physics_joints"),
+            ("async_mode", json!("true"), "async_mode"),
+            ("async_mode", json!(1), "async_mode"),
+            ("async", json!("false"), "async"),
+            ("async", json!(0), "async"),
+            ("part_ids", json!("beam_1"), "part_ids"),
+            ("part_ids", json!(123), "part_ids"),
+            ("part_ids", json!(true), "part_ids"),
+            ("part_ids", json!({}), "part_ids"),
+            ("part_ids", json!([123]), "part_ids"),
+            ("fixed_faces", json!("min_x"), "fixed_faces"),
+            ("fixed_faces", json!(123), "fixed_faces"),
+            ("fixed_faces", json!({}), "fixed_faces"),
+            ("fixed_faces", json!([123]), "fixed_faces[]"),
+            ("fixed_faces", json!([null]), "fixed_faces[]"),
+            (
+                "fixed_faces",
+                json!([{"part_id": 123, "face": "min_x"}]),
+                "fixed_faces[].part_id",
+            ),
+            (
+                "fixed_faces",
+                json!([{"face": 123}]),
+                "fixed_faces[].face",
+            ),
+            (
+                "fixed_faces",
+                json!([{"face": null}]),
+                "fixed_faces[].face",
+            ),
+            ("loads", json!("max_x"), "loads"),
+            ("loads", json!(123), "loads"),
+            ("loads", json!({}), "loads"),
+            ("loads", json!(["max_x"]), "loads[]"),
+            ("loads", json!([123]), "loads[]"),
+            (
+                "loads",
+                json!([{"part_id": 123, "face": "max_x", "force": [0.0, -10.0, 0.0]}]),
+                "loads[].part_id",
+            ),
+            (
+                "loads",
+                json!([{"face": 123, "force": [0.0, -10.0, 0.0]}]),
+                "loads[].face",
+            ),
+            ("initial_velocities", json!("fast"), "initial_velocities"),
+            ("initial_velocities", json!(123), "initial_velocities"),
+            ("initial_velocities", json!(true), "initial_velocities"),
+            (
+                "initial_velocities",
+                json!([[1.0, 0.0, 0.0]]),
+                "initial_velocities[]",
+            ),
+            (
+                "initial_velocities",
+                json!([{"part_id": 123, "velocity": [1.0, 0.0, 0.0]}]),
+                "initial_velocities[].part_id",
+            ),
+            ("force_curve", json!("constant"), "force_curve"),
+            ("force_curve", json!(123), "force_curve"),
+            ("force_curve", json!([]), "force_curve"),
+            ("force_curve", json!(true), "force_curve"),
+            ("force_curve", json!({"type": 123}), "force_curve.type"),
+            ("force_curve", json!({"type": true}), "force_curve.type"),
+            (
+                "force_curve",
+                json!({"type": "constant", "amplitude": "1.0"}),
+                "force_curve.amplitude",
+            ),
+            (
+                "force_curve",
+                json!({"type": "ramp", "duration_s": "0.01"}),
+                "force_curve.duration_s",
+            ),
+            (
+                "force_curve",
+                json!({"type": "pulse", "start_s": "0.0", "end_s": 0.01}),
+                "force_curve.start_s",
+            ),
+            (
+                "force_curve",
+                json!({"type": "pulse", "start_s": 0.0, "end_s": "0.01"}),
+                "force_curve.end_s",
+            ),
+            (
+                "force_curve",
+                json!({"type": "pulse", "start_s": 0.0, "end_s": 0.01, "amplitude": "2.0"}),
+                "force_curve.amplitude",
+            ),
+            (
+                "force_curve",
+                json!({"type": "sine", "frequency_hz": "50"}),
+                "force_curve.frequency_hz",
+            ),
+            (
+                "force_curve",
+                json!({"type": "sine", "frequency_hz": 50.0, "amplitude": true}),
+                "force_curve.amplitude",
+            ),
+            (
+                "force_curve",
+                json!({"type": "sine", "frequency_hz": 50.0, "phase_rad": "0"}),
+                "force_curve.phase_rad",
+            ),
+        ];
+
+        for (field, bad_val, expected_param) in invalid_prepare_cases {
+            let mut args = json!({});
+            if field != "part_ids" {
+                args["part_ids"] = json!(["beam_1"]);
+            }
+            args[field] = bad_val.clone();
+            let err = prepare_coupled_bake_from_parts(&args, &parts, LengthUnit::Mm)
+                .expect_err(&format!("Expected '{field}'={bad_val} to be rejected"));
+            let body = err.to_error_body();
+            assert_eq!(
+                body.code, "INVALID_ARGUMENT",
+                "Expected INVALID_ARGUMENT for '{field}'={bad_val}, got {body:?}"
+            );
+            assert_eq!(
+                body.param.as_deref(),
+                Some(expected_param),
+                "Expected param '{expected_param}' for '{field}'={bad_val}, got {body:?}"
+            );
+        }
+
+        // Shadowed invalid 'async' alias must also be rejected when 'async_mode' is valid
+        let shadowed_async = prepare_coupled_bake_from_parts(
+            &json!({
+                "part_ids": ["beam_1"],
+                "async_mode": true,
+                "async": "false"
+            }),
+            &parts,
+            LengthUnit::Mm,
+        )
+        .expect_err("shadowed invalid 'async' alias must be rejected");
+        let shadowed_body = shadowed_async.to_error_body();
+        assert_eq!(shadowed_body.code, "INVALID_ARGUMENT");
+        assert_eq!(shadowed_body.param.as_deref(), Some("async"));
+
+        // Explicit null optional parameters must still cleanly fall back to defaults
+        let null_prep = prepare_coupled_bake_from_parts(
+            &json!({
+                "part_ids": null,
+                "accuracy_level": null,
+                "mass_matrix": null,
+                "linear_solver": null,
+                "mesh_density": null,
+                "enable_plasticity": null,
+                "enable_fracture": null,
+                "enable_contact": null,
+                "corotated": null,
+                "use_physics_joints": null,
+                "async_mode": null,
+                "async": true,
+                "fixed_faces": null,
+                "loads": null,
+                "initial_velocities": null,
+                "force_curve": null
+            }),
+            &parts,
+            LengthUnit::Mm,
+        )
+        .expect("explicit null non-numeric optional params must fall back to defaults");
+        assert_eq!(null_prep.accuracy_level, CoupledAccuracyLevel::Standard);
+        assert_eq!(null_prep.async_mode_explicit, Some(true));
+        assert!(null_prep.options.enable_plasticity);
+        assert!(null_prep.options.enable_fracture);
+        assert!(null_prep.options.corotated);
+
+        // 2. action, job_id, and wait_for_new_frame in bake_coupled_simulation
+        let mut state = EngineState::new().expect("EngineState init");
+        let invalid_action_cases: Vec<(Value, &str)> = vec![
+            (json!({ "action": 123 }), "action"),
+            (json!({ "action": true }), "action"),
+            (json!({ "action": [] }), "action"),
+            (json!({ "action": "status", "job_id": 123 }), "job_id"),
+            (json!({ "action": "status", "job_id": false }), "job_id"),
+            (
+                json!({ "action": "status", "wait_for_new_frame": "true" }),
+                "wait_for_new_frame",
+            ),
+            (
+                json!({ "action": "status", "wait_for_new_frame": 1 }),
+                "wait_for_new_frame",
+            ),
+            (json!({ "action": "cancel", "job_id": 123 }), "job_id"),
+            (json!({ "action": "cancel", "job_id": [] }), "job_id"),
+        ];
+        for (args, expected_param) in invalid_action_cases {
+            let err = bake_coupled_simulation(&args, &mut state)
+                .expect_err(&format!("bake_coupled_simulation({args}) must fail"));
+            let body = err.to_error_body();
+            assert_eq!(body.code, "INVALID_ARGUMENT");
+            assert_eq!(body.param.as_deref(), Some(expected_param));
+        }
+
+        // 3. simulation_id, part_id, include_mesh_fields, include_fragment_meshes in query_cached_frame_from_manager
+        let manager = seeded_manager_with_two_frames();
+        let invalid_query_cases: Vec<(&str, Value)> = vec![
+            ("simulation_id", json!(123)),
+            ("simulation_id", json!(true)),
+            ("simulation_id", json!(["sim_p5_t51"])),
+            ("part_id", json!(123)),
+            ("part_id", json!(false)),
+            ("part_id", json!({})),
+            ("include_mesh_fields", json!("false")),
+            ("include_mesh_fields", json!(0)),
+            ("include_mesh_fields", json!([])),
+            ("include_fragment_meshes", json!("false")),
+            ("include_fragment_meshes", json!(1)),
+            ("include_fragment_meshes", json!({})),
+        ];
+        for (param, bad_val) in invalid_query_cases {
+            let mut args = json!({ "simulation_id": "sim_p5_t51" });
+            args[param] = bad_val.clone();
+            let err = query_cached_frame_from_manager(&args, &manager, LengthUnit::Mm)
+                .expect_err(&format!("query({param}={bad_val}) must fail"));
+            let body = err.to_error_body();
+            assert_eq!(body.code, "INVALID_ARGUMENT");
+            assert_eq!(body.param.as_deref(), Some(param));
+        }
+
+        // Explicit null optional query params must fall back to defaults cleanly
+        let ok_null_query = query_cached_frame_from_manager(
+            &json!({
+                "simulation_id": null,
+                "part_id": null,
+                "include_mesh_fields": null,
+                "include_fragment_meshes": null
+            }),
+            &manager,
+            LengthUnit::Mm,
+        )
+        .expect("null query params must fall back to defaults");
+        assert_eq!(ok_null_query["simulation_id"], "sim_p5_t51");
+        assert!(ok_null_query["parts"][0].get("deformed_positions").is_some());
     }
 }
 
