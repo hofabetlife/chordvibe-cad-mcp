@@ -5809,3 +5809,302 @@ impl MaskedContactSession {
     }
 }
 
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::tetra_mesh::{TetElement, TetNode};
+
+    /// Builds a structured U-profile TET4 mesh with lower arm `j == 0`, vertical web `i == 0`,
+    /// and upper arm `j == ny - 1`.
+    fn make_u_profile_tet4(
+        xs: &[f64],
+        ys: &[f64],
+        zs: &[f64],
+    ) -> TetrahedralMesh {
+        let nx = xs.len() - 1;
+        let ny = ys.len() - 1;
+        let nz = zs.len() - 1;
+        let mut node_map: HashMap<(usize, usize, usize), usize> = HashMap::new();
+        let mut nodes = Vec::new();
+        let mut raw_tets = Vec::new();
+        {
+            let mut get_node = |i: usize, j: usize, k: usize| -> usize {
+                if let Some(&id) = node_map.get(&(i, j, k)) {
+                    return id;
+                }
+                let id = nodes.len();
+                nodes.push(TetNode::new(id, [xs[i], ys[j], zs[k]]));
+                node_map.insert((i, j, k), id);
+                id
+            };
+            for k in 0..nz {
+                for j in 0..ny {
+                    for i in 0..nx {
+                        // Keep vertical web (i == 0), lower arm (j == 0), and upper arm (j == ny - 1).
+                        if !(i == 0 || j == 0 || j == ny - 1) {
+                            continue;
+                        }
+                        let v000 = get_node(i, j, k);
+                        let v100 = get_node(i + 1, j, k);
+                        let v010 = get_node(i, j + 1, k);
+                        let v110 = get_node(i + 1, j + 1, k);
+                        let v001 = get_node(i, j, k + 1);
+                        let v101 = get_node(i + 1, j, k + 1);
+                        let v011 = get_node(i, j + 1, k + 1);
+                        let v111 = get_node(i + 1, j + 1, k + 1);
+
+                        raw_tets.extend([
+                            [v000, v100, v110, v111],
+                            [v000, v110, v010, v111],
+                            [v000, v010, v011, v111],
+                            [v000, v011, v001, v111],
+                            [v000, v001, v101, v111],
+                            [v000, v101, v100, v111],
+                        ]);
+                    }
+                }
+            }
+        }
+
+        let mut elements = Vec::with_capacity(raw_tets.len());
+        for mut tet in raw_tets {
+            let p0 = Vector3::from(nodes[tet[0]].position);
+            let p1 = Vector3::from(nodes[tet[1]].position);
+            let p2 = Vector3::from(nodes[tet[2]].position);
+            let p3 = Vector3::from(nodes[tet[3]].position);
+            if (p1 - p0).dot(&(p2 - p0).cross(&(p3 - p0))) < 0.0 {
+                tet.swap(2, 3);
+            }
+            elements.push(TetElement::new(elements.len(), tet));
+        }
+
+        TetrahedralMesh::new(nodes, elements)
+    }
+
+    fn find_node_at(mesh: &TetrahedralMesh, target: [f64; 3]) -> usize {
+        mesh.nodes
+            .iter()
+            .position(|n| {
+                (n.position[0] - target[0]).abs() < 1e-9
+                    && (n.position[1] - target[1]).abs() < 1e-9
+                    && (n.position[2] - target[2]).abs() < 1e-9
+            })
+            .expect("target node must exist in mesh")
+    }
+
+    fn shift_upper_arm(mesh: &TetrahedralMesh, x_min: f64, y_min: f64, dy: f64) -> Vec<f64> {
+        let mut u = vec![0.0; mesh.node_count() * 3];
+        for (nid, node) in mesh.nodes.iter().enumerate() {
+            if node.position[0] >= x_min - 1e-9 && node.position[1] >= y_min - 1e-9 {
+                u[3 * nid + 1] = dy;
+            }
+        }
+        u
+    }
+
+    #[test]
+    fn test_p5_t102_self_contact_excludes_incident_and_filters_min_ref_dist() {
+        let xs = [0.0, 0.008, 0.016, 0.024, 0.032, 0.040, 0.048];
+        let ys = [0.0, 0.006, 0.014, 0.022, 0.030, 0.036];
+        let zs = [0.0, 0.006, 0.012];
+        let mesh = make_u_profile_tet4(&xs, &ys, &zs);
+        let surf = DeformedSurfaceMesh::from_tetra_mesh(&mesh);
+
+        // Interior node on the bottom inner face of the upper arm (y = 0.030, outward normal -Y).
+        let slave_nid = find_node_at(&mesh, [0.032, 0.030, 0.006]);
+        let ref_p = mesh.nodes[slave_nid].position;
+        let sn = surf.vertex_normals[slave_nid];
+        assert!(
+            sn[1] < -0.99,
+            "Expected -Y outward normal on upper arm bottom face, got {sn:?}"
+        );
+
+        // 1. Empty BVH guard must return None.
+        let empty_surf = DeformedSurfaceMesh::from_tetra_mesh(&TetrahedralMesh::new(vec![], vec![]));
+        assert!(empty_surf
+            .closest_point_signed_self_contact(
+                0,
+                ref_p,
+                ref_p,
+                &mesh.nodes,
+                Some(sn),
+                SelfContactSearchParams {
+                    max_search_dist: 0.05,
+                    min_ref_dist: 0.0,
+                    max_normal_dot: 1.0,
+                },
+            )
+            .is_none());
+
+        // 2. Even with min_ref_dist = 0.0 and permissive normal filter, incident triangles
+        // containing `slave_nid` must NEVER be returned; instead it hits the back face (y = 0.036)
+        // at distance 0.006 m.
+        let hit_back_face = surf
+            .closest_point_signed_self_contact(
+                slave_nid,
+                ref_p,
+                ref_p,
+                &mesh.nodes,
+                Some(sn),
+                SelfContactSearchParams {
+                    max_search_dist: 0.010,
+                    min_ref_dist: 0.0,
+                    max_normal_dot: -0.10,
+                },
+            )
+            .expect("back face at 6 mm should be found when min_ref_dist = 0");
+        assert!(
+            !hit_back_face.master_nodes.contains(&slave_nid),
+            "Self-contact must reject incident triangles containing slave_nid"
+        );
+        assert!(
+            (hit_back_face.signed_gap.abs() - 0.006).abs() < 1e-9,
+            "Expected projection onto upper-arm back face at 6 mm, got gap={}",
+            hit_back_face.signed_gap
+        );
+
+        // 3. With min_ref_dist = 0.018 m (> upper arm thickness 6 mm and neighbor edges 8..10 mm),
+        // the upper arm's own back face and same-arm neighbors are filtered out, while the lower
+        // arm (24 mm away) is outside max_search_dist = 0.010 m => None.
+        let filtered_out = surf.closest_point_signed_self_contact(
+            slave_nid,
+            ref_p,
+            ref_p,
+            &mesh.nodes,
+            Some(sn),
+            SelfContactSearchParams {
+                max_search_dist: 0.010,
+                min_ref_dist: 0.018,
+                max_normal_dot: -0.10,
+            },
+        );
+        assert!(
+            filtered_out.is_none(),
+            "min_ref_dist = 0.018 m must exclude same-arm back face and neighboring triangles"
+        );
+    }
+
+    #[test]
+    fn test_p5_t102_self_contact_normal_filter_and_u_profile_gap_sign() {
+        let xs = [0.0, 0.008, 0.016, 0.024, 0.032, 0.040, 0.048];
+        let ys = [0.0, 0.006, 0.014, 0.022, 0.030, 0.036];
+        let zs = [0.0, 0.006, 0.012];
+        let mesh = make_u_profile_tet4(&xs, &ys, &zs);
+        let mut surf = DeformedSurfaceMesh::from_tetra_mesh(&mesh);
+
+        let slave_nid = find_node_at(&mesh, [0.032, 0.030, 0.006]);
+        let ref_p = mesh.nodes[slave_nid].position;
+        let params = SelfContactSearchParams {
+            max_search_dist: 0.008,
+            min_ref_dist: 0.018,
+            max_normal_dot: -0.10,
+        };
+
+        // 1. Compress upper arm downward by 20 mm -> bottom face moves from y = 0.030 to y = 0.010,
+        // leaving a positive 4 mm gap above the lower arm top face (y = 0.006).
+        let u_approach = shift_upper_arm(&mesh, 0.016, 0.030, -0.020);
+        surf.update_from_displacements(&mesh, &u_approach);
+        let p_approach = surf.current_positions[slave_nid];
+        let sn_approach = surf.vertex_normals[slave_nid];
+
+        let proj_gap = surf
+            .closest_point_signed_self_contact(
+                slave_nid,
+                p_approach,
+                ref_p,
+                &mesh.nodes,
+                Some(sn_approach),
+                params,
+            )
+            .expect("opposing lower-arm top face within 8 mm must be found");
+        assert!(
+            !proj_gap.master_nodes.contains(&slave_nid),
+            "Projected triangle must not contain slave_nid"
+        );
+        assert!(
+            (proj_gap.signed_gap - 0.004).abs() < 1e-9,
+            "Expected positive +4 mm gap before contact, got {:.6e}",
+            proj_gap.signed_gap
+        );
+        assert!(
+            proj_gap.normal[1] > 0.99,
+            "Expected +Y outward normal on lower-arm top face, got {:?}",
+            proj_gap.normal
+        );
+
+        // Normal-dot filter check: flipping slave normal to +Y (co-oriented with lower arm top face,
+        // dot = +1.0 > -0.10) or setting impossible max_normal_dot = -1.5 must reject the hit.
+        assert!(
+            surf.closest_point_signed_self_contact(
+                slave_nid,
+                p_approach,
+                ref_p,
+                &mesh.nodes,
+                Some([0.0, 1.0, 0.0]),
+                params,
+            )
+            .is_none(),
+            "Co-oriented triangle (n_slave · n_master = +1.0 > max_normal_dot) must be rejected"
+        );
+        assert!(
+            surf.closest_point_signed_self_contact(
+                slave_nid,
+                p_approach,
+                ref_p,
+                &mesh.nodes,
+                Some(sn_approach),
+                SelfContactSearchParams {
+                    max_normal_dot: -1.5,
+                    ..params
+                },
+            )
+            .is_none(),
+            "Strict max_normal_dot = -1.5 must reject all triangles"
+        );
+        // Search-distance cutoff check: 2 mm search radius must miss a 4 mm gap.
+        assert!(
+            surf.closest_point_signed_self_contact(
+                slave_nid,
+                p_approach,
+                ref_p,
+                &mesh.nodes,
+                Some(sn_approach),
+                SelfContactSearchParams {
+                    max_search_dist: 0.002,
+                    ..params
+                },
+            )
+            .is_none(),
+            "max_search_dist = 2 mm must exclude 4 mm gap"
+        );
+
+        // 2. Compress upper arm further downward by 26 mm -> bottom face moves to y = 0.004,
+        // penetrating 2 mm into the lower arm (y = 0.006) -> signed_gap = -0.002 m < 0.
+        let u_pen = shift_upper_arm(&mesh, 0.016, 0.030, -0.026);
+        surf.update_from_displacements(&mesh, &u_pen);
+        let p_pen = surf.current_positions[slave_nid];
+        let sn_pen = surf.vertex_normals[slave_nid];
+
+        let proj_pen = surf
+            .closest_point_signed_self_contact(
+                slave_nid,
+                p_pen,
+                ref_p,
+                &mesh.nodes,
+                Some(sn_pen),
+                params,
+            )
+            .expect("penetrating node must project onto opposing lower-arm top face");
+        assert!(
+            (proj_pen.signed_gap - (-0.002)).abs() < 1e-9,
+            "Expected negative -2 mm signed_gap under interpenetration, got {:.6e}",
+            proj_pen.signed_gap
+        );
+        assert!(
+            proj_pen.normal[1] > 0.99,
+            "Expected +Y normal pointing out of lower-arm top face, got {:?}",
+            proj_pen.normal
+        );
+    }
+}
+

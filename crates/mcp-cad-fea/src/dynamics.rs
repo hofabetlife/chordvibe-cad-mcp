@@ -8371,4 +8371,340 @@ mod tests {
             );
         }
     }
+
+    #[test]
+    fn test_p5_t102_self_contact_overlap_decay_and_pass_weight_half() {
+        use crate::tetra_mesh::{TetElement, TetNode};
+        use mcp_cad_core::material::MaterialRegistry;
+
+        let make_block = |origin: [f64; 3], dims: [f64; 3], nx: usize, ny: usize, nz: usize| {
+            let mut nodes = Vec::new();
+            for k in 0..=nz {
+                let z = origin[2] + dims[2] * (k as f64) / (nz as f64);
+                for j in 0..=ny {
+                    let y = origin[1] + dims[1] * (j as f64) / (ny as f64);
+                    for i in 0..=nx {
+                        let x = origin[0] + dims[0] * (i as f64) / (nx as f64);
+                        nodes.push(TetNode::new(nodes.len(), [x, y, z]));
+                    }
+                }
+            }
+            let idx = |i: usize, j: usize, k: usize| -> usize {
+                (k * (ny + 1) + j) * (nx + 1) + i
+            };
+            let mut elements = Vec::new();
+            for k in 0..nz {
+                for j in 0..ny {
+                    for i in 0..nx {
+                        let v000 = idx(i, j, k);
+                        let v100 = idx(i + 1, j, k);
+                        let v010 = idx(i, j + 1, k);
+                        let v110 = idx(i + 1, j + 1, k);
+                        let v001 = idx(i, j, k + 1);
+                        let v101 = idx(i + 1, j, k + 1);
+                        let v011 = idx(i, j + 1, k + 1);
+                        let v111 = idx(i + 1, j + 1, k + 1);
+                        let tets = [
+                            [v000, v100, v110, v111],
+                            [v000, v110, v010, v111],
+                            [v000, v010, v011, v111],
+                            [v000, v011, v001, v111],
+                            [v000, v001, v101, v111],
+                            [v000, v101, v100, v111],
+                        ];
+                        for mut tet in tets {
+                            let p = tet.map(|n| Vector3::from(nodes[n].position));
+                            if (p[1] - p[0]).dot(&(p[2] - p[0]).cross(&(p[3] - p[0]))) < 0.0 {
+                                tet.swap(2, 3);
+                            }
+                            elements.push(TetElement::new(elements.len(), tet));
+                        }
+                    }
+                }
+            }
+            TetrahedralMesh::new(nodes, elements)
+        };
+
+        let make_runtime = |body_idx: usize, part_id: &str, mesh: TetrahedralMesh, j2: J2MaterialParams, density: f64| -> BodyRuntime {
+            let dyn_elems = DynamicElements::from_mesh(&mesh).unwrap();
+            let elem_vols = dyn_elems.element_volumes();
+            let n_nodes = mesh.node_count();
+            let n_dofs = n_nodes * 3;
+            let n_elems = dyn_elems.element_count();
+            let resolved_bc = BoundaryConditions::new()
+                .resolve_allowing_unconstrained(&mesh)
+                .unwrap();
+            let eye = [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]];
+            let mut rt = BodyRuntime {
+                body_idx,
+                part_id: part_id.to_string(),
+                mesh: mesh.clone(),
+                elements: dyn_elems,
+                element_volumes: elem_vols,
+                material: j2,
+                density_kg_m3: density,
+                boundary: resolved_bc,
+                hubs: Vec::new(),
+                gravity: [0.0, 0.0, 0.0],
+                force_curve: TimeForceCurve::Constant(1.0),
+                damage_params: None,
+                fracture_topology_mode: FractureTopologyMode::ElementErosion,
+                anchored_nodes: HashSet::new(),
+                surface: DeformedSurfaceMesh::from_tetra_mesh(&mesh),
+                mass_matrix: CsrMatrix::from_row_entries(n_dofs, n_dofs, vec![Vec::new(); n_dofs]),
+                rayleigh_k0: None,
+                gravity_force: vec![0.0; n_dofs],
+                u: vec![0.0; n_dofs],
+                v: vec![0.0; n_dofs],
+                a: vec![0.0; n_dofs],
+                f_int_prev: vec![0.0; n_dofs],
+                f_ext_prev: vec![0.0; n_dofs],
+                gp_states: vec![GaussPointState::default(); n_elems],
+                gp_rotations: vec![eye; n_elems],
+                damage_states: vec![ElementDamageState::default(); n_elems],
+                active_elements: vec![true; n_elems],
+                active_nodes: vec![true; n_nodes],
+                eroded_elements: Vec::new(),
+                split_faces: HashSet::new(),
+                crack_pairs: Vec::new(),
+                crack_stencils: Vec::new(),
+                last_crack_self_penetration_m: 0.0,
+                last_crack_self_contact_force_n: 0.0,
+                plastic_yield_logged: false,
+                crack_init_logged: false,
+                cumulative_fracture_energy_j: 0.0,
+                next_fragment_counter: 0,
+            };
+            rt.rebuild_mass_and_gravity(MassMatrixKind::Lumped);
+            rt
+        };
+
+        let reg = MaterialRegistry::new();
+        let steel = reg.get("steel_structural_aisi1020").unwrap().clone();
+        let j2 = J2MaterialParams::from_material(&steel).unwrap();
+
+        // Two identical slabs separated by 30 mm (> 2.6 * h ~ 22 mm) in reference space:
+        // lower slab y in [0.0, 0.006], upper slab y in [0.036, 0.042].
+        let lower_mesh = make_block([0.0, 0.0, 0.0], [0.024, 0.006, 0.016], 3, 1, 2);
+        let upper_mesh = make_block([0.0, 0.036, 0.0], [0.024, 0.006, 0.016], 3, 1, 2);
+
+        // Combined single mesh containing both slabs so `body_a == body_b == 0` exercises the
+        // `is_self_contact` branch with identical nodal geometry to the two-body control.
+        let n_lower = lower_mesh.node_count();
+        let mut combined_nodes = lower_mesh.nodes.clone();
+        for (idx, n) in upper_mesh.nodes.iter().enumerate() {
+            combined_nodes.push(TetNode::new(n_lower + idx, n.position));
+        }
+        let mut combined_elems = lower_mesh.elements.clone();
+        for (idx, e) in upper_mesh.elements.iter().enumerate() {
+            combined_elems.push(TetElement::new(
+                lower_mesh.elements.len() + idx,
+                e.node_indices.map(|nid| nid + n_lower),
+            ));
+        }
+        let combined_mesh = TetrahedralMesh::new(combined_nodes, combined_elems);
+
+        // Shift upper slab down by 30.2 mm -> 0.2 mm interpenetration (y_upper_bot = 0.0058 < 0.006).
+        let overlap_dy = -0.0302_f64;
+        let mut u_self_overlap = vec![0.0; combined_mesh.node_count() * 3];
+        for nid in n_lower..combined_mesh.node_count() {
+            u_self_overlap[3 * nid + 1] = overlap_dy;
+        }
+
+        let mut rt_self = make_runtime(0, "self_body", combined_mesh.clone(), j2, steel.density_kg_m3);
+        rt_self.surface.update_from_displacements(&rt_self.mesh, &u_self_overlap);
+
+        let self_pair = [ContactPairSpec::DeformablePair {
+            body_a: 0,
+            body_b: 0,
+            friction_coeff: 0.0,
+            symmetric: false,
+            slave_a_nodes: None,
+            slave_b_nodes: None,
+            search_distance: Some(0.004),
+            max_normal_dot: None,
+        }];
+        let opts = HhtOptions {
+            initial_overlap_mode: InitialContactOverlapMode::Offset,
+            ..HhtOptions::default()
+        };
+
+        // 1. detect_initial_contact_overlaps (`is_self_contact` branch) detects the 0.2 mm overlap.
+        let bodies_self = [rt_self];
+        let mut overlap_state = detect_initial_contact_overlaps(&bodies_self, &self_pair, &opts);
+        assert!(
+            overlap_state.overlapping_node_count >= 8 && !overlap_state.offsets.is_empty(),
+            "Expected self-contact overlap detection on both opposing faces, got count={}, offsets={}",
+            overlap_state.overlapping_node_count,
+            overlap_state.offsets.len()
+        );
+        assert!(
+            (overlap_state.max_initial_penetration_m - 2e-4).abs() < 1e-6,
+            "Expected max_initial_penetration_m ≈ 2e-4 m, got {:.6e}",
+            overlap_state.max_initial_penetration_m
+        );
+
+        // 2. decay_initial_contact_overlaps_after_step (`is_self_contact` branch) shrinks/clears
+        // offsets once the slabs separate back to reference coordinates.
+        let mut bodies_separated = bodies_self;
+        let u_zero_self = vec![0.0; combined_mesh.node_count() * 3];
+        bodies_separated[0]
+            .surface
+            .update_from_displacements(&bodies_separated[0].mesh, &u_zero_self);
+        decay_initial_contact_overlaps_after_step(&bodies_separated, &self_pair, &mut overlap_state);
+        assert!(
+            overlap_state.offsets.is_empty(),
+            "Expected self-contact overlap offsets to clear after separation, remaining={}",
+            overlap_state.offsets.len()
+        );
+
+        // 3. evaluate_dynamic_contacts: verify `pass_weight = 0.5` in self-contact (`symmetric: false`)
+        // matches two-body `symmetric: true` (0.5) and equals exactly half of one-pass `symmetric: false` (1.0).
+        let dof_self = DynamicDofSystem::build(&bodies_separated, None);
+        let v_zero_self = vec![vec![0.0; combined_mesh.node_count() * 3]];
+        let mut f_res_self = vec![vec![0.0; combined_mesh.node_count() * 3]];
+        let mut rows_dummy = Vec::new();
+        let (forces_self, energy_self) = evaluate_dynamic_contacts(
+            &bodies_separated,
+            &self_pair,
+            &[u_self_overlap.clone()],
+            &v_zero_self,
+            opts.dt_initial_s,
+            0.0,
+            0.0,
+            &opts,
+            None,
+            &dof_self.dof_maps,
+            false,
+            0.0,
+            &mut f_res_self,
+            &mut rows_dummy,
+            None,
+            None,
+        );
+        assert!(!forces_self.is_empty(), "Expected active self-contact points");
+        let sum_up_self: f64 = forces_self
+            .iter()
+            .filter(|cf| cf.normal[1] > 0.5)
+            .map(|cf| cf.normal_force_n)
+            .sum();
+        let sum_down_self: f64 = forces_self
+            .iter()
+            .filter(|cf| cf.normal[1] < -0.5)
+            .map(|cf| cf.normal_force_n)
+            .sum();
+        assert!(
+            sum_up_self > 10.0 && (sum_up_self - sum_down_self).abs() / sum_up_self < 1e-12,
+            "Self-contact must produce balanced opposing forces (+Y={sum_up_self:.3e}, -Y={sum_down_self:.3e})"
+        );
+        // Newton's 3rd law: total resisting force summed across all nodes in the self-contact body is zero.
+        let net_res_y: f64 = (0..combined_mesh.node_count())
+            .map(|nid| f_res_self[0][3 * nid + 1])
+            .sum();
+        assert!(
+            net_res_y.abs() <= 1e-10 * sum_up_self,
+            "Net self-contact resisting force must vanish by Newton's 3rd law, got {net_res_y:.3e}"
+        );
+
+        // Two-body control (body 0 = upper slab, body 1 = lower slab)
+        let bodies_two = [
+            make_runtime(0, "upper", upper_mesh.clone(), j2, steel.density_kg_m3),
+            make_runtime(1, "lower", lower_mesh.clone(), j2, steel.density_kg_m3),
+        ];
+        let dof_two = DynamicDofSystem::build(&bodies_two, None);
+        let u_two = vec![
+            vec![0.0, overlap_dy, 0.0]
+                .into_iter()
+                .cycle()
+                .take(upper_mesh.node_count() * 3)
+                .collect(),
+            vec![0.0; lower_mesh.node_count() * 3],
+        ];
+        let v_two = vec![
+            vec![0.0; upper_mesh.node_count() * 3],
+            vec![0.0; lower_mesh.node_count() * 3],
+        ];
+
+        let mut f_res_one_pass = vec![
+            vec![0.0; upper_mesh.node_count() * 3],
+            vec![0.0; lower_mesh.node_count() * 3],
+        ];
+        let pair_one_pass = [ContactPairSpec::DeformablePair {
+            body_a: 0,
+            body_b: 1,
+            friction_coeff: 0.0,
+            symmetric: false,
+            slave_a_nodes: None,
+            slave_b_nodes: None,
+            search_distance: Some(0.004),
+            max_normal_dot: None,
+        }];
+        let (forces_one_pass, energy_one_pass) = evaluate_dynamic_contacts(
+            &bodies_two,
+            &pair_one_pass,
+            &u_two,
+            &v_two,
+            opts.dt_initial_s,
+            0.0,
+            0.0,
+            &opts,
+            None,
+            &dof_two.dof_maps,
+            false,
+            0.0,
+            &mut f_res_one_pass,
+            &mut rows_dummy,
+            None,
+            None,
+        );
+        let sum_up_one_pass: f64 = forces_one_pass
+            .iter()
+            .filter(|cf| cf.normal[1] > 0.5)
+            .map(|cf| cf.normal_force_n)
+            .sum();
+
+        let mut f_res_sym = vec![
+            vec![0.0; upper_mesh.node_count() * 3],
+            vec![0.0; lower_mesh.node_count() * 3],
+        ];
+        let pair_sym = [ContactPairSpec::DeformablePair {
+            body_a: 0,
+            body_b: 1,
+            friction_coeff: 0.0,
+            symmetric: true,
+            slave_a_nodes: None,
+            slave_b_nodes: None,
+            search_distance: Some(0.004),
+            max_normal_dot: None,
+        }];
+        let (_, energy_sym) = evaluate_dynamic_contacts(
+            &bodies_two,
+            &pair_sym,
+            &u_two,
+            &v_two,
+            opts.dt_initial_s,
+            0.0,
+            0.0,
+            &opts,
+            None,
+            &dof_two.dof_maps,
+            false,
+            0.0,
+            &mut f_res_sym,
+            &mut rows_dummy,
+            None,
+            None,
+        );
+
+        let ratio = sum_up_self / sum_up_one_pass;
+        assert!(
+            (ratio - 0.5).abs() < 1e-12,
+            "Self-contact pass_weight must be exactly 0.5 of single-pass weight: ratio={ratio:.12}"
+        );
+        assert!(
+            (energy_self - energy_sym).abs() / energy_sym.max(1e-18) < 1e-12
+                && (energy_self - energy_one_pass).abs() / energy_one_pass.max(1e-18) < 1e-12,
+            "Self-contact total interface strain energy ({energy_self:.6e}) must match two-body contact ({energy_sym:.6e}, {energy_one_pass:.6e})"
+        );
+    }
 }

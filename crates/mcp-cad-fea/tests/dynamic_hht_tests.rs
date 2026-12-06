@@ -1770,3 +1770,440 @@ fn test_p5_t57_dynamic_hht_face_splitting_tet10_crack_open_and_closure() {
     );
 }
 
+/// Helper to build a structured deformable U-profile TET4 mesh with non-uniform axis grids
+/// (`i < web_cols` web, `j < lower_rows` lower arm, `j >= ny - upper_rows` upper arm).
+fn make_u_profile_grid_tet4(
+    xs: &[f64],
+    ys: &[f64],
+    zs: &[f64],
+    web_cols: usize,
+    lower_rows: usize,
+    upper_rows: usize,
+) -> TetrahedralMesh {
+    let nx = xs.len() - 1;
+    let ny = ys.len() - 1;
+    let nz = zs.len() - 1;
+    let mut node_map: std::collections::HashMap<(usize, usize, usize), usize> =
+        std::collections::HashMap::new();
+    let mut nodes = Vec::new();
+    let mut raw_tets = Vec::new();
+    {
+        let mut get_node = |i: usize, j: usize, k: usize| -> usize {
+            if let Some(&id) = node_map.get(&(i, j, k)) {
+                return id;
+            }
+            let id = nodes.len();
+            nodes.push(TetNode {
+                id,
+                position: [xs[i], ys[j], zs[k]],
+            });
+            node_map.insert((i, j, k), id);
+            id
+        };
+        for k in 0..nz {
+            for j in 0..ny {
+                for i in 0..nx {
+                    if !(i < web_cols || j < lower_rows || j >= ny - upper_rows) {
+                        continue;
+                    }
+                    let v000 = get_node(i, j, k);
+                    let v100 = get_node(i + 1, j, k);
+                    let v010 = get_node(i, j + 1, k);
+                    let v110 = get_node(i + 1, j + 1, k);
+                    let v001 = get_node(i, j, k + 1);
+                    let v101 = get_node(i + 1, j, k + 1);
+                    let v011 = get_node(i, j + 1, k + 1);
+                    let v111 = get_node(i + 1, j + 1, k + 1);
+                    raw_tets.extend([
+                        [v000, v100, v110, v111],
+                        [v000, v110, v010, v111],
+                        [v000, v010, v011, v111],
+                        [v000, v011, v001, v111],
+                        [v000, v001, v101, v111],
+                        [v000, v101, v100, v111],
+                    ]);
+                }
+            }
+        }
+    }
+
+    let mut elements = Vec::with_capacity(raw_tets.len());
+    for mut tet in raw_tets {
+        let p = tet.map(|n| nalgebra::Vector3::from(nodes[n].position));
+        if (p[1] - p[0]).dot(&(p[2] - p[0]).cross(&(p[3] - p[0]))) < 0.0 {
+            tet.swap(2, 3);
+        }
+        elements.push(TetElement {
+            id: elements.len(),
+            node_indices: tet,
+        });
+    }
+
+    TetrahedralMesh {
+        nodes,
+        elements,
+        tet10_elements: Vec::new(),
+        boundary_conforming: false,
+    }
+}
+
+#[test]
+fn test_p5_t102_dynamic_hht_u_profile_self_contact_prevents_interpenetration() {
+    let reg = MaterialRegistry::new();
+    let nylon = reg.get("nylon_pa12").expect("nylon_pa12 in registry").clone();
+    let j2 = J2MaterialParams::from_material(&nylon).expect("valid nylon J2 params");
+
+    // Deformable U-profile C-bracket:
+    // - Lower arm: y in [0.000, 0.012] m (12 mm thick), fixed at bottom (y = 0)
+    // - Air gap:   y in [0.012, 0.028] m (16 mm > 2.6 * h ~ 14.5 mm so min_ref_dist allows self-contact)
+    // - Upper arm: y in [0.028, 0.034] m (6 mm < min_ref_dist so upper arm's own top face is filtered)
+    // - Width (Z): 16 mm (> max_search) so opposing Z side-walls cannot cross-pair across the thickness
+    let xs = [0.0, 0.004, 0.008, 0.012, 0.016, 0.020, 0.024, 0.028, 0.032, 0.036, 0.040, 0.044];
+    let ys = [0.0, 0.004, 0.008, 0.012, 0.017, 0.022, 0.028, 0.034];
+    let zs = [0.0, 0.008, 0.016];
+    let mesh = make_u_profile_grid_tet4(&xs, &ys, &zs, 2, 3, 1);
+
+    let upper_inner_nodes: Vec<usize> = mesh
+        .nodes
+        .iter()
+        .filter(|n| n.position[0] >= 0.020 - 1e-9 && (n.position[1] - 0.028).abs() < 1e-9)
+        .map(|n| n.id)
+        .collect();
+    let upper_tip_nodes: Vec<usize> = mesh
+        .nodes
+        .iter()
+        .filter(|n| n.position[0] >= 0.024 - 1e-9 && (n.position[1] - 0.034).abs() < 1e-9)
+        .map(|n| n.id)
+        .collect();
+    assert!(!upper_inner_nodes.is_empty());
+    assert!(!upper_tip_nodes.is_empty());
+
+    let mut bcs = BoundaryConditions::new();
+    bcs.fix_aabb_face(AabbFace::MinY, 1e-6);
+    let total_tip_force_n = -1800.0;
+    let f_per_node = total_tip_force_n / (upper_tip_nodes.len() as f64);
+    for &nid in &upper_tip_nodes {
+        bcs.add_nodal_force(nid, [0.0, f_per_node, 0.0]);
+    }
+    let force_curve = TimeForceCurve::Ramp {
+        duration_s: 0.0008,
+    };
+
+    let opts = HhtOptions {
+        alpha: -0.05,
+        total_time_s: 0.0025,
+        dt_initial_s: 2.5e-5,
+        dt_min_s: 1.0e-6,
+        dt_max_s: 2.5e-5,
+        mass_matrix_kind: MassMatrixKind::Lumped,
+        rayleigh_mass_alpha: 60.0,
+        rayleigh_stiffness_beta: 1e-5,
+        corotated: true,
+        enable_plasticity: false,
+        enable_fracture: false,
+        max_newton_iterations: 40,
+        contact_penalty_scale: 6.0,
+        output_interval_s: 0.0,
+        max_frames: 150,
+        ..HhtOptions::default()
+    };
+
+    // 1. Contact-free baseline: without self-contact, the upper arm penetrates deep into the lower arm.
+    let body_no_contact =
+        DynamicBodySpec::new("u_profile_free", mesh.clone(), j2, nylon.density_kg_m3)
+            .with_boundary(bcs.clone())
+            .with_force_curve(force_curve);
+    let report_no_contact =
+        solve_dynamic_hht_coupled(vec![body_no_contact], &[], opts, None::<fn(_)>, None)
+            .expect("Contact-free U-profile solve must succeed");
+    let min_y_no_contact = report_no_contact
+        .frames
+        .iter()
+        .flat_map(|f| {
+            upper_inner_nodes
+                .iter()
+                .map(|&nid| f.bodies[0].deformed_positions[nid][1])
+        })
+        .fold(f64::INFINITY, f64::min);
+    assert!(
+        min_y_no_contact < 0.009,
+        "Without self-contact, upper arm must cross lower-arm top face (y=0.012), got min_y={min_y_no_contact:.6}"
+    );
+
+    // 2. Self-contact enabled (`body_a == body_b == 0`, `symmetric: false` -> `pass_weight = 0.5`).
+    let body_self = DynamicBodySpec::new("u_profile_self", mesh, j2, nylon.density_kg_m3)
+        .with_boundary(bcs)
+        .with_force_curve(force_curve);
+    let self_pairs = [ContactPairSpec::DeformablePair {
+        body_a: 0,
+        body_b: 0,
+        friction_coeff: 0.1,
+        symmetric: false,
+        slave_a_nodes: None,
+        slave_b_nodes: None,
+        search_distance: Some(0.005),
+        max_normal_dot: None,
+    }];
+    let report_self =
+        solve_dynamic_hht_coupled(vec![body_self], &self_pairs, opts, None::<fn(_)>, None)
+            .expect("Self-contact U-profile HHT-alpha solve must succeed");
+
+    assert!(!report_self.cancelled);
+    let last = report_self.frames.last().expect("final frame");
+    assert!(
+        last.bodies[0]
+            .displacements
+            .iter()
+            .all(|u| u.iter().all(|v| v.is_finite())),
+        "All final nodal displacements must remain finite"
+    );
+
+    let min_y_self = report_self
+        .frames
+        .iter()
+        .flat_map(|f| {
+            upper_inner_nodes
+                .iter()
+                .map(|&nid| f.bodies[0].deformed_positions[nid][1])
+        })
+        .fold(f64::INFINITY, f64::min);
+    assert!(
+        min_y_self > 0.0110 && min_y_self > min_y_no_contact + 0.002,
+        "Self-contact must prevent interpenetration with lower arm (y=0.012): min_y_self={min_y_self:.6} vs min_y_no_contact={min_y_no_contact:.6}"
+    );
+
+    // Verify self-contact force telemetry: `slave_body == 0 && master_body == Some(0)` with
+    // significant repulsive normal contact force and bounded penetration.
+    let mut peak_contact_force_n = 0.0_f64;
+    let mut max_penetration_m = 0.0_f64;
+    for frame in &report_self.frames {
+        let mut frame_up = 0.0_f64;
+        for cf in &frame.contact_forces {
+            assert_eq!(cf.slave_body, 0);
+            assert_eq!(cf.master_body, Some(0));
+            max_penetration_m = max_penetration_m.max(cf.penetration_m);
+            if cf.normal[1] > 0.5 {
+                frame_up += cf.normal_force_n;
+            }
+        }
+        peak_contact_force_n = peak_contact_force_n.max(frame_up);
+    }
+    assert!(
+        peak_contact_force_n > 100.0,
+        "Self-contact must activate repulsive +Y contact force on bent upper arm (> 100 N), got {peak_contact_force_n:.1} N"
+    );
+    assert!(
+        max_penetration_m < 8e-4,
+        "Self-contact penalty must bound penetration (< 0.8 mm), got {max_penetration_m:.3e} m"
+    );
+}
+
+#[test]
+fn test_p5_t102_dynamic_hht_self_contact_symmetric_pass_weight_half() {
+    let reg = MaterialRegistry::new();
+    let steel = reg
+        .get("steel_structural_aisi1020")
+        .expect("steel in registry")
+        .clone();
+    let j2 = J2MaterialParams::from_material(&steel).expect("valid steel J2 params");
+
+    // Two identical opposing slabs separated by 26 mm (> 2.6 * h ~ 22.9 mm) in reference space:
+    // lower slab y in [0.000, 0.006], upper slab y in [0.032, 0.038].
+    let lower_mesh = make_structured_box_mesh([0.0, 0.0, 0.0], [0.024, 0.006, 0.016], 3, 1, 2);
+    let upper_mesh = make_structured_box_mesh([0.0, 0.032, 0.0], [0.024, 0.006, 0.016], 3, 1, 2);
+
+    // Combined single-body mesh for `body_a == body_b == 0` self-contact.
+    let n_lower = lower_mesh.node_count();
+    let mut combined_nodes = lower_mesh.nodes.clone();
+    for (idx, n) in upper_mesh.nodes.iter().enumerate() {
+        combined_nodes.push(TetNode::new(n_lower + idx, n.position));
+    }
+    let mut combined_elems = lower_mesh.elements.clone();
+    for (idx, e) in upper_mesh.elements.iter().enumerate() {
+        combined_elems.push(TetElement::new(
+            lower_mesh.elements.len() + idx,
+            e.node_indices.map(|nid| nid + n_lower),
+        ));
+    }
+    let combined_mesh = TetrahedralMesh::new(combined_nodes, combined_elems);
+
+    let lower_fix_nodes: Vec<usize> = lower_mesh
+        .nodes
+        .iter()
+        .filter(|n| n.position[1] <= 1e-9)
+        .map(|n| n.id)
+        .collect();
+    let upper_drive_nodes_local: Vec<usize> = upper_mesh
+        .nodes
+        .iter()
+        .filter(|n| (n.position[1] - 0.038).abs() < 1e-9)
+        .map(|n| n.id)
+        .collect();
+    let upper_drive_nodes_self: Vec<usize> = upper_drive_nodes_local
+        .iter()
+        .map(|&id| id + n_lower)
+        .collect();
+
+    let mut bcs_self = BoundaryConditions::new();
+    bcs_self.fix_nodes(lower_fix_nodes.clone());
+    let body_self = DynamicBodySpec::new("self_slabs", combined_mesh, j2, steel.density_kg_m3)
+        .with_boundary(bcs_self)
+        .with_hub_coupling(DynamicHubCoupling::Prismatic {
+            name: Some("upper_platen".to_string()),
+            axis: [0.0, 1.0, 0.0],
+            selector: HubNodeSelector::Nodes(upper_drive_nodes_self),
+            drive: DynamicPrismaticDrive::PrescribedVelocity {
+                velocity_m_s: -20.5,
+                initial_displacement_m: 0.0,
+                ramp_duration_s: 0.0,
+                limits: None,
+            },
+            lock_transverse: true,
+        });
+
+    let opts = HhtOptions {
+        alpha: -0.05,
+        total_time_s: 0.0013,
+        dt_initial_s: 5.0e-5,
+        dt_min_s: 5.0e-6,
+        dt_max_s: 5.0e-5,
+        mass_matrix_kind: MassMatrixKind::Lumped,
+        corotated: false,
+        enable_plasticity: false,
+        enable_fracture: false,
+        contact_penalty_scale: 2.0,
+        output_interval_s: 0.0,
+        max_frames: 50,
+        ..HhtOptions::default()
+    };
+
+    // 1. Self-contact (`body_a == body_b == 0`, `symmetric: false` -> `pass_weight = 0.5`).
+    let self_pairs = [ContactPairSpec::DeformablePair {
+        body_a: 0,
+        body_b: 0,
+        friction_coeff: 0.0,
+        symmetric: false,
+        slave_a_nodes: None,
+        slave_b_nodes: None,
+        search_distance: Some(0.004),
+        max_normal_dot: None,
+    }];
+    let report_self =
+        solve_dynamic_hht_coupled(vec![body_self], &self_pairs, opts, None::<fn(_)>, None)
+            .expect("Flat self-contact solve must succeed");
+    let last_self = report_self.frames.last().expect("final self-contact frame");
+    let up_self: f64 = last_self
+        .contact_forces
+        .iter()
+        .filter(|cf| cf.normal[1] > 0.5)
+        .map(|cf| cf.normal_force_n)
+        .sum();
+    let down_self: f64 = last_self
+        .contact_forces
+        .iter()
+        .filter(|cf| cf.normal[1] < -0.5)
+        .map(|cf| cf.normal_force_n)
+        .sum();
+    assert!(
+        up_self > 1e4 && down_self > 1e4,
+        "Flat self-contact must activate opposing forces on both faces: up={up_self:.1} N, down={down_self:.1} N"
+    );
+    assert!(
+        (up_self - down_self).abs() / up_self < 1e-4,
+        "Self-contact opposing forces must match symmetrically: up={up_self:.3e}, down={down_self:.3e}"
+    );
+
+    // 2. Two-body controls: `symmetric: true` (pass_weight = 0.5) and `symmetric: false` (pass_weight = 1.0).
+    let make_two_bodies = || {
+        let mut bcs_lower = BoundaryConditions::new();
+        bcs_lower.fix_nodes(lower_fix_nodes.clone());
+        let body_lower = DynamicBodySpec::new("lower", lower_mesh.clone(), j2, steel.density_kg_m3)
+            .with_boundary(bcs_lower);
+        let body_upper = DynamicBodySpec::new("upper", upper_mesh.clone(), j2, steel.density_kg_m3)
+            .with_hub_coupling(DynamicHubCoupling::Prismatic {
+                name: Some("upper_platen".to_string()),
+                axis: [0.0, 1.0, 0.0],
+                selector: HubNodeSelector::Nodes(upper_drive_nodes_local.clone()),
+                drive: DynamicPrismaticDrive::PrescribedVelocity {
+                    velocity_m_s: -20.5,
+                    initial_displacement_m: 0.0,
+                    ramp_duration_s: 0.0,
+                    limits: None,
+                },
+                lock_transverse: true,
+            });
+        vec![body_upper, body_lower]
+    };
+
+    let two_sym_pairs = [ContactPairSpec::DeformablePair {
+        body_a: 0,
+        body_b: 1,
+        friction_coeff: 0.0,
+        symmetric: true,
+        slave_a_nodes: None,
+        slave_b_nodes: None,
+        search_distance: Some(0.004),
+        max_normal_dot: None,
+    }];
+    let report_two_sym = solve_dynamic_hht_coupled(
+        make_two_bodies(),
+        &two_sym_pairs,
+        opts,
+        None::<fn(_)>,
+        None,
+    )
+    .expect("Two-body symmetric contact solve must succeed");
+    let up_two_sym: f64 = report_two_sym
+        .frames
+        .last()
+        .expect("final two_sym frame")
+        .contact_forces
+        .iter()
+        .filter(|cf| cf.normal[1] > 0.5)
+        .map(|cf| cf.normal_force_n)
+        .sum();
+
+    let two_one_pass_pairs = [ContactPairSpec::DeformablePair {
+        body_a: 0,
+        body_b: 1,
+        friction_coeff: 0.0,
+        symmetric: false,
+        slave_a_nodes: None,
+        slave_b_nodes: None,
+        search_distance: Some(0.004),
+        max_normal_dot: None,
+    }];
+    let report_one_pass = solve_dynamic_hht_coupled(
+        make_two_bodies(),
+        &two_one_pass_pairs,
+        opts,
+        None::<fn(_)>,
+        None,
+    )
+    .expect("Two-body single-pass contact solve must succeed");
+    let last_one_pass = report_one_pass.frames.last().expect("final one-pass frame");
+    let up_one_pass: f64 = last_one_pass
+        .contact_forces
+        .iter()
+        .filter(|cf| cf.normal[1] > 0.5)
+        .map(|cf| cf.normal_force_n)
+        .sum();
+    let down_one_pass: f64 = last_one_pass
+        .contact_forces
+        .iter()
+        .filter(|cf| cf.normal[1] < -0.5)
+        .map(|cf| cf.normal_force_n)
+        .sum();
+    assert_eq!(down_one_pass, 0.0);
+
+    assert!(
+        (up_self - up_two_sym).abs() / up_two_sym < 1e-2,
+        "Self-contact pass_weight = 0.5 must match symmetric two-body pass within 1%: up_self={up_self:.3e} vs up_two_sym={up_two_sym:.3e}"
+    );
+    let ratio_vs_one_pass = up_self / up_one_pass;
+    assert!(
+        (ratio_vs_one_pass - 0.5).abs() < 0.02,
+        "Self-contact per-pass force must be ~0.5 of one-pass contact force: ratio={ratio_vs_one_pass:.4} (up_self={up_self:.3e}, up_one_pass={up_one_pass:.3e})"
+    );
+}
+
