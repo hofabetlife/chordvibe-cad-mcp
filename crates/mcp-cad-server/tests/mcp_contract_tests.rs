@@ -14825,3 +14825,134 @@ async fn test_mcp_p5_t111_export_stl_early_strict_validation_and_sandbox_contrac
 
     let _ = std::fs::remove_dir_all(&tmp_dir);
 }
+
+#[tokio::test]
+async fn test_mcp_p5_t115_strict_length_unit_string_validation() {
+    let state = EngineState::new()
+        .expect("EngineState initialization failed")
+        .into_shared();
+
+    let mut rpc_id = 11500_i64;
+    let mut call_tool = |name: &'static str, arguments: Value| {
+        rpc_id += 1;
+        let id = rpc_id;
+        let st = std::sync::Arc::clone(&state);
+        async move {
+            rpc_call(
+                &st,
+                json!({
+                    "jsonrpc": "2.0",
+                    "id": id,
+                    "method": "tools/call",
+                    "params": {
+                        "name": name,
+                        "arguments": arguments
+                    }
+                }),
+            )
+            .await
+        }
+    };
+
+    // Setup two box parts and a revolute joint so all tools have valid targets
+    for (part_id, pos_x) in [("part_a_t115", 0.0), ("part_b_t115", 30.0)] {
+        let r_create = call_tool(
+            "create_part",
+            json!({ "part_id": part_id, "name": part_id, "material": "steel_structural_aisi1020" }),
+        )
+        .await;
+        assert_ne!(r_create["result"]["isError"], json!(true));
+        let r_prim = call_tool(
+            "add_feature_primitive",
+            json!({
+                "part_id": part_id,
+                "primitive_type": "box",
+                "params": { "width": 10.0, "height": 10.0, "depth": 10.0, "position": [pos_x, 0.0, 0.0] }
+            }),
+        )
+        .await;
+        assert_ne!(r_prim["result"]["isError"], json!(true));
+    }
+
+    let r_joint = call_tool(
+        "create_joint",
+        json!({
+            "joint_id": "j_t115",
+            "joint_type": "revolute",
+            "part_a": "ground",
+            "part_b": "part_a_t115",
+            "axis": [0.0, 0.0, 1.0]
+        }),
+    )
+    .await;
+    assert_ne!(r_joint["result"]["isError"], json!(true));
+
+    // Non-null non-string length_unit values must be rejected with INVALID_ARGUMENT (param = "length_unit")
+    let tool_calls: Vec<(&'static str, Value)> = vec![
+        ("list_parts", json!({})),
+        ("get_feature_tree", json!({ "part_id": "part_a_t115" })),
+        (
+            "add_feature_primitive",
+            json!({
+                "part_id": "part_a_t115",
+                "primitive_type": "box",
+                "params": { "width": 5.0, "height": 5.0, "depth": 5.0, "length_unit": null }
+            }),
+        ),
+        (
+            "boolean_difference",
+            json!({ "target_part_id": "part_a_t115", "tool_part_id": "part_b_t115" }),
+        ),
+        ("validate_mesh", json!({ "part_id": "part_a_t115" })),
+        (
+            "create_joint",
+            json!({
+                "joint_id": "j_t115_bad",
+                "joint_type": "prismatic",
+                "part_a": "ground",
+                "part_b": "part_b_t115",
+                "axis": [1.0, 0.0, 0.0]
+            }),
+        ),
+        ("analyze_mechanism", json!({})),
+        ("check_interference", json!({})),
+        (
+            "sweep_joint",
+            json!({ "joint_id": "j_t115", "from": 0.0, "to": 30.0, "steps": 3 }),
+        ),
+        ("optimize_feature_tree", json!({ "part_id": "part_a_t115", "apply": false })),
+        ("get_simulation_metrics_json", json!({})),
+        ("set_units", json!({})),
+    ];
+
+    for (tool_name, base_args) in &tool_calls {
+        for bad_unit in [json!(["mm"]), json!(123), json!(true), json!({})] {
+            let mut args = base_args.clone();
+            args.as_object_mut()
+                .unwrap()
+                .insert("length_unit".to_string(), bad_unit.clone());
+            let resp = call_tool(tool_name, args).await;
+            assert_eq!(
+                resp["result"]["isError"],
+                json!(true),
+                "{tool_name} must reject length_unit={bad_unit}: {resp:?}"
+            );
+            let env = parse_error_envelope(&resp);
+            assert_eq!(env.error.code, "INVALID_ARGUMENT", "{tool_name} {bad_unit}");
+            assert_eq!(
+                env.error.param.as_deref(),
+                Some("length_unit"),
+                "{tool_name} {bad_unit}: {env:?}"
+            );
+        }
+    }
+
+    // Valid length_unit = null (falls back to session "mm") and "m"
+    let ok_null = call_tool("list_parts", json!({ "length_unit": null })).await;
+    assert_ne!(ok_null["result"]["isError"], json!(true));
+    assert_eq!(parse_content(&ok_null)["length_unit"], "mm");
+
+    let ok_m = call_tool("list_parts", json!({ "length_unit": "m" })).await;
+    assert_ne!(ok_m["result"]["isError"], json!(true));
+    assert_eq!(parse_content(&ok_m)["length_unit"], "m");
+}

@@ -646,6 +646,27 @@ function resolveOptionalPartNameArg(
   return defaultName;
 }
 
+function parseLengthUnitArg(
+  raw: unknown,
+  defaultUnit: 'mm' | 'm' = 'mm'
+): 'mm' | 'm' {
+  if (raw === undefined || raw === null) {
+    return defaultUnit;
+  }
+  if (typeof raw !== 'string') {
+    throw new Error(
+      `INVALID_ARGUMENT: 'length_unit' must be a string ('mm' or 'm'), got ${typeof raw}`
+    );
+  }
+  const normalizedUnit = raw.toLowerCase();
+  if (normalizedUnit !== 'mm' && normalizedUnit !== 'm') {
+    throw new Error(
+      `INVALID_ARGUMENT: Unsupported length_unit '${raw}'. Supported: mm, m`
+    );
+  }
+  return normalizedUnit;
+}
+
 /**
  * Pure, transactional MCP tool executor that operates on EngineStateSnapshot.
  * Matches all 27 tools in crates/mcp-cad-server with atomic rollback on error (BUG-008, BUG-009, BUG-010).
@@ -682,10 +703,7 @@ export function executeMcpToolOnEngineState(
 
   switch (toolName) {
     case 'list_parts': {
-      const rawUnit = String(params.length_unit ?? 'mm').toLowerCase();
-      if (rawUnit !== 'mm' && rawUnit !== 'm') {
-        throw new Error(`Unsupported length_unit '${rawUnit}'. Supported: mm, m`);
-      }
+      const rawUnit = parseLengthUnitArg(params.length_unit);
       const kFromM = rawUnit === 'mm' ? 1000.0 : 1.0;
       const kVol = Math.pow(kFromM, 3);
       response = {
@@ -1042,10 +1060,7 @@ export function executeMcpToolOnEngineState(
     }
 
     case 'get_feature_tree': {
-      const rawUnit = params.length_unit ? String(params.length_unit).toLowerCase() : 'mm';
-      if (rawUnit !== 'mm' && rawUnit !== 'm') {
-        throw new Error(`Invalid length_unit '${params.length_unit}'. Supported: 'mm', 'm'`);
-      }
+      const rawUnit = parseLengthUnitArg(params.length_unit);
       const kFromM = rawUnit === 'mm' ? 1000.0 : 1.0;
       const kArea = Math.pow(kFromM, 2);
       const scaleMeshForTree = (mesh: MeshGeometryData): MeshGeometryData => {
@@ -1130,10 +1145,7 @@ export function executeMcpToolOnEngineState(
         'result_id',
       ]);
 
-      const rawUnit = params.length_unit ? String(params.length_unit).toLowerCase() : 'mm';
-      if (rawUnit !== 'mm' && rawUnit !== 'm') {
-        throw new Error(`Invalid length_unit '${params.length_unit}'. Supported: 'mm', 'm'`);
-      }
+      const rawUnit = parseLengthUnitArg(params.length_unit);
       const kFromM = rawUnit === 'mm' ? 1000.0 : 1.0;
 
       const partA = resolveTargetPart(state, partAId);
@@ -1417,10 +1429,7 @@ export function executeMcpToolOnEngineState(
     }
 
     case 'validate_mesh': {
-      const rawUnit = params.length_unit ? String(params.length_unit).toLowerCase() : 'mm';
-      if (rawUnit !== 'mm' && rawUnit !== 'm') {
-        throw new Error(`Invalid length_unit '${params.length_unit}'. Supported: 'mm', 'm'`);
-      }
+      const rawUnit = parseLengthUnitArg(params.length_unit);
       const kFromM = rawUnit === 'mm' ? 1000.0 : 1.0;
       const part = resolveTargetPart(state, params.part_id);
       const expectedGenus =
@@ -1767,21 +1776,7 @@ export function executeMcpToolOnEngineState(
         jointId = `joint_${nextIdx}`;
       }
 
-      let rawUnit: 'mm' | 'm' = 'mm';
-      if (params.length_unit !== undefined && params.length_unit !== null) {
-        if (typeof params.length_unit !== 'string') {
-          throw new Error(
-            `create_joint 'length_unit' must be a string ('mm' or 'm'), got ${typeof params.length_unit}`
-          );
-        }
-        const normalizedUnit = params.length_unit.toLowerCase();
-        if (normalizedUnit !== 'mm' && normalizedUnit !== 'm') {
-          throw new Error(
-            `Unsupported length_unit '${params.length_unit}'. Supported: mm, m`
-          );
-        }
-        rawUnit = normalizedUnit;
-      }
+      const rawUnit = parseLengthUnitArg(params.length_unit);
       const kToM = rawUnit === 'm' ? 1.0 : 0.001;
 
       let limitsUnit: 'deg' | 'rad' = 'deg';
@@ -2046,10 +2041,7 @@ export function executeMcpToolOnEngineState(
     }
 
     case 'analyze_mechanism': {
-      const rawUnit = String(params.length_unit ?? 'mm').toLowerCase();
-      if (rawUnit !== 'mm' && rawUnit !== 'm') {
-        throw new Error(`Unsupported length_unit '${rawUnit}'. Supported: mm, m`);
-      }
+      const rawUnit = parseLengthUnitArg(params.length_unit);
       const kLen = rawUnit === 'mm' ? 1000.0 : 1.0;
       const partIds = Array.isArray(params.part_ids)
         ? params.part_ids.map(String)
@@ -2097,10 +2089,7 @@ export function executeMcpToolOnEngineState(
     }
 
     case 'check_interference': {
-      const rawUnit = String(params.length_unit ?? 'mm').toLowerCase();
-      if (rawUnit !== 'mm' && rawUnit !== 'm') {
-        throw new Error(`Unsupported length_unit '${rawUnit}'. Supported: mm, m`);
-      }
+      const rawUnit = parseLengthUnitArg(params.length_unit);
       const kLen = rawUnit === 'mm' ? 1000.0 : 1.0;
       const kVol = Math.pow(kLen, 3);
       const partIds = Array.isArray(params.part_ids)
@@ -2152,10 +2141,7 @@ export function executeMcpToolOnEngineState(
     }
 
     case 'sweep_joint': {
-      const rawLenUnit = String(params.length_unit ?? 'mm').toLowerCase();
-      if (rawLenUnit !== 'mm' && rawLenUnit !== 'm') {
-        throw new Error(`Unsupported length_unit '${rawLenUnit}'. Supported: mm, m`);
-      }
+      const rawLenUnit = parseLengthUnitArg(params.length_unit);
       const rawAngUnit = String(params.angle_unit ?? 'deg').toLowerCase();
       if (rawAngUnit !== 'deg' && rawAngUnit !== 'rad') {
         throw new Error(`Unsupported angle_unit '${rawAngUnit}'. Supported: deg, rad`);
@@ -2589,10 +2575,7 @@ export function executeMcpToolOnEngineState(
     }
 
     case 'get_simulation_metrics_json': {
-      const rawUnit = String(params.length_unit ?? 'mm').toLowerCase();
-      if (rawUnit !== 'mm' && rawUnit !== 'm') {
-        throw new Error(`Unsupported length_unit '${rawUnit}'. Supported: mm, m`);
-      }
+      const rawUnit = parseLengthUnitArg(params.length_unit);
       const kFromM = rawUnit === 'mm' ? 1000.0 : 1.0;
       const kVol = Math.pow(kFromM, 3);
       const partsSummary = state.parts.map((p) => {
@@ -2692,10 +2675,7 @@ export function executeMcpToolOnEngineState(
     }
 
     case 'optimize_feature_tree': {
-      const rawUnit = String(params.length_unit ?? 'mm').toLowerCase();
-      if (rawUnit !== 'mm' && rawUnit !== 'm') {
-        throw new Error(`Unsupported length_unit '${rawUnit}'. Supported: mm, m`);
-      }
+      const rawUnit = parseLengthUnitArg(params.length_unit);
       const kFromM = rawUnit === 'mm' ? 1000.0 : 1.0;
       const kVol = Math.pow(kFromM, 3);
       const part = resolveTargetPart(state, params.part_id);

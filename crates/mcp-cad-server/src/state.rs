@@ -34,6 +34,17 @@ pub enum LengthUnit {
     M,
 }
 
+fn json_value_kind(v: &Value) -> &'static str {
+    match v {
+        Value::Null => "null",
+        Value::Bool(_) => "boolean",
+        Value::Number(_) => "number",
+        Value::String(_) => "string",
+        Value::Array(_) => "array",
+        Value::Object(_) => "object",
+    }
+}
+
 impl LengthUnit {
     /// Parses `"mm"` or `"m"` (case-insensitive) into a `LengthUnit`.
     pub fn parse(s: &str) -> Result<Self, ServerError> {
@@ -42,6 +53,19 @@ impl LengthUnit {
             "m" | "meter" | "meters" | "metre" | "metres" => Ok(Self::M),
             other => Err(ServerError::InvalidArgument(format!(
                 "Unsupported length_unit '{other}'. Supported values are 'mm' and 'm'."
+            ))),
+        }
+    }
+
+    /// Resolves the effective `LengthUnit` from `args["length_unit"]`, falling back to
+    /// `default_unit` only when `"length_unit"` is absent or JSON `null`.
+    pub fn resolve_from_args(args: &Value, default_unit: Self) -> Result<Self, ServerError> {
+        match args.get("length_unit") {
+            None | Some(Value::Null) => Ok(default_unit),
+            Some(Value::String(u_str)) => Self::parse(u_str),
+            Some(other) => Err(ServerError::InvalidArgument(format!(
+                "Invalid 'length_unit': must be a string ('mm' or 'm'), got {}",
+                json_value_kind(other)
             ))),
         }
     }
@@ -289,11 +313,21 @@ impl EngineState {
 
     /// Resolves the effective `LengthUnit` for a tool invocation: uses optional `"length_unit"` override
     /// in `args` if provided, otherwise falls back to `self.length_unit`.
+    /// Rejects non-null, non-string `"length_unit"` values with `ServerError::InvalidArgument`.
     pub fn resolve_length_unit(&self, args: &Value) -> Result<LengthUnit, ServerError> {
-        if let Some(u_str) = args.get("length_unit").and_then(|v| v.as_str()) {
-            LengthUnit::parse(u_str)
+        LengthUnit::resolve_from_args(args, self.length_unit)
+    }
+
+    /// Resolves `"length_unit"` from `params` when non-null, otherwise from `args`, falling back to `self.length_unit`.
+    pub fn resolve_nested_length_unit(
+        &self,
+        params: &Value,
+        args: &Value,
+    ) -> Result<LengthUnit, ServerError> {
+        if params.get("length_unit").is_some_and(|v| !v.is_null()) {
+            self.resolve_length_unit(params)
         } else {
-            Ok(self.length_unit)
+            self.resolve_length_unit(args)
         }
     }
 
@@ -397,6 +431,83 @@ impl EngineState {
     /// Wraps this state into an `Arc<RwLock<EngineState>>`.
     pub fn into_shared(self) -> SharedState {
         Arc::new(RwLock::new(self))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_p5_t115_resolve_length_unit_rejects_non_string_and_allows_null_or_absent() {
+        let state = EngineState::new().expect("EngineState init");
+        assert_eq!(state.length_unit, LengthUnit::Mm);
+
+        // Absent or null falls back to session default
+        assert_eq!(state.resolve_length_unit(&json!({})).unwrap(), LengthUnit::Mm);
+        assert_eq!(
+            state.resolve_length_unit(&json!({ "length_unit": null })).unwrap(),
+            LengthUnit::Mm
+        );
+
+        // Valid strings (case-insensitive)
+        assert_eq!(
+            state.resolve_length_unit(&json!({ "length_unit": "m" })).unwrap(),
+            LengthUnit::M
+        );
+        assert_eq!(
+            state.resolve_length_unit(&json!({ "length_unit": "MM" })).unwrap(),
+            LengthUnit::Mm
+        );
+
+        // Non-null non-string values must fail with InvalidArgument
+        for bad in [
+            json!(["mm"]),
+            json!(["m"]),
+            json!(123),
+            json!(true),
+            json!(false),
+            json!({ "unit": "mm" }),
+        ] {
+            let err = state
+                .resolve_length_unit(&json!({ "length_unit": bad }))
+                .expect_err("Expected non-string length_unit to fail");
+            assert!(
+                matches!(err, ServerError::InvalidArgument(_)),
+                "Expected InvalidArgument, got {err:?}"
+            );
+            let body = err.to_error_body();
+            assert_eq!(body.code, "INVALID_ARGUMENT");
+            assert_eq!(body.param.as_deref(), Some("length_unit"));
+        }
+
+        // Unsupported strings still fail with InvalidArgument
+        for bad_str in ["", "   ", "inch", "cm"] {
+            let err = state
+                .resolve_length_unit(&json!({ "length_unit": bad_str }))
+                .expect_err("Expected unsupported string length_unit to fail");
+            let body = err.to_error_body();
+            assert_eq!(body.code, "INVALID_ARGUMENT");
+            assert_eq!(body.param.as_deref(), Some("length_unit"));
+        }
+
+        // resolve_nested_length_unit: params.length_unit=null falls through to args.length_unit
+        assert_eq!(
+            state
+                .resolve_nested_length_unit(
+                    &json!({ "length_unit": null }),
+                    &json!({ "length_unit": "m" })
+                )
+                .unwrap(),
+            LengthUnit::M
+        );
+        let nested_err = state
+            .resolve_nested_length_unit(
+                &json!({ "length_unit": null }),
+                &json!({ "length_unit": ["mm"] }),
+            )
+            .expect_err("Expected non-string outer length_unit to fail when params.length_unit is null");
+        assert_eq!(nested_err.to_error_body().code, "INVALID_ARGUMENT");
     }
 }
 

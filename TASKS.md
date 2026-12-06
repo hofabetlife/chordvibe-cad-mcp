@@ -1,14 +1,14 @@
 # MCP-CAD: План работ и реестр задач (Backlog)
 
 > **Единый источник правды по архитектуре и принятым решениям:** Все фундаментальные архитектурные решения, таблицы систем координат примитивов, семантика Solid DAG и контракты 43 инструментов MCP перенесены и подробно описаны в **[`PROJECT_CONTEXT.md`](PROJECT_CONTEXT.md)** (разделы 4, 5 и 8).  
-> **Пошаговые отчёты о выполненных задачах (`P0-T1..T12`, `P1-T1..T4`, `P2-T1..T40`, `P3-T1..T24`, `P4-T0..T10`, `P5-T1..T71`, `P5-T73..T90`, `P5-T92..T114`):** хранятся в [`docs/agent_tasks/`](docs/agent_tasks/) и сведены в [Разделе 3](#3-архивный-реестр-выполненных-задач-completed-tasks-p0p5).  
+> **Пошаговые отчёты о выполненных задачах (`P0-T1..T12`, `P1-T1..T4`, `P2-T1..T40`, `P3-T1..T24`, `P4-T0..T10`, `P5-T1..T71`, `P5-T73..T90`, `P5-T92..T115`):** хранятся в [`docs/agent_tasks/`](docs/agent_tasks/) и сведены в [Разделе 3](#3-архивный-реестр-выполненных-задач-completed-tasks-p0p5).  
 > **Текущий статус верификации (06.12.2026):**  
-> - **Последняя выполненная задача — `P5-T114`** (учёт `motorLinearSpeedMs`, нормализация `[max, min]` и проверка конечности `limits` в `evaluateJointLimitStatusTS` / `isZeroRangeLimits` в `src/cad/kinematics.ts`):  
->   - **Rust `mcp-cad-server` (по `P5-T111`)**: `--lib` **103/103 PASS** (`0 failed`), `mcp_contract_tests` **75/75 PASS** (`0 failed`);  
->   - **Rust workspace `clippy` (по `P5-T111`)**: `cargo clippy --workspace --all-targets -- -D warnings`: **0** предупреждений и **0** ошибок во всём workspace (`mcp-cad-core`, `mcp-cad-fea`, `mcp-cad-physics`, `mcp-cad-viewer`, `mcp-cad-server`, exit code `0`);  
->   - **Покрейтовые Rust-тесты**: `mcp-cad-core` (по `P5-T109`): **146/146 PASS** (`0 failed`: `--lib` `89/89`, `csg_invariants` `10/10`, `dag_tests` `16/16`, `primitive_invariants` `25/25`, `tessellation_tests` `6/6`); `mcp-cad-server` (по `P5-T111`): `--lib` **103/103 PASS**, `mcp_contract_tests` **75/75 PASS**; `mcp-cad-fea` (по `P5-T103`): **94/94 PASS** (`4` предсуществующих `#[ignore]`); `mcp-cad-physics`: **47/47**; `mcp-cad-viewer`: **14/14**;  
->   - **TS/Frontend-слой (по `P5-T114`)**: `npm run lint` (`tsc --noEmit`): **0** ошибок во всём проекте; `npx --yes tsx --test --test-name-pattern="verifies P5-T114|verifies P5-T73" src/cad/cad_engine.test.ts`: **2/2 PASS** (`0 failed`); `npm run build`: **PASS**;  
->   - Общий прогон `npm test` (по `P5-T114`, 15 TS-сьютов): **198/198 PASS (`0 failed`, 100% PASS)**; ещё 2 сьюта `reference_views.test.ts` `5/5` и `sculpt_engine.test.ts` `11/11` пока не подключены в `package.json` — заведено как `P5-T117`.
+> - **Последняя выполненная задача — `P5-T115`** (строгий строковый парсинг ненулевого `length_unit` в Rust `LengthUnit::resolve_from_args` / `EngineState::resolve_length_unit` / `resolve_nested_length_unit` / `sse.rs` / `cad.rs` / `recipes.rs` и единый `parseLengthUnitArg` во всех обработчиках TS `src/cad/mcp_dispatcher.ts`):  
+>   - **Rust `mcp-cad-server` (по `P5-T115`)**: `--lib` **104/104 PASS** (`0 failed`), `mcp_contract_tests` **76/76 PASS** (`0 failed`);  
+>   - **Rust workspace `clippy` (по `P5-T115`)**: `cargo clippy --workspace --all-targets -- -D warnings`: **0** предупреждений и **0** ошибок во всём workspace (`mcp-cad-core`, `mcp-cad-fea`, `mcp-cad-physics`, `mcp-cad-viewer`, `mcp-cad-server`, exit code `0`);  
+>   - **Покрейтовые Rust-тесты**: `mcp-cad-core` (по `P5-T109`): **146/146 PASS** (`0 failed`: `--lib` `89/89`, `csg_invariants` `10/10`, `dag_tests` `16/16`, `primitive_invariants` `25/25`, `tessellation_tests` `6/6`); `mcp-cad-server` (по `P5-T115`): `--lib` **104/104 PASS**, `mcp_contract_tests` **76/76 PASS**; `mcp-cad-fea` (по `P5-T103`): **94/94 PASS** (`4` предсуществующих `#[ignore]`); `mcp-cad-physics`: **47/47**; `mcp-cad-viewer`: **14/14**;  
+>   - **TS/Frontend-слой (по `P5-T115`)**: `npm run lint` (`tsc --noEmit`): **0** ошибок во всём проекте; `npx --yes tsx --test --test-name-pattern="verifies P5-T115" src/cad/cad_engine.test.ts`: **1/1 PASS** (`0 failed`); `npm run build`: **PASS**;  
+>   - Общий прогон `npm test` (по `P5-T115`, 15 TS-сьютов): **199/199 PASS (`0 failed`, 100% PASS)**; ещё 2 сьюта `reference_views.test.ts` `5/5` и `sculpt_engine.test.ts` `11/11` пока не подключены в `package.json` — заведено как `P5-T117`.
 
 ---
 
@@ -71,7 +71,7 @@
 | **P5-T112** | P5 TS Core | Защита узлов `boolean_difference` с реальным `params.tool_mesh` от безусловного удаления в `R3` при наличии `cut_hole` и расчёт реального AABB для `stl_import`/`cone`/`revolve`/`spur_gear`/`wheel_rim`/`helix` в `getBaseBoundingHalfExtents` (`src/cad/query_optimizer.ts`) | P5-T67 | S | `src/cad/` | ✅ DONE |
 | **P5-T113** | P5 TS Core | Сравнение `meshAfter.isWatertight` с `meshBefore.isWatertight` (вместо требования `meshAfter.isWatertight === true` при негерметичной исходной BSP-сетке) в `optimizeCadFeatureTree` (`src/cad/query_optimizer.ts:1134-1138`) | P5-T67 | S | `src/cad/` | ✅ DONE |
 | **P5-T114** | P5 TS Kinematics | Учёт `motorLinearSpeedMs` для призматических шарниров и валидация конечности/порядка `limits` в `evaluateJointLimitStatusTS` (`src/cad/kinematics.ts:543-625`) | P5-T73 | S | `src/cad/` | ✅ DONE |
-| **P5-T115** | P5 Contract Hygiene | Строгая проверка строкового типа ненулевого `length_unit` в Rust `EngineState::resolve_length_unit` (`state.rs:292-298`) и оставшихся обработчиках TS `mcp_dispatcher.ts` | P5-T76 | S | `mcp-cad-server`, `src/cad/` | 📋 TODO |
+| **P5-T115** | P5 Contract Hygiene | Строгая проверка строкового типа ненулевого `length_unit` в Rust `EngineState::resolve_length_unit` (`state.rs:292-298`) и оставшихся обработчиках TS `mcp_dispatcher.ts` | P5-T76 | S | `mcp-cad-server`, `src/cad/` | ✅ DONE |
 | **P5-T116** | P5 Web UI | Бесколлизионная генерация `id` пользовательского материала с проверкой `materials` и транслитерацией/фолбэком для не-ASCII имён в `handleDefineMaterialSubmit` (`src/components/CadLeftSidebar.tsx:439-443`) | — | S | `src/components/` | 📋 TODO |
 | **P5-T117** | P5 TS Tests / CI | Подключение 2 пропущенных TS-сьютов (`src/cad/reference_views.test.ts` и `src/cad/__tests__/sculpt_engine.test.ts`) в `package.json` `"test"` и синхронизация счётчика сьютов (`17` сьютов) | P5-T94, P5-T105 | S | `package.json`, `README.md` | 📋 TODO |
 | **P5-T118** | P5 Web UI | Фильтрация `null`-значений параметров DAG в `buildDagInspectorEntries` (`src/cad/dag_inspector.ts:157`) для исключения строк вида `Позиция · null` / `Поворот · null` в `CadLeftSidebar` | — | S | `src/cad/`, `src/components/` | 📋 TODO |
@@ -84,6 +84,7 @@
 | **P5-T125** | P5 TS Materials / Dispatcher | Строгий парсинг `parseStrictFiniteNumber` (и проверка затенённых алиасов) для базовых физических параметров (`density`, `youngs_modulus_*`, `poissons_ratio`, `yield_strength_*`) в TS `normalizeMaterialSpec` / `define_material` (`src/cad/materials.ts`, `src/cad/mcp_dispatcher.ts`) | P5-T108 | S | `src/cad/` | 📋 TODO |
 | **P5-T126** | P5 Core | Синхронизация верхней границы `pressure_angle_deg` (`< 90.0` вместо `< 89.0`) в `create_spur_gear_with_settings` (`crates/mcp-cad-core/src/primitives.rs:2345`) с контрактом `(0.0, 90.0)` в `cad.rs` | P5-T110 | S | `mcp-cad-core` | 📋 TODO |
 | **P5-T127** | P5 Contract Hygiene | Строгая валидация JSON-типов и непустых строк (`part_id`, `quality`, `chord_tolerance`, `angular_tolerance_deg`, `max_edge_length`) в Rust `tessellate_part` (`crates/mcp-cad-server/src/tools/cad.rs:3196-3230`) | P5-T111 | S | `mcp-cad-server` | 📋 TODO |
+| **P5-T128** | P5 TS Dispatcher | Строгая проверка строкового типа ненулевого `angle_unit` (вместо `String(params.angle_unit ?? 'deg')`) в TS `sweep_joint` (`src/cad/mcp_dispatcher.ts`) в паритете с Rust `physics.rs` | P5-T115 | S | `src/cad/` | 📋 TODO |
 | **P6-T1** | P6 Single Engine | Расширение HTTP/Binary/SSE API в `crates/mcp-cad-server` (`GET /api/state`, `GET /api/events`, `GET /api/parts/:id/mesh`, `GET /api/parts/:id/fea-field`, `POST /api/physics/step`, `GET /api/physics/trajectory`, `POST /api/parts/import-stl-bytes`) и проксирование в `server.ts` | P5-T90 | M | `mcp-cad-server`, `server.ts` | 📋 TODO |
 | **P6-T2** | P6 Single Engine | Перевод моделирования, DAG, CSG, параметрических пресетов и STL I/O в Web Studio на Rust API (отказ от `src/cad/primitives.ts` и `src/cad/csg_bsp.ts`) | P6-T1 | M | `src/App.tsx`, `src/cad/`, `src/components/` | 📋 TODO |
 | **P6-T3** | P6 Single Engine | Перевод линейного/нелинейного МКЭ и тепловой карты напряжений во вьюпорте на Rust API (`run_fea_analysis` + `/api/parts/:id/fea-field`, отказ от `src/cad/fea_solver.ts`) | P6-T1 | M | `src/App.tsx`, `src/cad/`, `src/components/` | 📋 TODO |
@@ -273,21 +274,6 @@
 
 ---
 
-#### P5-T115 [S]: Строгая проверка строкового типа ненулевого `length_unit` в Rust `EngineState::resolve_length_unit` (`state.rs:292-298`) и оставшихся обработчиках TS `mcp_dispatcher.ts`
-- **Проблема**:
-  Выявлено при аудите разбора `length_unit` в ходе `P5-T76`:
-  1. В Rust `EngineState::resolve_length_unit` (`crates/mcp-cad-server/src/state.rs:292-298`) используется `args.get("length_unit").and_then(|v| v.as_str())`, из-за чего ненулевые нестроковые значения (`["mm"]`, `123`, `true`, `{}`) молча игнорируются с откатом на `self.length_unit` вместо возврата `ServerError::InvalidArgument`.
-  2. В `src/cad/mcp_dispatcher.ts` за пределами `create_joint` (обработчики `list_parts`, `get_feature_tree`, `boolean_*`, `validate_mesh`, `analyze_mechanism`, `check_interference`, `sweep_joint`, `optimize_feature_tree`, `get_simulation_metrics_json`) сохраняется приведение `String(params.length_unit)` без предварительной проверки `typeof params.length_unit === 'string'`, что пропускает значения вроде `['mm']`.
-- **Что сделать**:
-  1. В `EngineState::resolve_length_unit` (`crates/mcp-cad-server/src/state.rs`) различать `None | Some(Value::Null)` и ненулевые нестроковые значения, возвращая `InvalidArgument` для нестроковых `length_unit`.
-  2. Вынести единый helper разбора `length_unit` в `src/cad/mcp_dispatcher.ts` с проверкой `typeof === 'string'` и переиспользовать во всех обработчиках.
-  3. Добавить unit- и контрактные тесты в Rust (`state.rs` / `mcp_contract_tests.rs`) и TS (`src/cad/cad_engine.test.ts`).
-- **Критерии приёмки**:
-  - [ ] Ненулевые нестроковые значения `length_unit` (`["mm"]`, `123`, `true`, `{}`) отклоняются с ошибкой в Rust `resolve_length_unit` и во всех обработчиках TS `mcp_dispatcher.ts`.
-- **Компонент**: `crates/mcp-cad-server/src/state.rs`, `src/cad/mcp_dispatcher.ts`
-
----
-
 #### P5-T116 [S]: Бесколлизионная генерация `id` пользовательского материала в `handleDefineMaterialSubmit` (`src/components/CadLeftSidebar.tsx:439-443`)
 - **Проблема**:
   Выявлено при работе над `CadLeftSidebar.tsx` в ходе `P5-T77`: обработчик `handleDefineMaterialSubmit` (`src/components/CadLeftSidebar.tsx:439-443`) формирует идентификатор материала как ``custom_${newMatName.toLowerCase().replace(/[^a-z0-9]+/g, '_')}_${Date.now().toString().slice(-3)}``, что не проверяет существующий список `materials`, подвержено коллизиям по 3 последним цифрам миллисекунд при быстром создании материалов и схлопывает не-ASCII названия (например, `"Свой сплав"`) в `custom___123`.
@@ -429,6 +415,18 @@
 - **Критерии приёмки**:
   - [ ] Невалидные по типу или пустые ненулевые аргументы (`part_id`, `quality`, `chord_tolerance`, `angular_tolerance_deg`, `max_edge_length`) в `tessellate_part` отклоняются с `INVALID_ARGUMENT` до вызова `part.tessellate(&settings)` и без изменения `part.revision`.
 - **Компонент**: `crates/mcp-cad-server/src/tools/cad.rs`, `crates/mcp-cad-server/tests/mcp_contract_tests.rs`
+
+---
+
+#### P5-T128 [S]: Строгая проверка строкового типа ненулевого `angle_unit` в TS `sweep_joint` (`src/cad/mcp_dispatcher.ts`)
+- **Проблема**:
+  Выявлено при аудите `sweep_joint` в ходе `P5-T115`: в `src/cad/mcp_dispatcher.ts` (`case 'sweep_joint'`) разбор `angle_unit` по-прежнему использует `String(params.angle_unit ?? 'deg').toLowerCase()`, из-за чего ненулевые нестроковые значения вроде `['deg']` или `['rad']` молча приводятся к допустимым строкам вместо возврата ошибки (в отличие от Rust `physics.rs`, где `angle_unit` строго проверяется на `Value::String`).
+- **Что сделать**:
+  1. Добавить строгий helper разбора `angle_unit` (`typeof === 'string'`, допустимы `'deg' | 'rad'`, `null`/`undefined` → `'deg'`) в `src/cad/mcp_dispatcher.ts` (до вывода TS-диспетчера в `P6-T8`).
+  2. Добавить unit-тест в `src/cad/cad_engine.test.ts`.
+- **Критерии приёмки**:
+  - [ ] Ненулевые нестроковые значения `angle_unit` (`['deg']`, `['rad']`, `123`, `true`, `{}`) и пустые/пробельные строки отклоняются в TS `sweep_joint`.
+- **Компонент**: `src/cad/mcp_dispatcher.ts`, `src/cad/cad_engine.test.ts`
 
 ---
 
@@ -757,4 +755,5 @@
 | **P5-T112** | P5 TS Core | Защита узлов `boolean_difference` с исполняемым `params.tool_mesh` (`hasExecutableToolMesh`) от удаления в `R3_DEMORGAN_CSG_BATCH` при наличии `cut_hole` (с удалением только маркерных узлов без `tool_mesh`) и расчёт реального AABB в `getBaseBoundingHalfExtents` (`src/cad/query_optimizer.ts`: `stl_import` из `params.mesh.boundingBox`/`vertices`, `cone`, `revolve`, `spur_gear`, `wheel_rim`, `helix`) + тест `verifies P5-T112` в `src/cad/cad_engine.test.ts` (`2/2` целевых PASS, `npm test`: `196/196 PASS`, `npm run lint`: `0` ошибок, `npm run build`: PASS) | §4.2, §7 | [`P5-T112-report.md`](docs/agent_tasks/P5-T112-report.md) |
 | **P5-T113** | P5 TS Core | Оценка `equivalenceVerified` через экспортируемый helper `isEquivalenceVerified` по условию `(!meshBefore.isWatertight || meshAfter.isWatertight)` (отсутствие регрессии герметичности относительно `meshBefore` без браковки исходно негерметичных BSP CSG-сеток при сохранении рода Эйлера и $\Delta V < 2\%$) в `optimizeCadFeatureTree` (`src/cad/query_optimizer.ts`) + проверка в `verifies P5-T67` и тест `verifies P5-T113` в `src/cad/cad_engine.test.ts` (`5/5` целевых PASS, `npm test`: `197/197 PASS`, `npm run lint`: `0` ошибок, `npm run build`: PASS) | §4.2, §7 | [`P5-T113-report.md`](docs/agent_tasks/P5-T113-report.md) |
 | **P5-T114** | P5 TS Kinematics | Учёт `motorLinearSpeedMs` (с фолбэком на `motorSpeedRpm`) через `getJointMotorSign` для призматических шарниров, проверка конечности 2-элементного кортежа и нормализация `[min, max]` через `normalizeFiniteJointLimits` в `evaluateJointLimitStatusTS` и `isZeroRangeLimits` (`src/cad/kinematics.ts`) + тест `verifies P5-T114` в `src/cad/cad_engine.test.ts` (`2/2` целевых PASS, `npm test`: `198/198 PASS`, `npm run lint`: `0` ошибок, `npm run build`: PASS) | §4.3, §7 | [`P5-T114-report.md`](docs/agent_tasks/P5-T114-report.md) |
+| **P5-T115** | P5 Contract Hygiene | Строгий разбор строкового `length_unit` в Rust `LengthUnit::resolve_from_args` / `EngineState::resolve_length_unit` / `resolve_nested_length_unit` (`state.rs`, `sse.rs` `bake_h`, `cad.rs` `set_units` и вложенные `params`, `recipes.rs`) и единый `parseLengthUnitArg` во всех 12 `length_unit`-обработчиках TS `src/cad/mcp_dispatcher.ts` + unit- и JSON-RPC тесты (`mcp-cad-server --lib`: `104/104 PASS`, `mcp_contract_tests`: `76/76 PASS`, workspace `clippy`: `0` предупреждений, `npm test`: `199/199 PASS`, `npm run lint`: `0` ошибок, `npm run build`: PASS); заведена задача `P5-T128` | §5.3, §7, §8 | [`P5-T115-report.md`](docs/agent_tasks/P5-T115-report.md) |
 | **TS-FIX-01** | TS Suite | Синхронизация числа пресетов МКЭ (5) и импортов типов в `src/cad/{cad_engine.test.ts, primitives.ts}` | §7 | — |

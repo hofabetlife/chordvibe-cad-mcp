@@ -660,15 +660,23 @@ pub(crate) fn part_summary_in_unit(part: &Part, unit: LengthUnit) -> Value {
 
 /// 29. `set_units`: Sets the active session linear unit (`"mm"` or `"m"`).
 pub fn set_units(args: &Value, state: &mut EngineState) -> Result<Value, ServerError> {
-    let unit_str = args
+    let raw_unit = args
         .get("length_unit")
-        .or_else(|| args.get("unit"))
-        .and_then(|v| v.as_str())
-        .ok_or_else(|| {
-            ServerError::InvalidArgument(
+        .filter(|v| !v.is_null())
+        .or_else(|| args.get("unit").filter(|v| !v.is_null()));
+    let unit_str = match raw_unit {
+        None => {
+            return Err(ServerError::InvalidArgument(
                 "Missing required argument 'length_unit' ('mm' or 'm')".to_string(),
-            )
-        })?;
+            ));
+        }
+        Some(Value::String(s)) => s.as_str(),
+        Some(_) => {
+            return Err(ServerError::InvalidArgument(
+                "Invalid 'length_unit': must be a string ('mm' or 'm')".to_string(),
+            ));
+        }
+    };
 
     let prev_unit = state.length_unit;
     let unit = LengthUnit::parse(unit_str)?;
@@ -800,11 +808,7 @@ pub fn add_feature_primitive(args: &Value, state: &mut EngineState) -> Result<Va
         .get("params")
         .or_else(|| args.get("parameters"))
         .unwrap_or(args);
-    let unit = if params.get("length_unit").is_some() {
-        state.resolve_length_unit(params)?
-    } else {
-        state.resolve_length_unit(args)?
-    };
+    let unit = state.resolve_nested_length_unit(params, args)?;
     let k_to_m = unit.to_meters_factor();
 
     let position = parse_vec3(params, "position")
@@ -1493,11 +1497,7 @@ pub fn cut_hole(args: &Value, state: &mut EngineState) -> Result<Value, ServerEr
         .ok_or_else(|| ServerError::InvalidArgument("Missing required argument 'part_id'".to_string()))?;
 
     let params = args.get("params").unwrap_or(args);
-    let unit = if params.get("length_unit").is_some() {
-        state.resolve_length_unit(params)?
-    } else {
-        state.resolve_length_unit(args)?
-    };
+    let unit = state.resolve_nested_length_unit(params, args)?;
     let k_to_m = unit.to_meters_factor();
     let k_from_m = unit.from_meters_factor();
 
@@ -1705,11 +1705,7 @@ pub fn modify_feature(args: &Value, state: &mut EngineState) -> Result<Value, Se
         .or_else(|| args.get("parameters"))
         .unwrap_or(args);
 
-    let unit = if params.get("length_unit").is_some() {
-        state.resolve_length_unit(params)?
-    } else {
-        state.resolve_length_unit(args)?
-    };
+    let unit = state.resolve_nested_length_unit(params, args)?;
     let k_to_m = unit.to_meters_factor();
     let k_from_m = unit.from_meters_factor();
 
@@ -2553,11 +2549,7 @@ pub fn cut_helical_groove(args: &Value, state: &mut EngineState) -> Result<Value
         .ok_or_else(|| ServerError::InvalidArgument("Missing required argument 'part_id'".to_string()))?;
 
     let params = args.get("params").unwrap_or(args);
-    let unit = if params.get("length_unit").is_some() {
-        state.resolve_length_unit(params)?
-    } else {
-        state.resolve_length_unit(args)?
-    };
+    let unit = state.resolve_nested_length_unit(params, args)?;
     let k_to_m = unit.to_meters_factor();
     let k_from_m = unit.from_meters_factor();
 

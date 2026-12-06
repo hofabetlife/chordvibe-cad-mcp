@@ -1101,11 +1101,7 @@ pub fn apply_recipe(args: &Value, state: &mut EngineState) -> Result<Value, Serv
         }
     };
 
-    let unit = if params.get("length_unit").is_some() {
-        state.resolve_length_unit(&params)?
-    } else {
-        state.resolve_length_unit(args)?
-    };
+    let unit = state.resolve_nested_length_unit(&params, args)?;
 
     let snapshot = StateSnapshot::capture(state);
 

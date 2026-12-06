@@ -10549,5 +10549,136 @@ describe('MCP-CAD Core Geometry & Topological Verification Suite', () => {
       assert.equal(repBad.dof_numeric, 1);
     }
   });
+
+  it('verifies P5-T115: TS mcp_dispatcher strictly validates string length_unit across all length_unit-aware handlers', () => {
+    const makeWorkspace = (): EngineStateSnapshot => {
+      let ws: EngineStateSnapshot = {
+        parts: [],
+        selectedPartId: '',
+        joints: [],
+        materials: [...DEFAULT_MATERIALS],
+        feaResult: null,
+        physicsFrames: [],
+        quality: 'standard',
+        renderMode: 'shaded',
+      };
+      ws = executeMcpToolOnEngineState(ws, 'create_part', {
+        part_id: 'part_a_t115',
+        name: 'Part A T115',
+        material: 'steel_1045',
+      }).nextState;
+      ws = executeMcpToolOnEngineState(ws, 'add_feature_primitive', {
+        part_id: 'part_a_t115',
+        primitive_type: 'box',
+        params: { width: 0.02, height: 0.02, depth: 0.02, position: [0, 0, 0] },
+      }).nextState;
+      ws = executeMcpToolOnEngineState(ws, 'create_part', {
+        part_id: 'part_b_t115',
+        name: 'Part B T115',
+        material: 'steel_1045',
+      }).nextState;
+      ws = executeMcpToolOnEngineState(ws, 'add_feature_primitive', {
+        part_id: 'part_b_t115',
+        primitive_type: 'box',
+        params: { width: 0.01, height: 0.01, depth: 0.01, position: [0.03, 0, 0] },
+      }).nextState;
+      ws = executeMcpToolOnEngineState(ws, 'create_joint', {
+        joint_id: 'j_t115',
+        joint_type: 'revolute',
+        part_a: 'ground',
+        part_b: 'part_a_t115',
+        axis: [0, 0, 1],
+      }).nextState;
+      return ws;
+    };
+
+    const handlers: Array<{ tool: string; args: Record<string, unknown> }> = [
+      { tool: 'list_parts', args: {} },
+      { tool: 'get_feature_tree', args: { part_id: 'part_a_t115' } },
+      {
+        tool: 'boolean_difference',
+        args: { target_part_id: 'part_a_t115', tool_part_id: 'part_b_t115' },
+      },
+      {
+        tool: 'boolean_union',
+        args: { target_part_id: 'part_a_t115', tool_part_id: 'part_b_t115' },
+      },
+      {
+        tool: 'boolean_intersection',
+        args: { target_part_id: 'part_a_t115', tool_part_id: 'part_b_t115' },
+      },
+      { tool: 'validate_mesh', args: { part_id: 'part_a_t115' } },
+      {
+        tool: 'create_joint',
+        args: {
+          joint_id: 'j_t115_prism',
+          joint_type: 'prismatic',
+          part_a: 'ground',
+          part_b: 'part_b_t115',
+          axis: [1, 0, 0],
+        },
+      },
+      { tool: 'analyze_mechanism', args: {} },
+      { tool: 'check_interference', args: {} },
+      {
+        tool: 'sweep_joint',
+        args: { joint_id: 'j_t115', from: 0, to: 30, steps: 3 },
+      },
+      {
+        tool: 'optimize_feature_tree',
+        args: { part_id: 'part_a_t115', apply: false },
+      },
+      { tool: 'get_simulation_metrics_json', args: {} },
+    ];
+
+    const invalidUnits: unknown[] = [
+      ['mm'],
+      ['m'],
+      123,
+      true,
+      false,
+      {},
+      '',
+      '   ',
+      ' mm ',
+      'inch',
+    ];
+
+    const baseWs = makeWorkspace();
+    for (const { tool, args } of handlers) {
+      for (const badUnit of invalidUnits) {
+        assert.throws(
+          () =>
+            executeMcpToolOnEngineState(baseWs, tool, {
+              ...args,
+              length_unit: badUnit,
+            }),
+          /length_unit/,
+          `Expected ${tool} to reject length_unit=${JSON.stringify(badUnit)}`
+        );
+      }
+
+      // null and undefined fall back to default 'mm'; 'M' normalizes to 'm'
+      const resNull = executeMcpToolOnEngineState(baseWs, tool, {
+        ...args,
+        length_unit: null,
+      });
+      assert.equal(
+        resNull.response.length_unit,
+        'mm',
+        `${tool} with length_unit=null must default to 'mm'`
+      );
+
+      const resM = executeMcpToolOnEngineState(baseWs, tool, {
+        ...args,
+        length_unit: 'M',
+      });
+      assert.equal(
+        resM.response.length_unit,
+        'm',
+        `${tool} with length_unit='M' must normalize to 'm'`
+      );
+    }
+  });
 });
 

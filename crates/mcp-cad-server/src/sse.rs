@@ -451,10 +451,8 @@ pub fn build_coupled_sim_router(state: CoupledSimHttpState) -> Router {
         State(st): State<CoupledSimHttpState>,
         Json(args): Json<Value>,
     ) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
-        let unit = match args.get("length_unit").and_then(|v| v.as_str()) {
-            Some(s) => LengthUnit::parse(s).map_err(error_response)?,
-            None => *st.length_unit.read(),
-        };
+        let unit = LengthUnit::resolve_from_args(&args, *st.length_unit.read())
+            .map_err(error_response)?;
         let prepared = {
             let parts = st.parts.read();
             let physics_world = st.physics_world.read();
