@@ -1610,4 +1610,105 @@ mod tests {
             serde_json::to_string(&legacy_joint).expect("reserialize legacy gear joint");
         assert!(!reserialized_legacy.contains("axis_b"));
     }
+
+    #[test]
+    fn test_p5_t120_live_sync_compact_boolean_and_sculpt_dag() {
+        use mcp_cad_core::primitives::create_box;
+        use mcp_cad_core::sculpt::{
+            SculptBrushType, SculptDyntopoMode, SculptFalloffType, SculptStrokePoint,
+        };
+
+        let renderer = OffscreenRenderer::shared().expect("renderer");
+        let mut state = EngineState::with_renderer(renderer);
+        let steel = state
+            .materials
+            .get("steel_carbon_aisi1045")
+            .expect("steel")
+            .clone();
+
+        let mut bool_part = Part::new("bool_box", "Boolean Box", steel.clone());
+        bool_part.dag.add_feature(
+            FeatureOp::AddBox {
+                width: 0.08,
+                height: 0.08,
+                depth: 0.08,
+                position: None,
+                rotation_deg: None,
+            },
+            Some("Base Box".to_string()),
+        );
+        let tool_mesh = create_box(0.04, 0.04, 0.12);
+        let expected_tool_tris = tool_mesh.indices.len();
+        bool_part.dag.add_feature(
+            FeatureOp::BooleanDifferenceMesh { tool_mesh },
+            Some("Boolean Cut".to_string()),
+        );
+        bool_part.rebuild().expect("rebuild bool_part");
+        state.parts.insert(bool_part.id.clone(), bool_part);
+
+        let mut sculpt_part = Part::new("sculpt_clay", "Sculpt Clay", steel);
+        sculpt_part.dag.add_feature(
+            FeatureOp::AddSculptClaySphere {
+                radius: 0.036,
+                subdivisions: 2,
+                position: None,
+                rotation_deg: None,
+            },
+            Some("Clay Sphere".to_string()),
+        );
+        sculpt_part.dag.add_feature(
+            FeatureOp::SubdivideMesh {
+                iterations: 1,
+                smooth_factor: 0.1,
+            },
+            Some("Subdivide".to_string()),
+        );
+        sculpt_part.dag.add_feature(
+            FeatureOp::SculptStroke {
+                brush: SculptBrushType::ClayBuildup,
+                radius: 0.012,
+                strength: 0.65,
+                invert: false,
+                falloff: SculptFalloffType::Smooth,
+                symmetry_x: false,
+                symmetry_y: false,
+                symmetry_z: false,
+                radial_count: 1,
+                auto_subdivide: false,
+                dyntopo_enabled: false,
+                dyntopo_mode: SculptDyntopoMode::Relative,
+                dyntopo_detail_ratio: 0.22,
+                dyntopo_constant_detail_m: 0.0018,
+                dyntopo_split_factor: 1.48,
+                dyntopo_collapse_factor: 0.48,
+                points: vec![SculptStrokePoint {
+                    position: [0.0, 0.036, 0.0],
+                    normal: [0.0, 1.0, 0.0],
+                    delta: Some([0.0, 0.003, 0.0]),
+                }],
+            },
+            Some("Clay Stroke".to_string()),
+        );
+        sculpt_part.rebuild().expect("rebuild sculpt_part");
+        state.parts.insert(sculpt_part.id.clone(), sculpt_part);
+
+        let snapshot = build_live_snapshot(&state, "stdio");
+        assert_eq!(snapshot.parts.len(), 2);
+
+        // Sorted deterministically by id: bool_box, sculpt_clay
+        let bool_dag = &snapshot.parts[0].dag;
+        assert_eq!(bool_dag.len(), 2);
+        assert_eq!(bool_dag[0].op_type, "box");
+        assert_eq!(bool_dag[1].op_type, "boolean_difference");
+        assert_eq!(bool_dag[1].params["tool_triangles"], expected_tool_tris);
+        assert!(bool_dag[1].params.get("tool_mesh").is_none());
+
+        let sculpt_dag = &snapshot.parts[1].dag;
+        assert_eq!(sculpt_dag.len(), 3);
+        assert_eq!(sculpt_dag[0].op_type, "sculpt_clay_sphere");
+        assert_eq!(sculpt_dag[1].op_type, "subdivide_mesh");
+        assert_eq!(sculpt_dag[2].op_type, "sculpt_stroke");
+        assert_eq!(sculpt_dag[2].params["points_count"], 1);
+        assert!(sculpt_dag[2].params.get("points").is_none());
+    }
 }

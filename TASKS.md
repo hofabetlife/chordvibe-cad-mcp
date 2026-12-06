@@ -1,14 +1,14 @@
 # MCP-CAD: План работ и реестр задач (Backlog)
 
 > **Единый источник правды по архитектуре и принятым решениям:** Все фундаментальные архитектурные решения, таблицы систем координат примитивов, семантика Solid DAG и контракты 43 инструментов MCP перенесены и подробно описаны в **[`PROJECT_CONTEXT.md`](PROJECT_CONTEXT.md)** (разделы 4, 5 и 8).  
-> **Пошаговые отчёты о выполненных задачах (`P0-T1..T12`, `P1-T1..T4`, `P2-T1..T40`, `P3-T1..T24`, `P4-T0..T10`, `P5-T1..T71`, `P5-T73..T90`, `P5-T92..T119`):** хранятся в [`docs/agent_tasks/`](docs/agent_tasks/) и сведены в [Разделе 3](#3-архивный-реестр-выполненных-задач-completed-tasks-p0p5).  
+> **Пошаговые отчёты о выполненных задачах (`P0-T1..T12`, `P1-T1..T4`, `P2-T1..T40`, `P3-T1..T24`, `P4-T0..T10`, `P5-T1..T71`, `P5-T73..T90`, `P5-T92..T120`):** хранятся в [`docs/agent_tasks/`](docs/agent_tasks/) и сведены в [Разделе 3](#3-архивный-реестр-выполненных-задач-completed-tasks-p0p5).  
 > **Текущий статус верификации (07.12.2026):**  
-> - **Последняя выполненная задача — `P5-T119`** (бесколлизионная генерация `part.id` при добавлении примитивов в `handleAddPrimitive` / `buildPrimitivePart` (`src/hooks/useScenePresets.ts`, `resolveIndexedPartId` и `appendPartWithUniqueId` в `src/cad/native_bridge.ts`) и unit-тест `verifies P5-T119` в `src/cad/cad_engine.test.ts`):  
->   - **Rust `mcp-cad-server` (по `P5-T115`)**: `--lib` **104/104 PASS** (`0 failed`), `mcp_contract_tests` **76/76 PASS** (`0 failed`);  
->   - **Rust workspace `clippy` (по `P5-T115`)**: `cargo clippy --workspace --all-targets -- -D warnings`: **0** предупреждений и **0** ошибок во всём workspace (`mcp-cad-core`, `mcp-cad-fea`, `mcp-cad-physics`, `mcp-cad-viewer`, `mcp-cad-server`, exit code `0`);  
->   - **Покрейтовые Rust-тесты**: `mcp-cad-core` (по `P5-T109`): **146/146 PASS** (`0 failed`: `--lib` `89/89`, `csg_invariants` `10/10`, `dag_tests` `16/16`, `primitive_invariants` `25/25`, `tessellation_tests` `6/6`); `mcp-cad-server` (по `P5-T115`): `--lib` **104/104 PASS**, `mcp_contract_tests` **76/76 PASS**; `mcp-cad-fea` (по `P5-T103`): **94/94 PASS** (`4` предсуществующих `#[ignore]`); `mcp-cad-physics`: **47/47**; `mcp-cad-viewer`: **14/14**;  
->   - **TS/Frontend-слой (по `P5-T119`)**: `npm run lint` (`tsc --noEmit`): **0** ошибок во всём проекте; `npm run build`: **PASS**;  
->   - Общий прогон `npm test` (по `P5-T119`, все **17** TS-сьютов из `package.json`): **219/219 PASS (`0 failed`, 100% PASS)**.
+> - **Последняя выполненная задача — `P5-T120`** (защита от потери `boolean_*` без `tool_mesh` и `sculpt_stroke` без `points` на запечённых Live-Sync деталях с параметрическим корнем в `evaluateFeatureTree` (`src/cad/primitives.ts`), сохранение скульптурных типов DAG в `VALID_DAG_NODE_TYPES` (`src/cad/live_sync_adapter.ts`) + тесты в `src/cad/cad_engine.test.ts`, `src/cad/__tests__/live_sync_adapter.test.ts` и `crates/mcp-cad-server/src/live_sync.rs`):  
+>   - **Rust `mcp-cad-server` (по `P5-T120`)**: `--lib` **105/105 PASS** (`0 failed`), `mcp_contract_tests` **76/76 PASS** (`0 failed`);  
+>   - **Rust workspace `clippy` (по `P5-T120`)**: `cargo clippy --workspace --all-targets -- -D warnings`: **0** предупреждений и **0** ошибок во всём workspace (`mcp-cad-core`, `mcp-cad-fea`, `mcp-cad-physics`, `mcp-cad-viewer`, `mcp-cad-server`, exit code `0`);  
+>   - **Покрейтовые Rust-тесты**: `mcp-cad-core` (по `P5-T109`): **146/146 PASS** (`0 failed`: `--lib` `89/89`, `csg_invariants` `10/10`, `dag_tests` `16/16`, `primitive_invariants` `25/25`, `tessellation_tests` `6/6`); `mcp-cad-server` (по `P5-T120`): `--lib` **105/105 PASS**, `mcp_contract_tests` **76/76 PASS**; `mcp-cad-fea` (по `P5-T103`): **94/94 PASS** (`4` предсуществующих `#[ignore]`); `mcp-cad-physics`: **47/47**; `mcp-cad-viewer`: **14/14**;  
+>   - **TS/Frontend-слой (по `P5-T120`)**: `npm run lint` (`tsc --noEmit`): **0** ошибок во всём проекте; `npm run build`: **PASS**;  
+>   - Общий прогон `npm test` (по `P5-T120`, все **17** TS-сьютов из `package.json`): **221/221 PASS (`0 failed`, 100% PASS)**.
 
 ---
 
@@ -76,7 +76,7 @@
 | **P5-T117** | P5 TS Tests / CI | Подключение 2 пропущенных TS-сьютов (`src/cad/reference_views.test.ts` и `src/cad/__tests__/sculpt_engine.test.ts`) в `package.json` `"test"` и синхронизация счётчика сьютов (`17` сьютов) | P5-T94, P5-T105 | S | `package.json`, `README.md` | ✅ DONE |
 | **P5-T118** | P5 Web UI | Фильтрация `null`-значений параметров DAG в `buildDagInspectorEntries` (`src/cad/dag_inspector.ts:157`) для исключения строк вида `Позиция · null` / `Поворот · null` в `CadLeftSidebar` | — | S | `src/cad/`, `src/components/` | ✅ DONE |
 | **P5-T119** | P5 Web UI | Бесколлизионная генерация `part.id` при добавлении примитивов в `handleAddPrimitive` (`src/hooks/useScenePresets.ts`, `src/cad/native_bridge.ts`) с учётом существующих ID в `parts` | P5-T98 | S | `src/hooks/`, `src/cad/` | ✅ DONE |
-| **P5-T120** | P5 Live Sync | Защита от потери `boolean_*` (без `tool_mesh`) и `sculpt_stroke` (без `points`) на запечённых Live-Sync деталях с параметрическим корнем в `evaluateFeatureTree` (`src/cad/primitives.ts`, `crates/mcp-cad-server/src/live_sync.rs`) | P5-T99 | S | `src/cad/`, `mcp-cad-server` | 📋 TODO |
+| **P5-T120** | P5 Live Sync | Защита от потери `boolean_*` (без `tool_mesh`) и `sculpt_stroke` (без `points`) на запечённых Live-Sync деталях с параметрическим корнем в `evaluateFeatureTree` (`src/cad/primitives.ts`, `crates/mcp-cad-server/src/live_sync.rs`) | P5-T99 | S | `src/cad/`, `mcp-cad-server` | ✅ DONE |
 | **P5-T121** | P5 TS Core | Сброс `basePrimitiveNode = null` при ненулевых `position`/`rotation_deg` у корневого примитива (`node_idx == 0`) в `evaluateFeatureTree` (`src/cad/primitives.ts`) | P5-T101 | S | `src/cad/` | 📋 TODO |
 | **P5-T122** | P5 TS Core | Защита от безусловной перезаписи `currentMesh` в `case 'cut_helical_groove'` (`profile_type === 'circular'`) при `basePrimitiveNode === null` в `evaluateFeatureTree` (`src/cad/primitives.ts`) | P5-T101 | S | `src/cad/` | 📋 TODO |
 | **P5-T123** | P5 High-Accuracy FEM | Стабилизация сходимости Ньютона–Рафсона во внешнем цикле Augmented Lagrangian самоконтакта трещин (`al_iter >= 1`) при `FaceSplitting` без Rayleigh-демпфирования в `solve_dynamic_hht_coupled_with_frames` / `CoupledAccuracyLevel::default_hht_options` (`dynamics.rs`, `coupled_sim.rs`) | P5-T57, P5-T104 | S | `mcp-cad-fea`, `mcp-cad-server` | 📋 TODO |
@@ -271,18 +271,6 @@
 - **Критерии приёмки**:
   - [x] В интерфейсе отсутствуют опечатка «Кирсча», рассогласованные числительные вида «1 узлов» / «1 отверстий» и английские запятые в счётчике треугольников (подтверждено unit-тестами и в браузере).
 - **Компонент**: `src/cad/workbenches.ts`, `src/components/CadRibbonToolbar.tsx`, `src/components/CadRightSidebar.tsx`, `src/components/CadQueryOptimizerPanel.tsx`, `src/cad/query_optimizer.ts`, `src/components/CadStatusBar.tsx`
-
----
-
-#### P5-T120 [S]: Защита от потери `boolean_*` (без `tool_mesh`) и `sculpt_stroke` (без `points`) на запечённых Live-Sync деталях с параметрическим корнем в `evaluateFeatureTree`
-- **Проблема**:
-  Выявлено при аудите `crates/mcp-cad-server/src/live_sync.rs:653-747` в ходе `P5-T99`: компактная сериализация `LiveDagNode` в Rust опускает бинарный `tool_mesh` для `boolean_difference`/`boolean_union`/`boolean_intersection` (передавая только `tool_triangles`) и массив `points` для `sculpt_stroke` (передавая только `points_count`). Если Live-Sync деталь имеет параметрический корень (`box`, `cylinder`, `sculpt_clay_sphere`, `sculpt_bust_blank`) с последующим `boolean_*` или `sculpt_stroke`, то при смене материала или качества в Web Studio `evaluateFeatureTree` перестраивает базовый примитив и молча пропускает узлы без `tool_mesh`/`points`, теряя вырезанную геометрию или скульптурные мазки.
-- **Что сделать**:
-  1. В `evaluateFeatureTree` (`src/cad/primitives.ts`), когда `existingMesh.isBakedLiveSyncMesh === true` и в `enabledNodes` есть узлы `boolean_*` без `params.tool_mesh` или `sculpt_stroke` без непустого `params.points`, возвращать `rescaleMeshForDensity(existingMesh, density)` вместо пересборки неполного DAG.
-  2. Добавить регрессионный тест в `src/cad/cad_engine.test.ts`.
-- **Критерии приёмки**:
-  - [ ] Смена материала или качества на запечённой Live-Sync детали с `dag = [box | sculpt_clay_sphere, boolean_* | sculpt_stroke]` без бинарных буферов сохраняет геометрию и пропорционально масштабирует `mass`/`inertiaTensor`.
-- **Компонент**: `src/cad/primitives.ts`, `src/cad/cad_engine.test.ts`, `crates/mcp-cad-server/src/live_sync.rs`
 
 ---
 
@@ -712,4 +700,5 @@
 | **P5-T117** | P5 TS Tests / CI | Подключение 2 пропущенных TS-сьютов (`src/cad/reference_views.test.ts` `5/5` и `src/cad/__tests__/sculpt_engine.test.ts` `11/11`) в скрипт `"test"` в `package.json`, синхронизация счётчика **17** TS-сьютов, бейджа `TS 217/217` и прямой команды `npx tsx --test` в `README.md`, обновление `PROJECT_CONTEXT.md` и добавление регрессионного теста `verifies P5-T117` в `src/cad/cad_engine.test.ts` (`npm test`: `217/217 PASS`, `0 failed`, `npm run lint`: `0` ошибок, `npm run build`: PASS) | §7 | [`P5-T117-report.md`](docs/agent_tasks/P5-T117-report.md) |
 | **P5-T118** | P5 Web UI | Фильтрация `null`-значений необязательных параметров DAG (`val === undefined \|\| val === null`) в `buildDagInspectorEntries` (`src/cad/dag_inspector.ts`) для исключения строк вида `Позиция · null` / `Поворот · null` в `CadLeftSidebar` + unit-тест в `src/cad/__tests__/dag_inspector.test.ts` (`8/8` целевых PASS, `npm test`: `218/218 PASS`, `npm run lint`: `0` ошибок, `npm run build`: PASS) | §7 | [`P5-T118-report.md`](docs/agent_tasks/P5-T118-report.md) |
 | **P5-T119** | P5 Web UI | Бесколлизионная генерация `part.id` в `handleAddPrimitive` / `buildPrimitivePart` (`src/hooks/useScenePresets.ts`) через общие хелперы `resolveIndexedPartId` и `appendPartWithUniqueId` (`src/cad/native_bridge.ts`), учёт `partsRef` и `pendingImportIdsRef` + тест `verifies P5-T119` в `src/cad/cad_engine.test.ts` (`2/2` целевых PASS, `npm test`: `219/219 PASS`, `npm run lint`: `0` ошибок, `npm run build`: PASS) | §5.5, §7 | [`P5-T119-report.md`](docs/agent_tasks/P5-T119-report.md) |
+| **P5-T120** | P5 Live Sync | Защита запечённых Live-Sync деталей с параметрическим корнем и узлами `boolean_*` (без `tool_mesh`) / `sculpt_stroke` (без `points`) / `stl_import` (без `mesh`) в `evaluateFeatureTree` (`src/cad/primitives.ts`), сохранение скульптурных типов `DagNodeType` в `VALID_DAG_NODE_TYPES` (`src/cad/live_sync_adapter.ts`) + тесты в `live_sync_adapter.test.ts`, `cad_engine.test.ts` и `crates/mcp-cad-server/src/live_sync.rs` (`--lib`: `105/105 PASS`, `mcp_contract_tests`: `76/76 PASS`, workspace `clippy`: `0` предупреждений, `npm test`: `221/221 PASS`, `npm run lint`: `0` ошибок, `npm run build`: PASS) | §4.2, §7 | [`P5-T120-report.md`](docs/agent_tasks/P5-T120-report.md) |
 | **TS-FIX-01** | TS Suite | Синхронизация числа пресетов МКЭ (5) и импортов типов в `src/cad/{cad_engine.test.ts, primitives.ts}` | §7 | — |

@@ -2984,6 +2984,35 @@ export function evaluateFeatureTree(
     t === 'boolean_difference' ||
     t === 'boolean_intersection';
 
+  const hasValidSculptPoints = (rawPoints: unknown): boolean =>
+    Array.isArray(rawPoints) &&
+    rawPoints.some(
+      (pt: any) => pt && Array.isArray(pt.position) && pt.position.length >= 3
+    );
+
+  // Protect baked Live-Sync meshes with any root (including parametric roots such as
+  // `box`, `cylinder`, `sculpt_clay_sphere`, `sculpt_bust_blank`) when compact Rust
+  // Live-Sync serialization omits `params.mesh`, `params.tool_mesh`, or `params.points`
+  // on enabled nodes (P5-T99, P5-T120).
+  if (
+    existingMesh &&
+    existingMesh.vertices &&
+    existingMesh.vertices.length > 0 &&
+    existingMesh.isBakedLiveSyncMesh
+  ) {
+    const hasUnbakedLiveNode = enabledNodes.some(
+      (n) =>
+        (n.type === 'stl_import' &&
+          normalizeCsgToolMesh(n.params?.mesh) === null) ||
+        (isBooleanNodeType(n.type) &&
+          normalizeCsgToolMesh(n.params?.tool_mesh) === null) ||
+        (n.type === 'sculpt_stroke' && !hasValidSculptPoints(n.params?.points))
+    );
+    if (hasUnbakedLiveNode) {
+      return rescaleMeshForDensity(existingMesh, density);
+    }
+  }
+
   // If the root is an imported STL without an embedded `params.mesh` and `existingMesh`
   // is an already-evaluated Live-Sync mesh (or follows a purely CSG Live-Sync chain missing
   // binary buffers), rescale mass/inertia under the target density without re-applying

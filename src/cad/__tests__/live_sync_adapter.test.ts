@@ -548,3 +548,43 @@ test('verifies P5-T99: markBakedLiveSyncMesh marks mesh non-mutatingly and is id
   assert.strictEqual(markBakedLiveSyncMesh(marked), marked);
 });
 
+test('verifies P5-T120: mapRustDagNodesToWebStudio preserves sculpt_clay_sphere, sculpt_bust_blank, subdivide_mesh, and sculpt_stroke', () => {
+  const mapped = mapRustDagNodesToWebStudio([
+    {
+      id: 'n_sphere',
+      name: 'Clay Sphere',
+      op_type: 'sculpt_clay_sphere',
+      enabled: true,
+      params: { radius: 0.036, subdivisions: 3 },
+    },
+    {
+      id: 'n_bust',
+      name: 'Bust Blank',
+      op_type: 'sculpt_bust_blank',
+      enabled: true,
+      params: { scale: 0.036, subdivisions: 3 },
+    },
+    {
+      id: 'n_subdiv',
+      name: 'Subdivide',
+      op_type: 'subdivide_mesh',
+      enabled: true,
+      params: { iterations: 1, smooth_factor: 0.1 },
+    },
+    {
+      id: 'n_stroke',
+      name: 'Clay Buildup',
+      op_type: 'sculpt_stroke',
+      enabled: true,
+      params: { brush: 'clay_buildup', radius_mm: 12, points_count: 8 },
+    },
+  ]);
+
+  assert.deepEqual(
+    mapped.map((n) => n.type),
+    ['sculpt_clay_sphere', 'sculpt_bust_blank', 'subdivide_mesh', 'sculpt_stroke']
+  );
+  assert.equal(mapped[3].params.points_count, 8);
+  assert.equal(mapped[3].params.points, undefined);
+});
+

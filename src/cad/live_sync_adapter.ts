@@ -176,6 +176,10 @@ const VALID_DAG_NODE_TYPES: ReadonlySet<DagNodeType> = new Set<DagNodeType>([
   'boolean_intersection',
   'transform',
   'stl_import',
+  'sculpt_clay_sphere',
+  'sculpt_bust_blank',
+  'subdivide_mesh',
+  'sculpt_stroke',
 ]);
 
 export function sanitizeLivePartId(partId: string): string {

@@ -10810,5 +10810,284 @@ describe('MCP-CAD Core Geometry & Topological Verification Suite', () => {
       'handleAddPrimitive must not generate unguarded `${type}_${parts.length + 1}` IDs'
     );
   });
+
+  it('verifies P5-T120: evaluateFeatureTree preserves baked Live-Sync geometry for parametric roots with boolean_* (no tool_mesh) or sculpt_stroke (no points)', () => {
+    const steelDensity = 7850;
+    const aluDensity = 2700;
+    const tiDensity = 4430;
+
+    // 1. Parametric root (`box`) + `boolean_difference` whose `tool_mesh` was stripped by Rust live_sync.rs
+    const fullBoolMesh = evaluateFeatureTree(
+      [
+        {
+          id: 'n_box',
+          name: 'Base Box',
+          type: 'box',
+          params: { width: 0.08, height: 0.08, depth: 0.08 },
+          enabled: true,
+        },
+        {
+          id: 'n_diff',
+          name: 'Boolean Cut',
+          type: 'boolean_difference',
+          params: { tool_mesh: createBoxMesh(0.04, 0.04, 0.12, steelDensity) },
+          enabled: true,
+        },
+      ],
+      'standard',
+      steelDensity
+    );
+    const bakedBoolMesh = markBakedLiveSyncMesh(
+      parseStlBuffer(
+        exportMeshToStlBinary(fullBoolMesh, 'p5_t120_bool'),
+        steelDensity,
+        1.0
+      )
+    );
+    const compactBoolDag = mapRustDagNodesToWebStudio([
+      {
+        id: 'n_box',
+        name: 'Base Box',
+        op_type: 'box',
+        enabled: true,
+        params: { width: 0.08, height: 0.08, depth: 0.08 },
+      },
+      {
+        id: 'n_diff',
+        name: 'Boolean Difference Mesh',
+        op_type: 'boolean_difference',
+        enabled: true,
+        params: { tool_triangles: 12 },
+      },
+    ]);
+    assert.equal(compactBoolDag[0].type, 'box');
+    assert.equal(compactBoolDag[1].type, 'boolean_difference');
+    assert.equal(compactBoolDag[1].params.tool_mesh, undefined);
+
+    const boolAlu = evaluateFeatureTree(
+      compactBoolDag,
+      'standard',
+      aluDensity,
+      bakedBoolMesh
+    );
+    assert.equal(boolAlu.isBakedLiveSyncMesh, true);
+    assert.equal(boolAlu.triangleCount, bakedBoolMesh.triangleCount);
+    assert.ok(Math.abs(boolAlu.volume - bakedBoolMesh.volume) < 1e-9);
+    assert.ok(
+      Math.abs(boolAlu.mass - bakedBoolMesh.mass * (aluDensity / steelDensity)) <
+        1e-9
+    );
+    for (let axis = 0; axis < 3; axis++) {
+      const expectedI =
+        bakedBoolMesh.inertiaTensor[axis] * (aluDensity / steelDensity);
+      assert.ok(
+        Math.abs(boolAlu.inertiaTensor[axis] - expectedI) /
+          Math.max(expectedI, 1e-12) <
+          1e-9
+      );
+    }
+
+    const boolQualityTi = evaluateFeatureTree(
+      compactBoolDag,
+      'fine',
+      tiDensity,
+      boolAlu
+    );
+    assert.equal(boolQualityTi.triangleCount, bakedBoolMesh.triangleCount);
+    assert.ok(Math.abs(boolQualityTi.volume - bakedBoolMesh.volume) < 1e-9);
+    assert.ok(
+      Math.abs(
+        boolQualityTi.mass - bakedBoolMesh.mass * (tiDensity / steelDensity)
+      ) < 1e-9
+    );
+
+    // Also verify boolean_union and boolean_intersection without tool_mesh
+    for (const opType of ['boolean_union', 'boolean_intersection'] as const) {
+      const compactOpDag = mapRustDagNodesToWebStudio([
+        {
+          id: 'n_cyl',
+          name: 'Base Cylinder',
+          op_type: 'cylinder',
+          enabled: true,
+          params: { radius: 0.025, height: 0.08 },
+        },
+        {
+          id: `n_${opType}`,
+          name: opType,
+          op_type: opType,
+          enabled: true,
+          params: { tool_triangles: 24 },
+        },
+      ]);
+      const rescaled = evaluateFeatureTree(
+        compactOpDag,
+        'draft',
+        aluDensity,
+        bakedBoolMesh
+      );
+      assert.equal(rescaled.triangleCount, bakedBoolMesh.triangleCount);
+      assert.ok(
+        Math.abs(
+          rescaled.mass - bakedBoolMesh.mass * (aluDensity / steelDensity)
+        ) < 1e-9
+      );
+    }
+
+    // 2. Parametric sculpt root (`sculpt_clay_sphere`) + `sculpt_stroke` whose `points` were stripped by live_sync.rs
+    const fullSculptMesh = evaluateFeatureTree(
+      [
+        {
+          id: 'n_clay',
+          name: 'Clay Sphere',
+          type: 'sculpt_clay_sphere',
+          params: { radius: 0.036, subdivisions: 2 },
+          enabled: true,
+        },
+        {
+          id: 'n_stroke',
+          name: 'Sculpt Stroke',
+          type: 'sculpt_stroke',
+          params: {
+            brush: 'clay_buildup',
+            radius_mm: 14,
+            strength: 0.8,
+            dyntopo_enabled: false,
+            points: [
+              {
+                position: [0.0, 0.036, 0.0],
+                normal: [0.0, 1.0, 0.0],
+                delta: [0.0, 0.004, 0.0],
+              },
+            ],
+          },
+          enabled: true,
+        },
+      ],
+      'standard',
+      steelDensity
+    );
+    const bakedSculptMesh = markBakedLiveSyncMesh(
+      parseStlBuffer(
+        exportMeshToStlBinary(fullSculptMesh, 'p5_t120_sculpt'),
+        steelDensity,
+        1.0
+      )
+    );
+    const compactSculptDag = mapRustDagNodesToWebStudio([
+      {
+        id: 'n_clay',
+        name: 'Sculpt Clay Sphere',
+        op_type: 'sculpt_clay_sphere',
+        enabled: true,
+        params: { radius: 0.036, subdivisions: 2 },
+      },
+      {
+        id: 'n_stroke',
+        name: 'Sculpt Stroke',
+        op_type: 'sculpt_stroke',
+        enabled: true,
+        params: {
+          brush: 'clay_buildup',
+          radius_mm: 14,
+          strength: 0.8,
+          points_count: 1,
+        },
+      },
+    ]);
+    assert.equal(compactSculptDag[0].type, 'sculpt_clay_sphere');
+    assert.equal(compactSculptDag[1].type, 'sculpt_stroke');
+    assert.equal(compactSculptDag[1].params.points, undefined);
+
+    const sculptAlu = evaluateFeatureTree(
+      compactSculptDag,
+      'standard',
+      aluDensity,
+      bakedSculptMesh
+    );
+    assert.equal(sculptAlu.isBakedLiveSyncMesh, true);
+    assert.equal(sculptAlu.triangleCount, bakedSculptMesh.triangleCount);
+    assert.ok(Math.abs(sculptAlu.volume - bakedSculptMesh.volume) < 1e-9);
+    assert.ok(
+      Math.abs(
+        sculptAlu.mass - bakedSculptMesh.mass * (aluDensity / steelDensity)
+      ) < 1e-9
+    );
+
+    const sculptFineTi = evaluateFeatureTree(
+      compactSculptDag,
+      'fine',
+      tiDensity,
+      sculptAlu
+    );
+    assert.equal(sculptFineTi.triangleCount, bakedSculptMesh.triangleCount);
+    assert.ok(
+      Math.abs(
+        sculptFineTi.mass - bakedSculptMesh.mass * (tiDensity / steelDensity)
+      ) < 1e-9
+    );
+
+    // Empty `points: []` on `sculpt_bust_blank` root also preserves baked geometry
+    const bustCompactDag = mapRustDagNodesToWebStudio([
+      {
+        id: 'n_bust',
+        name: 'Sculpt Bust Blank',
+        op_type: 'sculpt_bust_blank',
+        enabled: true,
+        params: { scale: 0.036, subdivisions: 2 },
+      },
+      {
+        id: 'n_stroke_empty',
+        name: 'Sculpt Stroke',
+        op_type: 'sculpt_stroke',
+        enabled: true,
+        params: { brush: 'draw', points: [], points_count: 3 },
+      },
+    ]);
+    const bustAlu = evaluateFeatureTree(
+      bustCompactDag,
+      'draft',
+      aluDensity,
+      bakedSculptMesh
+    );
+    assert.equal(bustAlu.triangleCount, bakedSculptMesh.triangleCount);
+    assert.ok(
+      Math.abs(
+        bustAlu.mass - bakedSculptMesh.mass * (aluDensity / steelDensity)
+      ) < 1e-9
+    );
+
+    // 3. Disabling the unbaked node allows rebuilding the parametric root cleanly,
+    // and unbaked (non-Live-Sync) meshes are not prematurely short-circuited
+    const disabledBoolDag = compactBoolDag.map((n, idx) =>
+      idx === 1 ? { ...n, enabled: false } : n
+    );
+    const rebuiltRawBox = evaluateFeatureTree(
+      disabledBoolDag,
+      'standard',
+      aluDensity,
+      bakedBoolMesh
+    );
+    assert.ok(
+      Math.abs(rebuiltRawBox.volume - 0.08 * 0.08 * 0.08) < 1e-6,
+      'Disabling unbaked boolean node must rebuild the parametric box root'
+    );
+
+    const unbakedMesh = parseStlBuffer(
+      exportMeshToStlBinary(fullBoolMesh, 'p5_t120_unbaked'),
+      steelDensity,
+      1.0
+    );
+    assert.equal(unbakedMesh.isBakedLiveSyncMesh, undefined);
+    const rebuiltWithoutFlag = evaluateFeatureTree(
+      compactBoolDag,
+      'standard',
+      aluDensity,
+      unbakedMesh
+    );
+    assert.ok(
+      Math.abs(rebuiltWithoutFlag.volume - 0.08 * 0.08 * 0.08) < 1e-6,
+      'Non-baked mesh without isBakedLiveSyncMesh must evaluate DAG normally'
+    );
+  });
 });
 
