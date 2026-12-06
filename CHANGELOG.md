@@ -5,6 +5,10 @@ All notable changes to `chordvibe-cad-mcp` are documented in this file.
 ## [Unreleased] - 2026-12-06
 
 ### Added & Changed
+- **Wire Remaining 2 TS Test Suites (`reference_views.test.ts`, `sculpt_engine.test.ts`) into `npm test` & Sync 17-Suite Count (`P5-T117`)**:
+  - Added [`src/cad/reference_views.test.ts`](src/cad/reference_views.test.ts) (`5/5`) and [`src/cad/__tests__/sculpt_engine.test.ts`](src/cad/__tests__/sculpt_engine.test.ts) (`11/11`) to `"test"` in [`package.json`](package.json) so `npm test` and CI execute all 17 `*.test.ts` files under `src/` without skipped suites.
+  - Updated [`README.md`](README.md) (Tests badge `TS 217/217`, 17-suite summary, and direct `npx tsx --test` command) and [`PROJECT_CONTEXT.md`](PROJECT_CONTEXT.md) (§7.3).
+  - Added regression test `verifies P5-T117` in [`src/cad/cad_engine.test.ts`](src/cad/cad_engine.test.ts) verifying 1:1 coverage of all 17 `src/**/*.test.ts` files in `package.json` `"test"` and `README.md` (`npm test`: `217/217 PASS`, `0 failed`, `npm run lint`: `0` errors, `npm run build`: PASS).
 - **Collision-Free Custom Material IDs & Non-ASCII Slugification in `CadLeftSidebar` (`P5-T116`)**:
   - Extracted `slugifyMaterialName`, `generateUniqueCustomMaterialId`, and `buildCustomMaterialSpec` in [`src/components/CadLeftSidebar.tsx`](src/components/CadLeftSidebar.tsx) and updated `handleDefineMaterialSubmit` to transliterate Cyrillic/accented Latin names (with deterministic `'alloy'` fallback for non-alphanumeric/other scripts) and append `_2`, `_3`, ... when colliding case-insensitively with existing `materials`, eliminating 3-digit `Date.now()` collisions and `custom___<ms>` IDs.
   - Added unit test `P5-T116` in [`src/cad/__tests__/ui_formatters.test.ts`](src/cad/__tests__/ui_formatters.test.ts) (`13/13` targeted PASS, `npm test`: `200/200 PASS`, `npm run lint`: `0` errors, `npm run build`: PASS).

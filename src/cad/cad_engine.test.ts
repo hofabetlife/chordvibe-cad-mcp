@@ -10680,5 +10680,74 @@ describe('MCP-CAD Core Geometry & Topological Verification Suite', () => {
       );
     }
   });
+
+  it('verifies P5-T117: package.json "test" runs all 17 *.test.ts suites under src/ and README.md matches', () => {
+    const repoRoot = process.cwd();
+    const pkg = JSON.parse(fs.readFileSync(path.resolve(repoRoot, 'package.json'), 'utf8')) as {
+      scripts?: { test?: string };
+    };
+    const readme = fs.readFileSync(path.resolve(repoRoot, 'README.md'), 'utf8');
+
+    const collectTestFiles = (dirAbs: string): string[] => {
+      const results: string[] = [];
+      for (const entry of fs.readdirSync(dirAbs, { withFileTypes: true })) {
+        const fullPath = path.join(dirAbs, entry.name);
+        if (entry.isDirectory()) {
+          results.push(...collectTestFiles(fullPath));
+        } else if (entry.isFile() && entry.name.endsWith('.test.ts')) {
+          results.push(path.relative(repoRoot, fullPath).replace(/\\/g, '/'));
+        }
+      }
+      return results;
+    };
+
+    const allSrcTestSuites = collectTestFiles(path.resolve(repoRoot, 'src')).sort();
+    const pkgTestSuites = (pkg.scripts?.test ?? '')
+      .split(/\s+/)
+      .filter((token) => token.endsWith('.test.ts'));
+
+    assert.equal(
+      allSrcTestSuites.length,
+      17,
+      `Expected 17 *.test.ts suites under src/, found ${allSrcTestSuites.length}`
+    );
+    assert.ok(
+      pkgTestSuites.includes('src/cad/reference_views.test.ts'),
+      'package.json "test" must include src/cad/reference_views.test.ts'
+    );
+    assert.ok(
+      pkgTestSuites.includes('src/cad/__tests__/sculpt_engine.test.ts'),
+      'package.json "test" must include src/cad/__tests__/sculpt_engine.test.ts'
+    );
+    assert.equal(
+      new Set(pkgTestSuites).size,
+      pkgTestSuites.length,
+      'package.json "test" must not list duplicate test suites'
+    );
+    assert.deepEqual(
+      [...pkgTestSuites].sort(),
+      allSrcTestSuites,
+      'package.json "test" must cover every *.test.ts suite under src/ without omissions'
+    );
+
+    assert.ok(
+      readme.includes('17 TS-сьютов') && readme.includes('все 17 сьютов'),
+      'README.md must report 17 TS suites'
+    );
+    assert.ok(
+      !readme.includes('15 TS-сьютов') &&
+        !readme.includes('все 15 сьютов') &&
+        !readme.includes('пока не включены в `package.json` `"test"`'),
+      'README.md must not retain stale 15-suite count or unwired-suite note'
+    );
+
+    const tsxLineMatch = readme.match(/^npx tsx --test (.+)$/m);
+    assert.ok(tsxLineMatch, 'README.md must provide a direct npx tsx --test command');
+    assert.deepEqual(
+      tsxLineMatch[1].trim().split(/\s+/),
+      pkgTestSuites,
+      'README.md npx tsx --test command must match all 17 suites in package.json "test"'
+    );
+  });
 });
 

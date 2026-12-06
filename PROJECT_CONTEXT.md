@@ -306,7 +306,9 @@ graph TD
    - Любая ошибка параметров возвращается как `Result<T, CadError / ServerError>` и преобразуется в структурированный JSON `ErrorEnvelope`.
 2. **Чистота потока `stdout` в режиме `stdio`**:
    - В режиме `--mode stdio` поток `stdout` используется **исключительно** для сообщений JSON-RPC 2.0. Любой вывод логов (`tracing`, `eprintln!`) направляется строго в `std::io::stderr`.
-3. **Статус автоматического тестирования (актуализировано в `P5-T59` от 02.12.2026)**:
+3. **Статус автоматического тестирования (актуализировано в `P5-T117` от 06.12.2026)**:
+   - **Проверено в `P5-T117` (подключение 2 пропущенных TS-сьютов `src/cad/reference_views.test.ts` (`5/5`) и `src/cad/__tests__/sculpt_engine.test.ts` (`11/11`) в `package.json` `"test"`, синхронизация счётчика 17 TS-сьютов в `README.md` и регрессионный тест `verifies P5-T117` в `src/cad/cad_engine.test.ts`):**
+     - `npm test` (все **17** TypeScript-сьютов из `package.json` `"test"`): **217/217 PASS** (`0 failed`); `npm run lint` (`tsc --noEmit`): **0** ошибок; `npm run build` (`vite build`): **PASS** (`0` ошибок).
    - **Проверено в `P5-T59` (поддержка алиаса `hardening_modulus_gpa` в TS `normalizeMaterialSpec` в `src/cad/materials.ts` с приоритетом `hardeningModulusPa` → `hardening_modulus_pa` → `hardening_modulus_gpa`, возврат `hardening_modulus_gpa` и `ultimate_strength_mpa` в TS `define_material` в `src/cad/mcp_dispatcher.ts` в паритете с Rust `cad.rs` и тест `verifies P5-T59` в `src/cad/cad_engine.test.ts`):**
      - `npx --yes tsx --test --test-name-pattern="P5-T59|P5-T31|P5-T37|P5-T27|P5-T1\b" src/cad/cad_engine.test.ts`: **6/6 PASS** (`0 failed`);
      - `npm run build`: **PASS**; `npm test`: **164/168 PASS** (`4` предсуществующих падения по счётчикам раздела `'sculpting'` и инструментов `sculpt_stroke`/`subdivide_mesh` заведены в `TASKS.md` как `P5-T105`); `tsc --noEmit`: **0** ошибок в изменённых файлах (`2` предсуществующие ошибки в `src/cad/__tests__/rust_scene_sync.test.ts:1239,1302` заведены как `P5-T106`).
