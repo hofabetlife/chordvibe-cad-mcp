@@ -1235,17 +1235,7 @@ test('buildRustSceneSyncPlan maps sculpt clay blanks, subdivide_mesh, and sculpt
     position: [0, 0, 0],
     rotation: [0, 0, 0],
     scale: [1, 1, 1],
-    mesh: {
-      positions: new Float32Array([0, 0, 0, 0.01, 0, 0, 0, 0.01, 0]),
-      normals: new Float32Array([0, 0, 1, 0, 0, 1, 0, 0, 1]),
-      indices: new Uint32Array([0, 1, 2]),
-      vertexCount: 3,
-      triangleCount: 1,
-      boundingBox: { min: [0, 0, 0], max: [0.01, 0.01, 0] },
-      volumeM3: 0.00001,
-      massKg: 0.078,
-      surfaceAreaM2: 0.001,
-    },
+    mesh: makeDummyMesh(0.02),
     dag: [
       {
         id: 'n1',
@@ -1295,17 +1285,25 @@ test('buildRustSceneSyncPlan maps sculpt clay blanks, subdivide_mesh, and sculpt
     ],
   };
 
+  const config: DestructionSimConfig = {
+    scenarioMode: 'impact_crush',
+    durationSec: 0.01,
+    fps: 30,
+    motorRpmLeft: 0,
+    motorRpmRight: 0,
+    impactTorqueNm: 100,
+    brittleness: 0.5,
+    shardCountPerPart: 12,
+    gravityY: -9.81,
+    restitution: 0.3,
+    seed: 42,
+  };
+
   const plan = buildRustSceneSyncPlan(
     [sculptPart, bustPart],
     [],
     DEFAULT_MATERIALS,
-    {
-      durationSec: 0.01,
-      fps: 30,
-      loadDirection: [0, -1, 0],
-      externalForceN: 100,
-      enableFracture: false,
-    } as DestructionSimConfig,
+    config,
     'standard'
   );
 
