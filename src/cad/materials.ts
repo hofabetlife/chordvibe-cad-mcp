@@ -328,6 +328,9 @@ export function validateMaterialSpec(mat: MaterialSpec): MaterialValidationResul
   if (!mat.id || !mat.id.trim()) {
     errors.push('Material id must be non-empty');
   }
+  if (typeof mat.name !== 'string' || !mat.name.trim()) {
+    errors.push('Material name must be a non-empty string');
+  }
   if (!Number.isFinite(mat.density) || mat.density <= 0) {
     errors.push(`density must be finite and > 0 (got ${mat.density})`);
   }
@@ -406,33 +409,30 @@ export function normalizeMaterialSpec(
           ? Number(raw.yield_strength_mpa) * 1e6
           : 250e6;
 
-  const rawModeInput = raw.failureMode ?? raw.failure_mode;
-  let failureMode: MaterialFailureMode;
+  let failureMode: MaterialFailureMode = 'ductile';
   let defaultsMode: MaterialFailureMode = 'ductile';
-  if (rawModeInput === undefined || rawModeInput === null) {
-    failureMode = 'ductile';
-  } else if (typeof rawModeInput === 'string') {
-    const normalizedMode = rawModeInput.trim().toLowerCase();
-    if (normalizedMode === 'ductile' || normalizedMode === 'brittle') {
-      failureMode = normalizedMode;
-      defaultsMode = normalizedMode;
+  let hasChosenMode = false;
+  for (const modeCandidate of [raw.failureMode, raw.failure_mode]) {
+    if (modeCandidate === undefined || modeCandidate === null) continue;
+    if (typeof modeCandidate === 'string') {
+      const normalizedMode = modeCandidate.trim().toLowerCase();
+      if (normalizedMode === 'ductile' || normalizedMode === 'brittle') {
+        if (!hasChosenMode) {
+          failureMode = normalizedMode;
+          defaultsMode = normalizedMode;
+          hasChosenMode = true;
+        }
+      } else {
+        // Preserve invalid failure_mode so validateMaterialSpec / assertValidMaterialSpec rejects it
+        failureMode = normalizedMode as MaterialFailureMode;
+        break;
+      }
     } else {
-      // Preserve invalid failure_mode so validateMaterialSpec / assertValidMaterialSpec rejects it
-      failureMode = normalizedMode as MaterialFailureMode;
+      failureMode = String(modeCandidate) as MaterialFailureMode;
+      break;
     }
-  } else {
-    failureMode = String(rawModeInput) as MaterialFailureMode;
   }
   const defaults = deriveNonlinearMaterialDefaults(youngsModulus, yieldStrength, defaultsMode);
-
-  const ultimateStrengthPa =
-    raw.ultimateStrengthPa != null
-      ? Number(raw.ultimateStrengthPa)
-      : raw.ultimate_strength_pa != null
-        ? Number(raw.ultimate_strength_pa)
-        : raw.ultimate_strength_mpa != null
-          ? Number(raw.ultimate_strength_mpa) * 1e6
-          : defaults.ultimateStrengthPa;
 
   const parseStrictFiniteNumber = (val: unknown): number => {
     if (typeof val === 'number') return val;
@@ -440,39 +440,83 @@ export function normalizeMaterialSpec(
     return Number.NaN;
   };
 
-  const hardeningModulusPa =
-    raw.hardeningModulusPa != null
-      ? Number(raw.hardeningModulusPa)
-      : raw.hardening_modulus_pa != null
-        ? Number(raw.hardening_modulus_pa)
-        : raw.hardening_modulus_gpa != null
-          ? parseStrictFiniteNumber(raw.hardening_modulus_gpa) * 1e9
-          : defaults.hardeningModulusPa;
+  // Validate every non-null alias in the group before applying precedence so shadowed invalid types fail validation
+  const resolveOptionalStrictNumberGroup = (
+    entries: Array<{ value: unknown; scale?: number }>,
+    fallback: number
+  ): number => {
+    let chosen: number | undefined;
+    for (const entry of entries) {
+      if (entry.value === undefined || entry.value === null) continue;
+      const parsed = parseStrictFiniteNumber(entry.value);
+      if (!Number.isFinite(parsed)) {
+        return Number.NaN;
+      }
+      if (chosen === undefined) {
+        chosen = parsed * (entry.scale ?? 1);
+      }
+    }
+    return chosen ?? fallback;
+  };
 
-  const fractureStrain =
-    raw.fractureStrain != null
-      ? Number(raw.fractureStrain)
-      : raw.fracture_strain != null
-        ? Number(raw.fracture_strain)
-        : defaults.fractureStrain;
+  const ultimateStrengthPa = resolveOptionalStrictNumberGroup(
+    [
+      { value: raw.ultimateStrengthPa },
+      { value: raw.ultimate_strength_pa },
+      { value: raw.ultimate_strength_mpa, scale: 1e6 },
+    ],
+    defaults.ultimateStrengthPa
+  );
 
-  const fractureEnergyJM2 =
-    raw.fractureEnergyJM2 != null
-      ? Number(raw.fractureEnergyJM2)
-      : raw.fracture_energy_j_m2 != null
-        ? Number(raw.fracture_energy_j_m2)
-        : defaults.fractureEnergyJM2;
+  const hardeningModulusPa = resolveOptionalStrictNumberGroup(
+    [
+      { value: raw.hardeningModulusPa },
+      { value: raw.hardening_modulus_pa },
+      { value: raw.hardening_modulus_gpa, scale: 1e9 },
+    ],
+    defaults.hardeningModulusPa
+  );
 
-  const frictionCoeff =
-    raw.frictionCoeff != null
-      ? Number(raw.frictionCoeff)
-      : raw.friction_coeff != null
-        ? Number(raw.friction_coeff)
-        : defaults.frictionCoeff;
+  const fractureStrain = resolveOptionalStrictNumberGroup(
+    [{ value: raw.fractureStrain }, { value: raw.fracture_strain }],
+    defaults.fractureStrain
+  );
+
+  const fractureEnergyJM2 = resolveOptionalStrictNumberGroup(
+    [{ value: raw.fractureEnergyJM2 }, { value: raw.fracture_energy_j_m2 }],
+    defaults.fractureEnergyJM2
+  );
+
+  const frictionCoeff = resolveOptionalStrictNumberGroup(
+    [{ value: raw.frictionCoeff }, { value: raw.friction_coeff }],
+    defaults.frictionCoeff
+  );
+
+  const rawName = raw.name;
+  let resolvedName: string;
+  if (rawName === undefined || rawName === null) {
+    resolvedName =
+      typeof raw.id === 'string' && raw.id.trim().length > 0
+        ? raw.id.trim()
+        : 'Custom Material';
+  } else if (typeof rawName === 'string') {
+    resolvedName = rawName.trim();
+  } else {
+    resolvedName = '';
+  }
+
+  const resolvedId =
+    raw.id !== undefined && raw.id !== null
+      ? typeof raw.id === 'string'
+        ? raw.id.trim()
+        : ''
+      : resolvedName.length > 0
+        ? resolvedName
+        : 'custom_material';
 
   return {
-    id: String(raw.id ?? raw.name ?? 'custom_material'),
-    name: String(raw.name ?? raw.id ?? 'Custom Material'),
+    id: resolvedId,
+    name: resolvedName,
     category: (raw.category as MaterialSpec['category']) || 'Custom',
     density,
     youngsModulus,

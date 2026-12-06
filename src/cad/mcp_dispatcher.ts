@@ -1546,6 +1546,17 @@ export function executeMcpToolOnEngineState(
           ? parseExplicitMaterialId(params.id, 'id')
           : undefined;
       const matId = explicitMaterialId ?? explicitId ?? `mat_${Date.now()}`;
+      let resolvedName = matId;
+      if (params.name !== undefined && params.name !== null) {
+        if (typeof params.name !== 'string') {
+          throw new Error("INVALID_ARGUMENT: Invalid 'name': must be a string");
+        }
+        const trimmedName = params.name.trim();
+        if (trimmedName.length === 0) {
+          throw new Error("INVALID_ARGUMENT: Invalid 'name': cannot be empty");
+        }
+        resolvedName = trimmedName;
+      }
       const density = Number(params.density_kg_m3 ?? params.density ?? 7850);
       const E_gpa = Number(params.youngs_modulus_gpa ?? params.young_modulus_gpa ?? 205);
       const E_pa =
@@ -1577,7 +1588,7 @@ export function executeMcpToolOnEngineState(
       const newMat = normalizeMaterialSpec({
         ...params,
         id: matId,
-        name: String(params.name || matId),
+        name: resolvedName,
         category: 'Custom',
         density,
         youngsModulus: E_pa,

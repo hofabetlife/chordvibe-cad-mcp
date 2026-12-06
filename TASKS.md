@@ -1,13 +1,13 @@
 # MCP-CAD: План работ и реестр задач (Backlog)
 
 > **Единый источник правды по архитектуре и принятым решениям:** Все фундаментальные архитектурные решения, таблицы систем координат примитивов, семантика Solid DAG и контракты 43 инструментов MCP перенесены и подробно описаны в **[`PROJECT_CONTEXT.md`](PROJECT_CONTEXT.md)** (разделы 4, 5 и 8).  
-> **Пошаговые отчёты о выполненных задачах (`P0-T1..T12`, `P1-T1..T4`, `P2-T1..T40`, `P3-T1..T24`, `P4-T0..T10`, `P5-T1..T71`, `P5-T73..T90`, `P5-T92..T107`):** хранятся в [`docs/agent_tasks/`](docs/agent_tasks/) и сведены в [Разделе 3](#3-архивный-реестр-выполненных-задач-completed-tasks-p0p5).  
+> **Пошаговые отчёты о выполненных задачах (`P0-T1..T12`, `P1-T1..T4`, `P2-T1..T40`, `P3-T1..T24`, `P4-T0..T10`, `P5-T1..T71`, `P5-T73..T90`, `P5-T92..T108`):** хранятся в [`docs/agent_tasks/`](docs/agent_tasks/) и сведены в [Разделе 3](#3-архивный-реестр-выполненных-задач-completed-tasks-p0p5).  
 > **Текущий статус верификации (06.12.2026):**  
-> - **Последняя выполненная задача — `P5-T107`** (устранение 2 предсуществующих предупреждений `clippy` в коде скульптинга `crates/mcp-cad-server/src/tools/cad.rs:4868,7900` — `clippy::manual_range_contains` и `clippy::unnecessary_mut_passed`):  
+> - **Последняя выполненная задача — `P5-T108`** (строгая проверка JSON-типов ненулевых опциональных параметров Фазы 5 и строкового типа `name` в TS `normalizeMaterialSpec` / `define_material` в `src/cad/materials.ts` и `src/cad/mcp_dispatcher.ts` в паритете с Rust `P5-T60`):  
 >   - `mcp-cad-server` (по `P5-T107`): `cargo clippy -p mcp-cad-server --all-targets --no-deps -- -D warnings`: **0** предупреждений и ошибок; `cargo test -p mcp-cad-server --lib --no-fail-fast`: **101/101 PASS** (`0 failed`); `cargo test -p mcp-cad-server --test mcp_contract_tests`: **73/73 PASS** (`0 failed`); во всём Rust workspace остаётся лишь 1 предсуществующее предупреждение `clippy` (`P5-T109` в `mcp-cad-core/src/sculpt_dyntopo.rs:1219`);  
 >   - Прочие Rust-крейты: `mcp-cad-fea` (по `P5-T103`): **94/94 PASS** (`0 failed`, `4` предсуществующих `#[ignore]`; `clippy --no-deps -- -D warnings`: `0` предупреждений), `mcp-cad-core` (по `P5-T63`): **146/146 PASS**, `mcp-cad-physics`: **47/47**, `mcp-cad-viewer`: **14/14**;  
->   - TS/Frontend-слой (по `P5-T106`): `npm run lint` (`tsc --noEmit`): **0** ошибок во всём проекте; `npx --yes tsx --test src/cad/__tests__/rust_scene_sync.test.ts`: **14/14 PASS** (`0 failed`); `npm run build`: **PASS**;  
->   - Общий прогон `npm test` (по `P5-T106`, 15 TS-сьютов): **194/194 PASS (`0 failed`, 100% PASS)**; ещё 2 сьюта `reference_views.test.ts` `5/5` и `sculpt_engine.test.ts` `11/11` пока не подключены в `package.json` — заведено как `P5-T117`.
+>   - TS/Frontend-слой (по `P5-T108`): `npm run lint` (`tsc --noEmit`): **0** ошибок во всём проекте; `npx --yes tsx --test --test-name-pattern="verifies P5-T108|verifies P5-T59|verifies P5-T1|verifies P5-T11" src/cad/cad_engine.test.ts`: **8/8 PASS** (`0 failed`); `npm run build`: **PASS**;  
+>   - Общий прогон `npm test` (по `P5-T108`, 15 TS-сьютов): **195/195 PASS (`0 failed`, 100% PASS)**; ещё 2 сьюта `reference_views.test.ts` `5/5` и `sculpt_engine.test.ts` `11/11` пока не подключены в `package.json` — заведено как `P5-T117`.
 
 ---
 
@@ -63,7 +63,7 @@
 | **P5-T105** | P5 TS Tests / Docs | Синхронизация контрактных тестов (`src/cad/cad_engine.test.ts`), `docs/MCP_API_REFERENCE.md`, `README.md`, `PROJECT_CONTEXT.md` и setup/architecture-документов с добавленным разделом `'sculpting'` (5 разделов) и 2 инструментами скульптинга (`sculpt_stroke`, `subdivide_mesh` — `45 Rust / 33 TS`) | P5-T52 | S | `src/cad/`, Docs | ✅ DONE |
 | **P5-T106** | P5 TS Tests / Lint | Исправление ошибок типов TypeScript (`tsc --noEmit`) в тесте скульптинга `src/cad/__tests__/rust_scene_sync.test.ts:1239,1302` (`MeshGeometryData` и `DestructionSimConfig`) | — | S | `src/cad/__tests__/` | ✅ DONE |
 | **P5-T107** | P5 Rust Hygiene | Устранение 2 предсуществующих предупреждений `clippy` в коде скульптинга `crates/mcp-cad-server/src/tools/cad.rs:4868,7900` (`clippy::manual_range_contains` и `clippy::unnecessary_mut_passed`) | — | S | `mcp-cad-server` | ✅ DONE |
-| **P5-T108** | P5 TS Materials / Dispatcher | Строгая проверка JSON-типов ненулевых опциональных параметров Фазы 5 (`ultimate_strength_*`, `hardening_modulus_pa`, `fracture_strain`, `fracture_energy_j_m2`, `friction_coeff`) и строкового типа `name` в TS `normalizeMaterialSpec` / `define_material` (`src/cad/materials.ts`, `src/cad/mcp_dispatcher.ts`) в паритете с Rust `P5-T60` | P5-T59, P5-T60 | S | `src/cad/` | 📋 TODO |
+| **P5-T108** | P5 TS Materials / Dispatcher | Строгая проверка JSON-типов ненулевых опциональных параметров Фазы 5 (`ultimate_strength_*`, `hardening_modulus_pa`, `fracture_strain`, `fracture_energy_j_m2`, `friction_coeff`) и строкового типа `name` в TS `normalizeMaterialSpec` / `define_material` (`src/cad/materials.ts`, `src/cad/mcp_dispatcher.ts`) в паритете с Rust `P5-T60` | P5-T59, P5-T60 | S | `src/cad/` | ✅ DONE |
 | **P5-T109** | P5 Rust Hygiene | Устранение предсуществующего предупреждения `clippy::needless_range_loop` в `crates/mcp-cad-core/src/sculpt_dyntopo.rs:1219` (`export_compact_buffers`) | — | S | `mcp-cad-core` | 📋 TODO |
 | **P5-T110** | P5 Contract Hygiene | Строгая валидация типов и диапазона `pressure_angle_deg` в `(0.0, 90.0)` для `spur_gear` в Rust `add_feature_primitive` и `modify_feature` (`crates/mcp-cad-server/src/tools/cad.rs`) | P5-T62 | S | `mcp-cad-server` | 📋 TODO |
 | **P5-T111** | P5 Contract Hygiene | Ранняя строгая валидация `filepath`/`file_path`, `binary`, `quality`, `chord_tolerance`, `angular_tolerance_deg`, `max_edge_length` до тесселяции в Rust `export_stl` (`cad.rs`) и удаление неиспользуемого `tools/export.rs` | P5-T64 | S | `mcp-cad-server` | 📋 TODO |
@@ -80,6 +80,7 @@
 | **P5-T122** | P5 TS Core | Защита от безусловной перезаписи `currentMesh` в `case 'cut_helical_groove'` (`profile_type === 'circular'`) при `basePrimitiveNode === null` в `evaluateFeatureTree` (`src/cad/primitives.ts`) | P5-T101 | S | `src/cad/` | 📋 TODO |
 | **P5-T123** | P5 High-Accuracy FEM | Стабилизация сходимости Ньютона–Рафсона во внешнем цикле Augmented Lagrangian самоконтакта трещин (`al_iter >= 1`) при `FaceSplitting` без Rayleigh-демпфирования в `solve_dynamic_hht_coupled_with_frames` / `CoupledAccuracyLevel::default_hht_options` (`dynamics.rs`, `coupled_sim.rs`) | P5-T57, P5-T104 | S | `mcp-cad-fea`, `mcp-cad-server` | 📋 TODO |
 | **P5-T124** | P5 Contract Hygiene | Строгая валидация JSON-типов и допустимых диапазонов опциональных параметров в Rust `sculpt_stroke` и `subdivide_mesh` (`crates/mcp-cad-server/src/tools/cad.rs:4830-5050`) вместо тихого фолбэка/зажима `.and_then(...)` | P5-T105 | S | `mcp-cad-server` | 📋 TODO |
+| **P5-T125** | P5 TS Materials / Dispatcher | Строгий парсинг `parseStrictFiniteNumber` (и проверка затенённых алиасов) для базовых физических параметров (`density`, `youngs_modulus_*`, `poissons_ratio`, `yield_strength_*`) в TS `normalizeMaterialSpec` / `define_material` (`src/cad/materials.ts`, `src/cad/mcp_dispatcher.ts`) | P5-T108 | S | `src/cad/` | 📋 TODO |
 | **P6-T1** | P6 Single Engine | Расширение HTTP/Binary/SSE API в `crates/mcp-cad-server` (`GET /api/state`, `GET /api/events`, `GET /api/parts/:id/mesh`, `GET /api/parts/:id/fea-field`, `POST /api/physics/step`, `GET /api/physics/trajectory`, `POST /api/parts/import-stl-bytes`) и проксирование в `server.ts` | P5-T90 | M | `mcp-cad-server`, `server.ts` | 📋 TODO |
 | **P6-T2** | P6 Single Engine | Перевод моделирования, DAG, CSG, параметрических пресетов и STL I/O в Web Studio на Rust API (отказ от `src/cad/primitives.ts` и `src/cad/csg_bsp.ts`) | P6-T1 | M | `src/App.tsx`, `src/cad/`, `src/components/` | 📋 TODO |
 | **P6-T3** | P6 Single Engine | Перевод линейного/нелинейного МКЭ и тепловой карты напряжений во вьюпорте на Rust API (`run_fea_analysis` + `/api/parts/:id/fea-field`, отказ от `src/cad/fea_solver.ts`) | P6-T1 | M | `src/App.tsx`, `src/cad/`, `src/components/` | 📋 TODO |
@@ -266,18 +267,6 @@
 - **Критерии приёмки**:
   - [x] В интерфейсе отсутствуют опечатка «Кирсча», рассогласованные числительные вида «1 узлов» / «1 отверстий» и английские запятые в счётчике треугольников (подтверждено unit-тестами и в браузере).
 - **Компонент**: `src/cad/workbenches.ts`, `src/components/CadRibbonToolbar.tsx`, `src/components/CadRightSidebar.tsx`, `src/components/CadQueryOptimizerPanel.tsx`, `src/cad/query_optimizer.ts`, `src/components/CadStatusBar.tsx`
-
----
-
-#### P5-T108 [S]: Строгая проверка JSON-типов ненулевых опциональных параметров Фазы 5 и `name` в TS `normalizeMaterialSpec` / `define_material` (`src/cad/materials.ts`, `src/cad/mcp_dispatcher.ts`)
-- **Проблема**:
-  Выявлено при аудите паритета Rust ↔ TypeScript в `P5-T60`: в `P5-T59` строгий парсер `parseStrictFiniteNumber` был применён только к `hardening_modulus_gpa` в `normalizeMaterialSpec` (`src/cad/materials.ts:437-450`), тогда как остальные опциональные числовые поля (`ultimate_strength_pa`/`mpa`, `hardening_modulus_pa`, `fracture_strain`, `fracture_energy_j_m2`, `friction_coeff` в `src/cad/materials.ts:428-471`) по-прежнему используют `Number(...)` (молча преобразуя `""` → `0`, `true` → `1`), а `name` в `define_material` (`src/cad/mcp_dispatcher.ts:1538`) использует `String(params.name || matId)` (преобразуя числа/булевы значения в строку вместо отклонения нестрокового значения). При наличии активного TS-диспетчера это нарушает паритет с Rust `define_material` (`P5-T60`) (до вывода TS-копии в `P6-T7`/`P6-T8`).
-- **Что сделать**:
-  1. Распространить `parseStrictFiniteNumber` (отклоняющий нечисловые, пустые строки и булевы значения, а также затенённые алиасы с невалидным типом) на все опциональные параметры Фазы 5 в `normalizeMaterialSpec` (`src/cad/materials.ts`).
-  2. Отклонять явные (`!= null`) нестроковые и пустые/пробельные значения `name` в TS `define_material` (`src/cad/mcp_dispatcher.ts`) в паритете с Rust `cad.rs` и покрыть тестом в `src/cad/cad_engine.test.ts`.
-- **Критерии приёмки**:
-  - [ ] TS `define_material` и `normalizeMaterialSpec` отклоняют нестроковое/пустое `name` и нечисловые ненулевые значения всех опциональных параметров Фазы 5 (включая `""`, `true`, `{}` и затенённые алиасы) вместо молчаливого приведения через `Number`/`String`.
-- **Компонент**: `src/cad/materials.ts`, `src/cad/mcp_dispatcher.ts`, `src/cad/cad_engine.test.ts`
 
 ---
 
@@ -479,6 +468,18 @@
 - **Критерии приёмки**:
   - [ ] Невалидные по типу или выходящие за диапазон (`iterations` вне `1..=3`, `radial_count` вне `1..=32`) ненулевые аргументы в `sculpt_stroke` и `subdivide_mesh` отклоняются с `ErrorEnvelope` (`code == "INVALID_ARGUMENT"`).
 - **Компонент**: `crates/mcp-cad-server/src/tools/cad.rs`, `crates/mcp-cad-server/tests/mcp_contract_tests.rs`
+
+---
+
+#### P5-T125 [S]: Строгий парсинг базовых физических параметров (`density`, `youngs_modulus_*`, `poissons_ratio`, `yield_strength_*`) в TS `normalizeMaterialSpec` / `define_material`
+- **Проблема**:
+  Выявлено при аудите `src/cad/materials.ts` и `src/cad/mcp_dispatcher.ts` в ходе `P5-T108`: базовые физические поля (`density_kg_m3`/`density`, `youngs_modulus_*`/`young_modulus_*`, `poissons_ratio`/`poisson_ratio`, `yield_strength_*`) продолжают использовать мягкое приведение `Number(...)` и короткое замыкание цепочек `??`/`!= null`, из-за чего булевы значения (`density_kg_m3: true` → `1`, `yield_strength_mpa: true` → `1 МПа`) проходят проверку `> 0`, а затенённые алиасы с невалидным типом (`youngs_modulus_pa: 200e9, youngs_modulus_gpa: "bad"`) молча игнорируются (до вывода TS-копии в `P6-T7`/`P6-T8`).
+- **Что сделать**:
+  1. Перевести базовые физические параметры и их алиасы в `normalizeMaterialSpec` (`src/cad/materials.ts`) и `define_material` (`src/cad/mcp_dispatcher.ts`) на строгий парсер `parseStrictFiniteNumber` с проверкой всех ненулевых алиасов до приоритезации.
+  2. Добавить unit-тест в `src/cad/cad_engine.test.ts`.
+- **Критерии приёмки**:
+  - [ ] Булевы, нечисловые и пустые ненулевые значения (вкл. затенённые алиасы) для базовых физических параметров в TS `normalizeMaterialSpec` и `define_material` отклоняются без молчаливого приведения через `Number(...)`.
+- **Компонент**: `src/cad/materials.ts`, `src/cad/mcp_dispatcher.ts`, `src/cad/cad_engine.test.ts`
 
 ---
 
@@ -800,4 +801,5 @@
 | **P5-T105** | P5 TS Tests / Docs | Документирование раздела `Группа 9: Цифровой скульптинг (Z-Sculpt)` (`#44 sculpt_stroke`, `#45 subdivide_mesh`) в `docs/MCP_API_REFERENCE.md` (включая оглавление), синхронизация счётчиков `45 Rust / 33 TS` и инструментов скульптинга в `README.md`, `PROJECT_CONTEXT.md`, `docs/CLAUDE_DESKTOP_SETUP.md`, `docs/ANTIGRAVITY_SETUP.md`, `docs/ARCHITECTURE.md` и `SKILL.md`, обновление контрактных тестов (`Engineering Workbenches`, `BUG-015`, `BUG-021`, `P5-T32`, `P5-T40`, `P5-T39`, `P5-T52`) и добавление `verifies P5-T105` в `src/cad/cad_engine.test.ts` (`npm test`: `194/194 PASS`, `0 failed`, `npm run build` PASS, `mcp_contract_tests` `73/73 PASS`); заведена задача `P5-T124` | §7, §8 | [`P5-T105-report.md`](docs/agent_tasks/P5-T105-report.md) |
 | **P5-T106** | P5 TS Tests / Lint | Исправление 2 предсуществующих ошибок `tsc --noEmit` в тесте скульптинга `src/cad/__tests__/rust_scene_sync.test.ts:1239,1302`: перевод мока `sculptPart.mesh` на `makeDummyMesh(0.02)` (`MeshGeometryData`) и замена неполного каста `as DestructionSimConfig` на полный строго типизированный объект `DestructionSimConfig`, синхронизация статуса `lint` в `README.md` (`npm run lint` (`tsc --noEmit`): `0` ошибок во всём проекте, `rust_scene_sync.test.ts`: `14/14 PASS`, `npm test`: `194/194 PASS`, `npm run build` PASS) | §7 | [`P5-T106-report.md`](docs/agent_tasks/P5-T106-report.md) |
 | **P5-T107** | P5 Rust Hygiene | Устранение 2 предсуществующих предупреждений `clippy` в коде скульптинга `crates/mcp-cad-server/src/tools/cad.rs:4868,7900`: замена `strength < 0.0 || strength > 2.0` на `!(0.0..=2.0).contains(&strength)` в `sculpt_stroke` (`clippy::manual_range_contains`) и передача `&state` вместо `&mut state` в `get_feature_tree` внутри `test_sculpt_clay_sphere_subdivide_and_stroke_handlers` (`clippy::unnecessary_mut_passed`) (`cargo clippy -p mcp-cad-server --all-targets --no-deps -- -D warnings`: `0` предупреждений, `--lib`: `101/101 PASS`, `mcp_contract_tests`: `73/73 PASS`) | §7 | [`P5-T107-report.md`](docs/agent_tasks/P5-T107-report.md) |
+| **P5-T108** | P5 TS Materials / Dispatcher | Распространение `parseStrictFiniteNumber` и проверки затенённых алиасов (`resolveOptionalStrictNumberGroup`) на все опциональные параметры Фазы 5 (`ultimate_strength_*`, `hardening_modulus_*`, `fracture_strain`, `fracture_energy_j_m2`, `friction_coeff`, `failure_mode`) и строгая валидация нестрокового/пустого/пробельного `name` в `normalizeMaterialSpec` / `validateMaterialSpec` (`src/cad/materials.ts`) и TS `define_material` (`src/cad/mcp_dispatcher.ts`) в паритете с Rust `P5-T60` + тест `verifies P5-T108` в `src/cad/cad_engine.test.ts` (`8/8` целевых PASS, `npm test`: `195/195 PASS`, `npm run lint`: `0` ошибок, `npm run build`: PASS); заведена задача `P5-T125` | §5.3, §7 | [`P5-T108-report.md`](docs/agent_tasks/P5-T108-report.md) |
 | **TS-FIX-01** | TS Suite | Синхронизация числа пресетов МКЭ (5) и импортов типов в `src/cad/{cad_engine.test.ts, primitives.ts}` | §7 | — |

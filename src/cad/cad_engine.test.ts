@@ -9701,5 +9701,197 @@ describe('MCP-CAD Core Geometry & Topological Verification Suite', () => {
     verifyDocSection('sculpt_stroke', '### 44. `sculpt_stroke`', '### 45. `subdivide_mesh`', 21);
     verifyDocSection('subdivide_mesh', '### 45. `subdivide_mesh`', null, 4);
   });
+
+  it('verifies P5-T108: normalizeMaterialSpec and define_material strictly validate name and all Phase 5 optional parameters (including shadowed aliases) in parity with Rust P5-T60', () => {
+    const baseRaw = {
+      id: 'p5_t108_mat',
+      young_modulus_gpa: 210,
+      poisson_ratio: 0.3,
+      yield_strength_mpa: 350,
+      density_kg_m3: 7850,
+    };
+
+    // 1. normalizeMaterialSpec rejects non-string, empty, or whitespace `name`
+    for (const badName of ['', '   ', '\t\n', 123, true, false, {}, []] as unknown[]) {
+      const badNameSpec = normalizeMaterialSpec({
+        ...baseRaw,
+        name: badName,
+      } as Record<string, unknown>);
+      const val = validateMaterialSpec(badNameSpec);
+      assert.equal(
+        val.valid,
+        false,
+        `Expected normalizeMaterialSpec to reject name=${JSON.stringify(badName)}`
+      );
+      assert.ok(
+        val.errors.some((e) => e.includes('name')),
+        `Expected name error for ${JSON.stringify(badName)}, got: ${val.errors.join('; ')}`
+      );
+      assert.throws(() => assertValidMaterialSpec(badNameSpec), /name/);
+    }
+
+    // 2. normalizeMaterialSpec falls back to id when name is null/undefined and trims valid name
+    const nullNameSpec = normalizeMaterialSpec({ ...baseRaw, name: null } as Record<string, unknown>);
+    assert.equal(validateMaterialSpec(nullNameSpec).valid, true);
+    assert.equal(nullNameSpec.name, 'p5_t108_mat');
+
+    const trimmedNameSpec = normalizeMaterialSpec({ ...baseRaw, name: '  Alloy P5-T108  ' });
+    assert.equal(validateMaterialSpec(trimmedNameSpec).valid, true);
+    assert.equal(trimmedNameSpec.name, 'Alloy P5-T108');
+
+    // 3. normalizeMaterialSpec rejects invalid non-null values across ALL Phase 5 optional numeric fields
+    const phase5FieldExpectations: Array<[string, RegExp]> = [
+      ['ultimateStrengthPa', /ultimateStrengthPa/],
+      ['ultimate_strength_pa', /ultimateStrengthPa/],
+      ['ultimate_strength_mpa', /ultimateStrengthPa/],
+      ['hardeningModulusPa', /hardeningModulusPa/],
+      ['hardening_modulus_pa', /hardeningModulusPa/],
+      ['hardening_modulus_gpa', /hardeningModulusPa/],
+      ['fractureStrain', /fractureStrain/],
+      ['fracture_strain', /fractureStrain/],
+      ['fractureEnergyJM2', /fractureEnergyJM2/],
+      ['fracture_energy_j_m2', /fractureEnergyJM2/],
+      ['frictionCoeff', /frictionCoeff/],
+      ['friction_coeff', /frictionCoeff/],
+    ];
+    const invalidTokens: unknown[] = ['', '   ', 'abc', true, false, {}, [], Number.NaN, Number.POSITIVE_INFINITY];
+
+    for (const [field, errorPattern] of phase5FieldExpectations) {
+      for (const badVal of invalidTokens) {
+        const spec = normalizeMaterialSpec({
+          ...baseRaw,
+          [field]: badVal,
+        });
+        const res = validateMaterialSpec(spec);
+        assert.equal(
+          res.valid,
+          false,
+          `Expected normalizeMaterialSpec to reject ${field}=${JSON.stringify(badVal)}`
+        );
+        assert.throws(() => assertValidMaterialSpec(spec), errorPattern);
+      }
+    }
+
+    // 4. normalizeMaterialSpec rejects shadowed aliases with invalid non-null types
+    const shadowedCases: Array<[Record<string, unknown>, RegExp]> = [
+      [{ ultimateStrengthPa: 650e6, ultimate_strength_pa: '' }, /ultimateStrengthPa/],
+      [{ ultimate_strength_pa: 650e6, ultimate_strength_mpa: true }, /ultimateStrengthPa/],
+      [{ hardeningModulusPa: 2.0e9, hardening_modulus_pa: {} }, /hardeningModulusPa/],
+      [{ hardening_modulus_pa: 1.5e9, hardening_modulus_gpa: 'bad' }, /hardeningModulusPa/],
+      [{ fractureStrain: 0.18, fracture_strain: false }, /fractureStrain/],
+      [{ fractureEnergyJM2: 45_000, fracture_energy_j_m2: '   ' }, /fractureEnergyJM2/],
+      [{ frictionCoeff: 0.25, friction_coeff: [] }, /frictionCoeff/],
+      [{ failureMode: 'ductile', failure_mode: 123 }, /failureMode/],
+    ];
+    for (const [overrideFields, errorPattern] of shadowedCases) {
+      const spec = normalizeMaterialSpec({
+        ...baseRaw,
+        ...overrideFields,
+      });
+      assert.equal(
+        validateMaterialSpec(spec).valid,
+        false,
+        `Expected shadowed invalid alias ${JSON.stringify(overrideFields)} to fail`
+      );
+      assert.throws(() => assertValidMaterialSpec(spec), errorPattern);
+    }
+
+    const makeBaseState = (): EngineStateSnapshot => ({
+      parts: [],
+      selectedPartId: '',
+      joints: [],
+      materials: [...DEFAULT_MATERIALS],
+      feaResult: null,
+      physicsFrames: [],
+      quality: 'standard',
+      renderMode: 'shaded',
+    });
+
+    // 5. TS define_material rejects non-string and empty/whitespace `name` without mutating state
+    for (const badName of [123, true, false, {}, []]) {
+      const state = makeBaseState();
+      const beforeCount = state.materials.length;
+      assert.throws(
+        () =>
+          executeMcpToolOnEngineState(state, 'define_material', {
+            ...baseRaw,
+            name: badName,
+          }),
+        /Invalid 'name': must be a string/
+      );
+      assert.equal(state.materials.length, beforeCount);
+    }
+    for (const emptyName of ['', '   ', '\t\n']) {
+      const state = makeBaseState();
+      const beforeCount = state.materials.length;
+      assert.throws(
+        () =>
+          executeMcpToolOnEngineState(state, 'define_material', {
+            ...baseRaw,
+            name: emptyName,
+          }),
+        /Invalid 'name': cannot be empty/
+      );
+      assert.equal(state.materials.length, beforeCount);
+    }
+
+    // 6. TS define_material accepts null/undefined name (falls back to id) and trims valid string name
+    const nullNameRes = executeMcpToolOnEngineState(makeBaseState(), 'define_material', {
+      ...baseRaw,
+      id: 'p5_t108_null_name',
+      name: null,
+      ultimate_strength_pa: null,
+      ultimate_strength_mpa: null,
+      hardening_modulus_pa: null,
+      hardening_modulus_gpa: null,
+      fracture_strain: null,
+      fracture_energy_j_m2: null,
+      friction_coeff: null,
+      failure_mode: null,
+    });
+    assert.equal(nullNameRes.response.status, 'defined');
+    const storedNull = nullNameRes.nextState.materials.find((m) => m.id === 'p5_t108_null_name');
+    assert.equal(storedNull?.name, 'p5_t108_null_name');
+
+    const trimmedNameRes = executeMcpToolOnEngineState(makeBaseState(), 'define_material', {
+      ...baseRaw,
+      id: 'p5_t108_trimmed_name',
+      name: '  Custom Alloy P5-T108  ',
+    });
+    const storedTrimmed = trimmedNameRes.nextState.materials.find((m) => m.id === 'p5_t108_trimmed_name');
+    assert.equal(storedTrimmed?.name, 'Custom Alloy P5-T108');
+
+    // 7. TS define_material rejects invalid non-null Phase 5 parameters and shadowed aliases without mutating state
+    const badDispatcherPayloads: Array<[Record<string, unknown>, RegExp]> = [
+      [{ ultimate_strength_pa: '' }, /ultimateStrengthPa/],
+      [{ ultimate_strength_mpa: true }, /ultimateStrengthPa/],
+      [{ ultimate_strength_pa: 650e6, ultimate_strength_mpa: 'bad' }, /ultimateStrengthPa/],
+      [{ hardening_modulus_pa: '' }, /hardeningModulusPa/],
+      [{ hardening_modulus_pa: {} }, /hardeningModulusPa/],
+      [{ hardening_modulus_pa: 1.5e9, hardening_modulus_gpa: true }, /hardeningModulusPa/],
+      [{ fracture_strain: '' }, /fractureStrain/],
+      [{ fracture_strain: false }, /fractureStrain/],
+      [{ fracture_energy_j_m2: '' }, /fractureEnergyJM2/],
+      [{ fracture_energy_j_m2: {} }, /fractureEnergyJM2/],
+      [{ friction_coeff: '' }, /frictionCoeff/],
+      [{ friction_coeff: true }, /frictionCoeff/],
+      [{ friction_coeff: {} }, /frictionCoeff/],
+      [{ failure_mode: 123 }, /failureMode/],
+    ];
+    for (const [overrideFields, errorPattern] of badDispatcherPayloads) {
+      const state = makeBaseState();
+      const beforeCount = state.materials.length;
+      assert.throws(
+        () =>
+          executeMcpToolOnEngineState(state, 'define_material', {
+            ...baseRaw,
+            ...overrideFields,
+          }),
+        errorPattern,
+        `Expected define_material to reject ${JSON.stringify(overrideFields)}`
+      );
+      assert.equal(state.materials.length, beforeCount);
+    }
+  });
 });
 
