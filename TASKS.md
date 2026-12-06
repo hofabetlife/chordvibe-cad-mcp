@@ -1,12 +1,12 @@
 # MCP-CAD: План работ и реестр задач (Backlog)
 
 > **Единый источник правды по архитектуре и принятым решениям:** Все фундаментальные архитектурные решения, таблицы систем координат примитивов, семантика Solid DAG и контракты 43 инструментов MCP перенесены и подробно описаны в **[`PROJECT_CONTEXT.md`](PROJECT_CONTEXT.md)** (разделы 4, 5 и 8).  
-> **Пошаговые отчёты о выполненных задачах (`P0-T1..T12`, `P1-T1..T4`, `P2-T1..T40`, `P3-T1..T24`, `P4-T0..T10`, `P5-T1..T71`, `P5-T73..T78`):** хранятся в [`docs/agent_tasks/`](docs/agent_tasks/) и сведены в [Разделе 3](#3-архивный-реестр-выполненных-задач-completed-tasks-p0p5).  
+> **Пошаговые отчёты о выполненных задачах (`P0-T1..T12`, `P1-T1..T4`, `P2-T1..T40`, `P3-T1..T24`, `P4-T0..T10`, `P5-T1..T71`, `P5-T73..T79`):** хранятся в [`docs/agent_tasks/`](docs/agent_tasks/) и сведены в [Разделе 3](#3-архивный-реестр-выполненных-задач-completed-tasks-p0p5).  
 > **Текущий статус верификации (06.12.2026):**  
-> - **Последняя выполненная задача — `P5-T78`** (поворот локальных осей шарниров `joint.axis` и `joint.axisB` в запечённую мировую СК деталей с ненулевым `part.rotation` в `buildRustSceneSyncPlan` — `src/cad/rust_scene_sync.ts` + тест `P5-T78` в `src/cad/__tests__/rust_scene_sync.test.ts`):  
+> - **Последняя выполненная задача — `P5-T79`** (исключение принудительной перезаписи моторов `set_joint_motor` для пассивных межзвенных и вторичных шарниров через `selectPrimaryGroundedJointIndices` в `buildRustSceneSyncPlan` — `src/cad/rust_scene_sync.ts` + тест `P5-T79` в `src/cad/__tests__/rust_scene_sync.test.ts`):  
 >   - Rust-слой (по `P5-T75`): `cargo test -p mcp-cad-server --lib --no-fail-fast`: **97/97 PASS** (`0 failed`), `cargo test -p mcp-cad-server --test mcp_contract_tests`: **70/70 PASS** (`0 failed`), `cargo clippy -p mcp-cad-server --all-targets`: **0** новых предупреждений (сохраняются 2 предсуществующих в `cad.rs:4868,7900` — `P5-T107`, и 1 в `sculpt_dyntopo.rs:1219` — `P5-T109`); смежные крейты (по `P5-T63`): `mcp-cad-core`: **146/146 PASS**, `mcp-cad-fea`: **78/78**, `mcp-cad-physics`: **47/47**, `mcp-cad-viewer`: **14/14**;  
->   - TS/Frontend-слой (по `P5-T78`): целевой прогон `npx --yes tsx --test src/cad/__tests__/rust_scene_sync.test.ts`: **13/13 PASS** (`0 failed`); `npm run build` (`vite build`): **PASS** (`0` ошибок); `npm run lint` (`tsc --noEmit`): **0** ошибок в изменённом коде (`2` предсуществующих ошибки в `src/cad/__tests__/rust_scene_sync.test.ts:1239,1302` — заведены как `P5-T106`);  
->   - Общий прогон `npm test` (по `P5-T78`): **178/182 PASS** (4 предсуществующих падения счётчиков инструментов/воркбенчей после добавления скульптинга в `cad_engine.test.ts` — заведены как `P5-T105`).
+>   - TS/Frontend-слой (по `P5-T79`): целевой прогон `npx --yes tsx --test src/cad/__tests__/rust_scene_sync.test.ts`: **14/14 PASS** (`0 failed`); `npm run build` (`vite build`): **PASS** (`0` ошибок); `npm run lint` (`tsc --noEmit`): **0** ошибок в изменённом коде (`2` предсуществующих ошибки в `src/cad/__tests__/rust_scene_sync.test.ts:1239,1302` — заведены как `P5-T106`);  
+>   - Общий прогон `npm test` (по `P5-T79`): **179/183 PASS** (4 предсуществующих падения счётчиков инструментов/воркбенчей после добавления скульптинга в `cad_engine.test.ts` — заведены как `P5-T105`).
 
 ---
 
@@ -33,7 +33,7 @@
 | **P5-T76** | P5 TS Dispatcher | Строгая валидация типов элементов `limits` (`typeof === 'number'`), строкового типа `length_unit` и ненулевой оси `axis` (`||axis|| >= 1e-7`) для `revolute`/`prismatic` в TS `create_joint` (`src/cad/mcp_dispatcher.ts`) | P5-T48 | S | `src/cad/` | ✅ DONE |
 | **P5-T77** | P5 Web UI | Запрет самосоединения (`partA === partB`) и бесколлизионная генерация `joint.id` в UI-форме создания шарнира `handleCreateJointSubmit` (`src/components/CadLeftSidebar.tsx`) | P5-T48 | S | `src/components/` | ✅ DONE |
 | **P5-T78** | P5 Rust Scene Sync | Поворот локальных осей шарниров (`joint.axis`, `joint.axisB`) в запечённую мировую СК деталей с ненулевым `part.rotation` в `buildRustSceneSyncPlan` (`src/cad/rust_scene_sync.ts:839-849`) | P5-T49 | S | `src/cad/` | ✅ DONE |
-| **P5-T79** | P5 Rust Scene Sync | Исключение принудительной перезаписи моторов (`set_joint_motor`) для пассивных межзвенных и вторичных шарниров в `buildRustSceneSyncPlan` (`src/cad/rust_scene_sync.ts:866-909`) | P5-T49 | S | `src/cad/` | 📋 TODO |
+| **P5-T79** | P5 Rust Scene Sync | Исключение принудительной перезаписи моторов (`set_joint_motor`) для пассивных межзвенных и вторичных шарниров в `buildRustSceneSyncPlan` (`src/cad/rust_scene_sync.ts:866-909`) | P5-T49 | S | `src/cad/` | ✅ DONE |
 | **P5-T80** | P5 TS Dispatcher | Проброс `is_fixed`, отклонение дублирующего `part_id` (и бесколлизионный авто-ID) в TS `create_part` / `import_stl` и строгая валидация явного пустого/нестрокового `file_path`/`filepath` в TS `import_stl` (`src/cad/mcp_dispatcher.ts`) | P5-T50 | S | `src/cad/` | 📋 TODO |
 | **P5-T81** | P5 TS Dispatcher | Строгая валидация `new_part_id`/`result_id` (отклонение пустых/нестроковых и зарезервированных `"ground"`/`"world"`) в TS `boolean_*` и очистка `selectedPartId` при удалении последней детали в `delete_part` (`src/cad/mcp_dispatcher.ts`) | P5-T50 | S | `src/cad/` | 📋 TODO |
 | **P5-T82** | P5 Docs | Устранение битых относительных ссылок в `docs/FACE_NAMING_DESIGN.md:6, 284` (`../agent_prompts/P1_kernel_migration.md`) и `docs/MIGRATION_TS_TO_RUST.md:5` (`../fix/P1_architecture.md`) и включение этих файлов в тест `P5-T52` | P5-T52 | S | Docs, `src/cad/` | 📋 TODO |
@@ -100,18 +100,6 @@
 - **Критерии приёмки**:
   - [ ] `npm test` и CI покрывают все 12 TS тестовых файлов в репозитории без «молча пропущенных» сьютов.
 - **Компонент**: `package.json`
-
----
-
-#### P5-T79 [S]: Исключение принудительной перезаписи моторов (`set_joint_motor`) для пассивных межзвенных и вторичных шарниров в `buildRustSceneSyncPlan` (`src/cad/rust_scene_sync.ts:866-909`)
-- **Проблема**:
-  Выявлено при реализации `P5-T49`: в `buildRustSceneSyncPlan` (`src/cad/rust_scene_sync.ts:866-909`) при `config.scenarioMode !== 'impact_crush'` любой `revolute` или `prismatic` шарнир, у которого `targetPartId` совпадает с `activePartIds[0]` или `activePartIds[1]` — включая пассивные (`motorEnabled: false`) межзвенные шарниры между двумя подвижными деталями (`partA !== 'ground' && partB !== 'ground'`) или вторичные шарниры на том же звене — получает принудительное `shouldDrive = true` и перезапись `target_velocity`/`max_force` из `config.motorRpmLeft` / `config.motorRpmRight` или тормозного момента `torque_overload`.
-- **Что сделать**:
-  1. Ограничить переопределение привода из `DestructionSimConfig` только первичными grounded-шарнирами ведущих/ведомых звеньев (или явно включёнными приводами `joint.motorEnabled`), не включая принудительно моторы на пассивных межзвенных шарнирах и вторичных степенях свободы.
-  2. Добавить unit-тест в `src/cad/__tests__/rust_scene_sync.test.ts`, проверяющий сохранность пассивных межзвенных шарниров и отсутствие регрессии для сценариев `counter_clash` / `torque_overload`.
-- **Критерии приёмки**:
-  - [ ] Пассивные (`motorEnabled: false`) межзвенные шарниры между двумя активными телами не получают лишний `set_joint_motor`, при этом приводы и тормозной момент в сценариях разрушения шестерён работают без регрессии.
-- **Компонент**: `src/cad/rust_scene_sync.ts`, `src/cad/__tests__/rust_scene_sync.test.ts`
 
 ---
 
@@ -907,4 +895,5 @@
 | **P5-T76** | P5 TS Dispatcher | Строгая валидация типов элементов `limits` (`typeof === 'number' && Number.isFinite`), строкового типа ненулевого `length_unit` и ненулевой оси `axis` ($\lVert v \rVert \ge 10^{-7}$) для `revolute`/`prismatic` в TS `create_joint` (`src/cad/mcp_dispatcher.ts`) в паритете с Rust `physics.rs` + unit-тест `verifies P5-T76` в `src/cad/cad_engine.test.ts` (`4/4` целевых, `npm test` `176/180`, `npm run build` PASS); заведена задача `P5-T115` | §5.3, §7, §8 | [`P5-T76-report.md`](docs/agent_tasks/P5-T76-report.md) |
 | **P5-T77** | P5 Web UI | Запрет самосоединения (`partA === partB`, включая `world`/`ground` и пустую сцену) через `areSameJointEndpoints`/`validateNewJointEndpoints`/`buildValidatedJointSpec`/`CreateJointForm` (`disabled` опции и кнопки, алерт ошибки) и бесколлизионная генерация `joint.id` (`generateUniqueJointId`) в `src/components/CadLeftSidebar.tsx` + unit-/SSR-тест `P5-T77` в `src/cad/__tests__/ui_formatters.test.ts` (`11/11` целевых, `npm test` `177/181`, `npm run build` PASS); заведена задача `P5-T116` | §5.5, §7 | [`P5-T77-report.md`](docs/agent_tasks/P5-T77-report.md) |
 | **P5-T78** | P5 Rust Scene Sync | Поворот локальных осей шарниров (`joint.axis` → `axis`/`axis_a`, `joint.axisB ?? joint.axis` → `axis_b` и авто-шарниров `auto_rev_*`/`auto_gear_*`) в запечённую мировую СК деталей через `transformPartLocalAxisToWorld` (`rotateVec3RpyRad(part.rotation)` без масштабирования, с сохранением мировых grounded-осей) в `buildRustSceneSyncPlan` (`src/cad/rust_scene_sync.ts`) + unit-тест `P5-T78` в `src/cad/__tests__/rust_scene_sync.test.ts` (`13/13` целевых, `npm test` `178/182`, `npm run build` PASS) | §5.1, §7 | [`P5-T78-report.md`](docs/agent_tasks/P5-T78-report.md) |
+| **P5-T79** | P5 Rust Scene Sync | Ограничение переопределения приводов `DestructionSimConfig` (`counter_clash`/`torque_overload`) первичными grounded-шарнирами ведущих/ведомых звеньев (`selectPrimaryGroundedJointIndices`) без принудительного включения `set_joint_motor` на пассивных межзвенных и вторичных шарнирах и с сохранением параметров явно включённых межзвенных/вторичных моторов (`src/cad/rust_scene_sync.ts`) + unit-тест `P5-T79` в `src/cad/__tests__/rust_scene_sync.test.ts` (`14/14` целевых, `npm test` `179/183`, `npm run build` PASS) | §5.1, §7 | [`P5-T79-report.md`](docs/agent_tasks/P5-T79-report.md) |
 | **TS-FIX-01** | TS Suite | Синхронизация числа пресетов МКЭ (5) и импортов типов в `src/cad/{cad_engine.test.ts, primitives.ts}` | §7 | — |

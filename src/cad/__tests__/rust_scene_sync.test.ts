@@ -1796,5 +1796,231 @@ test('P5-T78: buildRustSceneSyncPlan rotates local joint.axis and joint.axisB in
   assertVec3Close(autoGear.args.axis_b, [0, 0, 1], 'auto_gear axis_b');
 });
 
+test('P5-T79: buildRustSceneSyncPlan does not force set_joint_motor on passive inter-link or secondary joints while preserving counter_clash and torque_overload gear drives', () => {
+  const { parts, joints, config } = makeDualGearClashScene();
+
+  // 1. counter_clash: include secondary passive grounded joints (both before and after primary),
+  // passive inter-link revolute/prismatic joints, and an active inter-link prismatic actuator.
+  const secondaryPrismBefore: KinematicJoint = {
+    id: 'j_sec_prism_before',
+    name: 'Secondary Axial Guide',
+    type: 'prismatic',
+    partA: 'test_rig_bench',
+    partB: 'clash_gear_left',
+    anchor: [-0.0254, 0, 0],
+    axis: [0, 0, 1],
+    motorSpeedRpm: 0,
+    motorLinearSpeedMs: 0,
+    motorTorqueNm: 0,
+    motorEnabled: false,
+    currentAngleRad: 0,
+  };
+  const secondaryRevAfter: KinematicJoint = {
+    id: 'j_sec_rev_after',
+    name: 'Secondary Grounded Bearing',
+    type: 'revolute',
+    partA: 'clash_gear_right',
+    partB: 'ground',
+    anchor: [0, 0, 0],
+    axis: [0, 0, 1],
+    motorSpeedRpm: 0,
+    motorTorqueNm: 0,
+    motorEnabled: false,
+    currentAngleRad: 0,
+  };
+  const passiveInterRev: KinematicJoint = {
+    id: 'j_inter_passive_rev',
+    name: 'Passive Inter-Link Revolute',
+    type: 'revolute',
+    partA: 'clash_gear_left',
+    partB: 'clash_gear_right',
+    anchor: [0.02, 0, 0],
+    axis: [0, 0, 1],
+    motorSpeedRpm: 99,
+    motorTorqueNm: 77,
+    motorEnabled: false,
+    currentAngleRad: 0,
+  };
+  const passiveInterPrism: KinematicJoint = {
+    id: 'j_inter_passive_prism',
+    name: 'Passive Inter-Link Prismatic',
+    type: 'prismatic',
+    partA: 'clash_gear_right',
+    partB: 'clash_gear_left',
+    anchor: [0, 0, 0],
+    axis: [1, 0, 0],
+    motorSpeedRpm: 0,
+    motorLinearSpeedMs: 0.1,
+    motorTorqueNm: 55,
+    motorEnabled: false,
+    currentAngleRad: 0,
+  };
+  const activeInterPrism: KinematicJoint = {
+    id: 'j_inter_active_prism',
+    name: 'Active Inter-Link Actuator',
+    type: 'prismatic',
+    partA: 'clash_gear_left',
+    partB: 'clash_gear_right',
+    anchor: [0, 0, 0],
+    axis: [1, 0, 0],
+    motorSpeedRpm: 0,
+    motorLinearSpeedMs: 0.035,
+    motorTorqueNm: 42,
+    motorEnabled: true,
+    currentAngleRad: 0,
+  };
+
+  const clashPlan = buildRustSceneSyncPlan(
+    parts,
+    [
+      secondaryPrismBefore,
+      joints[0], // rev_left (primary grounded for clash_gear_left)
+      joints[1], // rev_right (primary grounded for clash_gear_right)
+      secondaryRevAfter,
+      passiveInterRev,
+      passiveInterPrism,
+      activeInterPrism,
+    ],
+    DEFAULT_MATERIALS,
+    config,
+    'standard'
+  );
+
+  const clashMotors = clashPlan.operations.filter((o) => o.tool === 'set_joint_motor');
+  assert.deepEqual(
+    clashMotors.map((m) => m.args.joint_id),
+    ['rev_left', 'rev_right', 'j_inter_active_prism']
+  );
+  assert.ok(
+    Math.abs(Number(clashMotors[0].args.target_velocity) - (210 * 2 * Math.PI) / 60) < 1e-4
+  );
+  assert.equal(clashMotors[0].args.max_force, 280);
+  assert.ok(
+    Math.abs(Number(clashMotors[1].args.target_velocity) - (210 * 2 * Math.PI) / 60) < 1e-4
+  );
+  assert.equal(clashMotors[1].args.max_force, 280);
+  // Active inter-link actuator keeps its own speed & torque without DestructionSimConfig overwrite
+  assert.equal(clashMotors[2].args.target_velocity, 0.035);
+  assert.equal(clashMotors[2].args.max_force, 42);
+
+  // 2. torque_overload: passive braked primary shaft on driven gear gets braking torque,
+  // while secondary grounded and passive inter-link joints do not get set_joint_motor.
+  const overloadConfig: DestructionSimConfig = {
+    ...config,
+    scenarioMode: 'torque_overload',
+    motorRpmLeft: 180,
+    motorRpmRight: -120,
+    impactTorqueNm: 260,
+  };
+  const passiveDrivenShaft: KinematicJoint = {
+    ...joints[1],
+    motorEnabled: false,
+    motorSpeedRpm: 0,
+    motorTorqueNm: 0,
+  };
+  const overloadPlan = buildRustSceneSyncPlan(
+    parts,
+    [joints[0], passiveDrivenShaft, secondaryRevAfter, passiveInterRev],
+    DEFAULT_MATERIALS,
+    overloadConfig,
+    'standard'
+  );
+
+  const overloadMotors = overloadPlan.operations.filter((o) => o.tool === 'set_joint_motor');
+  assert.deepEqual(
+    overloadMotors.map((m) => m.args.joint_id),
+    ['rev_left', 'rev_right']
+  );
+  assert.ok(
+    Math.abs(Number(overloadMotors[0].args.target_velocity) - (180 * 2 * Math.PI) / 60) < 1e-4
+  );
+  assert.equal(overloadMotors[0].args.max_force, 260);
+  assert.equal(overloadMotors[1].args.target_velocity, 0);
+  assert.equal(overloadMotors[1].args.max_force, Number((260 * 0.85).toFixed(4)));
+
+  // 3. Non-gear 2-link mechanism under default counter_clash mode:
+  // passive inter-link and passive grounded joints must remain unmotorized.
+  const linkA: CadPart = {
+    id: 'link_a',
+    name: 'Link A',
+    materialId: 'steel_1045',
+    visible: true,
+    isFixed: false,
+    position: [0, 0, 0],
+    rotation: [0, 0, 0],
+    scale: [1, 1, 1],
+    dag: [{ id: 'ba', name: 'Box A', type: 'box', enabled: true, params: { width: 0.08, height: 0.02, depth: 0.02 } }],
+    mesh: makeDummyMesh(0.08),
+  };
+  const linkB: CadPart = {
+    id: 'link_b',
+    name: 'Link B',
+    materialId: 'alu_6061',
+    visible: true,
+    isFixed: false,
+    position: [0.08, 0, 0],
+    rotation: [0, 0, 0],
+    scale: [1, 1, 1],
+    dag: [{ id: 'bb', name: 'Box B', type: 'box', enabled: true, params: { width: 0.08, height: 0.02, depth: 0.02 } }],
+    mesh: makeDummyMesh(0.08),
+  };
+  const mechPlan = buildRustSceneSyncPlan(
+    [linkA, linkB],
+    [
+      {
+        id: 'j_ground_drive_a',
+        name: 'Drive A',
+        type: 'revolute',
+        partA: 'ground',
+        partB: 'link_a',
+        anchor: [0, 0, 0],
+        axis: [0, 0, 1],
+        motorSpeedRpm: 60,
+        motorTorqueNm: 50,
+        motorEnabled: true,
+        currentAngleRad: 0,
+      },
+      {
+        id: 'j_ab_passive',
+        name: 'Passive Link Hinge',
+        type: 'revolute',
+        partA: 'link_a',
+        partB: 'link_b',
+        anchor: [0.04, 0, 0],
+        anchorB: [-0.04, 0, 0],
+        axis: [0, 0, 1],
+        motorSpeedRpm: 0,
+        motorTorqueNm: 0,
+        motorEnabled: false,
+        currentAngleRad: 0,
+      },
+      {
+        id: 'j_ground_passive_b',
+        name: 'Passive Guide B',
+        type: 'prismatic',
+        partA: 'ground',
+        partB: 'link_b',
+        anchor: [0.08, 0, 0],
+        axis: [1, 0, 0],
+        motorSpeedRpm: 0,
+        motorLinearSpeedMs: 0,
+        motorTorqueNm: 0,
+        motorEnabled: false,
+        currentAngleRad: 0,
+      },
+    ],
+    DEFAULT_MATERIALS,
+    config,
+    'standard'
+  );
+
+  const mechMotors = mechPlan.operations.filter((o) => o.tool === 'set_joint_motor');
+  assert.deepEqual(
+    mechMotors.map((m) => m.args.joint_id),
+    ['j_ground_drive_a']
+  );
+});
+
+
 
 

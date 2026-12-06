@@ -5,6 +5,10 @@ All notable changes to `chordvibe-cad-mcp` are documented in this file.
 ## [Unreleased] - 2026-12-02
 
 ### Added & Changed
+- **Scope `DestructionSimConfig` Motor Overrides to Primary Grounded Shafts in `buildRustSceneSyncPlan` (`P5-T79`)**:
+  - Added `selectPrimaryGroundedJointIndices` in [`src/cad/rust_scene_sync.ts`](src/cad/rust_scene_sync.ts) so `counter_clash` and `torque_overload` motor/brake overrides apply strictly to at most one primary grounded (`partA === 'ground' || partB === 'ground'`) `revolute`/`prismatic` joint per leading/driven link (`activePartIds[0..1]`), preferring explicitly motorized and `revolute` candidates and restricting passive (`motorEnabled: false`) promotion to dual-gear pairs.
+  - Preserved `shouldDrive = false` (no forced `set_joint_motor`) on passive inter-link joints (`partA !== 'ground' && partB !== 'ground'`), secondary grounded DOFs, and non-gear passive joints, while keeping custom speed/torque on explicitly enabled (`motorEnabled: true`) inter-link/secondary actuators.
+  - Added unit test `P5-T79` in [`src/cad/__tests__/rust_scene_sync.test.ts`](src/cad/__tests__/rust_scene_sync.test.ts) (`14/14` targeted PASS, `npm test` `179/183` with zero new failures, `npm run build` PASS).
 - **Rotate Local Joint Axes (`joint.axis`, `joint.axisB`) into Baked World Space in `buildRustSceneSyncPlan` (`P5-T78`)**:
   - Added `transformPartLocalAxisToWorld` in [`src/cad/rust_scene_sync.ts`](src/cad/rust_scene_sync.ts) to rotate local `joint.axis` (by `partAObj ?? rawPartAObj`) and `joint.axisB ?? joint.axis` (by `partBObj ?? rawPartBObj`) via `rotateVec3RpyRad(part.rotation)` without applying `part.scale`, preserving world-frame grounded axes (`partA` = `'ground'`/`'world'`) and `[0, 0, 0]`-rotated parts while avoiding shared array references across `axis`, `axis_a`, and `axis_b`.
   - Updated auto-synthesized `auto_rev_*` and `auto_gear_*` shaft/gear coupling operations to rotate `[0, 0, 1]` by each gear's `part.rotation`.

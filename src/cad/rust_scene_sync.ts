@@ -778,6 +778,49 @@ function scheduleDeferredBooleanOperations(
 }
 
 /**
+ * Selects at most one primary grounded drive joint index per leading/driven link (`activePartIds[0..1]`)
+ * for dual-part destruction overrides (`counter_clash` / `torque_overload`).
+ * Inter-link joints (`partA !== 'ground' && partB !== 'ground'`) and secondary grounded DOFs are
+ * excluded so passive joints never receive forced `set_joint_motor` calls.
+ */
+function selectPrimaryGroundedJointIndices(
+  joints: readonly KinematicJoint[],
+  resolveJointPart: (pid: string) => string,
+  activePartIds: readonly string[],
+  gearDriverPartIdSet: ReadonlySet<string>,
+  scenarioMode: DestructionSimConfig['scenarioMode']
+): Map<number, number> {
+  const primaryByDestrIdx = new Map<number, number>();
+  if (scenarioMode === 'impact_crush') {
+    return primaryByDestrIdx;
+  }
+
+  const bestScoreByDestrIdx = new Map<number, number>();
+  for (let i = 0; i < joints.length; i++) {
+    const joint = joints[i];
+    if (joint.type !== 'revolute' && joint.type !== 'prismatic') continue;
+    const partA = resolveJointPart(joint.partA);
+    const partB = resolveJointPart(joint.partB);
+    if (partA === partB) continue;
+    if (partA !== 'ground' && partB !== 'ground') continue;
+
+    const targetPartId = partB !== 'ground' ? partB : partA;
+    const destrIdx = activePartIds.indexOf(targetPartId);
+    if (destrIdx !== 0 && destrIdx !== 1) continue;
+    if (!joint.motorEnabled && !gearDriverPartIdSet.has(targetPartId)) continue;
+
+    const score =
+      (joint.motorEnabled ? 4 : 0) + (joint.type === 'revolute' ? 2 : 1);
+    const prevScore = bestScoreByDestrIdx.get(destrIdx) ?? -1;
+    if (score > prevScore) {
+      bestScoreByDestrIdx.set(destrIdx, score);
+      primaryByDestrIdx.set(destrIdx, i);
+    }
+  }
+  return primaryByDestrIdx;
+}
+
+/**
  * Pure planner that translates the active Web Studio scene (`parts`, `joints`, `materials`)
  * and `DestructionSimConfig` into:
  * 1. An exact ordered sequence of Rust MCP operations (`set_units`, `define_material`,
@@ -972,11 +1015,23 @@ export function buildRustSceneSyncPlan(
     return 'ground';
   };
 
+  const gearDriverPartIdSet = new Set(
+    gearParts.length >= 2 ? [gearParts[0].part.id, gearParts[1].part.id] : []
+  );
+  const primaryGroundedJointByDestrIdx = selectPrimaryGroundedJointIndices(
+    joints,
+    resolveJointPart,
+    activePartIds,
+    gearDriverPartIdSet,
+    config.scenarioMode
+  );
+
   const partsWithJoints = new Set<string>();
   let hasGearJoint = false;
   let syncedJointCounter = 0;
 
-  for (const joint of joints) {
+  for (let jointIdx = 0; jointIdx < joints.length; jointIdx++) {
+    const joint = joints[jointIdx];
     const partA = resolveJointPart(joint.partA);
     const partB = resolveJointPart(joint.partB);
     if (partA === partB) continue;
@@ -1109,9 +1164,12 @@ export function buildRustSceneSyncPlan(
     if (partA !== 'ground') partsWithJoints.add(partA);
     if (partB !== 'ground') partsWithJoints.add(partB);
 
-    // Override motor speeds & max torque with current DestructionSimConfig when driving revolute/prismatic joints
+    // Override motor speeds & max torque with current DestructionSimConfig only for primary grounded
+    // driving/driven shaft joints; preserve passive inter-link joints, secondary DOFs, and explicit motors.
     if (joint.type === 'revolute' || joint.type === 'prismatic') {
       const destrIdx = activePartIds.indexOf(targetPartId);
+      const isPrimaryDestrDrive =
+        primaryGroundedJointByDestrIdx.get(destrIdx) === jointIdx;
       let targetVel =
         joint.type === 'prismatic'
           ? joint.motorLinearSpeedMs ?? 0
@@ -1119,14 +1177,14 @@ export function buildRustSceneSyncPlan(
       let maxTorqueNm = Math.max(0.5, joint.motorTorqueNm || config.impactTorqueNm);
       let shouldDrive = joint.motorEnabled;
 
-      if (destrIdx === 0 && config.scenarioMode !== 'impact_crush') {
+      if (isPrimaryDestrDrive && destrIdx === 0) {
         targetVel =
           joint.type === 'prismatic'
             ? joint.motorLinearSpeedMs ?? 0
             : (config.motorRpmLeft * 2 * Math.PI) / 60;
         maxTorqueNm = Math.max(1, config.impactTorqueNm);
         shouldDrive = true;
-      } else if (destrIdx === 1 && config.scenarioMode !== 'impact_crush') {
+      } else if (isPrimaryDestrDrive && destrIdx === 1) {
         if (config.scenarioMode === 'torque_overload') {
           // Driven wheel resists with heavy braking torque (zero target velocity, capped braking torque)
           targetVel = 0;
