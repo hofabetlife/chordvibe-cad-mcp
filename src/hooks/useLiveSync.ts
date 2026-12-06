@@ -21,6 +21,7 @@ import {
   mapRustFeaSummaryToWebStudio,
   mapRustJointsToWebStudio,
   mapRustMaterialToWebStudio,
+  markBakedLiveSyncMesh,
   shouldAutoFitCamera,
   shouldAutoSimulateLiveSnapshot,
   upsertMaterialsList,
@@ -213,7 +214,7 @@ export function useLiveSync({
           liveStlCacheRef.current.get(stlCacheKey) ?? null;
 
         if (mesh) {
-          mesh = rescaleMeshForDensity(mesh, matSpec.density);
+          mesh = markBakedLiveSyncMesh(rescaleMeshForDensity(mesh, matSpec.density));
         } else {
           try {
             const stlUrl = `/api/live-sync/stl/${encodeURIComponent(
@@ -225,7 +226,9 @@ export function useLiveSync({
             if (res.ok) {
               const buf = await res.arrayBuffer();
               if (buf.byteLength >= 84) {
-                mesh = parseStlBuffer(buf, matSpec.density, 1.0);
+                mesh = markBakedLiveSyncMesh(
+                  parseStlBuffer(buf, matSpec.density, 1.0)
+                );
                 if (liveStlCacheRef.current.size > 64) {
                   liveStlCacheRef.current.clear();
                 }

@@ -5,6 +5,11 @@ All notable changes to `chordvibe-cad-mcp` are documented in this file.
 ## [Unreleased] - 2026-12-06
 
 ### Added & Changed
+- **Prevent Double Transformation of Live-Sync `stl_import` Parts Without `params.mesh` (`P5-T99`)**:
+  - Added optional `isBakedLiveSyncMesh?: boolean` to `MeshGeometryData` in [`src/types/cad.ts`](src/types/cad.ts) and pure helper `markBakedLiveSyncMesh` in [`src/cad/live_sync_adapter.ts`](src/cad/live_sync_adapter.ts).
+  - Updated `applyLiveSnapshot` in [`src/hooks/useLiveSync.ts`](src/hooks/useLiveSync.ts) to mark STL meshes hydrated or cached from `/api/live-sync/stl/...` with `markBakedLiveSyncMesh`.
+  - Updated `evaluateFeatureTree` in [`src/cad/primitives.ts`](src/cad/primitives.ts) so chains rooted at `stl_import` without an embedded `params.mesh` whose `existingMesh.isBakedLiveSyncMesh` is `true` return `rescaleMeshForDensity(existingMesh, density)` instead of re-applying `transform`, `cut_hole`, or other post-STL DAG nodes on material (`handleAssignMaterial`) or quality (`handleChangeQuality`, `cycleQualityPreset`) changes, while preserving unbaked `stl_import` transform evaluation (`P5-T41` 4c).
+  - Added regression tests `verifies P5-T99` in [`src/cad/__tests__/live_sync_adapter.test.ts`](src/cad/__tests__/live_sync_adapter.test.ts) (`10/10` PASS) and [`src/cad/cad_engine.test.ts`](src/cad/cad_engine.test.ts) (`5/5` targeted PASS, `187/191` `npm test` with 4 pre-existing `P5-T105` mismatches, `npm run build` PASS).
 - **Collision-Free `part.id` Generation on Repeated Local STL Uploads (`P5-T98`)**:
   - Added `resolveUniquePartId` and `appendUploadedStlPart` in [`src/cad/native_bridge.ts`](src/cad/native_bridge.ts) and updated `buildUploadedStlPart` to accept an optional `existingIds` iterable so repeated uploads with the same filename receive unique suffixes (`<name>_2`, `<name>_3`, ...) while preserving display `name` and `node_stl.params.mesh`.
   - Updated `handleImportStlFile` in [`src/hooks/useScenePresets.ts`](src/hooks/useScenePresets.ts) (with `partsRef` passed from [`src/App.tsx`](src/App.tsx) and `pendingImportIdsRef` tracking in-flight batch IDs) to resolve `knownIds` before constructing the part and append via `appendUploadedStlPart(prev, newPart)` so rapid or concurrent uploads never collide on React keys or overwrite existing parts.

@@ -1,12 +1,12 @@
 # MCP-CAD: План работ и реестр задач (Backlog)
 
 > **Единый источник правды по архитектуре и принятым решениям:** Все фундаментальные архитектурные решения, таблицы систем координат примитивов, семантика Solid DAG и контракты 43 инструментов MCP перенесены и подробно описаны в **[`PROJECT_CONTEXT.md`](PROJECT_CONTEXT.md)** (разделы 4, 5 и 8).  
-> **Пошаговые отчёты о выполненных задачах (`P0-T1..T12`, `P1-T1..T4`, `P2-T1..T40`, `P3-T1..T24`, `P4-T0..T10`, `P5-T1..T71`, `P5-T73..T90`, `P5-T92..T98`):** хранятся в [`docs/agent_tasks/`](docs/agent_tasks/) и сведены в [Разделе 3](#3-архивный-реестр-выполненных-задач-completed-tasks-p0p5).  
+> **Пошаговые отчёты о выполненных задачах (`P0-T1..T12`, `P1-T1..T4`, `P2-T1..T40`, `P3-T1..T24`, `P4-T0..T10`, `P5-T1..T71`, `P5-T73..T90`, `P5-T92..T99`):** хранятся в [`docs/agent_tasks/`](docs/agent_tasks/) и сведены в [Разделе 3](#3-архивный-реестр-выполненных-задач-completed-tasks-p0p5).  
 > **Текущий статус верификации (06.12.2026):**  
-> - **Последняя выполненная задача — `P5-T98`** (бесколлизионная генерация `part.id` при повторном импорте локального `.stl`: `resolveUniquePartId` и `appendUploadedStlPart` в `src/cad/native_bridge.ts`, учёт `partsRef`/`pendingImportIdsRef` в `handleImportStlFile` в `src/hooks/useScenePresets.ts`, проброс `partsRef` из `src/App.tsx` и регрессионный тест `verifies P5-T98` в `src/cad/cad_engine.test.ts`):  
+> - **Последняя выполненная задача — `P5-T99`** (защита Live-Sync деталей с `dag = [stl_import, transform/cut_hole]` без `params.mesh` от двойной трансформации: `MeshGeometryData.isBakedLiveSyncMesh` в `src/types/cad.ts`, `markBakedLiveSyncMesh` в `src/cad/live_sync_adapter.ts`, маркировка STL из `/api/live-sync/stl/` в `src/hooks/useLiveSync.ts`, ранний возврат `rescaleMeshForDensity` в `evaluateFeatureTree` в `src/cad/primitives.ts` и регрессионные тесты в `src/cad/__tests__/live_sync_adapter.test.ts` и `src/cad/cad_engine.test.ts`):  
 >   - Rust-слой (по `P5-T85`): `cargo test -p mcp-cad-server --lib --no-fail-fast`: **99/99 PASS** (`0 failed`), `cargo test -p mcp-cad-server --test mcp_contract_tests`: **72/72 PASS** (`0 failed`), `cargo clippy -p mcp-cad-server --all-targets`: **0** новых предупреждений (сохраняются 2 предсуществующих в `cad.rs:4868,7900` — `P5-T107`, и 1 в `sculpt_dyntopo.rs:1219` — `P5-T109`); смежные крейты (по `P5-T63`): `mcp-cad-core`: **146/146 PASS**, `mcp-cad-fea`: **78/78**, `mcp-cad-physics`: **47/47**, `mcp-cad-viewer`: **14/14**;  
->   - TS/Frontend-слой (по `P5-T98`): целевые прогоны `npx --yes tsx --test --test-name-pattern="verifies P5-T98|verifies P5-T53|verifies P5-T33|verifies P5-T52|verifies P5-T82" src/cad/cad_engine.test.ts`: **5/5 PASS**, `src/cad/__tests__/ui_formatters.test.ts` + `src/server/__tests__/server_security.test.ts`: **19/19 PASS**; `npm run build` (`vite build`): **PASS** (`0` ошибок); `npm run lint` (`tsc --noEmit`): **0** ошибок в изменённом и новом коде (`2` предсуществующих ошибки в `src/cad/__tests__/rust_scene_sync.test.ts:1239,1302` — заведены как `P5-T106`);  
->   - Общий прогон `npm test` (по `P5-T98`, 15 TS-сьютов): **185/189 PASS** (4 предсуществующих падения счётчиков инструментов/воркбенчей после добавления скульптинга в `cad_engine.test.ts` — заведены как `P5-T105`; ещё 2 сьюта `reference_views.test.ts` `5/5` и `sculpt_engine.test.ts` `11/11` пока не подключены в `package.json` — заведено как `P5-T117`).
+>   - TS/Frontend-слой (по `P5-T99`): целевые прогоны `npx --yes tsx --test src/cad/__tests__/live_sync_adapter.test.ts`: **10/10 PASS**, `npx --yes tsx --test --test-name-pattern="verifies P5-T99|verifies P5-T41|verifies P5-T53|verifies P5-T54|verifies P5-T98" src/cad/cad_engine.test.ts`: **5/5 PASS**; `npm run build` (`vite build`): **PASS** (`0` ошибок); `npm run lint` (`tsc --noEmit`): **0** ошибок в изменённом и новом коде (`2` предсуществующих ошибки в `src/cad/__tests__/rust_scene_sync.test.ts:1239,1302` — заведены как `P5-T106`);  
+>   - Общий прогон `npm test` (по `P5-T99`, 15 TS-сьютов): **187/191 PASS** (4 предсуществующих падения счётчиков инструментов/воркбенчей после добавления скульптинга в `cad_engine.test.ts` — заведены как `P5-T105`; ещё 2 сьюта `reference_views.test.ts` `5/5` и `sculpt_engine.test.ts` `11/11` пока не подключены в `package.json` — заведено как `P5-T117`).
 
 ---
 
@@ -53,7 +53,7 @@
 | **P5-T96** | P5 Web UI / L10n | Исправление русской локализации UI: опечатка «Кирсча» → «Кирша» (`workbenches.ts`, `CadRibbonToolbar.tsx`, `CadRightSidebar.tsx`), склонение числительных в CBO-оптимизаторе (`pluralizeRu`) и локаль `ru-RU` в `CadStatusBar.tsx` | — | S | `src/components/`, `src/cad/` | ✅ DONE |
 | **P5-T97** | P5 Architecture | Поэтапная декомпозиция монолитного `src/App.tsx` (4 093 → 434 строки) на модульные хуки (`useLiveSync`, `useDestructionSim`, `useScenePresets`, `useStudioHotkeys`, `useSculpting`, `useCadWorkspaceActions`) и компоненты режимов (`PreviewWindowView`, `StudioIdeView`) | — | L | `src/App.tsx`, `src/hooks/`, `src/components/`, `src/cad/` | ✅ DONE |
 | **P5-T98** | P5 Web UI / STL | Бесколлизионная генерация `part.id` при повторной загрузке локального STL с тем же именем файла в `handleImportStlFile` (`src/hooks/useScenePresets.ts`, `src/cad/native_bridge.ts`, `src/App.tsx`) | P5-T53 | S | `src/hooks/`, `src/cad/`, `src/App.tsx` | ✅ DONE |
-| **P5-T99** | P5 Live Sync | Защита от двойной трансформации Live-Sync деталей с `dag = [stl_import, transform]` без `params.mesh` при смене материала или качества (`src/App.tsx:1575`, `src/cad/primitives.ts`) | P5-T53 | S | `src/App.tsx`, `src/cad/` | 📋 TODO |
+| **P5-T99** | P5 Live Sync | Защита от двойной трансформации Live-Sync деталей с `dag = [stl_import, transform]` без `params.mesh` при смене материала или качества (`src/types/cad.ts`, `src/cad/live_sync_adapter.ts`, `src/hooks/useLiveSync.ts`, `src/cad/primitives.ts`) | P5-T53 | S | `src/types/`, `src/cad/`, `src/hooks/` | ✅ DONE |
 | **P5-T100** | P5 TS Core | Автоматическое булево объединение (`csgUnionMesh`) последовательных аддитивных примитивов (`node_idx >= 1`) в TS `evaluateFeatureTree` (`src/cad/primitives.ts`) в паритете с Rust `FeatureTree` | P5-T54 | S | `src/cad/` | 📋 TODO |
 | **P5-T101** | P5 TS Core | Сброс `basePrimitiveNode = null` после `case 'transform'` в `evaluateFeatureTree` (`src/cad/primitives.ts`) для сохранения трансформации при последующем `cut_hole`/`cut_helical_groove` | P5-T54 | S | `src/cad/` | 📋 TODO |
 | **P5-T102** | P5 High-Accuracy FEM | Unit- и интеграционные тесты для `DeformedSurfaceMesh::closest_point_signed_self_contact` (`SelfContactSearchParams`, `contact.rs:1135`) и ветки самоконтакта `DeformablePair` (`body_a == body_b`) в `solve_dynamic_hht_coupled` (`dynamics.rs`) | P5-T55 | S | `mcp-cad-fea` | 📋 TODO |
@@ -74,6 +74,7 @@
 | **P5-T117** | P5 TS Tests / CI | Подключение 2 пропущенных TS-сьютов (`src/cad/reference_views.test.ts` и `src/cad/__tests__/sculpt_engine.test.ts`) в `package.json` `"test"` и синхронизация счётчика сьютов (`17` сьютов) | P5-T94, P5-T105 | S | `package.json`, `README.md` | 📋 TODO |
 | **P5-T118** | P5 Web UI | Фильтрация `null`-значений параметров DAG в `buildDagInspectorEntries` (`src/cad/dag_inspector.ts:157`) для исключения строк вида `Позиция · null` / `Поворот · null` в `CadLeftSidebar` | — | S | `src/cad/`, `src/components/` | 📋 TODO |
 | **P5-T119** | P5 Web UI | Бесколлизионная генерация `part.id` при добавлении примитивов в `handleAddPrimitive` (`src/hooks/useScenePresets.ts:279`) с учётом существующих ID в `parts` | P5-T98 | S | `src/hooks/` | 📋 TODO |
+| **P5-T120** | P5 Live Sync | Защита от потери `boolean_*` (без `tool_mesh`) и `sculpt_stroke` (без `points`) на запечённых Live-Sync деталях с параметрическим корнем в `evaluateFeatureTree` (`src/cad/primitives.ts`, `crates/mcp-cad-server/src/live_sync.rs`) | P5-T99 | S | `src/cad/`, `mcp-cad-server` | 📋 TODO |
 | **P6-T1** | P6 Single Engine | Расширение HTTP/Binary/SSE API в `crates/mcp-cad-server` (`GET /api/state`, `GET /api/events`, `GET /api/parts/:id/mesh`, `GET /api/parts/:id/fea-field`, `POST /api/physics/step`, `GET /api/physics/trajectory`, `POST /api/parts/import-stl-bytes`) и проксирование в `server.ts` | P5-T90 | M | `mcp-cad-server`, `server.ts` | 📋 TODO |
 | **P6-T2** | P6 Single Engine | Перевод моделирования, DAG, CSG, параметрических пресетов и STL I/O в Web Studio на Rust API (отказ от `src/cad/primitives.ts` и `src/cad/csg_bsp.ts`) | P6-T1 | M | `src/App.tsx`, `src/cad/`, `src/components/` | 📋 TODO |
 | **P6-T3** | P6 Single Engine | Перевод линейного/нелинейного МКЭ и тепловой карты напряжений во вьюпорте на Rust API (`run_fea_analysis` + `/api/parts/:id/fea-field`, отказ от `src/cad/fea_solver.ts`) | P6-T1 | M | `src/App.tsx`, `src/cad/`, `src/components/` | 📋 TODO |
@@ -260,18 +261,6 @@
 - **Критерии приёмки**:
   - [x] В интерфейсе отсутствуют опечатка «Кирсча», рассогласованные числительные вида «1 узлов» / «1 отверстий» и английские запятые в счётчике треугольников (подтверждено unit-тестами и в браузере).
 - **Компонент**: `src/cad/workbenches.ts`, `src/components/CadRibbonToolbar.tsx`, `src/components/CadRightSidebar.tsx`, `src/components/CadQueryOptimizerPanel.tsx`, `src/cad/query_optimizer.ts`, `src/components/CadStatusBar.tsx`
-
----
-
-#### P5-T99 [S]: Защита от двойной трансформации Live-Sync деталей с `dag = [stl_import, transform]` без `params.mesh` (`src/App.tsx`, `src/cad/primitives.ts`)
-- **Проблема**:
-  Выявлено при аудите Live Sync гидратации `stl_import` в `P5-T53`: когда Rust Live Sync передаёт деталь с `mappedDag = [stl_import, transform]` (`src/App.tsx:1575-1587`), маршрут `/api/live-sync/stl/<id>` возвращает уже вычисленную финальную (трансформированную) сетку, а корневой `stl_import` не содержит исходного `params.mesh`. При последующем вызове `onAssignMaterial` или `handleChangeQuality` в Web Studio `evaluateFeatureTree(p.dag, quality, mat.density, p.mesh)` использует уже трансформированный `p.mesh` как базу `stl_import` и повторно применяет `transform`.
-- **Что сделать**:
-  1. Предотвратить повторное применение узлов `transform`/`cut_hole` поверх уже запечённой Live-Sync сетки при отсутствии исходного `params.mesh` (например, различать флаг уже запечённого Live-Sync меша для пересчёта только плотности в `evaluateFeatureTree` или хранить базовый меш отдельно).
-  2. Добавить unit-тест в `src/cad/cad_engine.test.ts`.
-- **Критерии приёмки**:
-  - [ ] Смена материала или качества тесселяции на Live-Sync детали с `dag = [stl_import (без params.mesh), transform]` масштабирует `mass`/`inertiaTensor` без двойного смещения/поворота сетки.
-- **Компонент**: `src/App.tsx`, `src/cad/primitives.ts`, `src/cad/cad_engine.test.ts`
 
 ---
 
@@ -525,6 +514,18 @@
 - **Критерии приёмки**:
   - [ ] Добавление примитива через `handleAddPrimitive` гарантирует уникальность `part.id` даже после удаления произвольных деталей из сцены.
 - **Компонент**: `src/hooks/useScenePresets.ts`, `src/cad/native_bridge.ts`, `src/cad/cad_engine.test.ts`
+
+---
+
+#### P5-T120 [S]: Защита от потери `boolean_*` (без `tool_mesh`) и `sculpt_stroke` (без `points`) на запечённых Live-Sync деталях с параметрическим корнем в `evaluateFeatureTree`
+- **Проблема**:
+  Выявлено при аудите `crates/mcp-cad-server/src/live_sync.rs:653-747` в ходе `P5-T99`: компактная сериализация `LiveDagNode` в Rust опускает бинарный `tool_mesh` для `boolean_difference`/`boolean_union`/`boolean_intersection` (передавая только `tool_triangles`) и массив `points` для `sculpt_stroke` (передавая только `points_count`). Если Live-Sync деталь имеет параметрический корень (`box`, `cylinder`, `sculpt_clay_sphere`, `sculpt_bust_blank`) с последующим `boolean_*` или `sculpt_stroke`, то при смене материала или качества в Web Studio `evaluateFeatureTree` перестраивает базовый примитив и молча пропускает узлы без `tool_mesh`/`points`, теряя вырезанную геометрию или скульптурные мазки.
+- **Что сделать**:
+  1. В `evaluateFeatureTree` (`src/cad/primitives.ts`), когда `existingMesh.isBakedLiveSyncMesh === true` и в `enabledNodes` есть узлы `boolean_*` без `params.tool_mesh` или `sculpt_stroke` без непустого `params.points`, возвращать `rescaleMeshForDensity(existingMesh, density)` вместо пересборки неполного DAG.
+  2. Добавить регрессионный тест в `src/cad/cad_engine.test.ts`.
+- **Критерии приёмки**:
+  - [ ] Смена материала или качества на запечённой Live-Sync детали с `dag = [box | sculpt_clay_sphere, boolean_* | sculpt_stroke]` без бинарных буферов сохраняет геометрию и пропорционально масштабирует `mass`/`inertiaTensor`.
+- **Компонент**: `src/cad/primitives.ts`, `src/cad/cad_engine.test.ts`, `crates/mcp-cad-server/src/live_sync.rs`
 
 ---
 
@@ -837,4 +838,5 @@
 | **P5-T85** | P5 Contract / Rust | Строгие хелперы `parse_opt_str_value`/`parse_opt_str`/`parse_opt_bool`/`parse_opt_array` и валидация JSON-типов всех нечисловых опциональных параметров (`action`, `job_id`, `wait_for_new_frame`, `accuracy_level`, `mass_matrix`, `linear_solver`, `mesh_density`, булевых флагов, `async_mode`/`async`, `part_ids`, `fixed_faces`, `loads`, `initial_velocities`, `force_curve.*`, `simulation_id`, `part_id`, `include_mesh_fields`, `include_fragment_meshes`) в `crates/mcp-cad-server/src/tools/coupled_sim.rs` + unit-тест в `coupled_sim::tests` и JSON-RPC контрактный тест `test_mcp_p5_t85_coupled_sim_strict_json_types` в `crates/mcp-cad-server/tests/mcp_contract_tests.rs` (`--lib` `99/99 PASS`, `mcp_contract_tests` `72/72 PASS`, `clippy` `0` новых предупреждений) | §5.3, §7, §8 | [`P5-T85-report.md`](docs/agent_tasks/P5-T85-report.md) |
 | **P5-T97** | P5 Architecture | Декомпозиция монолитного `src/App.tsx` (`4 492` → `434` строк) на чистый построитель `src/cad/scene_presets.ts`, 6 модульных хуков (`useScenePresets`, `useLiveSync`, `useDestructionSim`, `useSculpting`, `useCadWorkspaceActions`, `useStudioHotkeys`) и представления `PreviewWindowView` / `StudioIdeView` с адаптацией статических контрактных тестов (`cad_engine.test.ts`, `server_security.test.ts`), SSR-тестом в `ui_formatters.test.ts` (`28/28` целевых, `184/188` `npm test`, `vite build` PASS) и живой браузерной smoke-проверкой; заведена задача `P5-T118` | §3, §7 | [`P5-T97-report.md`](docs/agent_tasks/P5-T97-report.md) |
 | **P5-T98** | P5 Web UI / STL | Бесколлизионная генерация `part.id` при повторном импорте локального STL (`resolveUniquePartId` и `appendUploadedStlPart` в `src/cad/native_bridge.ts`, учёт `partsRef`/`pendingImportIdsRef` в `handleImportStlFile` в `src/hooks/useScenePresets.ts`, проброс `partsRef` из `src/App.tsx`) + тест `verifies P5-T98` в `src/cad/cad_engine.test.ts` (`5/5` целевых, `185/189` `npm test`, `vite build` PASS); заведена задача `P5-T119` | §5.5, §7 | [`P5-T98-report.md`](docs/agent_tasks/P5-T98-report.md) |
+| **P5-T99** | P5 Live Sync | Маркировка гидратированных Rust Live-Sync STL мешей (`MeshGeometryData.isBakedLiveSyncMesh`, `markBakedLiveSyncMesh` в `src/cad/live_sync_adapter.ts`, вызов в `src/hooks/useLiveSync.ts`) и раннее масштабирование плотности `rescaleMeshForDensity` в `evaluateFeatureTree` (`src/cad/primitives.ts`) для `stl_import` без `params.mesh` и с последующими `transform`/`cut_hole`/CSG + тесты в `live_sync_adapter.test.ts` (`10/10`) и `cad_engine.test.ts` (`5/5` целевых, `187/191` `npm test`, `vite build` PASS); заведена задача `P5-T120` | §4.2, §7 | [`P5-T99-report.md`](docs/agent_tasks/P5-T99-report.md) |
 | **TS-FIX-01** | TS Suite | Синхронизация числа пресетов МКЭ (5) и импортов типов в `src/cad/{cad_engine.test.ts, primitives.ts}` | §7 | — |

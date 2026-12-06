@@ -6,6 +6,7 @@ import {
   mapRustFeaSummaryToWebStudio,
   mapRustJointsToWebStudio,
   mapRustMaterialToWebStudio,
+  markBakedLiveSyncMesh,
   sanitizeLivePartId,
   shouldAutoFitCamera,
   upsertMaterialsList,
@@ -16,6 +17,7 @@ import {
   getMaterialById,
   validateMaterialSpec,
 } from '../materials';
+import type { MeshGeometryData } from '../../types/cad';
 
 test('mapRustMaterialToWebStudio resolves canonical Rust aliases to built-in Web Studio materials', () => {
   const steel = mapRustMaterialToWebStudio(
@@ -510,5 +512,39 @@ test('verifies P5-T69: mapRustJointsToWebStudio forwards gear axis_b to axisB an
   assert.equal(joints[2].type, 'revolute');
   assert.deepEqual(joints[2].axis, [1, 0, 0]);
   assert.equal(joints[2].axisB, undefined);
+});
+
+test('verifies P5-T99: markBakedLiveSyncMesh marks mesh non-mutatingly and is idempotent', () => {
+  const baseMesh: MeshGeometryData = {
+    vertices: new Float32Array([0, 0, 0, 1, 0, 0, 0, 1, 0]),
+    normals: new Float32Array([0, 0, 1, 0, 0, 1, 0, 0, 1]),
+    indices: new Uint32Array([0, 1, 2]),
+    triangleCount: 1,
+    vertexCount: 3,
+    weldedVertexCount: 3,
+    uniqueEdgeCount: 3,
+    volume: 0.001,
+    surfaceArea: 0.06,
+    mass: 7.85,
+    boundingBox: { min: [0, 0, 0] as [number, number, number], max: [0.1, 0.1, 0.1] as [number, number, number] },
+    centerOfMass: [0, 0, 0] as [number, number, number],
+    inertiaTensor: [0.01, 0.01, 0.01] as [number, number, number],
+    isWatertight: true,
+    isManifold: true,
+    isOutwardOriented: true,
+    eulerCharacteristic: 2,
+    eulerGenus: 0,
+    boundaryEdgesCount: 0,
+    nonManifoldEdgesCount: 0,
+    inconsistentEdgesCount: 0,
+    degenerateTrianglesCount: 0,
+    zeroNormalsCount: 0,
+    detectedPlanarFaces: [],
+  };
+  const marked = markBakedLiveSyncMesh(baseMesh);
+  assert.notEqual(marked, baseMesh);
+  assert.equal(baseMesh.isBakedLiveSyncMesh, undefined);
+  assert.equal(marked.isBakedLiveSyncMesh, true);
+  assert.strictEqual(markBakedLiveSyncMesh(marked), marked);
 });
 

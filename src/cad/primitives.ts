@@ -2984,24 +2984,31 @@ export function evaluateFeatureTree(
     t === 'boolean_difference' ||
     t === 'boolean_intersection';
 
-  // If the root is an imported STL followed exclusively by CSG boolean nodes, and either the
-  // base STL mesh or any tool_mesh snapshot is absent (e.g. Live Sync snapshot without binary
-  // buffers), preserve the cached CSG result while rescaling mass/inertia under the target density.
+  // If the root is an imported STL without an embedded `params.mesh` and `existingMesh`
+  // is an already-evaluated Live-Sync mesh (or follows a purely CSG Live-Sync chain missing
+  // binary buffers), rescale mass/inertia under the target density without re-applying
+  // `transform`, `cut_hole`, or CSG nodes on top of the baked mesh (P5-T54, P5-T99).
   if (
     enabledNodes[0].type === 'stl_import' &&
-    enabledNodes.length > 1 &&
     existingMesh &&
     existingMesh.vertices &&
-    existingMesh.vertices.length > 0 &&
-    enabledNodes.slice(1).every((n) => isBooleanNodeType(n.type))
+    existingMesh.vertices.length > 0
   ) {
     const rootHasEmbeddedMesh =
       normalizeCsgToolMesh(enabledNodes[0].params?.mesh) !== null;
-    const allBooleansHaveToolMesh = enabledNodes
-      .slice(1)
-      .every((n) => normalizeCsgToolMesh(n.params?.tool_mesh) !== null);
-    if (!rootHasEmbeddedMesh || !allBooleansHaveToolMesh) {
+    if (!rootHasEmbeddedMesh && existingMesh.isBakedLiveSyncMesh) {
       return rescaleMeshForDensity(existingMesh, density);
+    }
+    if (
+      enabledNodes.length > 1 &&
+      enabledNodes.slice(1).every((n) => isBooleanNodeType(n.type))
+    ) {
+      const allBooleansHaveToolMesh = enabledNodes
+        .slice(1)
+        .every((n) => normalizeCsgToolMesh(n.params?.tool_mesh) !== null);
+      if (!rootHasEmbeddedMesh || !allBooleansHaveToolMesh) {
+        return rescaleMeshForDensity(existingMesh, density);
+      }
     }
   }
 

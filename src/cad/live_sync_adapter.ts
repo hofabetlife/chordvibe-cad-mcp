@@ -6,6 +6,7 @@ import type {
   MaterialFailureMode,
   MaterialSpec,
   McpToolExecution,
+  MeshGeometryData,
 } from '../types/cad.ts';
 import {
   DEFAULT_MATERIALS,
@@ -180,6 +181,17 @@ const VALID_DAG_NODE_TYPES: ReadonlySet<DagNodeType> = new Set<DagNodeType>([
 export function sanitizeLivePartId(partId: string): string {
   const sanitized = String(partId || '').replace(/[^a-zA-Z0-9_-]/g, '_');
   return sanitized.length > 0 ? sanitized : 'part';
+}
+
+/**
+ * Marks a parsed Rust Live-Sync STL mesh as already evaluated across its Rust DAG
+ * so `evaluateFeatureTree` rescales density without re-running `transform`/`cut_hole`
+ * when `stl_import` lacks an embedded `params.mesh` (P5-T99).
+ */
+export function markBakedLiveSyncMesh(
+  mesh: MeshGeometryData
+): MeshGeometryData {
+  return mesh.isBakedLiveSyncMesh ? mesh : { ...mesh, isBakedLiveSyncMesh: true };
 }
 
 function materialNumbersMatch(a: number, b: number): boolean {

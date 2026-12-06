@@ -180,6 +180,12 @@ export interface MeshGeometryData {
   medianAngleDeg?: number;
   maxAspectRatio?: number;
   detectedPlanarFaces: DetectedPlanarFace[];
+  /**
+   * True when this mesh was hydrated directly from an already-evaluated Rust Live-Sync STL
+   * (`/api/live-sync/stl/...`), so `evaluateFeatureTree` rescales density without re-applying
+   * post-STL DAG nodes when the root `stl_import` lacks `params.mesh` (P5-T99).
+   */
+  isBakedLiveSyncMesh?: boolean;
 }
 
 export interface CadPart {

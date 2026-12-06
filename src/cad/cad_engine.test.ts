@@ -55,6 +55,10 @@ import {
 import { detectPressAssembly } from './press_simulation';
 import { ENGINEERING_WORKBENCHES } from './workbenches';
 import { buildDagInspectorEntries } from './dag_inspector';
+import {
+  mapRustDagNodesToWebStudio,
+  markBakedLiveSyncMesh,
+} from './live_sync_adapter';
 
 describe('MCP-CAD Core Geometry & Topological Verification Suite', () => {
   it('verifies Z-axis parity with Rust mcp-cad-core and Windows WGPU golden artifacts', () => {
@@ -8818,6 +8822,172 @@ describe('MCP-CAD Core Geometry & Topological Verification Suite', () => {
     assert.ok(
       appSrc.includes('partsRef,'),
       'src/App.tsx must pass partsRef to useScenePresets'
+    );
+  });
+
+  it('verifies P5-T99: Live-Sync stl_import + transform/cut_hole without params.mesh rescales density without double transformation', () => {
+    // 1. Simulate a Rust Live-Sync STL already transformed by [0.2, 0.05, 0] and rotated 45 deg around Z
+    const rawCube = createBoxMesh(0.1, 0.1, 0.1, 7850);
+    const rustBakedSource = applyTransformToMesh(
+      rawCube,
+      [0.2, 0.05, 0],
+      [0, 0, 45],
+      [1, 1, 1],
+      7850
+    );
+    const stlBuffer = exportMeshToStlBinary(rustBakedSource, 'p5_t99_live');
+    const bakedLiveMesh = markBakedLiveSyncMesh(
+      parseStlBuffer(stlBuffer, 7850, 1.0)
+    );
+    const initialMin = [...bakedLiveMesh.boundingBox.min];
+    const initialMax = [...bakedLiveMesh.boundingBox.max];
+    const initialCom = [...bakedLiveMesh.centerOfMass];
+    const initialMass = bakedLiveMesh.mass;
+    const initialInertia = [...bakedLiveMesh.inertiaTensor];
+
+    // 2. mapRustDagNodesToWebStudio produces [stl_import (no params.mesh), transform]
+    const mappedDag = mapRustDagNodesToWebStudio([
+      {
+        id: 'n_stl',
+        name: 'Imported STL',
+        op_type: 'stl_import',
+        enabled: true,
+        params: { triangles: bakedLiveMesh.triangleCount },
+      },
+      {
+        id: 'n_tr',
+        name: 'Transform 3D',
+        op_type: 'transform',
+        enabled: true,
+        params: {
+          translation: [0.2, 0.05, 0],
+          rotation_deg: [0, 0, 45],
+          scale: [1, 1, 1],
+        },
+      },
+    ]);
+    assert.equal(mappedDag[0].type, 'stl_import');
+    assert.equal(mappedDag[0].params.mesh, undefined);
+
+    // 3. Assigning material (steel -> alu -> ti) rescales mass & inertiaTensor without re-applying transform
+    const aluDensity = 2700;
+    const tiDensity = 4430;
+    const afterAlu = evaluateFeatureTree(
+      mappedDag,
+      'standard',
+      aluDensity,
+      bakedLiveMesh
+    );
+    assert.equal(afterAlu.isBakedLiveSyncMesh, true);
+    for (let axis = 0; axis < 3; axis++) {
+      assert.ok(
+        Math.abs(afterAlu.boundingBox.min[axis] - initialMin[axis]) < 1e-6,
+        `boundingBox.min[${axis}] must not double-transform on material change`
+      );
+      assert.ok(
+        Math.abs(afterAlu.boundingBox.max[axis] - initialMax[axis]) < 1e-6,
+        `boundingBox.max[${axis}] must not double-transform on material change`
+      );
+      assert.ok(
+        Math.abs(afterAlu.centerOfMass[axis] - initialCom[axis]) < 1e-6,
+        `centerOfMass[${axis}] must not shift on material change`
+      );
+      const expectedInertia = initialInertia[axis] * (aluDensity / 7850);
+      assert.ok(
+        Math.abs(afterAlu.inertiaTensor[axis] - expectedInertia) /
+          Math.max(expectedInertia, 1e-12) <
+          1e-9
+      );
+    }
+    assert.ok(
+      Math.abs(afterAlu.mass - initialMass * (aluDensity / 7850)) < 1e-9
+    );
+
+    const afterTi = evaluateFeatureTree(mappedDag, 'standard', tiDensity, afterAlu);
+    assert.equal(afterTi.isBakedLiveSyncMesh, true);
+    assert.ok(Math.abs(afterTi.boundingBox.min[0] - initialMin[0]) < 1e-6);
+    assert.ok(
+      Math.abs(afterTi.mass - initialMass * (tiDensity / 7850)) < 1e-9
+    );
+
+    // 4. Changing quality preset preserves exact geometry & mass without double transformation
+    const afterFine = evaluateFeatureTree(mappedDag, 'fine', tiDensity, afterTi);
+    const afterDraft = evaluateFeatureTree(mappedDag, 'draft', tiDensity, afterFine);
+    assert.equal(afterDraft.triangleCount, bakedLiveMesh.triangleCount);
+    assert.ok(Math.abs(afterDraft.boundingBox.min[0] - initialMin[0]) < 1e-6);
+    assert.ok(Math.abs(afterDraft.boundingBox.max[0] - initialMax[0]) < 1e-6);
+    assert.ok(Math.abs(afterDraft.mass - afterTi.mass) < 1e-9);
+
+    // 5. Live-Sync [stl_import (no params.mesh), transform, cut_hole] also preserves baked mesh
+    const mappedDagWithHole = [
+      ...mappedDag,
+      {
+        id: 'n_hole',
+        name: 'Through Bore',
+        type: 'cut_hole' as const,
+        params: { position: [0.2, 0.05, 0], normal: [0, 0, -1], radius: 0.015, depth: 0.1 },
+        enabled: true,
+      },
+    ];
+    const holedAlu = evaluateFeatureTree(
+      mappedDagWithHole,
+      'fine',
+      aluDensity,
+      bakedLiveMesh
+    );
+    assert.ok(Math.abs(holedAlu.volume - bakedLiveMesh.volume) < 1e-9);
+    assert.ok(Math.abs(holedAlu.boundingBox.min[0] - initialMin[0]) < 1e-6);
+    assert.ok(Math.abs(holedAlu.mass - initialMass * (aluDensity / 7850)) < 1e-9);
+
+    // 6. Non-baked stl_import without params.mesh + transform (P5-T41 4c) still applies transform once
+    const unbakedMesh = parseStlBuffer(
+      exportMeshToStlBinary(rawCube, 'p5_t99_unbaked'),
+      7850,
+      1.0
+    );
+    assert.equal(unbakedMesh.isBakedLiveSyncMesh, undefined);
+    const shiftedUnbaked = evaluateFeatureTree(
+      mappedDag,
+      'standard',
+      aluDensity,
+      unbakedMesh
+    );
+    assert.ok(
+      Math.abs(shiftedUnbaked.centerOfMass[0] - 0.2) < 1e-4,
+      'Unbaked stl_import without params.mesh must still execute subsequent transform once'
+    );
+
+    // 7. Static source guards across extracted hooks (P5-T97)
+    const liveSyncSrc = fs.readFileSync(
+      path.resolve(process.cwd(), 'src/hooks/useLiveSync.ts'),
+      'utf8'
+    );
+    assert.ok(
+      liveSyncSrc.includes('markBakedLiveSyncMesh('),
+      'useLiveSync.ts must mark Live-Sync STL meshes via markBakedLiveSyncMesh'
+    );
+    const workspaceActionsSrc = fs.readFileSync(
+      path.resolve(process.cwd(), 'src/hooks/useCadWorkspaceActions.ts'),
+      'utf8'
+    );
+    assert.ok(
+      workspaceActionsSrc.includes(
+        'evaluateFeatureTree(p.dag, quality, mat.density, p.mesh)'
+      ),
+      'useCadWorkspaceActions.ts handleAssignMaterial must pass p.mesh to evaluateFeatureTree'
+    );
+    const scenePresetsSrc = fs.readFileSync(
+      path.resolve(process.cwd(), 'src/hooks/useScenePresets.ts'),
+      'utf8'
+    );
+    assert.ok(
+      scenePresetsSrc.includes(
+        'evaluateFeatureTree(p.dag, q, mat.density, p.mesh)'
+      ) &&
+        scenePresetsSrc.includes(
+          'evaluateFeatureTree(p.dag, next, mat.density, p.mesh)'
+        ),
+      'useScenePresets.ts quality handlers must pass p.mesh to evaluateFeatureTree'
     );
   });
 });
