@@ -531,8 +531,36 @@ function orthonormalBasis(u: Vec3): [Vec3, Vec3, Vec3] {
   return [x, y, z];
 }
 
+function normalizeFiniteJointLimits(limits?: [number, number]): [number, number] | null {
+  if (!hasFiniteJointLimits(limits)) return null;
+  const minV = Math.min(limits[0], limits[1]);
+  const maxV = Math.max(limits[0], limits[1]);
+  return [minV === 0 ? 0 : minV, maxV === 0 ? 0 : maxV];
+}
+
+function getJointMotorSign(j: KinematicJoint): number {
+  if (!j.motorEnabled) return 0;
+  if (
+    j.type === 'prismatic' &&
+    typeof j.motorLinearSpeedMs === 'number' &&
+    Number.isFinite(j.motorLinearSpeedMs) &&
+    Math.abs(j.motorLinearSpeedMs) > 1e-6
+  ) {
+    return Math.sign(j.motorLinearSpeedMs);
+  }
+  if (
+    typeof j.motorSpeedRpm === 'number' &&
+    Number.isFinite(j.motorSpeedRpm) &&
+    Math.abs(j.motorSpeedRpm) > 1e-6
+  ) {
+    return Math.sign(j.motorSpeedRpm);
+  }
+  return 0;
+}
+
 function isZeroRangeLimits(limits?: [number, number]): boolean {
-  return limits !== undefined && Math.abs(limits[1] - limits[0]) <= 1e-9;
+  const normalized = normalizeFiniteJointLimits(limits);
+  return normalized !== null && normalized[1] - normalized[0] <= 1e-9;
 }
 
 function unwrapAngleNearLimits(theta: number, limits: [number, number]): number {
@@ -580,11 +608,15 @@ function evaluateJointLimitStatusTS(
   poseA: { pos: Vec3; rot: Mat3 },
   poseB: { pos: Vec3; rot: Mat3 }
 ): { status: JointLimitStatus; warning: string } | null {
-  if ((j.type !== 'revolute' && j.type !== 'prismatic') || !j.limits) {
+  if (j.type !== 'revolute' && j.type !== 'prismatic') {
+    return null;
+  }
+  const normalizedLimits = normalizeFiniteJointLimits(j.limits);
+  if (!normalizedLimits) {
     return null;
   }
   const isRevolute = j.type === 'revolute';
-  const [minV, maxV] = j.limits;
+  const [minV, maxV] = normalizedLimits;
   let q: number;
   if (isRevolute) {
     const uA = normalizeOrDefault3(j.axis || [0, 0, 1], [0, 0, 1]);
@@ -596,7 +628,7 @@ function evaluateJointLimitStatusTS(
       Math.abs(rawTheta) <= 1e-9 && Math.abs(j.currentAngleRad) > 1e-9
         ? j.currentAngleRad
         : rawTheta;
-    q = unwrapAngleNearLimits(poseTheta, j.limits);
+    q = unwrapAngleNearLimits(poseTheta, normalizedLimits);
   } else {
     const uA = normalizeOrDefault3(j.axis || [1, 0, 0], [1, 0, 0]);
     const zA = mat3Vec3(poseA.rot, uA);
@@ -611,17 +643,17 @@ function evaluateJointLimitStatusTS(
         : poseS;
   }
 
-  const span = Math.abs(maxV - minV);
+  const span = maxV - minV;
   const tol = Math.min(1e-3, Math.max(1e-6, span * 1e-3));
   const unit = isRevolute ? 'rad' : 'm';
   const radToDeg = 180 / Math.PI;
-  const motorSign = j.motorEnabled ? Math.sign(j.motorSpeedRpm) : 0;
+  const motorSign = getJointMotorSign(j);
 
   let boundary: JointLimitStatus['boundary'];
   let motorBlocked = false;
   let warning: string;
 
-  if (isZeroRangeLimits(j.limits)) {
+  if (isZeroRangeLimits(normalizedLimits)) {
     boundary = 'locked';
     motorBlocked = true;
     warning = isRevolute

@@ -1,14 +1,14 @@
 # MCP-CAD: План работ и реестр задач (Backlog)
 
 > **Единый источник правды по архитектуре и принятым решениям:** Все фундаментальные архитектурные решения, таблицы систем координат примитивов, семантика Solid DAG и контракты 43 инструментов MCP перенесены и подробно описаны в **[`PROJECT_CONTEXT.md`](PROJECT_CONTEXT.md)** (разделы 4, 5 и 8).  
-> **Пошаговые отчёты о выполненных задачах (`P0-T1..T12`, `P1-T1..T4`, `P2-T1..T40`, `P3-T1..T24`, `P4-T0..T10`, `P5-T1..T71`, `P5-T73..T90`, `P5-T92..T113`):** хранятся в [`docs/agent_tasks/`](docs/agent_tasks/) и сведены в [Разделе 3](#3-архивный-реестр-выполненных-задач-completed-tasks-p0p5).  
+> **Пошаговые отчёты о выполненных задачах (`P0-T1..T12`, `P1-T1..T4`, `P2-T1..T40`, `P3-T1..T24`, `P4-T0..T10`, `P5-T1..T71`, `P5-T73..T90`, `P5-T92..T114`):** хранятся в [`docs/agent_tasks/`](docs/agent_tasks/) и сведены в [Разделе 3](#3-архивный-реестр-выполненных-задач-completed-tasks-p0p5).  
 > **Текущий статус верификации (06.12.2026):**  
-> - **Последняя выполненная задача — `P5-T113`** (оценка `equivalenceVerified` по сохранению `isWatertight` относительно `meshBefore` через `isEquivalenceVerified` в `src/cad/query_optimizer.ts`):  
+> - **Последняя выполненная задача — `P5-T114`** (учёт `motorLinearSpeedMs`, нормализация `[max, min]` и проверка конечности `limits` в `evaluateJointLimitStatusTS` / `isZeroRangeLimits` в `src/cad/kinematics.ts`):  
 >   - **Rust `mcp-cad-server` (по `P5-T111`)**: `--lib` **103/103 PASS** (`0 failed`), `mcp_contract_tests` **75/75 PASS** (`0 failed`);  
 >   - **Rust workspace `clippy` (по `P5-T111`)**: `cargo clippy --workspace --all-targets -- -D warnings`: **0** предупреждений и **0** ошибок во всём workspace (`mcp-cad-core`, `mcp-cad-fea`, `mcp-cad-physics`, `mcp-cad-viewer`, `mcp-cad-server`, exit code `0`);  
 >   - **Покрейтовые Rust-тесты**: `mcp-cad-core` (по `P5-T109`): **146/146 PASS** (`0 failed`: `--lib` `89/89`, `csg_invariants` `10/10`, `dag_tests` `16/16`, `primitive_invariants` `25/25`, `tessellation_tests` `6/6`); `mcp-cad-server` (по `P5-T111`): `--lib` **103/103 PASS**, `mcp_contract_tests` **75/75 PASS**; `mcp-cad-fea` (по `P5-T103`): **94/94 PASS** (`4` предсуществующих `#[ignore]`); `mcp-cad-physics`: **47/47**; `mcp-cad-viewer`: **14/14**;  
->   - **TS/Frontend-слой (по `P5-T113`)**: `npm run lint` (`tsc --noEmit`): **0** ошибок во всём проекте; `npx --yes tsx --test --test-name-pattern="verifies P5-T113|verifies P5-T67|verifies P5-T52|verifies P5-T83" src/cad/cad_engine.test.ts`: **4/4 PASS** (`0 failed`); `npm run build`: **PASS**;  
->   - Общий прогон `npm test` (по `P5-T113`, 15 TS-сьютов): **197/197 PASS (`0 failed`, 100% PASS)**; ещё 2 сьюта `reference_views.test.ts` `5/5` и `sculpt_engine.test.ts` `11/11` пока не подключены в `package.json` — заведено как `P5-T117`.
+>   - **TS/Frontend-слой (по `P5-T114`)**: `npm run lint` (`tsc --noEmit`): **0** ошибок во всём проекте; `npx --yes tsx --test --test-name-pattern="verifies P5-T114|verifies P5-T73" src/cad/cad_engine.test.ts`: **2/2 PASS** (`0 failed`); `npm run build`: **PASS**;  
+>   - Общий прогон `npm test` (по `P5-T114`, 15 TS-сьютов): **198/198 PASS (`0 failed`, 100% PASS)**; ещё 2 сьюта `reference_views.test.ts` `5/5` и `sculpt_engine.test.ts` `11/11` пока не подключены в `package.json` — заведено как `P5-T117`.
 
 ---
 
@@ -70,7 +70,7 @@
 | **P5-T111** | P5 Contract Hygiene | Ранняя строгая валидация `filepath`/`file_path`, `binary`, `quality`, `chord_tolerance`, `angular_tolerance_deg`, `max_edge_length` до тесселяции в Rust `export_stl` (`cad.rs`) и удаление неиспользуемого `tools/export.rs` | P5-T64 | S | `mcp-cad-server` | ✅ DONE |
 | **P5-T112** | P5 TS Core | Защита узлов `boolean_difference` с реальным `params.tool_mesh` от безусловного удаления в `R3` при наличии `cut_hole` и расчёт реального AABB для `stl_import`/`cone`/`revolve`/`spur_gear`/`wheel_rim`/`helix` в `getBaseBoundingHalfExtents` (`src/cad/query_optimizer.ts`) | P5-T67 | S | `src/cad/` | ✅ DONE |
 | **P5-T113** | P5 TS Core | Сравнение `meshAfter.isWatertight` с `meshBefore.isWatertight` (вместо требования `meshAfter.isWatertight === true` при негерметичной исходной BSP-сетке) в `optimizeCadFeatureTree` (`src/cad/query_optimizer.ts:1134-1138`) | P5-T67 | S | `src/cad/` | ✅ DONE |
-| **P5-T114** | P5 TS Kinematics | Учёт `motorLinearSpeedMs` для призматических шарниров и валидация конечности/порядка `limits` в `evaluateJointLimitStatusTS` (`src/cad/kinematics.ts:543-625`) | P5-T73 | S | `src/cad/` | 📋 TODO |
+| **P5-T114** | P5 TS Kinematics | Учёт `motorLinearSpeedMs` для призматических шарниров и валидация конечности/порядка `limits` в `evaluateJointLimitStatusTS` (`src/cad/kinematics.ts:543-625`) | P5-T73 | S | `src/cad/` | ✅ DONE |
 | **P5-T115** | P5 Contract Hygiene | Строгая проверка строкового типа ненулевого `length_unit` в Rust `EngineState::resolve_length_unit` (`state.rs:292-298`) и оставшихся обработчиках TS `mcp_dispatcher.ts` | P5-T76 | S | `mcp-cad-server`, `src/cad/` | 📋 TODO |
 | **P5-T116** | P5 Web UI | Бесколлизионная генерация `id` пользовательского материала с проверкой `materials` и транслитерацией/фолбэком для не-ASCII имён в `handleDefineMaterialSubmit` (`src/components/CadLeftSidebar.tsx:439-443`) | — | S | `src/components/` | 📋 TODO |
 | **P5-T117** | P5 TS Tests / CI | Подключение 2 пропущенных TS-сьютов (`src/cad/reference_views.test.ts` и `src/cad/__tests__/sculpt_engine.test.ts`) в `package.json` `"test"` и синхронизация счётчика сьютов (`17` сьютов) | P5-T94, P5-T105 | S | `package.json`, `README.md` | 📋 TODO |
@@ -270,19 +270,6 @@
 - **Критерии приёмки**:
   - [x] В интерфейсе отсутствуют опечатка «Кирсча», рассогласованные числительные вида «1 узлов» / «1 отверстий» и английские запятые в счётчике треугольников (подтверждено unit-тестами и в браузере).
 - **Компонент**: `src/cad/workbenches.ts`, `src/components/CadRibbonToolbar.tsx`, `src/components/CadRightSidebar.tsx`, `src/components/CadQueryOptimizerPanel.tsx`, `src/cad/query_optimizer.ts`, `src/components/CadStatusBar.tsx`
-
----
-
-#### P5-T114 [S]: Учёт `motorLinearSpeedMs` для призматических шарниров и валидация конечности/порядка `limits` в `evaluateJointLimitStatusTS` (`src/cad/kinematics.ts:543-625`)
-- **Проблема**:
-  Выявлено при аудите `src/cad/kinematics.ts` и `src/cad/live_sync_adapter.ts` в ходе `P5-T73`: в `evaluateJointLimitStatusTS` (`src/cad/kinematics.ts:583`, используется в `analyze_mechanism`) знак скорости привода `motorSign` определяется исключительно через `Math.sign(j.motorSpeedRpm)`, игнорируя `j.motorLinearSpeedMs` у призматических шарниров. Для шарниров из Live Sync (`mapRustJointsToWebStudio` выставляет `motorSpeedRpm = 0` и `motorLinearSpeedMs = rawTargetVel`) или прямых призматических моторов `motor_blocked` ошибочно возвращается как `false` на упоре. Кроме того, `evaluateJointLimitStatusTS` и `isZeroRangeLimits` не проверяют `Number.isFinite` и не нормализуют перевёрнутые `limits = [max, min]`.
-- **Что сделать**:
-  1. В `evaluateJointLimitStatusTS` вычислять направление привода для `prismatic` с приоритетом `motorLinearSpeedMs` (как в `stepKinematicsAssembly`) и фолбэком на `motorSpeedRpm`.
-  2. Проверять конечность 2-элементного кортежа `j.limits` и нормализовать `minV = Math.min(limits[0], limits[1])`, `maxV = Math.max(limits[0], limits[1])` в `evaluateJointLimitStatusTS` и `isZeroRangeLimits`.
-  3. Добавить unit-тест в `src/cad/cad_engine.test.ts`.
-- **Критерии приёмки**:
-  - [ ] `analyze_mechanism` корректно выставляет `motor_blocked: true` для призматических шарниров с `motorLinearSpeedMs` (при `motorSpeedRpm === 0`), устойчив к нечисловым `limits` и поддерживает обратный порядок `[max, min]`.
-- **Компонент**: `src/cad/kinematics.ts`, `src/cad/cad_engine.test.ts`
 
 ---
 
@@ -769,4 +756,5 @@
 | **P5-T111** | P5 Contract Hygiene | Ранняя строгая валидация `part_id`, `filepath`/`file_path` (вкл. `filepath: null` → `file_path` и затенённые алиасы), `binary`, `quality`, `chord_tolerance`, `angular_tolerance_deg`, `max_edge_length` и проверка `resolve_workspace_path` до `part.tessellate` в `cad::export_stl`, уточнение `param` в `resolve_tessellation_settings`, удаление неиспользуемого `crates/mcp-cad-server/src/tools/export.rs`, синхронизация схемы `mod.rs` и `docs/MCP_API_REFERENCE.md` §19 / `docs/MIGRATION_TS_TO_RUST.md`, unit- и JSON-RPC контрактные тесты (`--lib`: `103/103 PASS`, `mcp_contract_tests`: `75/75 PASS`, workspace `clippy`: `0` предупреждений); заведена задача `P5-T127` | §5.3, §7, §8 | [`P5-T111-report.md`](docs/agent_tasks/P5-T111-report.md) |
 | **P5-T112** | P5 TS Core | Защита узлов `boolean_difference` с исполняемым `params.tool_mesh` (`hasExecutableToolMesh`) от удаления в `R3_DEMORGAN_CSG_BATCH` при наличии `cut_hole` (с удалением только маркерных узлов без `tool_mesh`) и расчёт реального AABB в `getBaseBoundingHalfExtents` (`src/cad/query_optimizer.ts`: `stl_import` из `params.mesh.boundingBox`/`vertices`, `cone`, `revolve`, `spur_gear`, `wheel_rim`, `helix`) + тест `verifies P5-T112` в `src/cad/cad_engine.test.ts` (`2/2` целевых PASS, `npm test`: `196/196 PASS`, `npm run lint`: `0` ошибок, `npm run build`: PASS) | §4.2, §7 | [`P5-T112-report.md`](docs/agent_tasks/P5-T112-report.md) |
 | **P5-T113** | P5 TS Core | Оценка `equivalenceVerified` через экспортируемый helper `isEquivalenceVerified` по условию `(!meshBefore.isWatertight || meshAfter.isWatertight)` (отсутствие регрессии герметичности относительно `meshBefore` без браковки исходно негерметичных BSP CSG-сеток при сохранении рода Эйлера и $\Delta V < 2\%$) в `optimizeCadFeatureTree` (`src/cad/query_optimizer.ts`) + проверка в `verifies P5-T67` и тест `verifies P5-T113` в `src/cad/cad_engine.test.ts` (`5/5` целевых PASS, `npm test`: `197/197 PASS`, `npm run lint`: `0` ошибок, `npm run build`: PASS) | §4.2, §7 | [`P5-T113-report.md`](docs/agent_tasks/P5-T113-report.md) |
+| **P5-T114** | P5 TS Kinematics | Учёт `motorLinearSpeedMs` (с фолбэком на `motorSpeedRpm`) через `getJointMotorSign` для призматических шарниров, проверка конечности 2-элементного кортежа и нормализация `[min, max]` через `normalizeFiniteJointLimits` в `evaluateJointLimitStatusTS` и `isZeroRangeLimits` (`src/cad/kinematics.ts`) + тест `verifies P5-T114` в `src/cad/cad_engine.test.ts` (`2/2` целевых PASS, `npm test`: `198/198 PASS`, `npm run lint`: `0` ошибок, `npm run build`: PASS) | §4.3, §7 | [`P5-T114-report.md`](docs/agent_tasks/P5-T114-report.md) |
 | **TS-FIX-01** | TS Suite | Синхронизация числа пресетов МКЭ (5) и импортов типов в `src/cad/{cad_engine.test.ts, primitives.ts}` | §7 | — |

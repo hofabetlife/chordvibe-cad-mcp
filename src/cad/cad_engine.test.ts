@@ -20,7 +20,8 @@ import {
   validatePartMesh,
 } from './primitives';
 import { runLinearFeaSolver } from './fea_solver';
-import { stepKinematicsAssembly } from './kinematics';
+import { analyzeMechanism, stepKinematicsAssembly } from './kinematics';
+import { mapRustJointsToWebStudio } from './live_sync_adapter';
 import {
   DEFAULT_MATERIALS,
   MATERIALS_LIBRARY,
@@ -10400,6 +10401,153 @@ describe('MCP-CAD Core Geometry & Topological Verification Suite', () => {
       true,
       'equivalenceVerified must be true when BSP CSG watertightness is preserved relative to meshBefore'
     );
+  });
+
+  it('verifies P5-T114: evaluateJointLimitStatusTS / analyzeMechanism handles prismatic motorLinearSpeedMs, reversed [max, min] limits, and non-finite/malformed limits', () => {
+    const baseBox = createBoxMesh(0.05, 0.05, 0.05, 7850);
+    const makePart = (id: string, position: [number, number, number] = [0, 0, 0], rotation: [number, number, number] = [0, 0, 0]) => ({
+      id,
+      name: id,
+      materialId: 'steel_1045',
+      dag: [],
+      mesh: baseBox,
+      visible: true,
+      isFixed: false,
+      position,
+      rotation,
+      scale: [1, 1, 1] as [number, number, number],
+    });
+
+    // 1. Live-Sync mapped prismatic joint (motorSpeedRpm === 0, motorLinearSpeedMs === 0.5) at max stop
+    const [liveSliderJoint] = mapRustJointsToWebStudio([
+      {
+        id: 'j_live_prism',
+        joint_type: 'Prismatic',
+        part_a: 'ground',
+        part_b: 'slider_live',
+        anchor_a_m: [0, 0, 0],
+        anchor_b_m: [0, 0, 0],
+        axis: [1, 0, 0],
+        limits: [-0.1, 0.2],
+        motor_target_velocity: 0.5,
+        motor_max_force: 100,
+      },
+    ]);
+    assert.equal(liveSliderJoint.motorSpeedRpm, 0);
+    assert.equal(liveSliderJoint.motorLinearSpeedMs, 0.5);
+    assert.equal(liveSliderJoint.motorEnabled, true);
+
+    const repLiveAtMax = analyzeMechanism([makePart('slider_live', [0.2, 0, 0])], [liveSliderJoint]);
+    assert.equal(repLiveAtMax.joints_at_limits.length, 1);
+    assert.equal(repLiveAtMax.joints_at_limits[0].boundary, 'max');
+    assert.equal(repLiveAtMax.joints_at_limits[0].motor_blocked, true);
+
+    // Reversing motorLinearSpeedMs away from max stop clears motor_blocked; at min stop blocks again
+    const repLiveMaxReverse = analyzeMechanism(
+      [makePart('slider_live', [0.2, 0, 0])],
+      [{ ...liveSliderJoint, motorLinearSpeedMs: -0.5 }]
+    );
+    assert.equal(repLiveMaxReverse.joints_at_limits[0].boundary, 'max');
+    assert.equal(repLiveMaxReverse.joints_at_limits[0].motor_blocked, false);
+
+    const repLiveAtMin = analyzeMechanism(
+      [makePart('slider_live', [-0.1, 0, 0])],
+      [{ ...liveSliderJoint, motorLinearSpeedMs: -0.5 }]
+    );
+    assert.equal(repLiveAtMin.joints_at_limits[0].boundary, 'min');
+    assert.equal(repLiveAtMin.joints_at_limits[0].motor_blocked, true);
+
+    // 2. Priority of motorLinearSpeedMs over stale motorSpeedRpm and fallback to motorSpeedRpm when linear speed is 0/unset
+    const repLinearOverridesRpm = analyzeMechanism(
+      [makePart('slider_live', [0.2, 0, 0])],
+      [{ ...liveSliderJoint, motorLinearSpeedMs: 0.5, motorSpeedRpm: -10 }]
+    );
+    assert.equal(repLinearOverridesRpm.joints_at_limits[0].motor_blocked, true);
+
+    const repRpmFallback = analyzeMechanism(
+      [makePart('slider_live', [0.2, 0, 0])],
+      [{ ...liveSliderJoint, motorLinearSpeedMs: 0, motorSpeedRpm: 10 }]
+    );
+    assert.equal(repRpmFallback.joints_at_limits[0].motor_blocked, true);
+
+    const repHoldingZero = analyzeMechanism(
+      [makePart('slider_live', [0.2, 0, 0])],
+      [{ ...liveSliderJoint, motorLinearSpeedMs: 0, motorSpeedRpm: 0, motorEnabled: true }]
+    );
+    assert.equal(repHoldingZero.joints_at_limits[0].motor_blocked, false);
+
+    // 3. Reversed tuple limits [max, min] for prismatic and revolute normalize to [min, max]
+    const reversedPrismJoint = {
+      ...liveSliderJoint,
+      id: 'j_rev_order_prism',
+      limits: [0.3, -0.15] as [number, number],
+    };
+    const repRevOrderInside = analyzeMechanism(
+      [makePart('slider_live', [0.05, 0, 0])],
+      [reversedPrismJoint]
+    );
+    assert.deepEqual(repRevOrderInside.joints_at_limits, []);
+
+    const repRevOrderMax = analyzeMechanism(
+      [makePart('slider_live', [0.3, 0, 0])],
+      [reversedPrismJoint]
+    );
+    assert.equal(repRevOrderMax.joints_at_limits.length, 1);
+    assert.equal(repRevOrderMax.joints_at_limits[0].boundary, 'max');
+    assert.deepEqual(repRevOrderMax.joints_at_limits[0].limits, [-0.15, 0.3]);
+    assert.equal(repRevOrderMax.joints_at_limits[0].motor_blocked, true);
+
+    const repRevOrderMin = analyzeMechanism(
+      [makePart('slider_live', [-0.15, 0, 0])],
+      [{ ...reversedPrismJoint, motorLinearSpeedMs: -0.5 }]
+    );
+    assert.equal(repRevOrderMin.joints_at_limits.length, 1);
+    assert.equal(repRevOrderMin.joints_at_limits[0].boundary, 'min');
+    assert.deepEqual(repRevOrderMin.joints_at_limits[0].limits, [-0.15, 0.3]);
+    assert.equal(repRevOrderMin.joints_at_limits[0].motor_blocked, true);
+
+    const reversedRevoluteJoint = {
+      id: 'j_rev_order_rot',
+      name: 'j_rev_order_rot',
+      type: 'revolute' as const,
+      partA: 'ground',
+      partB: 'rotor_p5_t114',
+      anchor: [0, 0, 0] as [number, number, number],
+      axis: [0, 0, 1] as [number, number, number],
+      limits: [Math.PI / 3, -Math.PI / 6] as [number, number],
+      motorSpeedRpm: 10,
+      motorTorqueNm: 10,
+      motorEnabled: true,
+      currentAngleRad: 0,
+    };
+    assert.deepEqual(
+      analyzeMechanism([makePart('rotor_p5_t114', [0, 0, 0], [0, 0, 0])], [reversedRevoluteJoint]).joints_at_limits,
+      []
+    );
+    const repRevRotAtMax = analyzeMechanism(
+      [makePart('rotor_p5_t114', [0, 0, 0], [0, 0, Math.PI / 3])],
+      [reversedRevoluteJoint]
+    );
+    assert.equal(repRevRotAtMax.joints_at_limits.length, 1);
+    assert.equal(repRevRotAtMax.joints_at_limits[0].boundary, 'max');
+    assert.deepEqual(repRevRotAtMax.joints_at_limits[0].limits, [-Math.PI / 6, Math.PI / 3]);
+    assert.equal(repRevRotAtMax.joints_at_limits[0].motor_blocked, true);
+
+    // 4. Non-finite or malformed limits do not throw, do not report limits, and do not falsely lock DOF
+    const badLimitsCases: unknown[] = [
+      [Number.NaN, 0.2],
+      [0.2, Number.POSITIVE_INFINITY],
+      [0.5],
+      [null, null],
+    ];
+    for (const badLimits of badLimitsCases) {
+      const repBad = analyzeMechanism(
+        [makePart('slider_live', [0, 0, 0])],
+        [{ ...liveSliderJoint, limits: badLimits as [number, number] }]
+      );
+      assert.deepEqual(repBad.joints_at_limits, []);
+      assert.equal(repBad.dof_numeric, 1);
+    }
   });
 });
 
