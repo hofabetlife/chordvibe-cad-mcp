@@ -26,6 +26,7 @@ use mcp_cad_fea::dynamics::{
     DynamicTimelineEvent, HhtOptions, InitialContactOverlapMode, MassMatrixKind, TimeForceCurve,
 };
 use mcp_cad_fea::elasticity::J2MaterialParams;
+use mcp_cad_fea::fracture::FractureTopologyMode;
 use mcp_cad_fea::sparse_solver::LinearSolverKind;
 use mcp_cad_fea::tetra_mesh::{MeshDensity, TetrahedralMesh};
 use mcp_cad_physics::{
@@ -276,6 +277,15 @@ pub struct BakedPartFrame {
     pub max_equiv_plastic_strain: f64,
     /// Peak scalar damage $D \in [0, 1]$.
     pub max_damage: f64,
+    /// Total interior faces split in `FaceSplitting` mode up to this frame (`P5-T57`, `P5-T104`).
+    #[serde(default)]
+    pub split_face_count: usize,
+    /// Peak unilateral interpenetration depth between split crack banks at this frame in meters (`P5-T57`, `P5-T104`).
+    #[serde(default)]
+    pub max_crack_self_penetration_m: f64,
+    /// Total repulsive normal contact force across active split crack banks at this frame in Newtons (`P5-T57`, `P5-T104`).
+    #[serde(default)]
+    pub crack_self_contact_force_n: f64,
     /// Index into [`BakedSimulationRecord::surface_topologies`] for this part's active exterior surface (`P5-T15`).
     #[serde(default)]
     pub surface_topology_index: usize,
@@ -355,6 +365,15 @@ pub struct BakedSimulationRecord {
     pub max_energy_drift_pct: f64,
     pub cancelled: bool,
     pub elapsed_ms: f64,
+    /// Fracture topology mode used by the solver (`ElementErosion` or `FaceSplitting`, `P5-T104`).
+    #[serde(default)]
+    pub fracture_topology_mode: FractureTopologyMode,
+    /// Total interior faces split across all bodies in `FaceSplitting` mode (`P5-T57`, `P5-T104`).
+    #[serde(default)]
+    pub total_split_faces: usize,
+    /// Peak unilateral crack-bank self-penetration depth across all steps and bodies in meters (`P5-T57`, `P5-T104`).
+    #[serde(default)]
+    pub max_crack_self_penetration_m: f64,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub applied_joint_couplings: Vec<AppliedJointCouplingSummary>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -1336,6 +1355,42 @@ pub fn prepare_coupled_bake_from_parts_with_physics(
     if let Some(b) = parse_opt_bool(args, "enable_fracture")? {
         options.enable_fracture = b;
     }
+    if let Some(mode_str) = parse_opt_str(args, "fracture_topology_mode")? {
+        options.fracture_topology_mode = match mode_str.trim().to_ascii_lowercase().as_str() {
+            "element_erosion" => FractureTopologyMode::ElementErosion,
+            "face_splitting" => FractureTopologyMode::FaceSplitting,
+            other => {
+                return Err(ServerError::InvalidArgument(format!(
+                    "Invalid 'fracture_topology_mode' '{other}': expected 'element_erosion' or 'face_splitting'"
+                )));
+            }
+        };
+    }
+    if let Some(align) = parse_opt_f64(args, "face_split_normal_alignment")? {
+        if !(0.0..=1.0).contains(&align) {
+            return Err(ServerError::InvalidArgument(format!(
+                "Invalid 'face_split_normal_alignment' ({align}): must be a finite number in [0.0, 1.0]"
+            )));
+        }
+        options.face_split_normal_alignment = align;
+    }
+    let tol_scale = unit.to_meters_factor();
+    if let Some(pen_tol) = parse_opt_f64(args, "crack_max_penetration_tol")? {
+        if pen_tol <= 0.0 {
+            return Err(ServerError::InvalidArgument(format!(
+                "Invalid 'crack_max_penetration_tol' ({pen_tol}): must be a positive finite number in active length_unit"
+            )));
+        }
+        options.crack_max_penetration_tol = pen_tol * tol_scale;
+    }
+    if let Some(crack_mu) = parse_opt_f64(args, "crack_self_contact_friction")? {
+        if crack_mu < 0.0 {
+            return Err(ServerError::InvalidArgument(format!(
+                "Invalid 'crack_self_contact_friction' ({crack_mu}): must be a finite number >= 0.0"
+            )));
+        }
+        options.crack_self_contact_friction = crack_mu;
+    }
     if let Some(b) = parse_opt_bool(args, "corotated")? {
         options.corotated = b;
     }
@@ -1392,8 +1447,6 @@ pub fn prepare_coupled_bake_from_parts_with_physics(
         }
         ids
     };
-
-    let tol_scale = unit.to_meters_factor();
 
     // Per-part fixed faces map: accepts either simple strings ["min_x"] (applied to first part)
     // or objects [{"part_id": "p1", "face": "min_x", "tolerance": 1.0}] (tolerance in active length_unit).
@@ -1999,6 +2052,9 @@ impl IncrementalBakeBuilder {
             max_energy_drift_pct: 0.0,
             cancelled: false,
             elapsed_ms: 0.0,
+            fracture_topology_mode: prepared.options.fracture_topology_mode,
+            total_split_faces: 0,
+            max_crack_self_penetration_m: 0.0,
             applied_joint_couplings: prepared.applied_joint_couplings.clone(),
             applied_gear_couplings: prepared.applied_gear_couplings.clone(),
         };
@@ -2133,6 +2189,12 @@ impl IncrementalBakeBuilder {
 
         self.prev_time_s = snap.time_s;
         let cache = convert_snapshot_to_cache(snap, baked_fragments, &frame_surf_topo_indices);
+        record.total_split_faces = cache.parts.iter().map(|p| p.split_face_count).sum();
+        for p in &cache.parts {
+            if p.max_crack_self_penetration_m > record.max_crack_self_penetration_m {
+                record.max_crack_self_penetration_m = p.max_crack_self_penetration_m;
+            }
+        }
         let idx = cache.frame_index;
         record.frames.push(cache);
         idx
@@ -2152,6 +2214,8 @@ impl IncrementalBakeBuilder {
         record.max_energy_drift_pct = report.max_energy_drift_pct;
         record.cancelled = report.cancelled;
         record.elapsed_ms = report.elapsed_ms;
+        record.total_split_faces = report.total_split_faces;
+        record.max_crack_self_penetration_m = report.max_crack_self_penetration_m;
     }
 }
 
@@ -2197,6 +2261,9 @@ fn convert_snapshot_to_cache(
             max_von_mises_mpa: b.max_von_mises_pa * 1e-6,
             max_equiv_plastic_strain: b.max_equiv_plastic_strain,
             max_damage: b.max_damage,
+            split_face_count: b.split_face_count,
+            max_crack_self_penetration_m: b.max_crack_self_penetration_m,
+            crack_self_contact_force_n: b.crack_self_contact_force_n,
             surface_topology_index: surface_topo_indices.get(idx).copied().unwrap_or(0),
         })
         .collect();
@@ -2605,6 +2672,14 @@ pub fn launch_prepared_bake(
     }
 }
 
+/// Canonical lowercase label for [`FractureTopologyMode`].
+fn fracture_topology_mode_str(mode: FractureTopologyMode) -> &'static str {
+    match mode {
+        FractureTopologyMode::ElementErosion => "element_erosion",
+        FractureTopologyMode::FaceSplitting => "face_splitting",
+    }
+}
+
 /// Formats a compact JSON summary for a completed or cancelled [`BakedSimulationRecord`].
 pub fn format_baked_summary_json(record: &BakedSimulationRecord, unit: LengthUnit) -> Value {
     let peak_stress_mpa = record
@@ -2651,6 +2726,9 @@ pub fn format_baked_summary_json(record: &BakedSimulationRecord, unit: LengthUni
         "peak_von_mises_mpa": peak_stress_mpa,
         "peak_displacement_mm": peak_disp_mm,
         "peak_damage": peak_damage,
+        "fracture_topology_mode": fracture_topology_mode_str(record.fracture_topology_mode),
+        "total_split_faces": record.total_split_faces,
+        "max_crack_self_penetration_m": record.max_crack_self_penetration_m,
         "detached_fragments_count": total_fragments,
         "fragment_meshes_count": record.fragment_meshes.len(),
         "fragment_meshes_endpoint": format!("/api/coupled-sim/fragments/{}", record.simulation_id),
@@ -2795,6 +2873,9 @@ pub fn query_cached_frame_from_manager(
                     "active_element_count": p.active_element_count,
                     "eroded_element_count": p.eroded_element_indices.len(),
                     "eroded_element_indices": p.eroded_element_indices,
+                    "split_face_count": p.split_face_count,
+                    "max_crack_self_penetration_m": p.max_crack_self_penetration_m,
+                    "crack_self_contact_force_n": p.crack_self_contact_force_n,
                     "surface_vertex_count": surface_vertex_count,
                     "surface_triangle_count": surface_triangle_count,
                     "max_displacement_mm": p.max_displacement_mm,
@@ -2930,6 +3011,7 @@ pub fn query_cached_frame_from_manager(
             "simulation_id": record.simulation_id,
             "job_id": record.job_id,
             "accuracy_level": record.accuracy_level.as_str(),
+            "fracture_topology_mode": fracture_topology_mode_str(record.fracture_topology_mode),
             "frame_index": frame.frame_index,
             "total_frames": record.frames.len(),
             "time_s": frame.time_s,
@@ -3154,6 +3236,9 @@ mod tests {
                 max_von_mises_mpa: 12.5,
                 max_equiv_plastic_strain: 0.0,
                 max_damage: 0.0,
+                split_face_count: 0,
+                max_crack_self_penetration_m: 0.0,
+                crack_self_contact_force_n: 0.0,
             }],
             detached_fragments: vec![],
             contact_forces: vec![],
@@ -3194,6 +3279,9 @@ mod tests {
             max_dt_used_s: 0.001,
             cancelled: false,
             elapsed_ms: 1.0,
+            fracture_topology_mode: FractureTopologyMode::ElementErosion,
+            total_split_faces: 0,
+            max_crack_self_penetration_m: 0.0,
         };
         manager.write().finish_job_with_record("job_p5_t51", record);
         manager
@@ -3811,6 +3899,207 @@ mod tests {
         .expect("null query params must fall back to defaults");
         assert_eq!(ok_null_query["simulation_id"], "sim_p5_t51");
         assert!(ok_null_query["parts"][0].get("deformed_positions").is_some());
+    }
+
+    #[test]
+    fn test_p5_t104_face_splitting_options_parsing_and_validation() {
+        let parts = sample_beam_parts();
+
+        // 1. Default (omitted and explicit null) -> ElementErosion + HhtOptions defaults
+        for args in [
+            json!({ "part_ids": ["beam_1"] }),
+            json!({
+                "part_ids": ["beam_1"],
+                "fracture_topology_mode": null,
+                "face_split_normal_alignment": null,
+                "crack_max_penetration_tol": null,
+                "crack_self_contact_friction": null
+            }),
+            json!({
+                "part_ids": ["beam_1"],
+                "fracture_topology_mode": " ELEMENT_EROSION "
+            }),
+        ] {
+            let prep = prepare_coupled_bake_from_parts(&args, &parts, LengthUnit::Mm)
+                .expect("default/element_erosion options must succeed");
+            assert_eq!(
+                prep.options.fracture_topology_mode,
+                FractureTopologyMode::ElementErosion
+            );
+            assert!((prep.options.face_split_normal_alignment - 0.35).abs() < 1e-12);
+            assert!((prep.options.crack_max_penetration_tol - 1e-5).abs() < 1e-12);
+            assert!((prep.options.crack_self_contact_friction - 0.0).abs() < 1e-12);
+        }
+
+        // 2. Valid FaceSplitting configuration with LengthUnit::Mm and LengthUnit::M scaling
+        let mm_args = json!({
+            "part_ids": ["beam_1"],
+            "fracture_topology_mode": " Face_Splitting ",
+            "face_split_normal_alignment": 0.65,
+            "crack_max_penetration_tol": 0.025,
+            "crack_self_contact_friction": 0.15
+        });
+        let prep_mm = prepare_coupled_bake_from_parts(&mm_args, &parts, LengthUnit::Mm)
+            .expect("face_splitting options in mm must succeed");
+        assert_eq!(
+            prep_mm.options.fracture_topology_mode,
+            FractureTopologyMode::FaceSplitting
+        );
+        assert!((prep_mm.options.face_split_normal_alignment - 0.65).abs() < 1e-12);
+        assert!((prep_mm.options.crack_max_penetration_tol - 2.5e-5).abs() < 1e-12);
+        assert!((prep_mm.options.crack_self_contact_friction - 0.15).abs() < 1e-12);
+
+        let m_args = json!({
+            "part_ids": ["beam_1"],
+            "fracture_topology_mode": "face_splitting",
+            "face_split_normal_alignment": 0.0,
+            "crack_max_penetration_tol": 3.0e-5,
+            "crack_self_contact_friction": 0.0
+        });
+        let prep_m = prepare_coupled_bake_from_parts(&m_args, &parts, LengthUnit::M)
+            .expect("face_splitting options in m must succeed");
+        assert_eq!(
+            prep_m.options.fracture_topology_mode,
+            FractureTopologyMode::FaceSplitting
+        );
+        assert!((prep_m.options.face_split_normal_alignment - 0.0).abs() < 1e-12);
+        assert!((prep_m.options.crack_max_penetration_tol - 3.0e-5).abs() < 1e-12);
+        assert!((prep_m.options.crack_self_contact_friction - 0.0).abs() < 1e-12);
+
+        let align_one = prepare_coupled_bake_from_parts(
+            &json!({ "part_ids": ["beam_1"], "face_split_normal_alignment": 1.0 }),
+            &parts,
+            LengthUnit::Mm,
+        )
+        .expect("face_split_normal_alignment = 1.0 must succeed");
+        assert!((align_one.options.face_split_normal_alignment - 1.0).abs() < 1e-12);
+
+        // 3. Reject invalid types and out-of-range values with INVALID_ARGUMENT + exact param
+        let invalid_cases: Vec<(&str, Value)> = vec![
+            ("fracture_topology_mode", json!("invalid_mode")),
+            ("fracture_topology_mode", json!("")),
+            ("fracture_topology_mode", json!(123)),
+            ("fracture_topology_mode", json!(true)),
+            ("fracture_topology_mode", json!(["face_splitting"])),
+            ("face_split_normal_alignment", json!(-0.01)),
+            ("face_split_normal_alignment", json!(1.01)),
+            ("face_split_normal_alignment", json!("0.35")),
+            ("face_split_normal_alignment", json!(false)),
+            ("crack_max_penetration_tol", json!(0.0)),
+            ("crack_max_penetration_tol", json!(-1e-4)),
+            ("crack_max_penetration_tol", json!("0.01")),
+            ("crack_max_penetration_tol", json!(true)),
+            ("crack_self_contact_friction", json!(-0.05)),
+            ("crack_self_contact_friction", json!("0.2")),
+            ("crack_self_contact_friction", json!(false)),
+        ];
+        for (param, bad_val) in invalid_cases {
+            let err = prepare_coupled_bake_from_parts(
+                &json!({
+                    "part_ids": ["beam_1"],
+                    param: bad_val
+                }),
+                &parts,
+                LengthUnit::Mm,
+            )
+            .expect_err(&format!("Expected '{param}'={bad_val} to be rejected"));
+            let body = err.to_error_body();
+            assert_eq!(body.code, "INVALID_ARGUMENT");
+            assert_eq!(body.param.as_deref(), Some(param));
+        }
+    }
+
+    #[test]
+    fn test_p5_t104_face_splitting_telemetry_in_summary_and_frame() {
+        let parts = sample_beam_parts();
+        let prep = prepare_coupled_bake_from_parts(
+            &json!({
+                "part_ids": ["beam_1"],
+                "fracture_topology_mode": "face_splitting",
+                "face_split_normal_alignment": 0.4,
+                "crack_max_penetration_tol": 0.02,
+                "crack_self_contact_friction": 0.1
+            }),
+            &parts,
+            LengthUnit::Mm,
+        )
+        .expect("prep face_splitting");
+
+        let (mut builder, mut record) = IncrementalBakeBuilder::new(&prep);
+        let node_count = prep.bodies[0].mesh.node_count();
+        let elem_count = prep.bodies[0].mesh.element_count();
+        let make_snap = |frame_index: usize,
+                         time_s: f64,
+                         split_face_count: usize,
+                         max_crack_self_penetration_m: f64,
+                         crack_self_contact_force_n: f64| DynamicFrameSnapshot {
+            frame_index,
+            time_s,
+            dt_used_s: 0.001,
+            newton_iterations: 3,
+            bodies: vec![mcp_cad_fea::dynamics::DynamicBodyFrame {
+                part_id: "beam_1".to_string(),
+                node_count,
+                deformed_positions: prep.bodies[0]
+                    .mesh
+                    .nodes
+                    .iter()
+                    .map(|n| n.position)
+                    .collect(),
+                displacements: vec![[0.0; 3]; node_count],
+                velocities: vec![[0.0; 3]; node_count],
+                nodal_von_mises_pa: vec![1.0e7; node_count],
+                nodal_equiv_plastic_strain: vec![0.0; node_count],
+                nodal_damage: vec![0.25; node_count],
+                eroded_element_indices: vec![],
+                active_element_count: elem_count,
+                max_displacement_m: 0.0005,
+                max_von_mises_pa: 1.0e7,
+                max_equiv_plastic_strain: 0.0,
+                max_damage: 0.25,
+                split_face_count,
+                max_crack_self_penetration_m,
+                crack_self_contact_force_n,
+            }],
+            contact_forces: vec![],
+            detached_fragments: vec![],
+            energy: DynamicEnergyBalance::default(),
+            hub_reactions: vec![],
+        };
+
+        builder.push_frame(make_snap(0, 0.0, 0, 0.0, 0.0), &mut record);
+        builder.push_frame(make_snap(1, 0.001, 4, 2.5e-6, 142.5), &mut record);
+        assert_eq!(record.total_split_faces, 4);
+        assert!((record.max_crack_self_penetration_m - 2.5e-6).abs() < 1e-12);
+
+        let summary = format_baked_summary_json(&record, LengthUnit::Mm);
+        assert_eq!(summary["fracture_topology_mode"], "face_splitting");
+        assert_eq!(summary["total_split_faces"], 4);
+        assert!((summary["max_crack_self_penetration_m"].as_f64().unwrap() - 2.5e-6).abs() < 1e-12);
+
+        let manager = Arc::new(RwLock::new(CoupledSimulationManager::new()));
+        let sim_id = record.simulation_id.clone();
+        let job_id = record.job_id.clone();
+        manager.write().finish_job_with_record(&job_id, record);
+
+        for include_mesh_fields in [true, false] {
+            let frame = query_cached_frame_from_manager(
+                &json!({
+                    "simulation_id": sim_id,
+                    "frame_index": 1,
+                    "include_mesh_fields": include_mesh_fields
+                }),
+                &manager,
+                LengthUnit::Mm,
+            )
+            .expect("query frame with FaceSplitting telemetry");
+            assert_eq!(frame["fracture_topology_mode"], "face_splitting");
+            let p0 = &frame["parts"][0];
+            assert_eq!(p0["eroded_element_count"], 0);
+            assert_eq!(p0["split_face_count"], 4);
+            assert!((p0["max_crack_self_penetration_m"].as_f64().unwrap() - 2.5e-6).abs() < 1e-12);
+            assert!((p0["crack_self_contact_force_n"].as_f64().unwrap() - 142.5).abs() < 1e-12);
+        }
     }
 }
 

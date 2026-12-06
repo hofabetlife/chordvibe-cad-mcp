@@ -4612,13 +4612,13 @@ describe('MCP-CAD Core Geometry & Topological Verification Suite', () => {
       return { section, table };
     };
 
-    // 1. Verify §42 bake_coupled_simulation 1:1 parameter parity with mod.rs (all 31 properties)
+    // 1. Verify §42 bake_coupled_simulation 1:1 parameter parity with mod.rs (all 35 properties)
     const rustBakeProps = extractRustSchemaProperties('bake_coupled_simulation');
     const rustBakeKeys = Object.keys(rustBakeProps);
     assert.equal(
       rustBakeKeys.length,
-      31,
-      `Expected 31 schema properties in mod.rs bake_coupled_simulation, found ${rustBakeKeys.length}`
+      35,
+      `Expected 35 schema properties in mod.rs bake_coupled_simulation, found ${rustBakeKeys.length}`
     );
 
     const { section: bakeSection, table: bakeTable } = parseSectionParamTable(
@@ -4637,7 +4637,7 @@ describe('MCP-CAD Core Geometry & Topological Verification Suite', () => {
       );
     }
 
-    // Verify the previously-missing parameters + P5-T58 initial_overlap_mode/initial_overlap_ramp_ms + wait_for_new_frame & async_mode semantics
+    // Verify the previously-missing parameters + P5-T58 initial_overlap_mode/initial_overlap_ramp_ms + P5-T104 FaceSplitting options + wait_for_new_frame & async_mode semantics
     for (const requiredDocKey of [
       'wait_timeout_ms',
       'wait_for_new_frame',
@@ -4646,6 +4646,10 @@ describe('MCP-CAD Core Geometry & Topological Verification Suite', () => {
       'mesh_density',
       'enable_plasticity',
       'enable_fracture',
+      'fracture_topology_mode',
+      'face_split_normal_alignment',
+      'crack_max_penetration_tol',
+      'crack_self_contact_friction',
       'enable_contact',
       'corotated',
       'contact_friction',

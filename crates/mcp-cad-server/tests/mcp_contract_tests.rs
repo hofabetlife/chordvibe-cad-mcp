@@ -13069,6 +13069,266 @@ async fn test_mcp_p5_t58_bake_coupled_simulation_initial_overlap_mode_contract()
 }
 
 #[tokio::test]
+async fn test_mcp_p5_t104_face_splitting_options_and_telemetry_contract() {
+    let state = EngineState::new()
+        .expect("EngineState initialization failed")
+        .into_shared();
+
+    // 1. Verify tools/list exposes FaceSplitting options on bake_coupled_simulation
+    let list_resp = rpc_call(
+        &state,
+        json!({
+            "jsonrpc": "2.0",
+            "id": 7800,
+            "method": "tools/list"
+        }),
+    )
+    .await;
+    let tools = list_resp["result"]["tools"]
+        .as_array()
+        .expect("tools must be an array");
+    let bake_tool = tools
+        .iter()
+        .find(|t| t["name"] == "bake_coupled_simulation")
+        .expect("bake_coupled_simulation tool must exist");
+    let props = &bake_tool["inputSchema"]["properties"];
+    assert_eq!(props["fracture_topology_mode"]["type"], json!("string"));
+    assert_eq!(
+        props["fracture_topology_mode"]["enum"],
+        json!(["element_erosion", "face_splitting"])
+    );
+    assert_eq!(props["face_split_normal_alignment"]["type"], json!("number"));
+    assert_eq!(props["crack_max_penetration_tol"]["type"], json!("number"));
+    assert_eq!(
+        props["crack_self_contact_friction"]["type"],
+        json!("number")
+    );
+    let pen_tol_desc = props["crack_max_penetration_tol"]["description"]
+        .as_str()
+        .expect("crack_max_penetration_tol description");
+    assert!(
+        pen_tol_desc.contains("length_unit") && pen_tol_desc.contains("mm"),
+        "crack_max_penetration_tol must document active length_unit, got: {pen_tol_desc}"
+    );
+
+    // 2. Define a quasi-brittle material (avoiding coarse-mesh Bazant snap-back) & create notched cantilever beam
+    let _ = parse_content(
+        &rpc_call(
+            &state,
+            json!({
+                "jsonrpc": "2.0",
+                "id": 7801,
+                "method": "tools/call",
+                "params": {
+                    "name": "define_material",
+                    "arguments": {
+                        "id": "p5t104_quasibrittle",
+                        "name": "P5-T104 Quasi-Brittle Ceramic",
+                        "young_modulus_gpa": 64.0,
+                        "poisson_ratio": 0.2,
+                        "yield_strength_mpa": 65.0,
+                        "ultimate_strength_mpa": 65.0,
+                        "hardening_modulus_pa": 0.0,
+                        "fracture_strain": 0.002,
+                        "fracture_energy_j_m2": 250.0,
+                        "density_kg_m3": 2230.0,
+                        "failure_mode": "brittle"
+                    }
+                }
+            }),
+        )
+        .await,
+    );
+
+    let _ = parse_content(
+        &rpc_call(
+            &state,
+            json!({
+                "jsonrpc": "2.0",
+                "id": 7802,
+                "method": "tools/call",
+                "params": {
+                    "name": "create_part",
+                    "arguments": {
+                        "part_id": "p5t104_beam",
+                        "name": "Brittle Beam",
+                        "material": "p5t104_quasibrittle"
+                    }
+                }
+            }),
+        )
+        .await,
+    );
+    let _ = parse_content(
+        &rpc_call(
+            &state,
+            json!({
+                "jsonrpc": "2.0",
+                "id": 7803,
+                "method": "tools/call",
+                "params": {
+                    "name": "add_feature_primitive",
+                    "arguments": {
+                        "part_id": "p5t104_beam",
+                        "primitive_type": "box",
+                        "params": {
+                            "width": 60.0,
+                            "height": 16.0,
+                            "depth": 12.0
+                        }
+                    }
+                }
+            }),
+        )
+        .await,
+    );
+    let _ = parse_content(
+        &rpc_call(
+            &state,
+            json!({
+                "jsonrpc": "2.0",
+                "id": 7804,
+                "method": "tools/call",
+                "params": {
+                    "name": "cut_hole",
+                    "arguments": {
+                        "part_id": "p5t104_beam",
+                        "position": [0.0, 6.0, 0.0],
+                        "direction": [0.0, 0.0, 1.0],
+                        "radius": 3.0,
+                        "through": true
+                    }
+                }
+            }),
+        )
+        .await,
+    );
+
+    // 3. Reject invalid FaceSplitting parameters via JSON-RPC ErrorEnvelope
+    let invalid_cases: Vec<(&str, Value)> = vec![
+        ("fracture_topology_mode", json!("crack_magic")),
+        ("fracture_topology_mode", json!(123)),
+        ("face_split_normal_alignment", json!(-0.1)),
+        ("face_split_normal_alignment", json!(1.2)),
+        ("face_split_normal_alignment", json!("0.35")),
+        ("crack_max_penetration_tol", json!(0.0)),
+        ("crack_max_penetration_tol", json!(-0.01)),
+        ("crack_max_penetration_tol", json!("0.01")),
+        ("crack_self_contact_friction", json!(-0.2)),
+        ("crack_self_contact_friction", json!(false)),
+    ];
+    for (idx, (param, bad_val)) in invalid_cases.into_iter().enumerate() {
+        let resp = rpc_call(
+            &state,
+            json!({
+                "jsonrpc": "2.0",
+                "id": 7810 + idx as i64,
+                "method": "tools/call",
+                "params": {
+                    "name": "bake_coupled_simulation",
+                    "arguments": {
+                        "action": "bake",
+                        "part_ids": ["p5t104_beam"],
+                        param: bad_val
+                    }
+                }
+            }),
+        )
+        .await;
+        let env = parse_error_envelope(&resp);
+        assert_eq!(env.error.code, "INVALID_ARGUMENT");
+        assert_eq!(env.error.param.as_deref(), Some(param));
+    }
+
+    // 4. Run bake_coupled_simulation in FaceSplitting mode with reversing bending load
+    let bake = parse_content(
+        &rpc_call(
+            &state,
+            json!({
+                "jsonrpc": "2.0",
+                "id": 7830,
+                "method": "tools/call",
+                "params": {
+                    "name": "bake_coupled_simulation",
+                    "arguments": {
+                        "action": "bake",
+                        "accuracy_level": "standard",
+                        "mesh_density": "medium",
+                        "part_ids": ["p5t104_beam"],
+                        "duration_s": 0.004,
+                        "dt_ms": 0.5,
+                        "mass_matrix": "lumped",
+                        "enable_plasticity": false,
+                        "enable_fracture": true,
+                        "enable_contact": false,
+                        "fracture_topology_mode": "face_splitting",
+                        "face_split_normal_alignment": 0.35,
+                        "crack_max_penetration_tol": 0.01,
+                        "crack_self_contact_friction": 0.0,
+                        "length_unit": "mm",
+                        "fixed_faces": [{"part_id": "p5t104_beam", "face": "min_x"}],
+                        "loads": [{"part_id": "p5t104_beam", "face": "max_x", "force": [0.0, -900.0, 0.0]}],
+                        "force_curve": { "type": "sine", "frequency_hz": 125.0, "amplitude": 1.0 }
+                    }
+                }
+            }),
+        )
+        .await,
+    );
+    assert_eq!(bake["status"], "completed");
+    assert_eq!(bake["fracture_topology_mode"], "face_splitting");
+    let total_split_faces = bake["total_split_faces"]
+        .as_u64()
+        .expect("total_split_faces must be an integer");
+    assert!(
+        total_split_faces > 0,
+        "Expected FaceSplitting to split interior faces on brittle beam, got bake={bake:?}"
+    );
+    let max_pen_summary = bake["max_crack_self_penetration_m"]
+        .as_f64()
+        .expect("max_crack_self_penetration_m must be a number");
+    assert!(max_pen_summary.is_finite() && max_pen_summary >= 0.0);
+    let events = bake["events"].as_array().expect("events array");
+    assert!(
+        events.iter().any(|e| e["kind"] == "face_splitting"),
+        "Expected 'face_splitting' event in bake events: {events:?}"
+    );
+    assert!(
+        events.iter().all(|e| e["kind"] != "element_erosion"),
+        "FaceSplitting must not emit 'element_erosion' events"
+    );
+
+    let sim_id = bake["simulation_id"].as_str().expect("simulation_id");
+    let frame = parse_content(
+        &rpc_call(
+            &state,
+            json!({
+                "jsonrpc": "2.0",
+                "id": 7831,
+                "method": "tools/call",
+                "params": {
+                    "name": "query_simulation_frame",
+                    "arguments": {
+                        "simulation_id": sim_id,
+                        "include_mesh_fields": false
+                    }
+                }
+            }),
+        )
+        .await,
+    );
+    assert_eq!(frame["fracture_topology_mode"], "face_splitting");
+    let part_frame = &frame["parts"][0];
+    assert_eq!(part_frame["eroded_element_count"], 0);
+    assert!(
+        part_frame["split_face_count"].as_u64().unwrap() > 0,
+        "Expected split_face_count > 0 in final frame: {part_frame:?}"
+    );
+    assert!(part_frame["max_crack_self_penetration_m"].is_number());
+    assert!(part_frame["crack_self_contact_force_n"].is_number());
+}
+
+#[tokio::test]
 async fn test_mcp_sculpt_primitives_subdivide_stroke_and_project_roundtrip() {
     let state = EngineState::new()
         .expect("EngineState initialization failed")
