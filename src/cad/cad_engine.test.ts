@@ -11183,5 +11183,108 @@ describe('MCP-CAD Core Geometry & Topological Verification Suite', () => {
       'Untransformed polygon_prism root must still be bored in place via the fast path'
     );
   });
+
+  it('verifies P5-T122: circular cut_helical_groove does not overwrite transformed, CSG or non-cylinder geometry with a drill at the origin', () => {
+    const steelDensity = 7850;
+    const groove = (id: string) => ({
+      id,
+      name: 'Circular Helical Groove',
+      type: 'cut_helical_groove' as const,
+      params: { helix_radius: 0.005, groove_radius: 0.0022, pitch: 0.032, height: 0.09, starts: 2 },
+      enabled: true,
+    });
+    const sameBox = (
+      a: { min: number[]; max: number[] },
+      b: { min: number[]; max: number[] },
+      label: string
+    ) => {
+      for (let axis = 0; axis < 3; axis++) {
+        assert.ok(
+          Math.abs(a.min[axis] - b.min[axis]) < 1e-6 && Math.abs(a.max[axis] - b.max[axis]) < 1e-6,
+          `${label} (axis ${axis}): ${JSON.stringify(a)} vs ${JSON.stringify(b)}`
+        );
+      }
+    };
+
+    // 1. [cylinder, transform(+X 100mm), cut_helical_groove(circular default)] keeps the translated part
+    const cylRoot = {
+      id: 'c1',
+      name: 'Shank',
+      type: 'cylinder' as const,
+      params: { radius: 0.005, height: 0.09 },
+      enabled: true,
+    };
+    const shift = {
+      id: 't1',
+      name: 'Translate +X 100mm',
+      type: 'transform' as const,
+      params: { translation: [0.1, 0, 0] },
+      enabled: true,
+    };
+    const translatedNoGroove = evaluateFeatureTree([cylRoot, shift], 'standard', steelDensity);
+    const translatedGroove = evaluateFeatureTree(
+      [cylRoot, shift, groove('g1')],
+      'standard',
+      steelDensity
+    );
+    assert.ok(
+      Math.abs(translatedGroove.centerOfMass[0] - 0.1) < 1e-4,
+      `Translated cylinder must stay near X=0.1m after circular groove, got CoM X=${translatedGroove.centerOfMass[0]}`
+    );
+    sameBox(
+      translatedGroove.boundingBox,
+      translatedNoGroove.boundingBox,
+      'Transformed cylinder must keep its extents'
+    );
+
+    // 2. Composite CSG union [box, offset cylinder] keeps its union geometry
+    const boxRoot = {
+      id: 'b1',
+      name: 'Block',
+      type: 'box' as const,
+      params: { width: 0.08, height: 0.04, depth: 0.05 },
+      enabled: true,
+    };
+    const sideCyl = {
+      id: 'c2',
+      name: 'Boss',
+      type: 'cylinder' as const,
+      params: { radius: 0.01, height: 0.03, position: [0.05, 0, 0] },
+      enabled: true,
+    };
+    const unionNoGroove = evaluateFeatureTree([boxRoot, sideCyl], 'standard', steelDensity);
+    const unionGroove = evaluateFeatureTree(
+      [boxRoot, sideCyl, groove('g2')],
+      'standard',
+      steelDensity
+    );
+    sameBox(unionGroove.boundingBox, unionNoGroove.boundingBox, 'CSG union must keep its extents');
+    assert.ok(
+      Math.abs(unionGroove.volume - unionNoGroove.volume) < 1e-9,
+      'CSG union must not be replaced by a helical drill mesh'
+    );
+
+    // 3. Untransformed non-cylinder root (box) is not replaced by a drill either
+    const boxNoGroove = evaluateFeatureTree([boxRoot], 'standard', steelDensity);
+    const boxGroove = evaluateFeatureTree([boxRoot, groove('g3')], 'standard', steelDensity);
+    sameBox(boxGroove.boundingBox, boxNoGroove.boundingBox, 'Box root must keep its extents');
+    assert.ok(
+      Math.abs(boxGroove.volume - boxNoGroove.volume) < 1e-9,
+      'Box root volume must be preserved'
+    );
+
+    // 4. Fast path stays intact for an untransformed cylinder root (twist_drill preset) and an empty part
+    const plainCyl = evaluateFeatureTree([cylRoot], 'standard', steelDensity);
+    const drill = evaluateFeatureTree([cylRoot, groove('g4')], 'standard', steelDensity);
+    assert.ok(
+      drill.volume < plainCyl.volume - 1e-9 && Math.abs(drill.centerOfMass[0]) < 1e-4,
+      `Untransformed cylinder root must still become a fluted drill at the origin (vol ${drill.volume} vs ${plainCyl.volume})`
+    );
+    const standaloneDrill = evaluateFeatureTree([groove('g5')], 'standard', steelDensity);
+    assert.ok(
+      Math.abs(standaloneDrill.volume - drill.volume) < 1e-9,
+      'Standalone circular groove on an empty part must still create the drill mesh'
+    );
+  });
 });
 

@@ -5,6 +5,9 @@ All notable changes to `chordvibe-cad-mcp` are documented in this file.
 ## [Unreleased] - 2026-12-06
 
 ### Added & Changed
+- **Guard Circular `cut_helical_groove` Fast Path in `evaluateFeatureTree` (`P5-T122`)**:
+  - Restricted the `createHelicalDrillMesh` fast path of `case 'cut_helical_groove'` in [`src/cad/primitives.ts`](src/cad/primitives.ts) to an untransformed `cylinder` root or an empty part (`currentMesh === null` with no pending holes), so the default `profile_type = 'circular'` no longer overwrites transformed, CSG-composite or non-cylinder geometry with a new drill bit at the origin.
+  - Added regression test `verifies P5-T122` in [`src/cad/cad_engine.test.ts`](src/cad/cad_engine.test.ts) (`npm test`: `223/223 PASS`, `npm run lint`: `0` errors, `npm run build`: PASS). Logged follow-up `P5-T130` (`polygon_prism` fast paths ignore dimension aliases and pending holes).
 - **Keep Root Primitive Placement After `cut_hole` in `evaluateFeatureTree` (`P5-T121`)**:
   - Updated `evaluateFeatureTree` in [`src/cad/primitives.ts`](src/cad/primitives.ts) to track a `hasLocalTransform` flag when the first enabled primitive bakes a non-zero `params.position` / `params.rotation_deg`, and to store `basePrimitiveNode = null` in that case, so centered `cut_hole` / `cut_helical_groove` fast paths no longer re-create an offset or rotated `cylinder` / `polygon_prism` at the origin.
   - Added regression test `verifies P5-T121` in [`src/cad/cad_engine.test.ts`](src/cad/cad_engine.test.ts) (`npm test`: `222/222 PASS`, `npm run lint`: `0` errors, `npm run build`: PASS). Logged follow-up `P5-T129` (`applyHolesToMesh` rebuilds non-box bases as an AABB slab).

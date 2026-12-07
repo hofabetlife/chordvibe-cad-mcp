@@ -3341,7 +3341,13 @@ export function evaluateFeatureTree(
             pitch,
             grooveR
           );
-        } else if (basePrimitiveNode?.type === 'cylinder' || profileType === 'circular') {
+        } else if (
+          basePrimitiveNode?.type === 'cylinder' ||
+          (profileType === 'circular' && currentMesh === null && pendingHoles.length === 0)
+        ) {
+          // P5-T122: the circular fast path re-creates a drill bit at the origin, so it may only
+          // replace an untransformed cylinder root or an empty part; transformed / CSG / non-cylinder
+          // geometry (basePrimitiveNode === null or other type) must be preserved as is.
           const h = Number(
             p.height ?? basePrimitiveNode?.params?.height ?? 0.09
           );

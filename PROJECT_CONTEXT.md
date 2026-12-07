@@ -306,7 +306,9 @@ graph TD
    - Любая ошибка параметров возвращается как `Result<T, CadError / ServerError>` и преобразуется в структурированный JSON `ErrorEnvelope`.
 2. **Чистота потока `stdout` в режиме `stdio`**:
    - В режиме `--mode stdio` поток `stdout` используется **исключительно** для сообщений JSON-RPC 2.0. Любой вывод логов (`tracing`, `eprintln!`) направляется строго в `std::io::stderr`.
-3. **Статус автоматического тестирования (актуализировано в `P5-T121` от 07.12.2026)**:
+3. **Статус автоматического тестирования (актуализировано в `P5-T122` от 07.12.2026)**:
+   - **Проверено в `P5-T122` (быстрый путь `createHelicalDrillMesh` в `case 'cut_helical_groove'` функции `evaluateFeatureTree` (`src/cad/primitives.ts`) ограничен нетрансформированным корнем `cylinder` или пустой деталью; тест `verifies P5-T122` в `src/cad/cad_engine.test.ts`; Rust-код не менялся):**
+     - `npm test` (все **17** TypeScript-сьютов из `package.json` `"test"`): **223/223 PASS** (`0 failed`); `npm run lint` (`tsc --noEmit`): **0** ошибок; `npm run build` (`vite build`): **PASS** (`0` ошибок).
    - **Проверено в `P5-T121` (сброс `basePrimitiveNode = null` при ненулевых `position`/`rotation_deg` корневого примитива в `evaluateFeatureTree` (`src/cad/primitives.ts`) и тест `verifies P5-T121` в `src/cad/cad_engine.test.ts`; Rust-код не менялся):**
      - `npm test` (все **17** TypeScript-сьютов из `package.json` `"test"`): **222/222 PASS** (`0 failed`); `npm run lint` (`tsc --noEmit`): **0** ошибок; `npm run build` (`vite build`): **PASS** (`0` ошибок).
    - **Проверено в `P5-T120` (защита запечённых Live-Sync деталей с параметрическим корнем и узлами `boolean_*`/`sculpt_stroke` без бинарных буферов в `evaluateFeatureTree` (`src/cad/primitives.ts`), сохранение скульптурных типов `DagNodeType` в `VALID_DAG_NODE_TYPES` (`src/cad/live_sync_adapter.ts`) и тесты в `cad_engine.test.ts`, `live_sync_adapter.test.ts` и `crates/mcp-cad-server/src/live_sync.rs`):**
