@@ -5,6 +5,9 @@ All notable changes to `chordvibe-cad-mcp` are documented in this file.
 ## [Unreleased] - 2026-12-06
 
 ### Added & Changed
+- **Keep Root Primitive Placement After `cut_hole` in `evaluateFeatureTree` (`P5-T121`)**:
+  - Updated `evaluateFeatureTree` in [`src/cad/primitives.ts`](src/cad/primitives.ts) to track a `hasLocalTransform` flag when the first enabled primitive bakes a non-zero `params.position` / `params.rotation_deg`, and to store `basePrimitiveNode = null` in that case, so centered `cut_hole` / `cut_helical_groove` fast paths no longer re-create an offset or rotated `cylinder` / `polygon_prism` at the origin.
+  - Added regression test `verifies P5-T121` in [`src/cad/cad_engine.test.ts`](src/cad/cad_engine.test.ts) (`npm test`: `222/222 PASS`, `npm run lint`: `0` errors, `npm run build`: PASS). Logged follow-up `P5-T129` (`applyHolesToMesh` rebuilds non-box bases as an AABB slab).
 - **Preserve Baked Live-Sync `boolean_*` & `sculpt_stroke` Geometry on Parametric Roots (`P5-T120`)**:
   - Updated `VALID_DAG_NODE_TYPES` in [`src/cad/live_sync_adapter.ts`](src/cad/live_sync_adapter.ts) to include `'sculpt_clay_sphere'`, `'sculpt_bust_blank'`, `'subdivide_mesh'`, and `'sculpt_stroke'` so `mapRustDagNodesToWebStudio` preserves Rust sculpting DAG op types instead of downgrading them to `'stl_import'`.
   - Updated `evaluateFeatureTree` in [`src/cad/primitives.ts`](src/cad/primitives.ts) to rescale `existingMesh` via `rescaleMeshForDensity(existingMesh, density)` whenever `existingMesh.isBakedLiveSyncMesh === true` and any enabled DAG node is an unbaked `boolean_*` (missing `params.tool_mesh`), `sculpt_stroke` (missing non-empty `params.points`), or `stl_import` (missing `params.mesh`), preventing silent geometry loss on material or quality changes while keeping node disabling and non-baked rebuilds intact.

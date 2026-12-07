@@ -3517,6 +3517,10 @@ export function evaluateFeatureTree(
     }
 
     if (primMesh) {
+      // P5-T121: a root primitive with a non-zero local position/rotation_deg is baked
+      // into world space, so it must not be re-created at the origin from its params
+      // by later centered cut_hole / cut_helical_groove fast paths.
+      let hasLocalTransform = false;
       if (
         node.type !== 'helix' &&
         (node.type as string) !== 'coil_spring' &&
@@ -3533,6 +3537,7 @@ export function evaluateFeatureTree(
           rot[0] !== 0 || rot[1] !== 0 || rot[2] !== 0
         ) {
           primMesh = applyTransformToMesh(primMesh, pos, rot, [1, 1, 1], density);
+          hasLocalTransform = true;
         }
       }
 
@@ -3547,7 +3552,7 @@ export function evaluateFeatureTree(
         basePrimitiveNode = null;
       } else {
         currentMesh = primMesh;
-        basePrimitiveNode = node;
+        basePrimitiveNode = hasLocalTransform ? null : node;
       }
     }
   }

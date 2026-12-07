@@ -11089,5 +11089,99 @@ describe('MCP-CAD Core Geometry & Topological Verification Suite', () => {
       'Non-baked mesh without isBakedLiveSyncMesh must evaluate DAG normally'
     );
   });
+  it('verifies P5-T121: root primitive with non-zero position/rotation_deg keeps its placement after a subsequent cut_hole', () => {
+    const steelDensity = 7850;
+    const hole = (id: string, position: [number, number, number], radius: number, depth: number) => ({
+      id,
+      name: 'Hole',
+      type: 'cut_hole' as const,
+      params: { position, normal: [0, -1, 0], radius, depth },
+      enabled: true,
+    });
+
+    // 1. [cylinder(position=[0.1,0,0]), cut_hole(origin)] must NOT be re-created at the origin
+    const cylRoot = {
+      id: 'c1',
+      name: 'Offset Cylinder',
+      type: 'cylinder' as const,
+      params: { radius: 0.025, height: 0.08, position: [0.1, 0, 0] },
+      enabled: true,
+    };
+    const cylOriginHole = evaluateFeatureTree(
+      [cylRoot, hole('h1', [0, 0, 0], 0.005, 0.08)],
+      'standard',
+      steelDensity
+    );
+    assert.ok(
+      cylOriginHole.boundingBox.min[0] > 0.074 &&
+        cylOriginHole.boundingBox.max[0] < 0.126 &&
+        Math.abs(cylOriginHole.centerOfMass[0] - 0.1) < 1e-4,
+      `Offset cylinder after origin cut_hole must stay near X=0.1m, got bbox=[${cylOriginHole.boundingBox.min[0]}, ${cylOriginHole.boundingBox.max[0]}]`
+    );
+
+    // 1b. Aligned cut_hole at the cylinder's own position drills a real through-hole in place
+    const cylNoHole = evaluateFeatureTree([cylRoot], 'standard', steelDensity);
+    const cylAlignedHole = evaluateFeatureTree(
+      [cylRoot, hole('h1b', [0.1, 0, 0], 0.005, 0.08)],
+      'standard',
+      steelDensity
+    );
+    assert.ok(
+      Math.abs(cylAlignedHole.centerOfMass[0] - 0.1) < 1e-4 &&
+        cylNoHole.eulerGenus === 0 &&
+        cylAlignedHole.eulerGenus >= 1,
+      'Aligned cut_hole on offset cylinder root must drill the bore while preserving placement'
+    );
+    for (let axis = 0; axis < 3; axis++) {
+      assert.ok(
+        Math.abs(cylAlignedHole.boundingBox.min[axis] - cylNoHole.boundingBox.min[axis]) < 1e-5 &&
+          Math.abs(cylAlignedHole.boundingBox.max[axis] - cylNoHole.boundingBox.max[axis]) < 1e-5,
+        `Aligned cut_hole must keep the offset cylinder extents (axis ${axis})`
+      );
+    }
+
+    // 2. [polygon_prism(rotation_deg=[90,0,0]), centered cut_hole] keeps the rotated extents
+    const hexRoot = {
+      id: 'p1',
+      name: 'Rotated Hex Prism',
+      type: 'polygon_prism' as const,
+      params: {
+        sides: 6,
+        outer_radius: 0.01,
+        height: 0.008,
+        chamfer_radius: 0.0008,
+        rotation_deg: [90, 0, 0],
+      },
+      enabled: true,
+    };
+    const hexNoHole = evaluateFeatureTree([hexRoot], 'standard', steelDensity);
+    const hexWithHole = evaluateFeatureTree(
+      [hexRoot, hole('h2', [0, 0, 0], 0.003, 0.02)],
+      'standard',
+      steelDensity
+    );
+    for (let axis = 0; axis < 3; axis++) {
+      assert.ok(
+        Math.abs(hexWithHole.boundingBox.min[axis] - hexNoHole.boundingBox.min[axis]) < 1e-5 &&
+          Math.abs(hexWithHole.boundingBox.max[axis] - hexNoHole.boundingBox.max[axis]) < 1e-5,
+        `Rotated polygon_prism root must keep rotated extents after centered cut_hole (axis ${axis}): ` +
+          `${JSON.stringify(hexWithHole.boundingBox)} vs ${JSON.stringify(hexNoHole.boundingBox)}`
+      );
+    }
+
+    // 3. Untransformed root still uses the exact parametric fast path (bored hex prism at origin)
+    const hexPlain = evaluateFeatureTree(
+      [
+        { ...hexRoot, params: { sides: 6, outer_radius: 0.01, height: 0.008, chamfer_radius: 0.0008 } },
+        hole('h3', [0, 0, 0], 0.003, 0.02),
+      ],
+      'standard',
+      steelDensity
+    );
+    assert.ok(
+      hexPlain.eulerGenus >= 1 && Math.abs(hexPlain.centerOfMass[0]) < 1e-4,
+      'Untransformed polygon_prism root must still be bored in place via the fast path'
+    );
+  });
 });
 
