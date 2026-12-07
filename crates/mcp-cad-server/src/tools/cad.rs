@@ -4780,7 +4780,7 @@ fn parse_sculpt_brush_type(raw: &str) -> Result<SculptBrushType, ServerError> {
         "move" | "grab" => Ok(SculptBrushType::Move),
         "snake_hook" | "snakehook" => Ok(SculptBrushType::SnakeHook),
         other => Err(ServerError::InvalidArgument(format!(
-            "Unknown sculpt brush '{}'. Supported: standard, clay_buildup, inflate, smooth, flatten, crease, move, snake_hook",
+            "Invalid 'brush': unknown sculpt brush '{}'. Supported: standard, clay_buildup, inflate, smooth, flatten, crease, move, snake_hook",
             other
         ))),
     }
@@ -4793,7 +4793,7 @@ fn parse_sculpt_falloff_type(raw: &str) -> Result<SculptFalloffType, ServerError
         "sharp" => Ok(SculptFalloffType::Sharp),
         "plateau" | "sphere" => Ok(SculptFalloffType::Plateau),
         other => Err(ServerError::InvalidArgument(format!(
-            "Unknown sculpt falloff '{}'. Supported: smooth, linear, sharp, plateau",
+            "Invalid 'falloff': unknown sculpt falloff '{}'. Supported: smooth, linear, sharp, plateau",
             other
         ))),
     }
@@ -4804,80 +4804,98 @@ fn parse_dyntopo_mode(raw: &str) -> Result<SculptDyntopoMode, ServerError> {
         "relative" => Ok(SculptDyntopoMode::Relative),
         "constant" => Ok(SculptDyntopoMode::Constant),
         other => Err(ServerError::InvalidArgument(format!(
-            "Unknown dyntopo_mode '{}'. Supported: relative, constant",
+            "Invalid 'dyntopo_mode': unknown mode '{}'. Supported: relative, constant",
             other
         ))),
     }
 }
 
+/// Strictly parses a required, non-empty (trimmed) `part_id` string argument.
+fn require_nonempty_part_id(args: &Value) -> Result<&str, ServerError> {
+    match parse_opt_str_strict(args, "part_id")? {
+        Some(raw_id) => {
+            let trimmed = raw_id.trim();
+            if trimmed.is_empty() {
+                return Err(ServerError::InvalidArgument(
+                    "Argument 'part_id' cannot be empty".to_string(),
+                ));
+            }
+            Ok(trimmed)
+        }
+        None => Err(ServerError::InvalidArgument(
+            "Missing required argument 'part_id'".to_string(),
+        )),
+    }
+}
+
+/// Strictly parses an optional 3-component finite vector `points[idx].<key>` of a sculpt stroke sample
+/// (`None` or `Value::Null` => `Ok(None)`); non-array, wrong-length, non-numeric, or non-finite input is rejected.
+fn parse_sculpt_point_vec3(
+    pt: &Value,
+    idx: usize,
+    key: &str,
+) -> Result<Option<[f64; 3]>, ServerError> {
+    let Some(raw) = pt.get(key) else {
+        return Ok(None);
+    };
+    if raw.is_null() {
+        return Ok(None);
+    }
+    let arr = raw.as_array().filter(|a| a.len() == 3).ok_or_else(|| {
+        ServerError::InvalidArgument(format!(
+            "Invalid 'points': points[{idx}].{key} must be a 3-element array of finite numbers"
+        ))
+    })?;
+    let mut out = [0.0_f64; 3];
+    for (axis, comp) in arr.iter().enumerate() {
+        out[axis] = comp.as_f64().filter(|x| x.is_finite()).ok_or_else(|| {
+            ServerError::InvalidArgument(format!(
+                "Invalid 'points': points[{idx}].{key}[{axis}] must be a finite number"
+            ))
+        })?;
+    }
+    Ok(Some(out))
+}
+
 fn parse_sculpt_points(args: &Value, k_to_m: f64) -> Result<Vec<SculptStrokePoint>, ServerError> {
     let mut out = Vec::new();
-    let Some(arr) = args.get("points").and_then(|v| v.as_array()) else {
-        return Ok(out);
+    let arr = match args.get("points") {
+        None => return Ok(out),
+        Some(v) if v.is_null() => return Ok(out),
+        Some(v) => v.as_array().ok_or_else(|| {
+            ServerError::InvalidArgument(
+                "Invalid 'points': must be an array of stroke samples [{position, normal, delta}]"
+                    .to_string(),
+            )
+        })?,
     };
     for (idx, pt) in arr.iter().enumerate() {
-        let pos_arr = pt
-            .get("position")
-            .and_then(|v| v.as_array())
-            .ok_or_else(|| {
-                ServerError::InvalidArgument(format!(
-                    "points[{idx}].position must be a 3-element array [x, y, z]"
-                ))
-            })?;
-        if pos_arr.len() < 3 {
+        if !pt.is_object() {
             return Err(ServerError::InvalidArgument(format!(
-                "points[{idx}].position must have 3 elements"
+                "Invalid 'points': points[{idx}] must be an object {{position, normal, delta}}"
             )));
         }
-        let px = pos_arr[0].as_f64().ok_or_else(|| {
-            ServerError::InvalidArgument(format!("points[{idx}].position[0] must be numeric"))
+        let [px, py, pz] = parse_sculpt_point_vec3(pt, idx, "position")?.ok_or_else(|| {
+            ServerError::InvalidArgument(format!(
+                "Invalid 'points': points[{idx}].position is required as a 3-element array [x, y, z]"
+            ))
         })?;
-        let py = pos_arr[1].as_f64().ok_or_else(|| {
-            ServerError::InvalidArgument(format!("points[{idx}].position[1] must be numeric"))
-        })?;
-        let pz = pos_arr[2].as_f64().ok_or_else(|| {
-            ServerError::InvalidArgument(format!("points[{idx}].position[2] must be numeric"))
-        })?;
-        if !px.is_finite() || !py.is_finite() || !pz.is_finite() {
-            return Err(ServerError::InvalidArgument(format!(
-                "points[{idx}].position contains non-finite coordinates"
-            )));
-        }
 
-        let normal = if let Some(n_arr) = pt.get("normal").and_then(|v| v.as_array()) {
-            if n_arr.len() >= 3 {
-                let nx = n_arr[0].as_f64().unwrap_or(0.0);
-                let ny = n_arr[1].as_f64().unwrap_or(0.0);
-                let nz = n_arr[2].as_f64().unwrap_or(1.0);
+        // A degenerate (zero-length) but well-typed normal falls back to +Z.
+        let normal = match parse_sculpt_point_vec3(pt, idx, "normal")? {
+            Some([nx, ny, nz]) => {
                 let len = (nx * nx + ny * ny + nz * nz).sqrt();
                 if len > 1e-12 && len.is_finite() {
                     [nx / len, ny / len, nz / len]
                 } else {
                     [0.0, 0.0, 1.0]
                 }
-            } else {
-                [0.0, 0.0, 1.0]
             }
-        } else {
-            [0.0, 0.0, 1.0]
+            None => [0.0, 0.0, 1.0],
         };
 
-        let delta = if let Some(d_arr) = pt.get("delta").and_then(|v| v.as_array()) {
-            if d_arr.len() >= 3 {
-                let dx = d_arr[0].as_f64().unwrap_or(0.0);
-                let dy = d_arr[1].as_f64().unwrap_or(0.0);
-                let dz = d_arr[2].as_f64().unwrap_or(0.0);
-                if dx.is_finite() && dy.is_finite() && dz.is_finite() {
-                    Some([dx * k_to_m, dy * k_to_m, dz * k_to_m])
-                } else {
-                    None
-                }
-            } else {
-                None
-            }
-        } else {
-            None
-        };
+        let delta = parse_sculpt_point_vec3(pt, idx, "delta")?
+            .map(|[dx, dy, dz]| [dx * k_to_m, dy * k_to_m, dz * k_to_m]);
 
         out.push(SculptStrokePoint {
             position: [px * k_to_m, py * k_to_m, pz * k_to_m],
@@ -4890,102 +4908,107 @@ fn parse_sculpt_points(args: &Value, k_to_m: f64) -> Result<Vec<SculptStrokePoin
 
 /// 44. `sculpt_stroke`: Applies an organic sculpting brush stroke with optional Dyntopo remeshing to a part's DAG.
 pub fn sculpt_stroke(args: &Value, state: &mut EngineState) -> Result<Value, ServerError> {
-    let part_id = args
-        .get("part_id")
-        .and_then(|v| v.as_str())
-        .ok_or_else(|| ServerError::InvalidArgument("Missing required argument 'part_id'".to_string()))?;
+    let part_id = require_nonempty_part_id(args)?;
 
     let unit = state.resolve_length_unit(args)?;
     let k_to_m = unit.to_meters_factor();
     let k_from_m = unit.from_meters_factor();
 
-    let brush = args
-        .get("brush")
-        .and_then(|v| v.as_str())
+    let brush = parse_opt_str_strict(args, "brush")?
         .map(parse_sculpt_brush_type)
         .transpose()?
         .unwrap_or(SculptBrushType::Standard);
 
-    let radius = if let Some(r_val) = args.get("radius") {
-        let r = r_val
-            .as_f64()
-            .ok_or_else(|| ServerError::InvalidArgument("'radius' must be numeric".to_string()))?;
-        r * k_to_m
-    } else if let Some(r_mm_val) = args.get("radius_mm") {
-        let r_mm = r_mm_val
-            .as_f64()
-            .ok_or_else(|| ServerError::InvalidArgument("'radius_mm' must be numeric".to_string()))?;
-        r_mm * 0.001
-    } else {
-        0.012
-    };
+    // Validate both aliases (shadowed invalid values are rejected), `radius` takes priority.
+    let radius_val = parse_opt_f64_strict(args, "radius")?;
+    let radius_mm_val = parse_opt_f64_strict(args, "radius_mm")?;
+    if radius_val.is_some_and(|r| r <= 0.0) {
+        return Err(ServerError::InvalidArgument(
+            "Sculpt brush 'radius' must be finite and > 0".to_string(),
+        ));
+    }
+    if radius_mm_val.is_some_and(|r| r <= 0.0) {
+        return Err(ServerError::InvalidArgument(
+            "Sculpt brush 'radius_mm' must be finite and > 0".to_string(),
+        ));
+    }
+    let radius = radius_val
+        .map(|r| r * k_to_m)
+        .or_else(|| radius_mm_val.map(|r_mm| r_mm * 0.001))
+        .unwrap_or(0.012);
     if !radius.is_finite() || radius <= 0.0 {
-        return Err(ServerError::InvalidArgument("Sculpt brush radius must be finite and > 0".to_string()));
+        return Err(ServerError::InvalidArgument(
+            "Sculpt brush 'radius' must be finite and > 0".to_string(),
+        ));
     }
 
-    let strength = args
-        .get("strength")
-        .and_then(|v| v.as_f64())
-        .unwrap_or(0.55);
-    if !strength.is_finite() || !(0.0..=2.0).contains(&strength) {
+    let strength = parse_opt_f64_strict(args, "strength")?.unwrap_or(0.55);
+    if !(0.0..=2.0).contains(&strength) {
         return Err(ServerError::InvalidArgument("Sculpt brush 'strength' must be in [0.0, 2.0]".to_string()));
     }
 
-    let invert = args.get("invert").and_then(|v| v.as_bool()).unwrap_or(false);
-    let falloff = args
-        .get("falloff")
-        .and_then(|v| v.as_str())
+    let invert = parse_opt_bool_strict(args, "invert")?.unwrap_or(false);
+    let falloff = parse_opt_str_strict(args, "falloff")?
         .map(parse_sculpt_falloff_type)
         .transpose()?
         .unwrap_or(SculptFalloffType::Smooth);
 
-    let symmetry_x = args.get("symmetry_x").and_then(|v| v.as_bool()).unwrap_or(false);
-    let symmetry_y = args.get("symmetry_y").and_then(|v| v.as_bool()).unwrap_or(false);
-    let symmetry_z = args.get("symmetry_z").and_then(|v| v.as_bool()).unwrap_or(false);
-    let radial_count = args
-        .get("radial_count")
-        .and_then(|v| v.as_u64())
-        .map(|c| (c as usize).clamp(1, 32))
-        .unwrap_or(1);
-    let auto_subdivide = args
-        .get("auto_subdivide")
-        .and_then(|v| v.as_bool())
-        .unwrap_or(true);
-    let dyntopo_enabled = args
-        .get("dyntopo_enabled")
-        .and_then(|v| v.as_bool())
-        .unwrap_or(true);
-    let dyntopo_mode = args
-        .get("dyntopo_mode")
-        .and_then(|v| v.as_str())
+    let symmetry_x = parse_opt_bool_strict(args, "symmetry_x")?.unwrap_or(false);
+    let symmetry_y = parse_opt_bool_strict(args, "symmetry_y")?.unwrap_or(false);
+    let symmetry_z = parse_opt_bool_strict(args, "symmetry_z")?.unwrap_or(false);
+    let radial_count = match parse_opt_u64_strict(args, "radial_count")? {
+        None => 1,
+        Some(c) if (1..=32).contains(&c) => c as usize,
+        Some(_) => {
+            return Err(ServerError::InvalidArgument(
+                "Parameter 'radial_count' must be an integer in range 1..=32".to_string(),
+            ))
+        }
+    };
+    let auto_subdivide = parse_opt_bool_strict(args, "auto_subdivide")?.unwrap_or(true);
+    let dyntopo_enabled = parse_opt_bool_strict(args, "dyntopo_enabled")?.unwrap_or(true);
+    let dyntopo_mode = parse_opt_str_strict(args, "dyntopo_mode")?
         .map(parse_dyntopo_mode)
         .transpose()?
         .unwrap_or(SculptDyntopoMode::Relative);
-    let dyntopo_detail_ratio = args
-        .get("dyntopo_detail_ratio")
-        .and_then(|v| v.as_f64())
-        .unwrap_or(0.22);
-    if !dyntopo_detail_ratio.is_finite() || dyntopo_detail_ratio <= 0.0 {
+    let dyntopo_detail_ratio = parse_opt_f64_strict(args, "dyntopo_detail_ratio")?.unwrap_or(0.22);
+    if dyntopo_detail_ratio <= 0.0 {
         return Err(ServerError::InvalidArgument("'dyntopo_detail_ratio' must be finite and > 0".to_string()));
     }
-    let dyntopo_constant_detail_m = if let Some(v) = args.get("dyntopo_constant_detail").and_then(|x| x.as_f64()) {
-        v * k_to_m
-    } else if let Some(v) = args.get("dyntopo_constant_mm").and_then(|x| x.as_f64()) {
-        v * 0.001
-    } else {
-        0.0018
-    };
-    if !dyntopo_constant_detail_m.is_finite() || dyntopo_constant_detail_m <= 0.0 {
-        return Err(ServerError::InvalidArgument("dyntopo constant detail must be finite and > 0".to_string()));
+    // Validate both aliases (shadowed invalid values are rejected), `dyntopo_constant_detail` takes priority.
+    let constant_detail_val = parse_opt_f64_strict(args, "dyntopo_constant_detail")?;
+    let constant_mm_val = parse_opt_f64_strict(args, "dyntopo_constant_mm")?;
+    if constant_detail_val.is_some_and(|v| v <= 0.0) {
+        return Err(ServerError::InvalidArgument(
+            "'dyntopo_constant_detail' must be finite and > 0".to_string(),
+        ));
     }
-    let dyntopo_split_factor = args
-        .get("dyntopo_split_factor")
-        .and_then(|v| v.as_f64())
-        .unwrap_or(1.48);
-    let dyntopo_collapse_factor = args
-        .get("dyntopo_collapse_factor")
-        .and_then(|v| v.as_f64())
-        .unwrap_or(0.48);
+    if constant_mm_val.is_some_and(|v| v <= 0.0) {
+        return Err(ServerError::InvalidArgument(
+            "'dyntopo_constant_mm' must be finite and > 0".to_string(),
+        ));
+    }
+    let dyntopo_constant_detail_m = constant_detail_val
+        .map(|v| v * k_to_m)
+        .or_else(|| constant_mm_val.map(|v| v * 0.001))
+        .unwrap_or(0.0018);
+    if !dyntopo_constant_detail_m.is_finite() || dyntopo_constant_detail_m <= 0.0 {
+        return Err(ServerError::InvalidArgument(
+            "'dyntopo_constant_detail' must be finite and > 0".to_string(),
+        ));
+    }
+    let dyntopo_split_factor = parse_opt_f64_strict(args, "dyntopo_split_factor")?.unwrap_or(1.48);
+    if dyntopo_split_factor <= 0.0 {
+        return Err(ServerError::InvalidArgument(
+            "'dyntopo_split_factor' must be finite and > 0".to_string(),
+        ));
+    }
+    let dyntopo_collapse_factor = parse_opt_f64_strict(args, "dyntopo_collapse_factor")?.unwrap_or(0.48);
+    if dyntopo_collapse_factor <= 0.0 {
+        return Err(ServerError::InvalidArgument(
+            "'dyntopo_collapse_factor' must be finite and > 0".to_string(),
+        ));
+    }
 
     let mut points = parse_sculpt_points(args, k_to_m)?;
 
@@ -5088,24 +5111,22 @@ pub fn sculpt_stroke(args: &Value, state: &mut EngineState) -> Result<Value, Ser
 
 /// 45. `subdivide_mesh`: Performs watertight 1-to-4 edge-midpoint subdivision with optional Taubin smoothing.
 pub fn subdivide_mesh(args: &Value, state: &mut EngineState) -> Result<Value, ServerError> {
-    let part_id = args
-        .get("part_id")
-        .and_then(|v| v.as_str())
-        .ok_or_else(|| ServerError::InvalidArgument("Missing required argument 'part_id'".to_string()))?;
+    let part_id = require_nonempty_part_id(args)?;
 
     let unit = state.resolve_length_unit(args)?;
     let k_from_m = unit.from_meters_factor();
 
-    let iterations = args
-        .get("iterations")
-        .and_then(|v| v.as_u64())
-        .map(|i| (i as usize).clamp(1, 3))
-        .unwrap_or(1);
-    let smooth_factor = args
-        .get("smooth_factor")
-        .and_then(|v| v.as_f64())
-        .unwrap_or(0.12);
-    if !smooth_factor.is_finite() || !(0.0..=1.0).contains(&smooth_factor) {
+    let iterations = match parse_opt_u64_strict(args, "iterations")? {
+        None => 1,
+        Some(i) if (1..=3).contains(&i) => i as usize,
+        Some(_) => {
+            return Err(ServerError::InvalidArgument(
+                "Parameter 'iterations' must be an integer in range 1..=3".to_string(),
+            ))
+        }
+    };
+    let smooth_factor = parse_opt_f64_strict(args, "smooth_factor")?.unwrap_or(0.12);
+    if !(0.0..=1.0).contains(&smooth_factor) {
         return Err(ServerError::InvalidArgument("'smooth_factor' must be in [0.0, 1.0]".to_string()));
     }
 
@@ -7962,6 +7983,155 @@ mod tests {
         let tree_res = get_feature_tree(&json!({ "part_id": "clay_1" }), &state).unwrap();
         let features = tree_res["dag"].as_array().unwrap();
         assert_eq!(features.len(), 3);
+    }
+
+    /// verifies P5-T124: strict JSON type and range validation of `sculpt_stroke` / `subdivide_mesh`
+    /// arguments (no silent `.and_then(...)` fallback or `.clamp(...)`), with the DAG left untouched.
+    #[test]
+    fn test_p5_t124_sculpt_stroke_and_subdivide_mesh_strict_validation() {
+        let mut state = EngineState::new().expect("EngineState init");
+        create_part(
+            &json!({ "name": "Clay T124", "part_id": "clay_t124", "material": "pla_filament_3dprint" }),
+            &mut state,
+        )
+        .unwrap();
+        add_feature_primitive(
+            &json!({
+                "part_id": "clay_t124",
+                "primitive_type": "sculpt_clay_sphere",
+                "params": { "radius": 30.0, "subdivisions": 1 }
+            }),
+            &mut state,
+        )
+        .unwrap();
+        let (rev_before, dag_len_before) = {
+            let p = state.parts.get("clay_t124").unwrap();
+            (p.revision, p.dag.nodes.len())
+        };
+
+        let pid = "clay_t124";
+        let pt = json!([{ "position": [0.0, 0.0, 30.0] }]);
+        let sub_cases: Vec<(&str, Value)> = vec![
+            ("part_id", json!({ "iterations": 1 })),
+            ("part_id", json!({ "part_id": "   " })),
+            ("part_id", json!({ "part_id": 42 })),
+            ("iterations", json!({ "part_id": pid, "iterations": 0 })),
+            ("iterations", json!({ "part_id": pid, "iterations": 4 })),
+            ("iterations", json!({ "part_id": pid, "iterations": 1.5 })),
+            ("iterations", json!({ "part_id": pid, "iterations": "2" })),
+            ("iterations", json!({ "part_id": pid, "iterations": -1 })),
+            ("iterations", json!({ "part_id": pid, "iterations": true })),
+            ("smooth_factor", json!({ "part_id": pid, "smooth_factor": "0.1" })),
+            ("smooth_factor", json!({ "part_id": pid, "smooth_factor": false })),
+            ("smooth_factor", json!({ "part_id": pid, "smooth_factor": 1.5 })),
+        ];
+        for (param, bad) in &sub_cases {
+            let err = subdivide_mesh(bad, &mut state).expect_err(&format!("must reject {bad}"));
+            let body = err.to_error_body();
+            assert_eq!(body.code, "INVALID_ARGUMENT", "bad={bad}: {body:?}");
+            assert_eq!(body.param.as_deref(), Some(*param), "bad={bad}: {body:?}");
+        }
+
+        let stroke_cases: Vec<(&str, Value)> = vec![
+            ("part_id", json!({ "points": pt })),
+            ("part_id", json!({ "part_id": "", "points": pt })),
+            ("part_id", json!({ "part_id": ["clay_t124"], "points": pt })),
+            ("brush", json!({ "part_id": pid, "brush": 7, "points": pt })),
+            ("brush", json!({ "part_id": pid, "brush": "hammer", "points": pt })),
+            ("radius", json!({ "part_id": pid, "radius": "5", "points": pt })),
+            ("radius", json!({ "part_id": pid, "radius": -1.0, "points": pt })),
+            ("radius_mm", json!({ "part_id": pid, "radius": 5.0, "radius_mm": "bad", "points": pt })),
+            ("radius_mm", json!({ "part_id": pid, "radius_mm": 0.0, "points": pt })),
+            ("strength", json!({ "part_id": pid, "strength": "high", "points": pt })),
+            ("strength", json!({ "part_id": pid, "strength": 2.5, "points": pt })),
+            ("invert", json!({ "part_id": pid, "invert": "yes", "points": pt })),
+            ("falloff", json!({ "part_id": pid, "falloff": 1, "points": pt })),
+            ("symmetry_x", json!({ "part_id": pid, "symmetry_x": 1, "points": pt })),
+            ("symmetry_y", json!({ "part_id": pid, "symmetry_y": "true", "points": pt })),
+            ("symmetry_z", json!({ "part_id": pid, "symmetry_z": [], "points": pt })),
+            ("radial_count", json!({ "part_id": pid, "radial_count": 0, "points": pt })),
+            ("radial_count", json!({ "part_id": pid, "radial_count": 33, "points": pt })),
+            ("radial_count", json!({ "part_id": pid, "radial_count": 2.5, "points": pt })),
+            ("radial_count", json!({ "part_id": pid, "radial_count": "4", "points": pt })),
+            ("auto_subdivide", json!({ "part_id": pid, "auto_subdivide": 0, "points": pt })),
+            ("dyntopo_enabled", json!({ "part_id": pid, "dyntopo_enabled": "false", "points": pt })),
+            ("dyntopo_mode", json!({ "part_id": pid, "dyntopo_mode": true, "points": pt })),
+            ("dyntopo_detail_ratio", json!({ "part_id": pid, "dyntopo_detail_ratio": "0.2", "points": pt })),
+            ("dyntopo_constant_detail", json!({ "part_id": pid, "dyntopo_constant_detail": "1", "points": pt })),
+            ("dyntopo_constant_mm", json!({ "part_id": pid, "dyntopo_constant_detail": 1.0, "dyntopo_constant_mm": -2.0, "points": pt })),
+            ("dyntopo_split_factor", json!({ "part_id": pid, "dyntopo_split_factor": "1.5", "points": pt })),
+            ("dyntopo_split_factor", json!({ "part_id": pid, "dyntopo_split_factor": 0.0, "points": pt })),
+            ("dyntopo_collapse_factor", json!({ "part_id": pid, "dyntopo_collapse_factor": {}, "points": pt })),
+            ("dyntopo_collapse_factor", json!({ "part_id": pid, "dyntopo_collapse_factor": -0.5, "points": pt })),
+            ("points", json!({ "part_id": pid, "points": "stroke" })),
+            ("points", json!({ "part_id": pid, "points": [42] })),
+            ("points", json!({ "part_id": pid, "points": [{ "normal": [0.0, 0.0, 1.0] }] })),
+            ("points", json!({ "part_id": pid, "points": [{ "position": [0.0, 0.0] }] })),
+            ("points", json!({ "part_id": pid, "points": [{ "position": [0.0, "0", 30.0] }] })),
+            ("points", json!({ "part_id": pid, "points": [{ "position": [0.0, 0.0, 30.0], "normal": "up" }] })),
+            ("points", json!({ "part_id": pid, "points": [{ "position": [0.0, 0.0, 30.0], "normal": [0.0, null, 1.0] }] })),
+            ("points", json!({ "part_id": pid, "points": [{ "position": [0.0, 0.0, 30.0], "normal": [0.0, 1.0] }] })),
+            ("points", json!({ "part_id": pid, "points": [{ "position": [0.0, 0.0, 30.0], "delta": [1.0, "x", 0.0] }] })),
+            ("points", json!({ "part_id": pid, "points": [{ "position": [0.0, 0.0, 30.0], "delta": 5.0 }] })),
+        ];
+        for (param, bad) in &stroke_cases {
+            let err = sculpt_stroke(bad, &mut state).expect_err(&format!("must reject {bad}"));
+            let body = err.to_error_body();
+            assert_eq!(body.code, "INVALID_ARGUMENT", "bad={bad}: {body:?}");
+            assert_eq!(body.param.as_deref(), Some(*param), "bad={bad}: {body:?}");
+        }
+
+        {
+            let p = state.parts.get("clay_t124").unwrap();
+            assert_eq!(p.revision, rev_before, "rejected calls must not bump revision");
+            assert_eq!(p.dag.nodes.len(), dag_len_before, "rejected calls must not touch DAG");
+        }
+
+        // Explicit `null` optional arguments fall back to defaults; boundary values are accepted.
+        let sub_ok = subdivide_mesh(
+            &json!({ "part_id": " clay_t124 ", "iterations": 3, "smooth_factor": null, "length_unit": null }),
+            &mut state,
+        )
+        .expect("iterations=3 with null smooth_factor must be accepted");
+        assert_eq!(sub_ok["iterations"], 3);
+        assert!((sub_ok["smooth_factor"].as_f64().unwrap() - 0.12).abs() < 1e-12);
+        assert_eq!(sub_ok["part_id"], "clay_t124");
+
+        let stroke_ok = sculpt_stroke(
+            &json!({
+                "part_id": "clay_t124",
+                "brush": null,
+                "radius": null,
+                "radius_mm": 10.0,
+                "strength": null,
+                "invert": null,
+                "falloff": null,
+                "symmetry_x": null,
+                "radial_count": 32,
+                "auto_subdivide": null,
+                "dyntopo_enabled": false,
+                "dyntopo_mode": null,
+                "dyntopo_detail_ratio": null,
+                "dyntopo_constant_detail": null,
+                "dyntopo_split_factor": null,
+                "dyntopo_collapse_factor": null,
+                "points": [{ "position": [0.0, 0.0, 30.0], "normal": null, "delta": null }]
+            }),
+            &mut state,
+        )
+        .expect("radial_count=32 with null optional arguments must be accepted");
+        assert_eq!(stroke_ok["part_id"], "clay_t124");
+        let p = state.parts.get("clay_t124").unwrap();
+        assert_eq!(p.dag.nodes.len(), dag_len_before + 2);
+        let last = p.dag.nodes.last().unwrap();
+        match &last.op {
+            FeatureOp::SculptStroke { radial_count, strength, radius, .. } => {
+                assert_eq!(*radial_count, 32);
+                assert!((*strength - 0.55).abs() < 1e-12);
+                assert!((*radius - 0.010).abs() < 1e-12);
+            }
+            other => panic!("expected SculptStroke, got {other:?}"),
+        }
     }
 
     #[test]

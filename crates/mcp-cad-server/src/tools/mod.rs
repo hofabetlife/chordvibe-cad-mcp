@@ -2046,7 +2046,7 @@ pub fn list_tools() -> Vec<ToolDefinition> {
         // 44. sculpt_stroke
         ToolDefinition {
             name: "sculpt_stroke".to_string(),
-            description: "Applies an organic digital sculpting brush stroke (standard, clay_buildup, inflate, smooth, flatten, crease, move, snake_hook) with XYZ/radial symmetry and optional Dynamic Topology (Dyntopo) local adaptive edge split/collapse/flip remeshing to a part's parametric FeatureTree. Units: brush 'radius' (or 'radius_mm'), 'dyntopo_constant_detail' (or 'dyntopo_constant_mm'), and point positions/deltas are in active length_unit ('mm' by default, or 'm'; 'radius_mm' and 'dyntopo_constant_mm' are always in mm); strength, ratios, split/collapse factors, radial_count, and surface normals are dimensionless. Example: {\"part_id\": \"clay_1\", \"brush\": \"clay_buildup\", \"radius_mm\": 12.0, \"strength\": 0.6, \"symmetry_x\": true, \"dyntopo_enabled\": true, \"points\": [{\"position\": [16.0, 0.0, 31.0], \"normal\": [0.46, 0.0, 0.88], \"delta\": [1.5, 0.0, 3.0]}]}. Common errors: PART_NOT_FOUND, INVALID_ARGUMENT (unknown brush/falloff/mode, non-positive radius), CAD_EVALUATION_ERROR. Next step: call 'validate_mesh' to verify watertight manifoldness, 'subdivide_mesh' to refine globally, or 'export_stl' to export.".to_string(),
+            description: "Applies an organic digital sculpting brush stroke (standard, clay_buildup, inflate, smooth, flatten, crease, move, snake_hook) with XYZ/radial symmetry and optional Dynamic Topology (Dyntopo) local adaptive edge split/collapse/flip remeshing to a part's parametric FeatureTree. Units: brush 'radius' (or 'radius_mm'), 'dyntopo_constant_detail' (or 'dyntopo_constant_mm'), and point positions/deltas are in active length_unit ('mm' by default, or 'm'; 'radius_mm' and 'dyntopo_constant_mm' are always in mm); strength, ratios, split/collapse factors, radial_count, and surface normals are dimensionless. Example: {\"part_id\": \"clay_1\", \"brush\": \"clay_buildup\", \"radius_mm\": 12.0, \"strength\": 0.6, \"symmetry_x\": true, \"dyntopo_enabled\": true, \"points\": [{\"position\": [16.0, 0.0, 31.0], \"normal\": [0.46, 0.0, 0.88], \"delta\": [1.5, 0.0, 3.0]}]}. Common errors: PART_NOT_FOUND, INVALID_ARGUMENT (empty/non-string part_id, unknown brush/falloff/mode, non-positive radius, strength outside [0.0, 2.0], radial_count outside 1..=32, non-positive dyntopo ratios/factors, or any supplied non-null argument / points[i].position|normal|delta element with an invalid JSON type), CAD_EVALUATION_ERROR. Next step: call 'validate_mesh' to verify watertight manifoldness, 'subdivide_mesh' to refine globally, or 'export_stl' to export.".to_string(),
             input_schema: json!({
                 "type": "object",
                 "properties": {
@@ -2094,7 +2094,9 @@ pub fn list_tools() -> Vec<ToolDefinition> {
                     },
                     "radial_count": {
                         "type": "integer",
-                        "description": "Radial symmetry sector count around axis (dimensionless integer >= 1, default 1)"
+                        "minimum": 1,
+                        "maximum": 32,
+                        "description": "Radial symmetry sector count around axis (dimensionless integer in 1..=32, default 1)"
                     },
                     "auto_subdivide": {
                         "type": "boolean",
@@ -2172,7 +2174,7 @@ pub fn list_tools() -> Vec<ToolDefinition> {
         // 45. subdivide_mesh
         ToolDefinition {
             name: "subdivide_mesh".to_string(),
-            description: "Applies global watertight 1-to-4 edge-midpoint subdivision with optional Taubin volume-preserving smoothing to a CAD or sculpting part in the parametric FeatureTree. Units: linear bounding box and volume in active length_unit ('mm' by default, or 'm'); iterations and smooth_factor are dimensionless. Example: {\"part_id\": \"clay_1\", \"iterations\": 1, \"smooth_factor\": 0.12}. Common errors: PART_NOT_FOUND, INVALID_ARGUMENT (smooth_factor outside [0.0, 1.0]), CAD_EVALUATION_ERROR. Next step: apply 'sculpt_stroke' on the higher-resolution surface or 'validate_mesh' to verify topology.".to_string(),
+            description: "Applies global watertight 1-to-4 edge-midpoint subdivision with optional Taubin volume-preserving smoothing to a CAD or sculpting part in the parametric FeatureTree. Units: linear bounding box and volume in active length_unit ('mm' by default, or 'm'); iterations and smooth_factor are dimensionless. Example: {\"part_id\": \"clay_1\", \"iterations\": 1, \"smooth_factor\": 0.12}. Common errors: PART_NOT_FOUND, INVALID_ARGUMENT (empty/non-string part_id, iterations not an integer in 1..=3, smooth_factor not a number in [0.0, 1.0]), CAD_EVALUATION_ERROR. Next step: apply 'sculpt_stroke' on the higher-resolution surface or 'validate_mesh' to verify topology.".to_string(),
             input_schema: json!({
                 "type": "object",
                 "properties": {
@@ -2182,6 +2184,8 @@ pub fn list_tools() -> Vec<ToolDefinition> {
                     },
                     "iterations": {
                         "type": "integer",
+                        "minimum": 1,
+                        "maximum": 3,
                         "description": "Number of 1-to-4 subdivision passes in 1..=3 (dimensionless integer, default 1)"
                     },
                     "smooth_factor": {

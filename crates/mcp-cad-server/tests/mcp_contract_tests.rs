@@ -15124,3 +15124,169 @@ async fn test_mcp_p5_t115_strict_length_unit_string_validation() {
     assert_ne!(ok_m["result"]["isError"], json!(true));
     assert_eq!(parse_content(&ok_m)["length_unit"], "m");
 }
+
+/// verifies P5-T124: `sculpt_stroke` / `subdivide_mesh` reject invalid JSON types and out-of-range
+/// `iterations` (1..=3) / `radial_count` (1..=32) with `INVALID_ARGUMENT` instead of silent fallback or clamping.
+#[tokio::test]
+async fn test_mcp_p5_t124_sculpt_stroke_and_subdivide_mesh_strict_validation_contract() {
+    let state = EngineState::new()
+        .expect("EngineState initialization failed")
+        .into_shared();
+
+    let parse_content = |resp: &Value| -> Value {
+        let text = resp["result"]["content"][0]["text"]
+            .as_str()
+            .expect("content[0].text must be string");
+        serde_json::from_str(text).expect("content[0].text must be valid JSON")
+    };
+
+    // 0. tools/list schema advertises the integer ranges
+    let list_resp = rpc_call(
+        &state,
+        json!({ "jsonrpc": "2.0", "id": 12400, "method": "tools/list" }),
+    )
+    .await;
+    let tools = list_resp["result"]["tools"].as_array().unwrap();
+    let stroke_tool = tools.iter().find(|t| t["name"] == "sculpt_stroke").unwrap();
+    let rc = &stroke_tool["inputSchema"]["properties"]["radial_count"];
+    assert_eq!(rc["minimum"], 1);
+    assert_eq!(rc["maximum"], 32);
+    let sub_tool = tools.iter().find(|t| t["name"] == "subdivide_mesh").unwrap();
+    let it = &sub_tool["inputSchema"]["properties"]["iterations"];
+    assert_eq!(it["minimum"], 1);
+    assert_eq!(it["maximum"], 3);
+
+    // 1. Clay sphere part
+    for (id, name, arguments) in [
+        (
+            12401,
+            "create_part",
+            json!({ "part_id": "clay_p5_t124_rpc", "name": "Clay T124", "material": "pla_filament_3dprint" }),
+        ),
+        (
+            12402,
+            "add_feature_primitive",
+            json!({
+                "part_id": "clay_p5_t124_rpc",
+                "primitive_type": "sculpt_clay_sphere",
+                "params": { "radius": 30.0, "subdivisions": 1 }
+            }),
+        ),
+    ] {
+        let resp = rpc_call(
+            &state,
+            json!({
+                "jsonrpc": "2.0",
+                "id": id,
+                "method": "tools/call",
+                "params": { "name": name, "arguments": arguments }
+            }),
+        )
+        .await;
+        assert_ne!(resp["result"]["isError"], json!(true), "{name}: {resp:?}");
+    }
+
+    let pid = "clay_p5_t124_rpc";
+    let pt = json!([{ "position": [0.0, 0.0, 30.0] }]);
+    let invalid_cases: Vec<(&str, &str, Value)> = vec![
+        ("subdivide_mesh", "part_id", json!({ "part_id": "  " })),
+        ("subdivide_mesh", "part_id", json!({ "part_id": 7 })),
+        ("subdivide_mesh", "iterations", json!({ "part_id": pid, "iterations": 0 })),
+        ("subdivide_mesh", "iterations", json!({ "part_id": pid, "iterations": 4 })),
+        ("subdivide_mesh", "iterations", json!({ "part_id": pid, "iterations": 1.5 })),
+        ("subdivide_mesh", "iterations", json!({ "part_id": pid, "iterations": "2" })),
+        ("subdivide_mesh", "smooth_factor", json!({ "part_id": pid, "smooth_factor": "0.1" })),
+        ("sculpt_stroke", "part_id", json!({ "part_id": "", "points": pt })),
+        ("sculpt_stroke", "strength", json!({ "part_id": pid, "strength": "high", "points": pt })),
+        ("sculpt_stroke", "invert", json!({ "part_id": pid, "invert": "true", "points": pt })),
+        ("sculpt_stroke", "symmetry_x", json!({ "part_id": pid, "symmetry_x": 1, "points": pt })),
+        ("sculpt_stroke", "radial_count", json!({ "part_id": pid, "radial_count": 0, "points": pt })),
+        ("sculpt_stroke", "radial_count", json!({ "part_id": pid, "radial_count": 33, "points": pt })),
+        ("sculpt_stroke", "radial_count", json!({ "part_id": pid, "radial_count": 2.5, "points": pt })),
+        ("sculpt_stroke", "auto_subdivide", json!({ "part_id": pid, "auto_subdivide": "no", "points": pt })),
+        ("sculpt_stroke", "dyntopo_enabled", json!({ "part_id": pid, "dyntopo_enabled": 0, "points": pt })),
+        ("sculpt_stroke", "dyntopo_detail_ratio", json!({ "part_id": pid, "dyntopo_detail_ratio": "0.2", "points": pt })),
+        ("sculpt_stroke", "dyntopo_constant_mm", json!({ "part_id": pid, "dyntopo_constant_mm": "1.8", "points": pt })),
+        ("sculpt_stroke", "dyntopo_split_factor", json!({ "part_id": pid, "dyntopo_split_factor": "1.5", "points": pt })),
+        ("sculpt_stroke", "dyntopo_collapse_factor", json!({ "part_id": pid, "dyntopo_collapse_factor": true, "points": pt })),
+        ("sculpt_stroke", "brush", json!({ "part_id": pid, "brush": 3, "points": pt })),
+        ("sculpt_stroke", "points", json!({ "part_id": pid, "points": { "position": [0.0, 0.0, 30.0] } })),
+        ("sculpt_stroke", "points", json!({ "part_id": pid, "points": [{ "position": [0.0, 0.0, 30.0], "normal": [0.0, "1", 0.0] }] })),
+        ("sculpt_stroke", "points", json!({ "part_id": pid, "points": [{ "position": [0.0, 0.0, 30.0], "delta": [1.0, 0.0] }] })),
+    ];
+    for (idx, (tool, expected_param, bad_args)) in invalid_cases.iter().enumerate() {
+        let resp = rpc_call(
+            &state,
+            json!({
+                "jsonrpc": "2.0",
+                "id": 12410 + idx as i64,
+                "method": "tools/call",
+                "params": { "name": tool, "arguments": bad_args }
+            }),
+        )
+        .await;
+        assert_eq!(resp["result"]["isError"], json!(true), "{tool} bad_args={bad_args}: {resp:?}");
+        let env = parse_error_envelope(&resp);
+        assert_eq!(env.error.code, "INVALID_ARGUMENT", "{tool} bad_args={bad_args}");
+        assert_eq!(env.error.param.as_deref(), Some(*expected_param), "{tool} bad_args={bad_args}: {env:?}");
+    }
+
+    // 2. Rejected calls left the part untouched (revision 1 after one primitive)
+    let list_mid = parse_content(
+        &rpc_call(
+            &state,
+            json!({
+                "jsonrpc": "2.0",
+                "id": 12480,
+                "method": "tools/call",
+                "params": { "name": "list_parts", "arguments": {} }
+            }),
+        )
+        .await,
+    );
+    let rev_before = list_mid["parts"][0]["revision"].clone();
+    assert_eq!(rev_before, json!(1), "rejected sculpt/subdivide calls must not bump revision");
+
+    // 3. Boundary values and explicit nulls are accepted
+    let sub_ok = rpc_call(
+        &state,
+        json!({
+            "jsonrpc": "2.0",
+            "id": 12481,
+            "method": "tools/call",
+            "params": {
+                "name": "subdivide_mesh",
+                "arguments": { "part_id": pid, "iterations": 1, "smooth_factor": null }
+            }
+        }),
+    )
+    .await;
+    assert_ne!(sub_ok["result"]["isError"], json!(true), "sub_ok={sub_ok:?}");
+    let sub_data = parse_content(&sub_ok);
+    assert_eq!(sub_data["iterations"], 1);
+    assert_ne!(sub_data["revision"], rev_before);
+
+    let stroke_ok = rpc_call(
+        &state,
+        json!({
+            "jsonrpc": "2.0",
+            "id": 12482,
+            "method": "tools/call",
+            "params": {
+                "name": "sculpt_stroke",
+                "arguments": {
+                    "part_id": pid,
+                    "radius_mm": 10.0,
+                    "strength": null,
+                    "invert": null,
+                    "radial_count": 32,
+                    "dyntopo_enabled": false,
+                    "points": [{ "position": [0.0, 0.0, 30.0], "normal": null, "delta": null }]
+                }
+            }
+        }),
+    )
+    .await;
+    assert_ne!(stroke_ok["result"]["isError"], json!(true), "stroke_ok={stroke_ok:?}");
+    assert_eq!(parse_content(&stroke_ok)["part_id"], pid);
+}
