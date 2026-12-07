@@ -1,14 +1,14 @@
 # MCP-CAD: План работ и реестр задач (Backlog)
 
 > **Единый источник правды по архитектуре и принятым решениям:** Все фундаментальные архитектурные решения, таблицы систем координат примитивов, семантика Solid DAG и контракты 43 инструментов MCP перенесены и подробно описаны в **[`PROJECT_CONTEXT.md`](PROJECT_CONTEXT.md)** (разделы 4, 5 и 8).  
-> **Пошаговые отчёты о выполненных задачах (`P0-T1..T12`, `P1-T1..T4`, `P2-T1..T40`, `P3-T1..T24`, `P4-T0..T10`, `P5-T1..T71`, `P5-T73..T90`, `P5-T92..T124`):** хранятся в [`docs/agent_tasks/`](docs/agent_tasks/) и сведены в [Разделе 3](#3-архивный-реестр-выполненных-задач-completed-tasks-p0p5).  
+> **Пошаговые отчёты о выполненных задачах (`P0-T1..T12`, `P1-T1..T4`, `P2-T1..T40`, `P3-T1..T24`, `P4-T0..T10`, `P5-T1..T71`, `P5-T73..T90`, `P5-T92..T125`):** хранятся в [`docs/agent_tasks/`](docs/agent_tasks/) и сведены в [Разделе 3](#3-архивный-реестр-выполненных-задач-completed-tasks-p0p5).  
 > **Текущий статус верификации (07.12.2026):**  
-> - **Последняя выполненная задача — `P5-T124`** (строгая валидация JSON-типов и диапазонов аргументов Rust `sculpt_stroke` / `subdivide_mesh` (`crates/mcp-cad-server/src/tools/cad.rs`): строгие парсеры `parse_opt_*_strict` вместо мягкого `.and_then(...)`, отказ `INVALID_ARGUMENT` вместо `.clamp(...)` для `iterations` вне `1..=3` и `radial_count` вне `1..=32`, обязательный непустой `part_id`, строгий разбор `points[i].position/normal/delta` + unit-тест в `cad.rs` и JSON-RPC контрактный тест в `mcp_contract_tests.rs`):  
+> - **Последняя выполненная задача — `P5-T125`** (строгий парсинг базовых физических параметров материала (`density`/`density_kg_m3`, `youngs_modulus_*`/`young_modulus_*`, `poissons_ratio`/`poisson_ratio`, `yield_strength_*`) в TS `normalizeMaterialSpec` (`src/cad/materials.ts`) и `define_material` (`src/cad/mcp_dispatcher.ts`) через `parseStrictFiniteNumber` с проверкой всех ненулевых (вкл. затенённые) алиасов: булевы, пустые и нечисловые значения больше не превращаются в `1`/`0` через `Number(...)` + тест `verifies P5-T125` в `src/cad/cad_engine.test.ts`; Rust-код не менялся):  
 >   - **Rust `mcp-cad-server` (по `P5-T124`)**: `--lib` **107/107 PASS** (`0 failed`), `mcp_contract_tests` **78/78 PASS** (`0 failed`), `bench_suite` **1/1**, `qa_wide_scan` **13/13** (по `P5-T123`); `gear_kinematic_test` **2/3** (по `P5-T123`) (предсуществующее падение `test_coupled_fem_gear_clash_stays_on_shafts_and_deforms_teeth`, заведено как `P5-T131`);  
 >   - **Rust workspace `clippy` (по `P5-T124`)**: `cargo clippy --workspace --all-targets -- -D warnings`: **0** предупреждений и **0** ошибок во всём workspace (`mcp-cad-core`, `mcp-cad-fea`, `mcp-cad-physics`, `mcp-cad-viewer`, `mcp-cad-server`, exit code `0`);  
 >   - **Покрейтовые Rust-тесты**: `mcp-cad-core` (по `P5-T109`): **146/146 PASS** (`0 failed`: `--lib` `89/89`, `csg_invariants` `10/10`, `dag_tests` `16/16`, `primitive_invariants` `25/25`, `tessellation_tests` `6/6`); `mcp-cad-server` (по `P5-T124`): `--lib` **107/107 PASS**, `mcp_contract_tests` **78/78 PASS**; `mcp-cad-fea` (по `P5-T123`): **94/94 PASS** (`4` предсуществующих `#[ignore]`); `mcp-cad-physics`: **47/47**; `mcp-cad-viewer`: **14/14**;  
->   - **TS/Frontend-слой (по `P5-T122`)**: `npm run lint` (`tsc --noEmit`): **0** ошибок во всём проекте; `npm run build`: **PASS**;  
->   - Общий прогон `npm test` (по `P5-T124`, все **17** TS-сьютов из `package.json`): **223/223 PASS (`0 failed`, 100% PASS)**.
+>   - **TS/Frontend-слой (по `P5-T125`)**: `npm run lint` (`tsc --noEmit`): **0** ошибок во всём проекте; `npm run build`: **PASS**;  
+>   - Общий прогон `npm test` (по `P5-T125`, все **17** TS-сьютов из `package.json`): **224/224 PASS (`0 failed`, 100% PASS)**.
 
 ---
 
@@ -81,7 +81,7 @@
 | **P5-T122** | P5 TS Core | Защита от безусловной перезаписи `currentMesh` в `case 'cut_helical_groove'` (`profile_type === 'circular'`) при `basePrimitiveNode === null` в `evaluateFeatureTree` (`src/cad/primitives.ts`) | P5-T101 | S | `src/cad/` | ✅ DONE |
 | **P5-T123** | P5 High-Accuracy FEM | Стабилизация сходимости Ньютона–Рафсона во внешнем цикле Augmented Lagrangian самоконтакта трещин (`al_iter >= 1`) при `FaceSplitting` без Rayleigh-демпфирования в `solve_dynamic_hht_coupled_with_frames` / `CoupledAccuracyLevel::default_hht_options` (`dynamics.rs`, `coupled_sim.rs`) | P5-T57, P5-T104 | S | `mcp-cad-fea`, `mcp-cad-server` | ✅ DONE |
 | **P5-T124** | P5 Contract Hygiene | Строгая валидация JSON-типов и допустимых диапазонов опциональных параметров в Rust `sculpt_stroke` и `subdivide_mesh` (`crates/mcp-cad-server/src/tools/cad.rs:4830-5050`) вместо тихого фолбэка/зажима `.and_then(...)` | P5-T105 | S | `mcp-cad-server` | ✅ DONE |
-| **P5-T125** | P5 TS Materials / Dispatcher | Строгий парсинг `parseStrictFiniteNumber` (и проверка затенённых алиасов) для базовых физических параметров (`density`, `youngs_modulus_*`, `poissons_ratio`, `yield_strength_*`) в TS `normalizeMaterialSpec` / `define_material` (`src/cad/materials.ts`, `src/cad/mcp_dispatcher.ts`) | P5-T108 | S | `src/cad/` | 📋 TODO |
+| **P5-T125** | P5 TS Materials / Dispatcher | Строгий парсинг `parseStrictFiniteNumber` (и проверка затенённых алиасов) для базовых физических параметров (`density`, `youngs_modulus_*`, `poissons_ratio`, `yield_strength_*`) в TS `normalizeMaterialSpec` / `define_material` (`src/cad/materials.ts`, `src/cad/mcp_dispatcher.ts`) | P5-T108 | S | `src/cad/` | ✅ DONE |
 | **P5-T126** | P5 Core | Синхронизация верхней границы `pressure_angle_deg` (`< 90.0` вместо `< 89.0`) в `create_spur_gear_with_settings` (`crates/mcp-cad-core/src/primitives.rs:2345`) с контрактом `(0.0, 90.0)` в `cad.rs` | P5-T110 | S | `mcp-cad-core` | 📋 TODO |
 | **P5-T127** | P5 Contract Hygiene | Строгая валидация JSON-типов и непустых строк (`part_id`, `quality`, `chord_tolerance`, `angular_tolerance_deg`, `max_edge_length`) в Rust `tessellate_part` (`crates/mcp-cad-server/src/tools/cad.rs:3196-3230`) | P5-T111 | S | `mcp-cad-server` | 📋 TODO |
 | **P5-T128** | P5 TS Dispatcher | Строгая проверка строкового типа ненулевого `angle_unit` (вместо `String(params.angle_unit ?? 'deg')`) в TS `sweep_joint` (`src/cad/mcp_dispatcher.ts`) в паритете с Rust `physics.rs` | P5-T115 | S | `src/cad/` | 📋 TODO |
@@ -91,6 +91,8 @@
 | **P5-T132** | P5 Contract / FEA | Разделение `FeaError::SolverConvergenceFailed` для нелинейных итераций Ньютона–Рафсона (`dynamics.rs`, `contact.rs`) и линейных итеративных решателей (`solver.rs`, `sparse_solver.rs`): сейчас несходимость Ньютона в `bake_coupled_simulation` сообщается как «Linear solver failed to converge» с неверной подсказкой (`error.rs:35`, `crates/mcp-cad-server/src/error.rs:613-617`) | — | S | `mcp-cad-fea`, `mcp-cad-server` | 📋 TODO |
 | **P5-T133** | P5 Contract Hygiene | Строгая валидация JSON-типов и диапазонов при редактировании узлов `SculptStroke` / `SubdivideMesh` в Rust `modify_feature` (`crates/mcp-cad-server/src/tools/cad.rs:2297-2400`: мягкое `.and_then(...)` и молчаливый `.clamp(...)` для `iterations`, `smooth_factor`, `strength`, `radial_count` и др.) в паритете с `P5-T124` | P5-T124 | S | `mcp-cad-server` | 📋 TODO |
 | **P5-T134** | P5 TS Dispatcher | Строгая валидация типов и диапазонов параметров TS `sculpt_stroke` / `subdivide_mesh` (`src/cad/mcp_dispatcher.ts:2810-2830`: `Number(...)`/`Boolean(...)`/`String(...)` без проверки, `Math.max(1, ...)` вместо отказа для `radial_count`) в паритете с Rust `P5-T124` | P5-T124 | S | `src/cad/` | 📋 TODO |
+| **P5-T135** | P5 TS Materials | Строгая валидация PBR-полей материала (`colorHex`/`color_hex` как HEX-строка, `roughness`/`metalness` в `[0, 1]`, допустимый `category`) в TS `normalizeMaterialSpec` / `validateMaterialSpec` / `define_material` (`src/cad/materials.ts`, `src/cad/mcp_dispatcher.ts`) вместо мягкого `String(...)`/`Number(...)` | P5-T125 | S | `src/cad/` | 📋 TODO |
+| **P5-T136** | P5 Contract Hygiene | Корректная диагностика неверного JSON-типа (`Invalid '<ключ>'` вместо `Missing required argument '<ключ>'`) для `id`, `young_modulus_gpa`, `poisson_ratio`, `yield_strength_mpa`, `density_kg_m3` в Rust `define_material` (`crates/mcp-cad-server/src/tools/cad.rs`) | P5-T125 | S | `mcp-cad-server` | 📋 TODO |
 | **P6-T1** | P6 Single Engine | Расширение HTTP/Binary/SSE API в `crates/mcp-cad-server` (`GET /api/state`, `GET /api/events`, `GET /api/parts/:id/mesh`, `GET /api/parts/:id/fea-field`, `POST /api/physics/step`, `GET /api/physics/trajectory`, `POST /api/parts/import-stl-bytes`) и проксирование в `server.ts` | P5-T90 | M | `mcp-cad-server`, `server.ts` | 📋 TODO |
 | **P6-T2** | P6 Single Engine | Перевод моделирования, DAG, CSG, параметрических пресетов и STL I/O в Web Studio на Rust API (отказ от `src/cad/primitives.ts` и `src/cad/csg_bsp.ts`) | P6-T1 | M | `src/App.tsx`, `src/cad/`, `src/components/` | 📋 TODO |
 | **P6-T3** | P6 Single Engine | Перевод линейного/нелинейного МКЭ и тепловой карты напряжений во вьюпорте на Rust API (`run_fea_analysis` + `/api/parts/:id/fea-field`, отказ от `src/cad/fea_solver.ts`) | P6-T1 | M | `src/App.tsx`, `src/cad/`, `src/components/` | 📋 TODO |
@@ -280,18 +282,6 @@
 
 ---
 
-#### P5-T125 [S]: Строгий парсинг базовых физических параметров (`density`, `youngs_modulus_*`, `poissons_ratio`, `yield_strength_*`) в TS `normalizeMaterialSpec` / `define_material`
-- **Проблема**:
-  Выявлено при аудите `src/cad/materials.ts` и `src/cad/mcp_dispatcher.ts` в ходе `P5-T108`: базовые физические поля (`density_kg_m3`/`density`, `youngs_modulus_*`/`young_modulus_*`, `poissons_ratio`/`poisson_ratio`, `yield_strength_*`) продолжают использовать мягкое приведение `Number(...)` и короткое замыкание цепочек `??`/`!= null`, из-за чего булевы значения (`density_kg_m3: true` → `1`, `yield_strength_mpa: true` → `1 МПа`) проходят проверку `> 0`, а затенённые алиасы с невалидным типом (`youngs_modulus_pa: 200e9, youngs_modulus_gpa: "bad"`) молча игнорируются (до вывода TS-копии в `P6-T7`/`P6-T8`).
-- **Что сделать**:
-  1. Перевести базовые физические параметры и их алиасы в `normalizeMaterialSpec` (`src/cad/materials.ts`) и `define_material` (`src/cad/mcp_dispatcher.ts`) на строгий парсер `parseStrictFiniteNumber` с проверкой всех ненулевых алиасов до приоритезации.
-  2. Добавить unit-тест в `src/cad/cad_engine.test.ts`.
-- **Критерии приёмки**:
-  - [ ] Булевы, нечисловые и пустые ненулевые значения (вкл. затенённые алиасы) для базовых физических параметров в TS `normalizeMaterialSpec` и `define_material` отклоняются без молчаливого приведения через `Number(...)`.
-- **Компонент**: `src/cad/materials.ts`, `src/cad/mcp_dispatcher.ts`, `src/cad/cad_engine.test.ts`
-
----
-
 #### P5-T126 [S]: Синхронизация верхней границы `pressure_angle_deg` (`< 90.0` вместо `< 89.0`) в `create_spur_gear_with_settings` (`primitives.rs:2345`)
 - **Проблема**:
   Выявлено при работе над `P5-T110`: серверный контракт в `cad.rs` (`add_feature_primitive`, `modify_feature`, `check_gear_strength`) и `MCP_API_REFERENCE.md` определяет допустимый диапазон угла зацепления `0.0 < pressure_angle_deg < 90.0`, однако в `crates/mcp-cad-core/src/primitives.rs:2345` (`create_spur_gear_with_settings`) проверка задана как `pressure_angle_deg > 0.0 && pressure_angle_deg < 89.0`, из-за чего граничные значения `[89.0, 90.0)` при генерации меша молча откатываются к `20.0°`.
@@ -400,6 +390,30 @@
 - **Критерии приёмки**:
   - [ ] Невалидные по типу или вне диапазона ненулевые аргументы TS `sculpt_stroke` / `subdivide_mesh` отклоняются с ошибкой без молчаливого приведения.
 - **Компонент**: `src/cad/mcp_dispatcher.ts`, `src/cad/__tests__/sculpt_engine.test.ts`
+
+---
+
+#### P5-T135 [S]: Строгая валидация PBR-полей материала (`colorHex`, `roughness`, `metalness`, `category`) в TS `normalizeMaterialSpec` / `define_material`
+- **Проблема**:
+  Выявлено в ходе `P5-T125`: после перевода физических параметров материала на строгий парсер визуальные поля в `normalizeMaterialSpec` (`src/cad/materials.ts`) по-прежнему приводятся мягко: `colorHex: String(raw.colorHex ?? raw.color_hex ?? '#7a8a9e')`, `roughness: Number(raw.roughness)`, `metalness: Number(raw.metalness)`, `category: raw.category as MaterialSpec['category']`; `validateMaterialSpec` эти поля не проверяет. В TS `define_material` (`src/cad/mcp_dispatcher.ts`) `colorHex: String(params.color_hex || '#7a8a9e')`. В результате `color_hex: 123` сохраняется как `"123"`, `color_hex: true` — как `"true"`, `roughness: true` — как `1`, `roughness: 'abc'` — как `NaN` (материал считается валидным и попадает в каталог/вьюпорт).
+- **Что сделать**:
+  1. Проверять `colorHex`/`color_hex` как строку формата `#RRGGBB` (или `#RGB`), `roughness`/`metalness` — строгим парсером с диапазоном `[0, 1]`, `category` — по допустимому перечислению; добавить проверки в `validateMaterialSpec` и явный отказ `INVALID_ARGUMENT` в `define_material`.
+  2. Добавить unit-тест в `src/cad/cad_engine.test.ts`.
+- **Критерии приёмки**:
+  - [ ] Невалидные по типу/формату/диапазону ненулевые PBR-поля в TS `normalizeMaterialSpec` и `define_material` отклоняются без молчаливого приведения.
+- **Компонент**: `src/cad/materials.ts`, `src/cad/mcp_dispatcher.ts`, `src/cad/cad_engine.test.ts`
+
+---
+
+#### P5-T136 [S]: Корректная диагностика неверного JSON-типа обязательных аргументов Rust `define_material` (`cad.rs`)
+- **Проблема**:
+  Выявлено при сверке паритета в ходе `P5-T125`: Rust `define_material` (`crates/mcp-cad-server/src/tools/cad.rs`, функция `define_material`) читает обязательные `id`, `young_modulus_gpa`, `poisson_ratio`, `yield_strength_mpa` и `density_kg_m3` через `.and_then(|v| v.as_str()/as_f64()).ok_or_else(|| Missing required argument ...)`. Значение неверного JSON-типа (`density_kg_m3: "7850"`, `young_modulus_gpa: true`, `id: 42`) отклоняется, но с вводящим в заблуждение сообщением `Missing required argument '<ключ>'`, хотя аргумент передан; атрибуция ошибки агенту указывает на отсутствие поля, а не на неверный тип.
+- **Что сделать**:
+  1. Разделить случаи «аргумент отсутствует/`null`» и «неверный тип» (через `parse_opt_f64_strict` / `parse_opt_str_strict` + явная проверка обязательности) с сообщением `Invalid '<ключ>': must be a number` / `must be a string`.
+  2. Добавить unit- и JSON-RPC контрактные тесты в `cad.rs` и `crates/mcp-cad-server/tests/mcp_contract_tests.rs`.
+- **Критерии приёмки**:
+  - [ ] Неверный JSON-тип обязательных аргументов `define_material` отклоняется с `INVALID_ARGUMENT` и сообщением о неверном типе (а не об отсутствии аргумента), без регистрации материала.
+- **Компонент**: `crates/mcp-cad-server/src/tools/cad.rs`, `crates/mcp-cad-server/tests/mcp_contract_tests.rs`
 
 ---
 
@@ -738,4 +752,5 @@
 | **P5-T122** | P5 TS Core | Ограничение быстрого пути `createHelicalDrillMesh` в `case 'cut_helical_groove'` функции `evaluateFeatureTree` (`src/cad/primitives.ts`) условием `basePrimitiveNode?.type === 'cylinder' \|\| (profileType === 'circular' && currentMesh === null && pendingHoles.length === 0)`, чтобы круговая канавка не заменяла трансформированную, CSG или не-цилиндрическую геометрию новым сверлом в `(0, 0, 0)` + тест `verifies P5-T122` в `src/cad/cad_engine.test.ts` (`npm test`: `223/223 PASS`, `npm run lint`: `0` ошибок, `npm run build`: PASS); заведена задача `P5-T130` | §4.2, §7 | [`P5-T122-report.md`](docs/agent_tasks/P5-T122-report.md) |
 | **P5-T123** | P5 High-Accuracy FEM | Стабилизация внешнего цикла Augmented Lagrangian самоконтакта берегов трещин в `solve_dynamic_hht_coupled_with_frames` (`crates/mcp-cad-fea/src/dynamics.rs`: приём допустимой по проникновению итерации без эскалации `eps_n` при застое множителей и откат к последней допустимой итерации AL при несходимости Ньютона на `al_iter >= 1`) и лёгкое Rayleigh-демпфирование по умолчанию (`c_M = 60 1/с`, `c_K = 2e-5 с`) для `fracture_topology_mode: "face_splitting"` в `bake_coupled_simulation` (`apply_face_splitting_default_damping`, `coupled_sim.rs`) + сквозной тест полного цикла раскрытие→смыкание `test_mcp_p5_t123_face_splitting_full_open_close_cycle_converges_without_rayleigh` и unit-тест `test_p5_t123_face_splitting_default_rayleigh_damping` (`mcp-cad-fea`: `94/94 PASS`, `--lib`: `106/106 PASS`, `mcp_contract_tests`: `77/77 PASS`, workspace `clippy`: `0` предупреждений, `npm test`: `223/223 PASS`); заведены задачи `P5-T131`, `P5-T132` | §4.3, §7 | [`P5-T123-report.md`](docs/agent_tasks/P5-T123-report.md) |
 | **P5-T124** | P5 Contract Hygiene | Строгая валидация аргументов Rust `sculpt_stroke` / `subdivide_mesh` (`crates/mcp-cad-server/src/tools/cad.rs`): обязательный непустой `part_id` (`require_nonempty_part_id`), `parse_opt_f64_strict` / `parse_opt_u64_strict` / `parse_opt_bool_strict` / `parse_opt_str_strict` для всех опциональных параметров (с проверкой обоих алиасов `radius`/`radius_mm` и `dyntopo_constant_detail`/`dyntopo_constant_mm`), отказ вместо `.clamp(...)` для `iterations` вне `1..=3` и `radial_count` вне `1..=32`, `> 0` для `dyntopo_split_factor`/`dyntopo_collapse_factor`, строгий разбор `points[i].position/normal/delta` (`parse_sculpt_point_vec3`), атрибуция `param` для `brush`/`falloff`/`dyntopo_mode`, `minimum`/`maximum` в JSON-схемах `tools/list`; тесты `test_p5_t124_sculpt_stroke_and_subdivide_mesh_strict_validation` и `test_mcp_p5_t124_sculpt_stroke_and_subdivide_mesh_strict_validation_contract` | §4.3, §7 | [`P5-T124-report.md`](docs/agent_tasks/P5-T124-report.md) |
+| **P5-T125** | P5 TS Materials / Dispatcher | Строгий парсинг базовых физических параметров материала через `parseStrictFiniteNumber` / `resolveOptionalStrictNumberGroup` в TS `normalizeMaterialSpec` (`src/cad/materials.ts`: `density`, `youngs_modulus_*`/`young_modulus_*`, `poissons_ratio`/`poisson_ratio`, `yield_strength_*`) и локальный резолвер `resolveStrictMaterialNumber` в TS `define_material` (`src/cad/mcp_dispatcher.ts`, отказ `INVALID_ARGUMENT: Invalid '<ключ>': must be a finite number`) с проверкой всех ненулевых (вкл. затенённые) алиасов и сохранением приоритетов + тест `verifies P5-T125` в `src/cad/cad_engine.test.ts` (`npm test`: `224/224 PASS`, `npm run lint`: `0` ошибок, `npm run build`: PASS); заведены задачи `P5-T135`, `P5-T136` | §5, §7 | [`P5-T125-report.md`](docs/agent_tasks/P5-T125-report.md) |
 | **TS-FIX-01** | TS Suite | Синхронизация числа пресетов МКЭ (5) и импортов типов в `src/cad/{cad_engine.test.ts, primitives.ts}` | §7 | — |

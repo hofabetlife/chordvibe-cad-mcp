@@ -384,30 +384,59 @@ export function assertValidMaterialSpec(mat: MaterialSpec): void {
 export function normalizeMaterialSpec(
   raw: Partial<MaterialSpec> & Record<string, unknown>
 ): MaterialSpec {
-  const density = Number(raw.density ?? raw.density_kg_m3 ?? 7850);
-  const youngsModulus =
-    raw.youngsModulus != null
-      ? Number(raw.youngsModulus)
-      : raw.youngs_modulus_pa != null
-        ? Number(raw.youngs_modulus_pa)
-        : raw.young_modulus_pa != null
-          ? Number(raw.young_modulus_pa)
-          : raw.youngs_modulus_gpa != null
-            ? Number(raw.youngs_modulus_gpa) * 1e9
-            : raw.young_modulus_gpa != null
-              ? Number(raw.young_modulus_gpa) * 1e9
-              : 205e9;
-  const poissonsRatio = Number(
-    raw.poissonsRatio ?? raw.poissons_ratio ?? raw.poisson_ratio ?? 0.29
+  const parseStrictFiniteNumber = (val: unknown): number => {
+    if (typeof val === 'number') return val;
+    if (typeof val === 'string' && val.trim().length > 0) return Number(val);
+    return Number.NaN;
+  };
+
+  // Validate every non-null alias in the group before applying precedence so shadowed invalid types fail validation
+  const resolveOptionalStrictNumberGroup = (
+    entries: Array<{ value: unknown; scale?: number }>,
+    fallback: number
+  ): number => {
+    let chosen: number | undefined;
+    for (const entry of entries) {
+      if (entry.value === undefined || entry.value === null) continue;
+      const parsed = parseStrictFiniteNumber(entry.value);
+      if (!Number.isFinite(parsed)) {
+        return Number.NaN;
+      }
+      if (chosen === undefined) {
+        chosen = parsed * (entry.scale ?? 1);
+      }
+    }
+    return chosen ?? fallback;
+  };
+
+  // P5-T125: base physical parameters use the same strict parser as the nonlinear group
+  // (no `Number(true) === 1` coercion, shadowed invalid aliases are not silently ignored).
+  const density = resolveOptionalStrictNumberGroup(
+    [{ value: raw.density }, { value: raw.density_kg_m3 }],
+    7850
   );
-  const yieldStrength =
-    raw.yieldStrength != null
-      ? Number(raw.yieldStrength)
-      : raw.yield_strength_pa != null
-        ? Number(raw.yield_strength_pa)
-        : raw.yield_strength_mpa != null
-          ? Number(raw.yield_strength_mpa) * 1e6
-          : 250e6;
+  const youngsModulus = resolveOptionalStrictNumberGroup(
+    [
+      { value: raw.youngsModulus },
+      { value: raw.youngs_modulus_pa },
+      { value: raw.young_modulus_pa },
+      { value: raw.youngs_modulus_gpa, scale: 1e9 },
+      { value: raw.young_modulus_gpa, scale: 1e9 },
+    ],
+    205e9
+  );
+  const poissonsRatio = resolveOptionalStrictNumberGroup(
+    [{ value: raw.poissonsRatio }, { value: raw.poissons_ratio }, { value: raw.poisson_ratio }],
+    0.29
+  );
+  const yieldStrength = resolveOptionalStrictNumberGroup(
+    [
+      { value: raw.yieldStrength },
+      { value: raw.yield_strength_pa },
+      { value: raw.yield_strength_mpa, scale: 1e6 },
+    ],
+    250e6
+  );
 
   let failureMode: MaterialFailureMode = 'ductile';
   let defaultsMode: MaterialFailureMode = 'ductile';
@@ -433,31 +462,6 @@ export function normalizeMaterialSpec(
     }
   }
   const defaults = deriveNonlinearMaterialDefaults(youngsModulus, yieldStrength, defaultsMode);
-
-  const parseStrictFiniteNumber = (val: unknown): number => {
-    if (typeof val === 'number') return val;
-    if (typeof val === 'string' && val.trim().length > 0) return Number(val);
-    return Number.NaN;
-  };
-
-  // Validate every non-null alias in the group before applying precedence so shadowed invalid types fail validation
-  const resolveOptionalStrictNumberGroup = (
-    entries: Array<{ value: unknown; scale?: number }>,
-    fallback: number
-  ): number => {
-    let chosen: number | undefined;
-    for (const entry of entries) {
-      if (entry.value === undefined || entry.value === null) continue;
-      const parsed = parseStrictFiniteNumber(entry.value);
-      if (!Number.isFinite(parsed)) {
-        return Number.NaN;
-      }
-      if (chosen === undefined) {
-        chosen = parsed * (entry.scale ?? 1);
-      }
-    }
-    return chosen ?? fallback;
-  };
 
   const ultimateStrengthPa = resolveOptionalStrictNumberGroup(
     [

@@ -1566,20 +1566,55 @@ export function executeMcpToolOnEngineState(
         }
         resolvedName = trimmedName;
       }
-      const density = Number(params.density_kg_m3 ?? params.density ?? 7850);
-      const E_gpa = Number(params.youngs_modulus_gpa ?? params.young_modulus_gpa ?? 205);
-      const E_pa =
-        params.youngs_modulus_pa !== undefined && params.youngs_modulus_pa !== null
-          ? Number(params.youngs_modulus_pa)
-          : params.young_modulus_pa !== undefined && params.young_modulus_pa !== null
-            ? Number(params.young_modulus_pa)
-            : E_gpa * 1e9;
-      const nu = Number(params.poissons_ratio ?? params.poisson_ratio ?? 0.29);
-      const yieldMpa = Number(params.yield_strength_mpa ?? 350);
-      const yieldPa =
-        params.yield_strength_pa !== undefined && params.yield_strength_pa !== null
-          ? Number(params.yield_strength_pa)
-          : yieldMpa * 1e6;
+      // P5-T125: strict parsing of base physical parameters. Every non-null alias is
+      // validated before precedence is applied, so booleans (`Number(true) === 1`),
+      // empty/non-numeric strings and invalid shadowed aliases are rejected explicitly.
+      const resolveStrictMaterialNumber = (
+        entries: Array<{ key: string; scale?: number }>,
+        fallback: number
+      ): number => {
+        let chosen: number | undefined;
+        for (const { key, scale } of entries) {
+          const rawValue = (params as Record<string, unknown>)[key];
+          if (rawValue === undefined || rawValue === null) continue;
+          let parsed = Number.NaN;
+          if (typeof rawValue === 'number') {
+            parsed = rawValue;
+          } else if (typeof rawValue === 'string' && rawValue.trim().length > 0) {
+            parsed = Number(rawValue);
+          }
+          if (!Number.isFinite(parsed)) {
+            throw new Error(
+              `INVALID_ARGUMENT: Invalid '${key}': must be a finite number`
+            );
+          }
+          if (chosen === undefined) {
+            chosen = parsed * (scale ?? 1);
+          }
+        }
+        return chosen ?? fallback;
+      };
+      const density = resolveStrictMaterialNumber(
+        [{ key: 'density_kg_m3' }, { key: 'density' }],
+        7850
+      );
+      const E_pa = resolveStrictMaterialNumber(
+        [
+          { key: 'youngs_modulus_pa' },
+          { key: 'young_modulus_pa' },
+          { key: 'youngs_modulus_gpa', scale: 1e9 },
+          { key: 'young_modulus_gpa', scale: 1e9 },
+        ],
+        205e9
+      );
+      const nu = resolveStrictMaterialNumber(
+        [{ key: 'poissons_ratio' }, { key: 'poisson_ratio' }],
+        0.29
+      );
+      const yieldPa = resolveStrictMaterialNumber(
+        [{ key: 'yield_strength_pa' }, { key: 'yield_strength_mpa', scale: 1e6 }],
+        350e6
+      );
 
       if (
         !Number.isFinite(density) ||

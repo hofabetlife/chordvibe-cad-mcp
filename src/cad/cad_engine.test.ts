@@ -3207,7 +3207,8 @@ describe('MCP-CAD Core Geometry & Topological Verification Suite', () => {
           yield_strength_mpa: 350,
           density_kg_m3: 7850,
         }),
-      /positive density, youngs_modulus, and yield_strength/
+      // P5-T125: non-finite values are now rejected by the strict parser with an explicit field name
+      /INVALID_ARGUMENT: Invalid 'youngs_modulus_pa': must be a finite number/
     );
 
     // 5. TS define_material succeeds with valid canonical Rust keys and brittle failure_mode
@@ -11285,6 +11286,154 @@ describe('MCP-CAD Core Geometry & Topological Verification Suite', () => {
       Math.abs(standaloneDrill.volume - drill.volume) < 1e-9,
       'Standalone circular groove on an empty part must still create the drill mesh'
     );
+  });
+
+  it('verifies P5-T125: normalizeMaterialSpec and define_material strictly parse base physical parameters (density, youngs_modulus_*, poissons_ratio, yield_strength_*) including shadowed aliases', () => {
+    const baseRaw = {
+      id: 'p5_t125_mat',
+      name: 'Alloy P5-T125',
+      youngs_modulus_gpa: 210,
+      poissons_ratio: 0.3,
+      yield_strength_mpa: 350,
+      density_kg_m3: 7850,
+    };
+    const invalidTokens: unknown[] = ['', '   ', 'abc', true, false, {}, [], Number.NaN, Number.POSITIVE_INFINITY];
+
+    // 1. normalizeMaterialSpec: every base alias rejects booleans / empty / non-numeric values
+    const baseFieldExpectations: Array<[string, RegExp]> = [
+      ['density', /density/],
+      ['density_kg_m3', /density/],
+      ['youngsModulus', /youngsModulus/],
+      ['youngs_modulus_pa', /youngsModulus/],
+      ['young_modulus_pa', /youngsModulus/],
+      ['youngs_modulus_gpa', /youngsModulus/],
+      ['young_modulus_gpa', /youngsModulus/],
+      ['poissonsRatio', /poissonsRatio/],
+      ['poissons_ratio', /poissonsRatio/],
+      ['poisson_ratio', /poissonsRatio/],
+      ['yieldStrength', /yieldStrength/],
+      ['yield_strength_pa', /yieldStrength/],
+      ['yield_strength_mpa', /yieldStrength/],
+    ];
+    for (const [field, errorPattern] of baseFieldExpectations) {
+      for (const badVal of invalidTokens) {
+        const spec = normalizeMaterialSpec({ ...baseRaw, [field]: badVal });
+        assert.equal(
+          validateMaterialSpec(spec).valid,
+          false,
+          `Expected normalizeMaterialSpec to reject ${field}=${JSON.stringify(badVal)}`
+        );
+        assert.throws(() => assertValidMaterialSpec(spec), errorPattern);
+      }
+    }
+
+    // 2. Shadowed invalid aliases are no longer silently ignored
+    const shadowedCases: Array<[Record<string, unknown>, RegExp]> = [
+      [{ density: 7850, density_kg_m3: 'bad' }, /density/],
+      [{ youngs_modulus_pa: 200e9, youngs_modulus_gpa: 'bad' }, /youngsModulus/],
+      [{ youngsModulus: 200e9, young_modulus_pa: true }, /youngsModulus/],
+      [{ poissonsRatio: 0.3, poisson_ratio: '' }, /poissonsRatio/],
+      [{ yield_strength_pa: 350e6, yield_strength_mpa: {} }, /yieldStrength/],
+    ];
+    for (const [overrideFields, errorPattern] of shadowedCases) {
+      const spec = normalizeMaterialSpec({ ...baseRaw, ...overrideFields });
+      assert.throws(() => assertValidMaterialSpec(spec), errorPattern);
+    }
+
+    // 3. Valid numbers, numeric strings, null fallbacks and alias precedence are preserved
+    const numericStrings = normalizeMaterialSpec({
+      ...baseRaw,
+      density_kg_m3: ' 2700 ',
+      youngs_modulus_gpa: '70',
+      poissons_ratio: '0.33',
+      yield_strength_mpa: '275',
+    });
+    assert.equal(validateMaterialSpec(numericStrings).valid, true);
+    assert.equal(numericStrings.density, 2700);
+    assert.equal(numericStrings.youngsModulus, 70e9);
+    assert.equal(numericStrings.poissonsRatio, 0.33);
+    assert.equal(numericStrings.yieldStrength, 275e6);
+
+    const precedence = normalizeMaterialSpec({
+      ...baseRaw,
+      density: 7800,
+      youngs_modulus_pa: 190e9,
+      yield_strength_pa: 300e6,
+    });
+    assert.equal(precedence.density, 7800);
+    assert.equal(precedence.youngsModulus, 190e9);
+    assert.equal(precedence.yieldStrength, 300e6);
+
+    const nullFallbacks = normalizeMaterialSpec({
+      id: 'p5_t125_null',
+      density: null,
+      youngs_modulus_pa: null,
+      poissons_ratio: null,
+      yield_strength_pa: null,
+    } as Record<string, unknown>);
+    assert.equal(validateMaterialSpec(nullFallbacks).valid, true);
+    assert.equal(nullFallbacks.density, 7850);
+    assert.equal(nullFallbacks.youngsModulus, 205e9);
+    assert.equal(nullFallbacks.poissonsRatio, 0.29);
+    assert.equal(nullFallbacks.yieldStrength, 250e6);
+
+    const makeBaseState = (): EngineStateSnapshot => ({
+      parts: [],
+      selectedPartId: '',
+      joints: [],
+      materials: [...DEFAULT_MATERIALS],
+      feaResult: null,
+      physicsFrames: [],
+      quality: 'standard',
+      renderMode: 'shaded',
+    });
+
+    // 4. TS define_material rejects invalid base parameters (incl. shadowed aliases) with INVALID_ARGUMENT
+    const dispatcherKeys = [
+      'density_kg_m3',
+      'density',
+      'youngs_modulus_pa',
+      'young_modulus_pa',
+      'youngs_modulus_gpa',
+      'young_modulus_gpa',
+      'poissons_ratio',
+      'poisson_ratio',
+      'yield_strength_pa',
+      'yield_strength_mpa',
+    ];
+    for (const key of dispatcherKeys) {
+      for (const badVal of [true, false, '', '   ', 'abc', {}, [], Number.NaN]) {
+        const state = makeBaseState();
+        const beforeCount = state.materials.length;
+        assert.throws(
+          () =>
+            executeMcpToolOnEngineState(state, 'define_material', {
+              ...baseRaw,
+              [key]: badVal,
+            }),
+          new RegExp(`INVALID_ARGUMENT: Invalid '${key}': must be a finite number`),
+          `Expected define_material to reject ${key}=${JSON.stringify(badVal)}`
+        );
+        assert.equal(state.materials.length, beforeCount);
+      }
+    }
+
+    // 5. Valid define_material keeps precedence (pa over gpa, density_kg_m3 over density) and numeric strings
+    const { nextState, response } = executeMcpToolOnEngineState(makeBaseState(), 'define_material', {
+      ...baseRaw,
+      density: 1000,
+      youngs_modulus_pa: 190e9,
+      yield_strength_mpa: '400',
+    });
+    assert.equal(response.density_kg_m3, 7850);
+    assert.equal(response.youngs_modulus_gpa, 190);
+    assert.equal(response.yield_strength_mpa, 400);
+    const stored = nextState.materials.find((m) => m.id === 'p5_t125_mat');
+    assert.ok(stored);
+    assert.equal(stored?.density, 7850);
+    assert.equal(stored?.youngsModulus, 190e9);
+    assert.equal(stored?.poissonsRatio, 0.3);
+    assert.equal(stored?.yieldStrength, 400e6);
   });
 });
 
