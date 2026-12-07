@@ -306,7 +306,9 @@ graph TD
    - Любая ошибка параметров возвращается как `Result<T, CadError / ServerError>` и преобразуется в структурированный JSON `ErrorEnvelope`.
 2. **Чистота потока `stdout` в режиме `stdio`**:
    - В режиме `--mode stdio` поток `stdout` используется **исключительно** для сообщений JSON-RPC 2.0. Любой вывод логов (`tracing`, `eprintln!`) направляется строго в `std::io::stderr`.
-3. **Статус автоматического тестирования (актуализировано в `P5-T122` от 07.12.2026)**:
+3. **Статус автоматического тестирования (актуализировано в `P5-T123` от 07.12.2026)**:
+   - **Проверено в `P5-T123` (стабилизация внешнего цикла Augmented Lagrangian самоконтакта трещин в `solve_dynamic_hht_coupled_with_frames` (`crates/mcp-cad-fea/src/dynamics.rs`) и Rayleigh-демпфирование по умолчанию `c_M = 60 1/с`, `c_K = 2e-5 с` для `fracture_topology_mode: "face_splitting"` в `bake_coupled_simulation` (`crates/mcp-cad-server/src/tools/coupled_sim.rs`); сквозной тест полного цикла раскрытие→смыкание в `mcp_contract_tests.rs`):**
+     - `cargo test -p mcp-cad-fea --no-fail-fast`: **94/94 PASS** (`4` предсуществующих `#[ignore]`); `cargo test -p mcp-cad-server --lib`: **106/106 PASS**; `--test mcp_contract_tests`: **77/77 PASS**; `gear_kinematic_test`: **2/3** (предсуществующее падение, `P5-T131`); `cargo clippy --workspace --all-targets -- -D warnings`: **0** предупреждений; `npm test`: **223/223 PASS**.
    - **Проверено в `P5-T122` (быстрый путь `createHelicalDrillMesh` в `case 'cut_helical_groove'` функции `evaluateFeatureTree` (`src/cad/primitives.ts`) ограничен нетрансформированным корнем `cylinder` или пустой деталью; тест `verifies P5-T122` в `src/cad/cad_engine.test.ts`; Rust-код не менялся):**
      - `npm test` (все **17** TypeScript-сьютов из `package.json` `"test"`): **223/223 PASS** (`0 failed`); `npm run lint` (`tsc --noEmit`): **0** ошибок; `npm run build` (`vite build`): **PASS** (`0` ошибок).
    - **Проверено в `P5-T121` (сброс `basePrimitiveNode = null` при ненулевых `position`/`rotation_deg` корневого примитива в `evaluateFeatureTree` (`src/cad/primitives.ts`) и тест `verifies P5-T121` в `src/cad/cad_engine.test.ts`; Rust-код не менялся):**

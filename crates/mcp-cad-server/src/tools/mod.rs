@@ -1931,7 +1931,7 @@ pub fn list_tools() -> Vec<ToolDefinition> {
                     "fracture_topology_mode": {
                         "type": "string",
                         "enum": ["element_erosion", "face_splitting"],
-                        "description": "Topological fracture mode when enable_fracture is true: 'element_erosion' (default, removes failed elements with D >= D_erode) or 'face_splitting' (severs aligned interior faces across crack banks with zero eroded mass and unilateral crack self-contact)"
+                        "description": "Topological fracture mode when enable_fracture is true: 'element_erosion' (default, removes failed elements with D >= D_erode) or 'face_splitting' (severs aligned interior faces across crack banks with zero eroded mass and unilateral crack self-contact; 'face_splitting' automatically applies light Rayleigh damping c_M = 60 1/s, c_K = 2e-5 s to keep the crack open/close cycle convergent)"
                     },
                     "face_split_normal_alignment": {
                         "type": "number",

@@ -6285,6 +6285,20 @@ where
                 let max_crack_al_iters = if any_crack_stencils { 16usize } else { 1usize };
                 let mut prev_crack_al_pen = f64::INFINITY;
                 let mut prev_crack_rel_lam = f64::INFINITY;
+                // Last Augmented Lagrangian iterate whose Newton solve converged with crack-bank
+                // self-penetration within `crack_max_penetration_tol` (`P5-T123`). Used as a
+                // fallback when a later Uzawa multiplier update drives Newton into active-set
+                // chattering (non-convergent cycling across contact switches), instead of
+                // rejecting an already admissible time step with `SolverConvergenceFailed`.
+                #[allow(clippy::type_complexity)]
+                let mut al_admissible_snapshot: Option<(
+                    Vec<Vec<f64>>,
+                    Vec<Vec<f64>>,
+                    Vec<Vec<f64>>,
+                    Vec<f64>,
+                    Vec<f64>,
+                    Vec<f64>,
+                )> = None;
 
                 for al_iter in 0..max_crack_al_iters {
                     converged = false;
@@ -7140,6 +7154,26 @@ where
                     }
                     } // end Newton loop
 
+                    if !converged && al_iter >= 1 {
+                        if let Some((u_s, v_s, a_s, q_s, qd_s, qdd_s)) =
+                            al_admissible_snapshot.take()
+                        {
+                            // `final_*` force/state buffers and `final_crack_*` telemetry still hold
+                            // the values of the admissible AL iterate (they are only overwritten on
+                            // Newton convergence), so restoring its kinematics is sufficient.
+                            u_trial = u_s;
+                            v_trial = v_s;
+                            a_trial = a_s;
+                            q_trial = q_s;
+                            q_dot_trial = qd_s;
+                            q_ddot_trial = qdd_s;
+                            dof_sys.refresh_pilot_weights(&bodies, &q_trial);
+                            converged = true;
+                            crack_pen_converged = true;
+                            break;
+                        }
+                    }
+
                     if !converged || !any_crack_stencils {
                         break;
                     }
@@ -7212,6 +7246,23 @@ where
                         && al_iter >= 2
                         && rel_lam > 1e-2
                         && rel_lam > 0.65 * prev_crack_rel_lam;
+                    if pen_ok && lam_stalled {
+                        // Penetration is already admissible and the Uzawa multipliers stagnate
+                        // (active-set chattering of closing crack banks): escalating `eps_n` would
+                        // only ill-condition the tangent without improving the constraint, so
+                        // accept the current admissible iterate (`P5-T123`).
+                        break;
+                    }
+                    if pen_ok {
+                        al_admissible_snapshot = Some((
+                            u_trial.clone(),
+                            v_trial.clone(),
+                            a_trial.clone(),
+                            q_trial.clone(),
+                            q_dot_trial.clone(),
+                            q_ddot_trial.clone(),
+                        ));
+                    }
                     if pen_stalled || lam_stalled {
                         let mult = if pen_stalled { 3.0 } else { 2.0 };
                         for body in &mut bodies {

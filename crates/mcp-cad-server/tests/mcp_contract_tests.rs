@@ -13328,6 +13328,174 @@ async fn test_mcp_p5_t104_face_splitting_options_and_telemetry_contract() {
     assert!(part_frame["crack_self_contact_force_n"].is_number());
 }
 
+/// verifies P5-T123: full crack open -> close cycle through `bake_coupled_simulation` in
+/// `fracture_topology_mode: "face_splitting"` with the default (undamped) accuracy preset must
+/// converge to `status: "completed"` with active crack-bank self-contact and bounded penetration.
+#[tokio::test]
+async fn test_mcp_p5_t123_face_splitting_full_open_close_cycle_converges_without_rayleigh() {
+    let state = EngineState::new()
+        .expect("EngineState initialization failed")
+        .into_shared();
+
+    let setup_calls = vec![
+        (
+            "define_material",
+            json!({
+                "id": "p5t123_quasibrittle",
+                "name": "P5-T123 Quasi-Brittle Ceramic",
+                "young_modulus_gpa": 64.0,
+                "poisson_ratio": 0.2,
+                "yield_strength_mpa": 65.0,
+                "ultimate_strength_mpa": 65.0,
+                "hardening_modulus_pa": 0.0,
+                "fracture_strain": 0.002,
+                "fracture_energy_j_m2": 250.0,
+                "density_kg_m3": 2230.0,
+                "failure_mode": "brittle"
+            }),
+        ),
+        (
+            "create_part",
+            json!({
+                "part_id": "p5t123_beam",
+                "name": "Brittle Beam",
+                "material": "p5t123_quasibrittle"
+            }),
+        ),
+        (
+            "add_feature_primitive",
+            json!({
+                "part_id": "p5t123_beam",
+                "primitive_type": "box",
+                "params": { "width": 60.0, "height": 16.0, "depth": 12.0 }
+            }),
+        ),
+        (
+            "cut_hole",
+            json!({
+                "part_id": "p5t123_beam",
+                "position": [0.0, 6.0, 0.0],
+                "direction": [0.0, 0.0, 1.0],
+                "radius": 3.0,
+                "through": true
+            }),
+        ),
+    ];
+    for (idx, (name, arguments)) in setup_calls.into_iter().enumerate() {
+        let _ = parse_content(
+            &rpc_call(
+                &state,
+                json!({
+                    "jsonrpc": "2.0",
+                    "id": 7900 + idx as i64,
+                    "method": "tools/call",
+                    "params": { "name": name, "arguments": arguments }
+                }),
+            )
+            .await,
+        );
+    }
+
+    // Full sine period at 125 Hz (8 ms): downward half-cycle opens the notch crack, the upward
+    // half-cycle closes the split banks under compression (active AL self-contact, `al_iter >= 1`).
+    // No Rayleigh damping is passed: the default `standard` preset must converge on its own.
+    let pen_tol_mm = 0.01_f64;
+    let bake_resp = rpc_call(
+        &state,
+        json!({
+            "jsonrpc": "2.0",
+            "id": 7920,
+            "method": "tools/call",
+            "params": {
+                "name": "bake_coupled_simulation",
+                "arguments": {
+                    "action": "bake",
+                    "accuracy_level": "standard",
+                    "mesh_density": "medium",
+                    "part_ids": ["p5t123_beam"],
+                    "duration_s": 0.008,
+                    "dt_ms": 0.5,
+                    "mass_matrix": "lumped",
+                    "enable_plasticity": false,
+                    "enable_fracture": true,
+                    "enable_contact": false,
+                    "fracture_topology_mode": "face_splitting",
+                    "face_split_normal_alignment": 0.35,
+                    "crack_max_penetration_tol": pen_tol_mm,
+                    "crack_self_contact_friction": 0.0,
+                    "length_unit": "mm",
+                    "fixed_faces": [{"part_id": "p5t123_beam", "face": "min_x"}],
+                    "loads": [{"part_id": "p5t123_beam", "face": "max_x", "force": [0.0, -900.0, 0.0]}],
+                    "force_curve": { "type": "sine", "frequency_hz": 125.0, "amplitude": 1.0 }
+                }
+            }
+        }),
+    )
+    .await;
+    let bake = parse_content(&bake_resp);
+    assert_eq!(bake["status"], "completed", "bake={bake:?}");
+    assert_eq!(bake["fracture_topology_mode"], "face_splitting");
+    assert!(
+        bake["total_split_faces"].as_u64().unwrap_or(0) > 0,
+        "Opening half-cycle must split interior faces, bake={bake:?}"
+    );
+    let max_pen_m = bake["max_crack_self_penetration_m"]
+        .as_f64()
+        .expect("max_crack_self_penetration_m must be a number");
+    assert!(
+        max_pen_m.is_finite() && max_pen_m <= pen_tol_mm * 1e-3,
+        "Crack self-penetration {max_pen_m:.3e} m exceeded tolerance {:.3e} m",
+        pen_tol_mm * 1e-3
+    );
+    let duration = bake["duration_s"].as_f64().unwrap_or(0.0);
+    assert!(
+        (duration - 0.008).abs() <= 1e-9,
+        "Bake must run the full open/close cycle to the end, bake={bake:?}"
+    );
+
+    let sim_id = bake["simulation_id"].as_str().expect("simulation_id");
+    let frame_count = bake["frame_count"].as_u64().expect("frame_count") as usize;
+    assert!(frame_count >= 2, "Expected multiple frames, bake={bake:?}");
+    let mut peak_crack_force_n = 0.0_f64;
+    let mut last_time_s = 0.0_f64;
+    for idx in 0..frame_count {
+        let frame = parse_content(
+            &rpc_call(
+                &state,
+                json!({
+                    "jsonrpc": "2.0",
+                    "id": 7930 + idx as i64,
+                    "method": "tools/call",
+                    "params": {
+                        "name": "query_simulation_frame",
+                        "arguments": {
+                            "simulation_id": sim_id,
+                            "frame_index": idx,
+                            "include_mesh_fields": false
+                        }
+                    }
+                }),
+            )
+            .await,
+        );
+        let part = &frame["parts"][0];
+        assert_eq!(part["eroded_element_count"], 0);
+        let pen = part["max_crack_self_penetration_m"].as_f64().unwrap_or(0.0);
+        assert!(pen <= pen_tol_mm * 1e-3, "frame {idx} penetration {pen:.3e} m");
+        peak_crack_force_n =
+            peak_crack_force_n.max(part["crack_self_contact_force_n"].as_f64().unwrap_or(0.0));
+        last_time_s = last_time_s.max(frame["time_s"].as_f64().unwrap_or(0.0));
+    }
+    assert!(
+        peak_crack_force_n > 0.0,
+        "Closing half-cycle must activate crack-bank self-contact (crack_self_contact_force_n > 0)"
+    );
+    assert!(
+        last_time_s >= 0.008 - 1e-6,
+        "Last cached frame must reach the end of the open/close cycle, got t = {last_time_s}"
+    );
+}
+
 #[tokio::test]
 async fn test_mcp_sculpt_primitives_subdivide_stroke_and_project_roundtrip() {
     let state = EngineState::new()

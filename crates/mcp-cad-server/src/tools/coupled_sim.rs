@@ -1200,6 +1200,32 @@ pub fn prepare_coupled_bake_from_parts(
     prepare_coupled_bake_from_parts_with_physics(args, parts, None, unit)
 }
 
+/// Default mass-proportional Rayleigh coefficient $c_M$ (1/s) applied in `FaceSplitting` mode (`P5-T123`).
+pub const FACE_SPLITTING_DEFAULT_RAYLEIGH_MASS_ALPHA: f64 = 60.0;
+/// Default stiffness-proportional Rayleigh coefficient $c_K$ (s) applied in `FaceSplitting` mode (`P5-T123`).
+pub const FACE_SPLITTING_DEFAULT_RAYLEIGH_STIFFNESS_BETA: f64 = 2e-5;
+
+/// Applies light default Rayleigh damping ($\mathbf{C} = c_M \mathbf{M} + c_K \mathbf{K}_0$) when
+/// `fracture_topology_mode == FaceSplitting` and no Rayleigh damping is configured (`P5-T123`).
+///
+/// Freshly duplicated crack-bank nodes of split interior faces carry undamped high-frequency
+/// modes; when the banks close again under compression the unilateral Augmented Lagrangian
+/// self-contact then chatters between active sets, damage shocks drive the adaptive step to
+/// `dt_min`, and Newton–Raphson stagnates (`SolverConvergenceFailed`). Stiffness-proportional
+/// damping suppresses those high-frequency modes (damping ratio $\zeta = c_K \omega / 2$) while the
+/// mass-proportional term stays negligible for the low structural modes. Explicit non-zero
+/// coefficients and `ElementErosion` mode are left untouched.
+pub fn apply_face_splitting_default_damping(options: &mut HhtOptions) {
+    if options.enable_fracture
+        && options.fracture_topology_mode == FractureTopologyMode::FaceSplitting
+        && options.rayleigh_mass_alpha.abs() <= 1e-18
+        && options.rayleigh_stiffness_beta.abs() <= 1e-18
+    {
+        options.rayleigh_mass_alpha = FACE_SPLITTING_DEFAULT_RAYLEIGH_MASS_ALPHA;
+        options.rayleigh_stiffness_beta = FACE_SPLITTING_DEFAULT_RAYLEIGH_STIFFNESS_BETA;
+    }
+}
+
 /// Builds a [`PreparedCoupledBake`] from CAD parts, JSON arguments, and an optional [`PhysicsWorld`].
 ///
 /// When `physics_world` is provided and `use_physics_joints` is enabled (default `true`), active
@@ -1394,6 +1420,7 @@ pub fn prepare_coupled_bake_from_parts_with_physics(
     if let Some(b) = parse_opt_bool(args, "corotated")? {
         options.corotated = b;
     }
+    apply_face_splitting_default_damping(&mut options);
 
     let enable_contact = parse_opt_bool(args, "enable_contact")?.unwrap_or(true);
 
@@ -3899,6 +3926,66 @@ mod tests {
         .expect("null query params must fall back to defaults");
         assert_eq!(ok_null_query["simulation_id"], "sim_p5_t51");
         assert!(ok_null_query["parts"][0].get("deformed_positions").is_some());
+    }
+
+    #[test]
+    fn test_p5_t123_face_splitting_default_rayleigh_damping() {
+        // verifies P5-T123: FaceSplitting bakes get light default Rayleigh damping, while
+        // ElementErosion bakes keep the undamped accuracy presets.
+        let parts = sample_beam_parts();
+
+        let erosion = prepare_coupled_bake_from_parts(
+            &json!({ "part_ids": ["beam_1"] }),
+            &parts,
+            LengthUnit::Mm,
+        )
+        .expect("element_erosion bake must prepare");
+        assert_eq!(erosion.options.rayleigh_mass_alpha, 0.0);
+        assert_eq!(erosion.options.rayleigh_stiffness_beta, 0.0);
+
+        for level in ["standard", "high", "ultra"] {
+            let prep = prepare_coupled_bake_from_parts(
+                &json!({
+                    "part_ids": ["beam_1"],
+                    "accuracy_level": level,
+                    "fracture_topology_mode": "face_splitting"
+                }),
+                &parts,
+                LengthUnit::Mm,
+            )
+            .expect("face_splitting bake must prepare");
+            assert_eq!(
+                prep.options.rayleigh_mass_alpha,
+                FACE_SPLITTING_DEFAULT_RAYLEIGH_MASS_ALPHA
+            );
+            assert_eq!(
+                prep.options.rayleigh_stiffness_beta,
+                FACE_SPLITTING_DEFAULT_RAYLEIGH_STIFFNESS_BETA
+            );
+        }
+
+        // Fracture disabled: FaceSplitting topology mode is inert, no damping injected.
+        let no_fracture = prepare_coupled_bake_from_parts(
+            &json!({
+                "part_ids": ["beam_1"],
+                "enable_fracture": false,
+                "fracture_topology_mode": "face_splitting"
+            }),
+            &parts,
+            LengthUnit::Mm,
+        )
+        .expect("face_splitting without fracture must prepare");
+        assert_eq!(no_fracture.options.rayleigh_mass_alpha, 0.0);
+        assert_eq!(no_fracture.options.rayleigh_stiffness_beta, 0.0);
+
+        // Explicitly configured damping is never overridden.
+        let mut opts = CoupledAccuracyLevel::Standard.default_hht_options(0.01);
+        opts.enable_fracture = true;
+        opts.fracture_topology_mode = FractureTopologyMode::FaceSplitting;
+        opts.rayleigh_mass_alpha = 5.0;
+        apply_face_splitting_default_damping(&mut opts);
+        assert_eq!(opts.rayleigh_mass_alpha, 5.0);
+        assert_eq!(opts.rayleigh_stiffness_beta, 0.0);
     }
 
     #[test]
