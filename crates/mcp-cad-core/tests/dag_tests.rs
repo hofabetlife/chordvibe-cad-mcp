@@ -1438,3 +1438,56 @@ fn test_p3_t17_off_axis_and_tilted_drill_bit_helical_groove() {
     let direct_drill_mesh = direct_drill.evaluate().unwrap();
     assert_strict_helical_mesh(&direct_drill_mesh, Some(0), "Direct horizontal cylinder+cone drill");
 }
+
+/// verifies P5-T126: `FeatureTree::evaluate` honours the full contract range
+/// `0.0 < pressure_angle_deg < 90.0` for `AddSpurGear` (boundary `89.5` builds a distinct,
+/// valid gear) and rejects out-of-range angles with `InvalidParameter` instead of silently
+/// substituting the 20 deg profile.
+#[test]
+fn test_p5_t126_dag_spur_gear_pressure_angle_contract_range() {
+    let gear_op = |pa: f64| FeatureOp::AddSpurGear {
+        module: 0.002,
+        teeth: 20,
+        pressure_angle_deg: pa,
+        face_width: 0.015,
+        bore_radius: None,
+        keyway_width: None,
+        keyway_depth: None,
+        hub_diameter: None,
+        hub_length: None,
+        position: None,
+        rotation_deg: None,
+    };
+    let eval = |pa: f64| {
+        let mut tree = FeatureTree::new();
+        tree.add_feature(gear_op(pa), Some("Gear".to_string()));
+        tree.evaluate()
+    };
+
+    let base = eval(20.0).expect("20 deg gear must evaluate");
+    let base_vol = base.volume();
+    for pa in [89.0, 89.5] {
+        let mesh = eval(pa).unwrap_or_else(|e| panic!("pa={} must evaluate: {:?}", pa, e));
+        let rep = mcp_cad_core::diagnostics::validate_mesh(&mesh, Some(0));
+        assert_eq!(rep.status, "PASS", "pa={} gear invalid: {:?}", pa, rep.issues);
+        assert!(
+            (mesh.volume() - base_vol).abs() > 1e-12,
+            "pa={} gear must differ from the 20 deg fallback (vol {} vs {})",
+            pa,
+            mesh.volume(),
+            base_vol
+        );
+    }
+
+    for pa in [0.0, -5.0, 90.0, 95.0, f64::NAN] {
+        let err = eval(pa).expect_err(&format!("pa={} must be rejected", pa));
+        let msg = format!("{:?}", err);
+        assert!(
+            msg.contains("InvalidParameter")
+                && (msg.contains("pressure_angle_deg") || msg.contains("Spur gear parameters invalid")),
+            "pa={} unexpected error: {}",
+            pa,
+            msg
+        );
+    }
+}

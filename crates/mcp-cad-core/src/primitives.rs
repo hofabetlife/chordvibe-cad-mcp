@@ -2342,7 +2342,10 @@ pub fn create_spur_gear_with_settings(
         return TriangleMesh::empty();
     }
 
-    let alpha_deg = if pressure_angle_deg > 0.0 && pressure_angle_deg < 89.0 {
+    // Valid range matches the MCP contract in `cad.rs` (`0.0 < pressure_angle_deg < 90.0`, P5-T126).
+    // Out-of-range / non-finite values are rejected upstream (`evaluate` returns
+    // `CadError::InvalidParameter`); the direct primitive API keeps a defensive 20 deg fallback.
+    let alpha_deg = if pressure_angle_deg.is_finite() && pressure_angle_deg > 0.0 && pressure_angle_deg < 90.0 {
         pressure_angle_deg
     } else {
         20.0
@@ -4409,6 +4412,46 @@ mod tests {
             "Chamfered prism volume should retain most of original body: got {}",
             vol_chamfered
         );
+    }
+
+    /// verifies P5-T126: the accepted `pressure_angle_deg` range of `create_spur_gear_with_settings`
+    /// matches the MCP contract `(0.0, 90.0)` — boundary angles in `[89.0, 90.0)` are honoured
+    /// instead of silently falling back to the 20 deg profile.
+    #[test]
+    fn test_p5_t126_spur_gear_pressure_angle_upper_bound_matches_contract() {
+        let (m, z, b) = (0.002, 20usize, 0.015);
+        let fallback = create_spur_gear(m, z, 20.0, b, None, None, None, None, None);
+        let same_geometry = |a: &TriangleMesh, c: &TriangleMesh| {
+            a.vertices.len() == c.vertices.len()
+                && a.vertices.iter().zip(c.vertices.iter()).all(|(p, q)| {
+                    (0..3).all(|k| (p.position[k] - q.position[k]).abs() < 1e-12)
+                })
+        };
+
+        for pa in [88.9, 89.0, 89.5, 89.99] {
+            let gear = create_spur_gear(m, z, pa, b, None, None, None, None, None);
+            assert!(gear.triangle_count() > 0, "pa={} produced an empty mesh", pa);
+            assert!(
+                !same_geometry(&gear, &fallback),
+                "pa={} must not silently fall back to the 20 deg profile",
+                pa
+            );
+            assert!(
+                gear.vertices.iter().all(|v| v.position.iter().all(|c| c.is_finite())),
+                "pa={} produced non-finite vertices",
+                pa
+            );
+            let report = crate::diagnostics::validate_mesh(&gear, Some(0));
+            assert_eq!(report.status, "PASS", "pa={} gear failed validation: {:?}", pa, report.issues);
+            assert!(gear.signed_volume() > 0.0, "pa={} gear must have positive volume", pa);
+        }
+
+        // Values outside the contract keep the defensive fallback at the primitive level
+        // (rejected earlier by `FeatureTree::evaluate` and `cad.rs`).
+        for pa in [0.0, -5.0, 90.0, 120.0, f64::NAN, f64::INFINITY] {
+            let gear = create_spur_gear(m, z, pa, b, None, None, None, None, None);
+            assert!(same_geometry(&gear, &fallback), "pa={} must use the 20 deg fallback", pa);
+        }
     }
 
     #[test]

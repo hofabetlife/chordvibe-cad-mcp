@@ -876,6 +876,13 @@ impl FeatureTree {
                             module, teeth, face_width
                         )));
                     }
+                    // P5-T126: same range as the MCP contract in `cad.rs` (no silent 20 deg fallback).
+                    if *pressure_angle_deg <= 0.0 || *pressure_angle_deg >= 90.0 {
+                        return Err(CadError::InvalidParameter(format!(
+                            "Spur gear parameter 'pressure_angle_deg' must be in range (0.0, 90.0) degrees, got {}",
+                            pressure_angle_deg
+                        )));
+                    }
                     let mut gear_mesh = create_spur_gear_with_settings(
                         *module,
                         *teeth,
