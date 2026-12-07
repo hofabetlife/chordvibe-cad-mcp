@@ -14,6 +14,7 @@ import {
   createSpurGearMesh,
   createWheelRimMesh,
   evaluateFeatureTree,
+  isAxisAlignedBoxMesh,
   exportMeshToStlBinary,
   parseStlBuffer,
   rescaleMeshForDensity,
@@ -9369,9 +9370,11 @@ describe('MCP-CAD Core Geometry & Topological Verification Suite', () => {
       (cylRotScaleWithHole.boundingBox.max[0] - cylRotScaleWithHole.boundingBox.min[0]) *
       (cylRotScaleWithHole.boundingBox.max[1] - cylRotScaleWithHole.boundingBox.min[1]) *
       (cylRotScaleWithHole.boundingBox.max[2] - cylRotScaleWithHole.boundingBox.min[2]);
+    // P5-T129: the cross-hole is now cut via CSG from the real (rotated, scaled) cylinder instead of
+    // re-building an AABB brick, so the volume must drop below the undrilled cylinder, not just the AABB.
     assert.ok(
       cylRotScaleWithHole.volume < rotScaleAabbVol - 1e-6 &&
-        cylRotScaleWithHole.eulerGenus >= 1,
+        cylRotScaleWithHole.volume < cylRotScaleNoHole.volume - 1e-6,
       'Centered cut_hole after transformed cylinder must drill the through-hole inside preserved AABB'
     );
     for (let axis = 0; axis < 3; axis++) {
@@ -9457,7 +9460,9 @@ describe('MCP-CAD Core Geometry & Topological Verification Suite', () => {
           id: 'h3b',
           name: 'Aligned Bore',
           type: 'cut_hole',
-          params: { position: [0.05, 0, 0], normal: [0, -1, 0], radius: 0.003, depth: 0.02 },
+          // P5-T129: bore along the prism axis (local Z), as in the scene presets; a Y-normal hole is
+          // now a real cross-hole cut via CSG instead of drilling an AABB brick.
+          params: { position: [0.05, 0, 0], normal: [0, 0, -1], radius: 0.003, depth: 0.02 },
           enabled: true,
         },
       ],
@@ -11377,6 +11382,180 @@ describe('MCP-CAD Core Geometry & Topological Verification Suite', () => {
       Math.abs(standaloneDrill.volume - drill.volume) < 1e-9,
       'Standalone circular groove on an empty part must still create the drill mesh'
     );
+  });
+
+  it('verifies P5-T129: applyHolesToMesh preserves non-box bases (CSG hole) and uses an extent-relative X-bounds filter', () => {
+    const steelDensity = 7850;
+    const R = 0.025;
+    const H = 0.08;
+    const r = 0.005;
+    const hole = (
+      id: string,
+      position: [number, number, number],
+      radius: number,
+      depth: number,
+      normal: [number, number, number] = [0, -1, 0]
+    ) => ({
+      id,
+      name: 'Hole',
+      type: 'cut_hole' as const,
+      params: { position, normal, radius, depth },
+      enabled: true,
+    });
+    const sameExtents = (
+      a: { min: number[]; max: number[] },
+      b: { min: number[]; max: number[] },
+      tol: number,
+      label: string
+    ) => {
+      for (let axis = 0; axis < 3; axis++) {
+        assert.ok(
+          Math.abs(a.min[axis] - b.min[axis]) < tol && Math.abs(a.max[axis] - b.max[axis]) < tol,
+          `${label} (axis ${axis}): ${JSON.stringify(a)} vs ${JSON.stringify(b)}`
+        );
+      }
+    };
+
+    // 1. Offset cylinder root + aligned through cut_hole: volume drops by the hole volume (pi*r^2*h),
+    //    extents stay those of the cylinder (no AABB brick of volume ~1.94e-4 m^3).
+    const cylRoot = {
+      id: 'c1',
+      name: 'Offset Cylinder',
+      type: 'cylinder' as const,
+      params: { radius: R, height: H, position: [0.1, 0, 0] },
+      enabled: true,
+    };
+    const plain = evaluateFeatureTree([cylRoot], 'standard', steelDensity);
+    const drilled = evaluateFeatureTree(
+      [cylRoot, hole('h1', [0.1, 0, 0], r, H)],
+      'standard',
+      steelDensity
+    );
+    const holeVolume = Math.PI * r * r * H;
+    assert.ok(
+      drilled.volume < plain.volume,
+      `cut_hole must not enlarge the cylinder: ${drilled.volume} vs ${plain.volume}`
+    );
+    assert.ok(
+      Math.abs(plain.volume - drilled.volume - holeVolume) / holeVolume < 0.05,
+      `Volume removed must match the hole volume ${holeVolume}, got ${plain.volume - drilled.volume}`
+    );
+    assert.ok(
+      Math.abs(drilled.volume - Math.PI * (R * R - r * r) * H) / (Math.PI * (R * R - r * r) * H) < 0.02,
+      `Drilled cylinder volume must be ~pi(R^2 - r^2)h, got ${drilled.volume}`
+    );
+    sameExtents(drilled.boundingBox, plain.boundingBox, 1e-5, 'Drilled offset cylinder keeps its extents');
+    assert.ok(Math.abs(drilled.centerOfMass[0] - 0.1) < 1e-4, 'Center of mass stays on the cylinder axis');
+    assert.ok(drilled.eulerGenus >= 1, `Through-hole must add a handle, genus=${drilled.eulerGenus}`);
+    assert.ok(drilled.isWatertight, 'Coaxial hole in a placed cylinder is re-created watertight in its local frame');
+
+    // 1b. Eccentric (non-coaxial) hole in a cylinder: generic CSG path keeps the round shape
+    //     (old behavior: AABB brick 0.05 x 0.08 x 0.05 = 2e-4 m^3 minus the hole).
+    const plainOrigin = evaluateFeatureTree([{ ...cylRoot, params: { radius: R, height: H } }], 'standard', steelDensity);
+    const eccentric = evaluateFeatureTree(
+      [{ ...cylRoot, params: { radius: R, height: H } }, hole('h1b', [0.012, 0, 0], r, H)],
+      'standard',
+      steelDensity
+    );
+    assert.ok(
+      Math.abs(plainOrigin.volume - eccentric.volume - holeVolume) / holeVolume < 0.05,
+      `Eccentric hole must remove only the hole volume ${holeVolume}, got ${plainOrigin.volume - eccentric.volume} (vol ${eccentric.volume})`
+    );
+    sameExtents(eccentric.boundingBox, plainOrigin.boundingBox, 1e-5, 'Eccentric hole keeps the cylinder extents');
+    assert.ok(eccentric.centerOfMass[0] < -1e-5, 'Material removed at +X shifts the center of mass to -X');
+
+    // 1c. Blind hole (depth < height) in a placed cylinder: CSG path, Rust semantics (entry face
+    //     opposite to the drill direction -normal), removes pi*r^2*depth.
+    const blindDepth = 0.03;
+    const blind = evaluateFeatureTree(
+      [cylRoot, hole('h1c', [0.1, 0, 0], r, blindDepth)],
+      'standard',
+      steelDensity
+    );
+    const blindVolume = Math.PI * r * r * blindDepth;
+    assert.ok(
+      Math.abs(plain.volume - blind.volume - blindVolume) / blindVolume < 0.08,
+      `Blind hole must remove ~${blindVolume}, got ${plain.volume - blind.volume}`
+    );
+    sameExtents(blind.boundingBox, plain.boundingBox, 1e-5, 'Blind hole keeps the cylinder extents');
+
+    // 2. Shape preserved after `transform` (cylinder moved into the negative X half-axis, hole after it):
+    //    the hole is not dropped by the old sign-incorrect `minX * 1.02` filter and the part is not boxed.
+    const transformNode = {
+      id: 't1',
+      name: 'Move',
+      type: 'transform' as const,
+      params: { translation: [-0.2, 0, 0] },
+      enabled: true,
+    };
+    const movedPlain = evaluateFeatureTree(
+      [{ ...cylRoot, params: { radius: R, height: H } }, transformNode],
+      'standard',
+      steelDensity
+    );
+    const movedDrilled = evaluateFeatureTree(
+      [{ ...cylRoot, params: { radius: R, height: H } }, transformNode, hole('h2', [-0.2, 0, 0], r, H)],
+      'standard',
+      steelDensity
+    );
+    sameExtents(movedDrilled.boundingBox, movedPlain.boundingBox, 1e-5, 'Transformed cylinder keeps its extents');
+    assert.ok(
+      Math.abs(movedPlain.volume - movedDrilled.volume - holeVolume) / holeVolume < 0.05,
+      `Transformed cylinder must lose exactly the hole volume, got ${movedPlain.volume - movedDrilled.volume}`
+    );
+
+    // 3. Offset polygon_prism (non-box base): hole reduces volume, extents preserved.
+    const hexRoot = {
+      id: 'p1',
+      name: 'Rotated Hex Prism',
+      type: 'polygon_prism' as const,
+      params: { sides: 6, outer_radius: 0.02, height: 0.01, chamfer_radius: 0.0005, position: [0.05, 0, 0] },
+      enabled: true,
+    };
+    const hexPlain = evaluateFeatureTree([hexRoot], 'standard', steelDensity);
+    const hexDrilled = evaluateFeatureTree(
+      [hexRoot, hole('h3', [0.05, 0, 0], 0.004, 0.02, [0, 0, 1])],
+      'standard',
+      steelDensity
+    );
+    sameExtents(hexDrilled.boundingBox, hexPlain.boundingBox, 1e-5, 'Offset polygon_prism keeps its extents');
+    const hexHoleVol = Math.PI * 0.004 * 0.004 * 0.01;
+    assert.ok(
+      Math.abs(hexPlain.volume - hexDrilled.volume - hexHoleVol) / hexHoleVol < 0.08,
+      `Offset polygon_prism must lose the hole volume ${hexHoleVol}, got ${hexPlain.volume - hexDrilled.volume}`
+    );
+
+    // 4. Box bases keep the structured plate fast path (exact through-hole volume)
+    //    Old filter `x - r > maxX * 1.02` dropped a valid hole near maxX of a box in the negative
+    //    half-axis (box X in [-1.05, -0.95]: -0.964 > -0.969), and `x + r < minX * 1.02` dropped a
+    //    valid hole near minX of a box in the positive half-axis (X in [0.95, 1.05]: 0.964 < 0.969).
+    assert.ok(!isAxisAlignedBoxMesh(createCylinderMesh(R, H, 'standard', steelDensity)), 'Cylinder is not a box');
+    const plateHoleVol = Math.PI * 0.004 * 0.004 * 0.02;
+    for (const [offset, holeX] of [
+      [-1.0, -0.96],
+      [1.0, 0.96],
+    ] as const) {
+      const boxBase = applyTransformToMesh(createBoxMesh(0.1, 0.02, 0.05, steelDensity), [offset, 0, 0]);
+      assert.ok(isAxisAlignedBoxMesh(boxBase), 'Translated box must be detected as an axis-aligned box');
+      const perforated = applyHolesToMesh(
+        boxBase,
+        [{ position: [holeX, 0, 0], normal: [0, -1, 0], radius: 0.004, depth: 0.02 }],
+        steelDensity
+      );
+      assert.ok(
+        Math.abs(boxBase.volume - perforated.volume - plateHoleVol) / plateHoleVol < 0.05,
+        `Hole at X=${holeX} on a box centered at X=${offset} must not be discarded (removed ${boxBase.volume - perforated.volume})`
+      );
+      assert.ok(perforated.eulerGenus >= 1, 'Perforated box must have a through-hole');
+      sameExtents(perforated.boundingBox, boxBase.boundingBox, 1e-6, 'Perforated box keeps its extents');
+      // A hole clearly outside the extent is still filtered out
+      const outside = applyHolesToMesh(
+        boxBase,
+        [{ position: [offset + 0.5, 0, 0], normal: [0, -1, 0], radius: 0.004, depth: 0.02 }],
+        steelDensity
+      );
+      assert.equal(outside, boxBase, 'Out-of-bounds hole must be filtered out');
+    }
   });
 
   it('verifies P5-T125: normalizeMaterialSpec and define_material strictly parse base physical parameters (density, youngs_modulus_*, poissons_ratio, yield_strength_*) including shadowed aliases', () => {

@@ -13,6 +13,7 @@ import {
   csgDifferenceMesh,
   csgIntersectionMesh,
   csgUnionMesh,
+  csgDifferenceStitchedMesh,
 } from './csg_bsp';
 import {
   applySculptStrokeToMesh,
@@ -2271,6 +2272,157 @@ export interface HoleCutSpec {
 }
 
 /**
+ * P5-T129: returns true when the mesh fills its axis-aligned bounding box (an
+ * unrotated box), i.e. when rebuilding it as an AABB plate preserves its shape.
+ */
+export function isAxisAlignedBoxMesh(mesh: MeshGeometryData): boolean {
+  const { min, max } = mesh.boundingBox;
+  const ex = max[0] - min[0];
+  const ey = max[1] - min[1];
+  const ez = max[2] - min[2];
+  const aabbVolume = ex * ey * ez;
+  if (!(aabbVolume > 0) || !Number.isFinite(aabbVolume) || !Number.isFinite(mesh.volume)) {
+    return false;
+  }
+  const ratio = Math.abs(mesh.volume) / aabbVolume;
+  return ratio >= 0.999 && ratio <= 1.001;
+}
+
+/**
+ * P5-T129: subtracts one cylindrical hole (with optional DIN 6885 keyway) from an
+ * arbitrary solid via BSP CSG, preserving the shape of the base. Mirrors the Rust
+ * `cut_hole_with_settings` axial semantics (`crates/mcp-cad-core/src/primitives.rs`):
+ * `normal` points out of the entry face, the drill advances along `-normal`, and a
+ * depth covering the part span along the normal produces a through-hole.
+ */
+function subtractHoleCutterMesh(
+  mesh: MeshGeometryData,
+  h: HoleCutSpec,
+  density: number,
+  quality: QualityPreset
+): MeshGeometryData {
+  if (mesh.indices.length === 0) return mesh;
+  let nx = Number(h.normal[0]);
+  let ny = Number(h.normal[1]);
+  let nz = Number(h.normal[2]);
+  const nLen = Math.hypot(nx, ny, nz);
+  if (!Number.isFinite(nLen) || nLen <= 1e-12) {
+    nx = 0;
+    ny = 0;
+    nz = 1;
+  } else {
+    nx /= nLen;
+    ny /= nLen;
+    nz /= nLen;
+  }
+  const [cx, cy, cz] = h.position;
+
+  let tMin = Infinity;
+  let tMax = -Infinity;
+  const verts = mesh.vertices;
+  for (let i = 0; i < verts.length; i += 3) {
+    const t = (verts[i] - cx) * nx + (verts[i + 1] - cy) * ny + (verts[i + 2] - cz) * nz;
+    if (t < tMin) tMin = t;
+    if (t > tMax) tMax = t;
+  }
+  if (!Number.isFinite(tMin) || !Number.isFinite(tMax)) return mesh;
+
+  const span = Math.max(0, tMax - tMin);
+  const margin = Math.min(0.05, Math.max(1e-3, h.depth * 0.05));
+  let tHigh: number;
+  let tLow: number;
+  if (span > 1e-9 && h.depth >= span - 1e-4) {
+    tHigh = tMax + margin;
+    tLow = tMin - margin;
+  } else {
+    const tEntry = Math.abs(tMax) <= 1e-4 ? 0 : tMax;
+    let tBottom = tEntry - h.depth;
+    if (span > 1e-9 && Math.abs(tBottom - tMin) < 5e-4) {
+      tBottom = h.depth >= span * 0.95 ? tMin - margin : tMin + 1e-3;
+    }
+    tHigh = tEntry + margin;
+    tLow = tBottom;
+  }
+  const toolHeight = Math.max(1e-5, tHigh - tLow);
+  const tMid = 0.5 * (tHigh + tLow);
+  const toolCenter: [number, number, number] = [
+    cx + nx * tMid,
+    cy + ny * tMid,
+    cz + nz * tMid,
+  ];
+
+  // Orient the local +Y axis of the cutter along the drill direction (-normal).
+  const quat = new THREE.Quaternion().setFromUnitVectors(
+    new THREE.Vector3(0, 1, 0),
+    new THREE.Vector3(-nx, -ny, -nz)
+  );
+  const euler = new THREE.Euler().setFromQuaternion(quat, 'XYZ');
+  const rotDeg: [number, number, number] = [
+    (euler.x * 180) / Math.PI,
+    (euler.y * 180) / Math.PI,
+    (euler.z * 180) / Math.PI,
+  ];
+
+  // BSP CSG on near-coincident facets (e.g. an eccentric hole overlapping an existing bore)
+  // can leave seams that `stitchCsgTJunctions` cannot close. The cutter's facet phase about
+  // its own axis is arbitrary, so retry with rotated phases and keep the first closed result
+  // (or the one with the fewest open edges).
+  const segs = Math.max(16, getSegmentsForQuality(quality));
+  const subtractWithPhaseRetries = (
+    base: MeshGeometryData,
+    makeLocalCutter: () => MeshGeometryData,
+    phases: number[]
+  ): MeshGeometryData => {
+    let best: MeshGeometryData | null = null;
+    const local = makeLocalCutter();
+    for (const phase of phases) {
+      // Phase rotation about the cutter axis (local Y), then placement: a single matrix.
+      const placement = composePlacementMatrix(toolCenter, rotDeg).multiply(
+        composePlacementMatrix([0, 0, 0], [0, (phase * 360) / segs, 0])
+      );
+      const cutter = applyMatrixToMesh(local, placement, density);
+      const candidate = csgDifferenceStitchedMesh(base, cutter, density);
+      const isClean =
+        candidate.isWatertight &&
+        candidate.nonManifoldEdgesCount === 0 &&
+        candidate.degenerateTrianglesCount === 0;
+      if (isClean) return candidate;
+      const defects = (m: MeshGeometryData) =>
+        m.boundaryEdgesCount + m.nonManifoldEdgesCount + m.degenerateTrianglesCount;
+      if (!best || defects(candidate) < defects(best)) best = candidate;
+    }
+    return best as MeshGeometryData;
+  };
+
+  let result = subtractWithPhaseRetries(
+    mesh,
+    () => createCylinderMesh(h.radius, toolHeight, quality, density),
+    [0, 0.5, 0.25, 0.75, 0.125, 0.625]
+  );
+
+  const kwW = h.keywayWidth;
+  const kwD = h.keywayDepth;
+  if (kwW !== undefined && kwD !== undefined && kwW > 1e-5 && kwD > 1e-5) {
+    // Keyway slot: width `kwW` across, reaching `radius + kwD` from the hole axis along local -Z.
+    const reach = h.radius + kwD;
+    // The keyway direction is fixed, so the slot cutter is not phase-rotated.
+    result = subtractWithPhaseRetries(
+      result,
+      () =>
+        applyTransformToMesh(
+          createBoxMesh(kwW, toolHeight, reach, density),
+          [0, 0, -reach * 0.5],
+          [0, 0, 0],
+          [1, 1, 1],
+          density
+        ),
+      [0]
+    );
+  }
+  return result;
+}
+
+/**
  * Perforates a base solid (Box or Cylinder) with 1 or more cylindrical holes
  * (and optional DIN 6885 keyways), matching `qa/artifacts/csg_chain_two_holes_shaded.png`
  * and `BUG-006` + `BUG-018`. Uses uniform hole angular parameterization, concentric
@@ -2279,7 +2431,8 @@ export interface HoleCutSpec {
 export function applyHolesToMesh(
   baseMesh: MeshGeometryData,
   holes: HoleCutSpec[],
-  density: number = 7850
+  density: number = 7850,
+  quality: QualityPreset = 'standard'
 ): MeshGeometryData {
   if (holes.length === 0) return baseMesh;
 
@@ -2299,13 +2452,17 @@ export function applyHolesToMesh(
   const height = maxY - minY;
   const depth = maxZ - minZ;
 
-  // Filter out-of-bounds holes and deduplicate identical coordinates
+  // Filter out-of-bounds holes and deduplicate identical coordinates.
+  // P5-T129: the X-bounds tolerance is relative to the part extent (not a scaling of
+  // the signed coordinate about the origin), so holes on parts lying in the negative
+  // half-axis or offset from the origin are not discarded by mistake.
+  const xTol = Math.max(1e-6, (maxX - minX) * 0.02);
   const seenCoords = new Set<string>();
   const validHoles: HoleCutSpec[] = [];
   for (const h of holes) {
     if (
-      h.position[0] - h.radius > maxX * 1.02 ||
-      h.position[0] + h.radius < minX * 1.02
+      h.position[0] - h.radius > maxX + xTol ||
+      h.position[0] + h.radius < minX - xTol
     ) {
       continue;
     }
@@ -2315,6 +2472,18 @@ export function applyHolesToMesh(
     validHoles.push(h);
   }
   if (validHoles.length === 0) return baseMesh;
+
+  // P5-T129: the structured plate fast path below re-builds the part from its AABB, so it
+  // is only valid for axis-aligned box bases. Any other base (cylinder, polygon_prism,
+  // revolve, transformed/rotated solids, CSG/STL results, already perforated plates)
+  // keeps its shape: each hole is subtracted from the actual mesh via BSP CSG.
+  if (!isAxisAlignedBoxMesh(baseMesh)) {
+    let result = baseMesh;
+    for (const h of validHoles) {
+      result = subtractHoleCutterMesh(result, h, density, quality);
+    }
+    return result;
+  }
 
   const n0 = validHoles[0].normal;
   const absNx = Math.abs(n0[0]);
@@ -2749,6 +2918,131 @@ export function applyHolesToMesh(
   return builder.build(density, baseMesh.eulerGenus + throughHoleCount);
 }
 
+/** Placement matrix (translation + XYZ Euler rotation in degrees + scale), as in `applyTransformToMesh`. */
+function composePlacementMatrix(
+  translation: [number, number, number],
+  rotationDeg: [number, number, number],
+  scale: [number, number, number] = [1, 1, 1]
+): THREE.Matrix4 {
+  const euler = new THREE.Euler(
+    (rotationDeg[0] * Math.PI) / 180,
+    (rotationDeg[1] * Math.PI) / 180,
+    (rotationDeg[2] * Math.PI) / 180,
+    'XYZ'
+  );
+  return new THREE.Matrix4().compose(
+    new THREE.Vector3(...translation),
+    new THREE.Quaternion().setFromEuler(euler),
+    new THREE.Vector3(...scale)
+  );
+}
+
+/**
+ * P5-T129: drills a coaxial through-hole into a placed parametric root (`cylinder` ->
+ * annular revolve, `polygon_prism` -> bored prism) in its local frame and re-applies the
+ * accumulated placement (root position/rotation_deg and `transform` nodes, including
+ * scale), keeping the result watertight. Returns `null` (caller falls back to the CSG
+ * hole cut) when the hole is not coaxial with the primitive axis (cylinder: local Y,
+ * polygon_prism: local Z), is not a through-hole, or when the placement does not map
+ * the circular cross-section to a circle (unequal radial scale or shear).
+ */
+function drillTransformedParametricBase(
+  baseNode: DagNode,
+  placement: THREE.Matrix4,
+  holePos: [number, number, number],
+  holeNormal: [number, number, number],
+  holeRadius: number,
+  holeDepth: number,
+  quality: QualityPreset,
+  density: number
+): MeshGeometryData | null {
+  if (!(holeRadius > 0) || !(holeDepth > 0)) return null;
+  if (baseNode.type !== 'cylinder' && baseNode.type !== 'polygon_prism') return null;
+  const nLen = Math.hypot(holeNormal[0], holeNormal[1], holeNormal[2]);
+  if (!Number.isFinite(nLen) || nLen <= 1e-12) return null;
+  if (Math.abs(placement.determinant()) < 1e-18) return null;
+
+  // Local frame: `axisIdx` is the primitive axis, the other two are radial.
+  const axisIdx = baseNode.type === 'cylinder' ? 1 : 2;
+  const radialIdx = baseNode.type === 'cylinder' ? [0, 2] : [0, 1];
+  const basis = [new THREE.Vector3(), new THREE.Vector3(), new THREE.Vector3()];
+  placement.extractBasis(basis[0], basis[1], basis[2]);
+  const axisImg = basis[axisIdx];
+  const r0 = basis[radialIdx[0]];
+  const r1 = basis[radialIdx[1]];
+  const radialScale = r0.length();
+  const axialScale = axisImg.length();
+  const tol = 1e-6 * Math.max(1, radialScale, axialScale);
+  if (
+    Math.abs(r1.length() - radialScale) > tol ||
+    Math.abs(r0.dot(r1)) > tol * radialScale ||
+    Math.abs(r0.dot(axisImg)) > tol * axialScale ||
+    Math.abs(r1.dot(axisImg)) > tol * axialScale
+  ) {
+    return null;
+  }
+
+  const inv = placement.clone().invert();
+  const localPos = new THREE.Vector3(...holePos).applyMatrix4(inv).toArray();
+  const worldAxis = axisImg.clone().normalize();
+  const n = new THREE.Vector3(...holeNormal).multiplyScalar(1 / nLen);
+  if (
+    Math.hypot(localPos[radialIdx[0]], localPos[radialIdx[1]]) * radialScale >= 1e-3 ||
+    Math.abs(n.dot(worldAxis)) < 0.999
+  ) {
+    return null;
+  }
+  const localHoleR = holeRadius / radialScale;
+  const localDepth = holeDepth / axialScale;
+
+  const bp = baseNode.params || {};
+  let localMesh: MeshGeometryData;
+  if (baseNode.type === 'cylinder') {
+    const rOut = Number(bp.radius ?? 0.025);
+    const h = Number(bp.height ?? 0.08);
+    if (!(localHoleR < rOut) || localDepth < h * 0.85) return null;
+    // createRevolveMesh revolves about Z; rotate the tube so its axis matches the cylinder's Y axis.
+    localMesh = applyTransformToMesh(
+      createRevolveMesh(
+        [
+          [rOut, -h * 0.5],
+          [rOut, h * 0.5],
+        ],
+        360,
+        quality,
+        density,
+        localHoleR
+      ),
+      [0, 0, 0],
+      [-90, 0, 0],
+      [1, 1, 1],
+      density
+    );
+  } else {
+    const sides = Number(bp.sides ?? 6);
+    const outerR =
+      bp.outer_radius !== undefined ||
+      bp.outerRadius !== undefined ||
+      bp.radius !== undefined ||
+      bp.r !== undefined
+        ? Number(bp.outer_radius ?? bp.outerRadius ?? bp.radius ?? bp.r)
+        : bp.width_across_flats !== undefined
+          ? Number(bp.width_across_flats) / (2 * Math.cos(Math.PI / sides))
+          : 0.0098;
+    const h = Number(bp.height ?? 0.008);
+    if (!(localHoleR < outerR * Math.cos(Math.PI / sides)) || localDepth < h * 0.85) return null;
+    localMesh = createPolygonPrismMesh(
+      sides,
+      outerR,
+      h,
+      Number(bp.chamfer_radius ?? bp.chamferRadius ?? bp.chamfer ?? 0.0008),
+      density,
+      localHoleR
+    );
+  }
+  return applyMatrixToMesh(localMesh, placement, density);
+}
+
 /**
  * Applies translation, rotation, and scale to a MeshGeometryData, including
  * negative scale winding order reversal (BUG-007: det(S) < 0 flips triangle indices
@@ -2769,21 +3063,21 @@ export function applyTransformToMesh(
     throw new Error('Scale factors must be non-zero');
   }
 
-  const euler = new THREE.Euler(
-    (rotationDeg[0] * Math.PI) / 180,
-    (rotationDeg[1] * Math.PI) / 180,
-    (rotationDeg[2] * Math.PI) / 180,
-    'XYZ'
-  );
-  const quat = new THREE.Quaternion().setFromEuler(euler);
-  const mat = new THREE.Matrix4().compose(
-    new THREE.Vector3(...translation),
-    quat,
-    new THREE.Vector3(...scale)
-  );
+  const mat = composePlacementMatrix(translation, rotationDeg, scale);
+  return applyMatrixToMesh(mesh, mat, density);
+}
+
+/**
+ * Applies an affine 4x4 matrix to a MeshGeometryData; a negative determinant reverses the
+ * triangle winding and flips normals (BUG-007) so the signed volume stays positive.
+ */
+function applyMatrixToMesh(
+  mesh: MeshGeometryData,
+  mat: THREE.Matrix4,
+  density: number
+): MeshGeometryData {
   const normalMat = new THREE.Matrix3().getNormalMatrix(mat);
-  const det = scale[0] * scale[1] * scale[2];
-  const flipWinding = det < 0;
+  const flipWinding = mat.determinant() < 0;
 
   const newVertices = new Float32Array(mesh.vertices.length);
   const newNormals = new Float32Array(mesh.normals.length);
@@ -3044,6 +3338,13 @@ export function evaluateFeatureTree(
   let currentMesh: MeshGeometryData | null = null;
   const pendingHoles: HoleCutSpec[] = [];
   let basePrimitiveNode: DagNode | null = null;
+  // P5-T129: an intact parametric root (`cylinder` / `polygon_prism`) placed by its own
+  // position/rotation_deg or by subsequent `transform` nodes (accumulated affine matrix). A coaxial through
+  // `cut_hole` re-creates the drilled primitive in its local frame and re-applies this
+  // placement (watertight result) instead of falling back to the CSG hole cut.
+  let transformedBase: { node: DagNode; matrix: THREE.Matrix4 } | null = null;
+  // Set once an untransformed root was already drilled in place by a centered fast path.
+  let rootBaseDrilled = false;
 
   for (const node of enabledNodes) {
     const p = node.params || {};
@@ -3273,8 +3574,25 @@ export function evaluateFeatureTree(
         const kwW = p.keyway_width !== undefined ? Number(p.keyway_width) : undefined;
         const kwD = p.keyway_depth !== undefined ? Number(p.keyway_depth) : undefined;
 
-        // If base primitive is polygon_prism and cut_hole is centered, upgrade to bored hex prism
-        if (
+        const drilledTransformedBase =
+          transformedBase && pendingHoles.length === 0 && !kwW
+            ? drillTransformedParametricBase(
+                transformedBase.node,
+                transformedBase.matrix,
+                pos,
+                norm,
+                r,
+                d,
+                quality,
+                density
+              )
+            : null;
+
+        if (drilledTransformedBase) {
+          currentMesh = drilledTransformedBase;
+          transformedBase = null;
+        } else if (
+          // If base primitive is polygon_prism and cut_hole is centered, upgrade to bored hex prism
           basePrimitiveNode?.type === 'polygon_prism' &&
           Math.hypot(pos[0], pos[2]) < 1e-3 &&
           pendingHoles.length === 0
@@ -3288,6 +3606,7 @@ export function evaluateFeatureTree(
             density,
             r
           );
+          rootBaseDrilled = true;
         } else if (
           basePrimitiveNode?.type === 'cylinder' &&
           Math.hypot(pos[0], pos[2]) < 1e-3 &&
@@ -3308,6 +3627,7 @@ export function evaluateFeatureTree(
             density,
             r
           );
+          rootBaseDrilled = true;
         } else {
           pendingHoles.push({
             position: pos,
@@ -3341,6 +3661,7 @@ export function evaluateFeatureTree(
             pitch,
             grooveR
           );
+          rootBaseDrilled = true;
         } else if (
           basePrimitiveNode?.type === 'cylinder' ||
           (profileType === 'circular' && currentMesh === null && pendingHoles.length === 0)
@@ -3358,6 +3679,7 @@ export function evaluateFeatureTree(
             starts,
             density
           );
+          rootBaseDrilled = true;
         }
         break;
       }
@@ -3380,10 +3702,15 @@ export function evaluateFeatureTree(
         break;
       }
       case 'transform': {
+        const priorPlacement = transformedBase as { node: DagNode; matrix: THREE.Matrix4 } | null;
+        let intactBaseNode: DagNode | null = priorPlacement?.node ?? basePrimitiveNode;
+        const intactBaseMatrix: THREE.Matrix4 = priorPlacement?.matrix ?? new THREE.Matrix4();
         if (currentMesh && pendingHoles.length > 0) {
-          currentMesh = applyHolesToMesh(currentMesh, pendingHoles, density);
+          currentMesh = applyHolesToMesh(currentMesh, pendingHoles, density, quality);
           pendingHoles.length = 0;
+          intactBaseNode = null;
         }
+        transformedBase = null;
         if (currentMesh) {
           const rawTr = p.translation ?? p.translate ?? p.position;
           const tr: [number, number, number] = Array.isArray(rawTr)
@@ -3398,6 +3725,16 @@ export function evaluateFeatureTree(
             : [1, 1, 1];
           currentMesh = applyTransformToMesh(currentMesh, tr, rot, sc, density);
           basePrimitiveNode = null;
+          if (
+            intactBaseNode &&
+            !rootBaseDrilled &&
+            (intactBaseNode.type === 'cylinder' || intactBaseNode.type === 'polygon_prism')
+          ) {
+            transformedBase = {
+              node: intactBaseNode,
+              matrix: composePlacementMatrix(tr, rot, sc).multiply(intactBaseMatrix),
+            };
+          }
         }
         break;
       }
@@ -3408,7 +3745,7 @@ export function evaluateFeatureTree(
         if (toolMesh) {
           if (currentMesh && pendingHoles.length > 0) {
             if (basePrimitiveNode?.type !== 'revolve') {
-              currentMesh = applyHolesToMesh(currentMesh, pendingHoles, density);
+              currentMesh = applyHolesToMesh(currentMesh, pendingHoles, density, quality);
             }
             pendingHoles.length = 0;
           }
@@ -3424,6 +3761,7 @@ export function evaluateFeatureTree(
             currentMesh = csgIntersectionMesh(currentMesh, toolMesh, density);
           }
           basePrimitiveNode = null;
+          transformedBase = null;
         }
         break;
       }
@@ -3442,7 +3780,7 @@ export function evaluateFeatureTree(
       case 'subdivide_mesh': {
         if (currentMesh && pendingHoles.length > 0) {
           if (basePrimitiveNode?.type !== 'revolve') {
-            currentMesh = applyHolesToMesh(currentMesh, pendingHoles, density);
+            currentMesh = applyHolesToMesh(currentMesh, pendingHoles, density, quality);
           }
           pendingHoles.length = 0;
         }
@@ -3451,13 +3789,14 @@ export function evaluateFeatureTree(
           const smoothFactor = Number(p.smooth_factor ?? p.smoothFactor ?? 0.0);
           currentMesh = subdivideMeshWatertight(currentMesh, iterations, smoothFactor, density);
           basePrimitiveNode = null;
+          transformedBase = null;
         }
         break;
       }
       case 'sculpt_stroke': {
         if (currentMesh && pendingHoles.length > 0) {
           if (basePrimitiveNode?.type !== 'revolve') {
-            currentMesh = applyHolesToMesh(currentMesh, pendingHoles, density);
+            currentMesh = applyHolesToMesh(currentMesh, pendingHoles, density, quality);
           }
           pendingHoles.length = 0;
         }
@@ -3514,6 +3853,7 @@ export function evaluateFeatureTree(
             };
             currentMesh = applySculptStrokeToMesh(currentMesh, strokePoints, brushCfg, density);
             basePrimitiveNode = null;
+            transformedBase = null;
           }
         }
         break;
@@ -3527,6 +3867,7 @@ export function evaluateFeatureTree(
       // into world space, so it must not be re-created at the origin from its params
       // by later centered cut_hole / cut_helical_groove fast paths.
       let hasLocalTransform = false;
+      let localTransformMatrix: THREE.Matrix4 | null = null;
       if (
         node.type !== 'helix' &&
         (node.type as string) !== 'coil_spring' &&
@@ -3544,21 +3885,27 @@ export function evaluateFeatureTree(
         ) {
           primMesh = applyTransformToMesh(primMesh, pos, rot, [1, 1, 1], density);
           hasLocalTransform = true;
+          localTransformMatrix = composePlacementMatrix(pos, rot);
         }
       }
 
       if (currentMesh) {
         if (pendingHoles.length > 0) {
           if (basePrimitiveNode?.type !== 'revolve') {
-            currentMesh = applyHolesToMesh(currentMesh, pendingHoles, density);
+            currentMesh = applyHolesToMesh(currentMesh, pendingHoles, density, quality);
           }
           pendingHoles.length = 0;
         }
         currentMesh = csgUnionMesh(currentMesh, primMesh, density);
         basePrimitiveNode = null;
+        transformedBase = null;
       } else {
         currentMesh = primMesh;
         basePrimitiveNode = hasLocalTransform ? null : node;
+        transformedBase =
+          localTransformMatrix && (node.type === 'cylinder' || node.type === 'polygon_prism')
+            ? { node, matrix: localTransformMatrix }
+            : null;
       }
     }
   }
@@ -3571,7 +3918,7 @@ export function evaluateFeatureTree(
     if (basePrimitiveNode?.type === 'revolve') {
       // Revolve geometry (such as V8 racing piston) maintains fine annular profile
     } else {
-      currentMesh = applyHolesToMesh(currentMesh, pendingHoles, density);
+      currentMesh = applyHolesToMesh(currentMesh, pendingHoles, density, quality);
     }
   }
 
