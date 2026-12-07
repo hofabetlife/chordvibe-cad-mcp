@@ -656,11 +656,14 @@
 #### Входные параметры
 | Параметр | Тип | Обязательный | Описание |
 |---|---|---|---|
-| `part_id` | `string` | Да | Идентификатор детали |
+| `part_id` | `string` | Да | Непустой идентификатор детали (пробелы по краям обрезаются) |
 | `quality` | `string` | Нет | Пресет качества: `"coarse"` (~0.5 мм), `"medium"` (~0.1 мм, default), `"fine"` (~0.02 мм) |
-| `chord_tolerance` | `number` | Нет | Пользовательская максимальная стрела прогиба (хорда $\delta$) в метрах |
-| `angular_tolerance_deg` | `number` | Нет | Максимальное угловое отклонение между хордами в градусах |
-| `max_edge_length` | `number` | Нет | Ограничение максимальной длины ребра в метрах |
+| `chord_tolerance` | `number` | Нет | Положительная пользовательская максимальная стрела прогиба (хорда $\delta$) в активных `length_unit` (`mm` по умолчанию или `m`) |
+| `angular_tolerance_deg` | `number` | Нет | Положительное максимальное угловое отклонение между хордами в градусах |
+| `max_edge_length` | `number` | Нет | Положительное ограничение максимальной длины ребра в активных `length_unit` (`mm` по умолчанию или `m`) |
+| `length_unit` | `string` | Нет | Переопределение единицы длины для `chord_tolerance`, `max_edge_length` и `volume` в ответе (`"mm"` или `"m"`) |
+
+> **Валидация (P5-T127):** все аргументы проверяются строго **до** тесселяции: отсутствующий, `null`, нестроковый или пустой/пробельный `part_id`, нестроковый/пустой/неизвестный `quality`, а также нечисловые, неконечные или неположительные `chord_tolerance` / `angular_tolerance_deg` / `max_edge_length` (например, `quality: 123`, `chord_tolerance: "0.1"`) отклоняются с `INVALID_ARGUMENT` и соответствующим `param` без изменения сетки, кэша тесселяции и `part.revision`. Явный `null` у опционального параметра равнозначен его отсутствию.
 
 #### Пример запроса
 ```json
@@ -687,7 +690,7 @@
     "content": [
       {
         "type": "text",
-        "text": "{\n  \"part_id\": \"part-a1b2c3d4e5f64789\",\n  \"quality\": \"Fine\",\n  \"triangles_count\": 12480,\n  \"vertices_count\": 6242\n}"
+        "text": "{\n  \"part_id\": \"part-a1b2c3d4e5f64789\",\n  \"revision\": 1,\n  \"quality_applied\": \"fine\",\n  \"vertex_count\": 6242,\n  \"vertices_count\": 6242,\n  \"triangle_count\": 12480,\n  \"triangles_count\": 12480,\n  \"volume\": 750000.0,\n  \"volume_m3\": 0.00075,\n  \"length_unit\": \"mm\",\n  \"units\": { \"length\": \"mm\", \"volume\": \"mm3\" }\n}"
       }
     ]
   }

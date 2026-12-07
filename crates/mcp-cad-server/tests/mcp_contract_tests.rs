@@ -14994,6 +14994,128 @@ async fn test_mcp_p5_t111_export_stl_early_strict_validation_and_sandbox_contrac
     let _ = std::fs::remove_dir_all(&tmp_dir);
 }
 
+/// verifies P5-T127: strict JSON-type / non-empty validation of `tessellate_part` arguments
+/// over JSON-RPC with structured `INVALID_ARGUMENT` + `param`, and no revision/mesh change.
+#[tokio::test]
+async fn test_mcp_p5_t127_tessellate_part_strict_validation_contract() {
+    let state = EngineState::new()
+        .expect("EngineState initialization failed")
+        .into_shared();
+
+    let parse_content = |resp: &Value| -> Value {
+        let text = resp["result"]["content"][0]["text"]
+            .as_str()
+            .expect("content[0].text must be string");
+        serde_json::from_str(text).expect("content[0].text must be valid JSON")
+    };
+
+    let pid = "part_p5_t127_rpc";
+    for (id, name, arguments) in [
+        (
+            12701,
+            "create_part",
+            json!({ "part_id": pid, "name": "Tessellate RPC Cylinder", "material": "aluminum_6061_t6" }),
+        ),
+        (
+            12702,
+            "add_feature_primitive",
+            json!({ "part_id": pid, "primitive_type": "cylinder", "params": { "radius": 20.0, "height": 40.0 } }),
+        ),
+    ] {
+        let resp = rpc_call(
+            &state,
+            json!({
+                "jsonrpc": "2.0",
+                "id": id,
+                "method": "tools/call",
+                "params": { "name": name, "arguments": arguments }
+            }),
+        )
+        .await;
+        assert_ne!(resp["result"]["isError"], json!(true), "{name}: {resp:?}");
+    }
+
+    let list_parts = |id: i64| {
+        let st = std::sync::Arc::clone(&state);
+        async move {
+            rpc_call(
+                &st,
+                json!({
+                    "jsonrpc": "2.0",
+                    "id": id,
+                    "method": "tools/call",
+                    "params": { "name": "list_parts", "arguments": {} }
+                }),
+            )
+            .await
+        }
+    };
+    let list_before = parse_content(&list_parts(12703).await);
+    let tris_before = list_before["parts"][0]["triangles_count"].as_u64().unwrap();
+    let rev_before = list_before["parts"][0]["revision"].clone();
+
+    let invalid_cases = [
+        ("part_id", json!({})),
+        ("part_id", json!({ "part_id": "   " })),
+        ("part_id", json!({ "part_id": 123 })),
+        ("quality", json!({ "part_id": pid, "quality": "" })),
+        ("quality", json!({ "part_id": pid, "quality": 7 })),
+        ("quality", json!({ "part_id": pid, "quality": "ultra" })),
+        ("chord_tolerance", json!({ "part_id": pid, "quality": "coarse", "chord_tolerance": "0.1" })),
+        ("chord_tolerance", json!({ "part_id": pid, "chord_tolerance": 0.0 })),
+        ("angular_tolerance_deg", json!({ "part_id": pid, "angular_tolerance_deg": true })),
+        ("angular_tolerance_deg", json!({ "part_id": pid, "angular_tolerance_deg": -5.0 })),
+        ("max_edge_length", json!({ "part_id": pid, "quality": "coarse", "max_edge_length": "2.0" })),
+    ];
+
+    for (idx, (expected_param, bad_args)) in invalid_cases.iter().enumerate() {
+        let resp = rpc_call(
+            &state,
+            json!({
+                "jsonrpc": "2.0",
+                "id": 12710 + idx as i64,
+                "method": "tools/call",
+                "params": { "name": "tessellate_part", "arguments": bad_args }
+            }),
+        )
+        .await;
+        assert_eq!(resp["result"]["isError"], json!(true), "bad_args={bad_args}: {resp:?}");
+        let env = parse_error_envelope(&resp);
+        assert_eq!(env.error.code, "INVALID_ARGUMENT", "bad_args={bad_args}");
+        assert_eq!(env.error.param.as_deref(), Some(*expected_param), "bad_args={bad_args}: {env:?}");
+    }
+
+    let list_mid = parse_content(&list_parts(12750).await);
+    assert_eq!(list_mid["parts"][0]["triangles_count"].as_u64().unwrap(), tris_before);
+    assert_eq!(list_mid["parts"][0]["revision"], rev_before);
+
+    // Valid call with trimmed part_id and explicit nulls.
+    let ok_resp = rpc_call(
+        &state,
+        json!({
+            "jsonrpc": "2.0",
+            "id": 12751,
+            "method": "tools/call",
+            "params": {
+                "name": "tessellate_part",
+                "arguments": {
+                    "part_id": "  part_p5_t127_rpc ",
+                    "quality": null,
+                    "chord_tolerance": null,
+                    "angular_tolerance_deg": null,
+                    "max_edge_length": null
+                }
+            }
+        }),
+    )
+    .await;
+    assert_ne!(ok_resp["result"]["isError"], json!(true), "ok_resp={ok_resp:?}");
+    let ok_data = parse_content(&ok_resp);
+    assert_eq!(ok_data["part_id"], pid);
+    assert_eq!(ok_data["quality_applied"], "medium");
+    assert_eq!(ok_data["revision"], rev_before);
+}
+
 #[tokio::test]
 async fn test_mcp_p5_t115_strict_length_unit_string_validation() {
     let state = EngineState::new()

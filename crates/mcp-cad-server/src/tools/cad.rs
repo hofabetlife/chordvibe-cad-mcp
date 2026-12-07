@@ -3187,33 +3187,47 @@ pub fn export_stl(args: &Value, state: &mut EngineState) -> Result<Value, Server
 }
 
 /// `tessellate_part`: Evaluates lazy adaptive tessellation on a CAD part with specified quality preset or custom tolerances.
+///
+/// All arguments are strictly validated (JSON type, non-empty strings, finite numbers) BEFORE
+/// `part.tessellate(...)` runs, so invalid input never mutates the part mesh or revision (`P5-T127`).
 pub fn tessellate_part(args: &Value, state: &mut EngineState) -> Result<Value, ServerError> {
-    let part_id = args
-        .get("part_id")
-        .and_then(|v| v.as_str())
-        .ok_or_else(|| ServerError::InvalidArgument("Missing required argument 'part_id'".to_string()))?;
+    let part_id = match parse_opt_str_strict(args, "part_id")? {
+        Some(raw_id) => {
+            let trimmed = raw_id.trim();
+            if trimmed.is_empty() {
+                return Err(ServerError::InvalidArgument(
+                    "Argument 'part_id' cannot be empty".to_string(),
+                ));
+            }
+            trimmed
+        }
+        None => {
+            return Err(ServerError::InvalidArgument(
+                "Missing required argument 'part_id'".to_string(),
+            ));
+        }
+    };
 
-    let quality = args
-        .get("quality")
-        .and_then(|v| v.as_str());
+    let quality = match parse_opt_str_strict(args, "quality")? {
+        Some(raw_q) => {
+            let trimmed = raw_q.trim();
+            if trimmed.is_empty() {
+                return Err(ServerError::InvalidArgument(
+                    "Argument 'quality' cannot be empty".to_string(),
+                ));
+            }
+            Some(trimmed)
+        }
+        None => None,
+    };
 
     let unit = state.resolve_length_unit(args)?;
     let k_to_m = unit.to_meters_factor();
     let k_from_m = unit.from_meters_factor();
 
-    let chord_tolerance = args
-        .get("chord_tolerance")
-        .and_then(|v| v.as_f64())
-        .map(|c| c * k_to_m);
-
-    let angular_tolerance_deg = args
-        .get("angular_tolerance_deg")
-        .and_then(|v| v.as_f64());
-
-    let max_edge_length = args
-        .get("max_edge_length")
-        .and_then(|v| v.as_f64())
-        .map(|m| m * k_to_m);
+    let chord_tolerance = parse_opt_f64_strict(args, "chord_tolerance")?.map(|c| c * k_to_m);
+    let angular_tolerance_deg = parse_opt_f64_strict(args, "angular_tolerance_deg")?;
+    let max_edge_length = parse_opt_f64_strict(args, "max_edge_length")?.map(|m| m * k_to_m);
 
     let (settings, quality_applied) = resolve_tessellation_settings(
         quality,
@@ -3231,7 +3245,16 @@ pub fn tessellate_part(args: &Value, state: &mut EngineState) -> Result<Value, S
 
         let prev_revision = part.revision;
         if !part.dag.nodes.is_empty() {
-            part.tessellate(&settings)?;
+            let prev_mesh = part.mesh.clone();
+            let prev_cached_mesh = part.cached_mesh.clone();
+            let prev_cached_settings = part.cached_settings.clone();
+            if let Err(e) = part.tessellate(&settings) {
+                part.mesh = prev_mesh;
+                part.cached_mesh = prev_cached_mesh;
+                part.cached_settings = prev_cached_settings;
+                part.revision = prev_revision;
+                return Err(ServerError::Cad(e));
+            }
         }
         part.revision = prev_revision;
 
@@ -9136,5 +9159,130 @@ mod tests {
         assert_eq!(check_after["stale"], 0);
 
         let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
+
+    /// verifies P5-T127: strict JSON-type / non-empty validation in `tessellate_part`
+    /// before `part.tessellate(...)`, without mutating the mesh, cache or revision.
+    #[test]
+    fn test_p5_t127_tessellate_part_strict_validation_before_tessellation() {
+        let mut state = EngineState::new().expect("EngineState init");
+
+        create_part(
+            &json!({
+                "part_id": "tess_p5_t127",
+                "name": "Tessellate Strict Test Cylinder",
+                "material": "aluminum_6061_t6"
+            }),
+            &mut state,
+        )
+        .unwrap();
+        add_feature_primitive(
+            &json!({
+                "part_id": "tess_p5_t127",
+                "primitive_type": "cylinder",
+                "params": { "radius": 20.0, "height": 40.0 }
+            }),
+            &mut state,
+        )
+        .unwrap();
+
+        let (rev_before, tris_before, cached_settings_before) = {
+            let p = state.parts.get("tess_p5_t127").unwrap();
+            (p.revision, p.mesh().triangle_count(), p.cached_settings.clone())
+        };
+
+        let pid = "tess_p5_t127";
+        let invalid_cases: Vec<(&str, Value)> = vec![
+            ("part_id", json!({})),
+            ("part_id", json!({ "part_id": null })),
+            ("part_id", json!({ "part_id": "" })),
+            ("part_id", json!({ "part_id": "  \t\n" })),
+            ("part_id", json!({ "part_id": 123 })),
+            ("part_id", json!({ "part_id": ["tess_p5_t127"] })),
+            ("part_id", json!({ "part_id": true })),
+            // `quality: "coarse"` alongside an invalid tolerance verifies no tessellation runs
+            ("quality", json!({ "part_id": pid, "quality": "" })),
+            ("quality", json!({ "part_id": pid, "quality": "   " })),
+            ("quality", json!({ "part_id": pid, "quality": 123 })),
+            ("quality", json!({ "part_id": pid, "quality": true })),
+            ("quality", json!({ "part_id": pid, "quality": ["coarse"] })),
+            ("quality", json!({ "part_id": pid, "quality": "ultra" })),
+            ("chord_tolerance", json!({ "part_id": pid, "quality": "coarse", "chord_tolerance": "0.1" })),
+            ("chord_tolerance", json!({ "part_id": pid, "chord_tolerance": true })),
+            ("chord_tolerance", json!({ "part_id": pid, "chord_tolerance": {} })),
+            ("chord_tolerance", json!({ "part_id": pid, "chord_tolerance": 0.0 })),
+            ("chord_tolerance", json!({ "part_id": pid, "chord_tolerance": -0.05 })),
+            ("angular_tolerance_deg", json!({ "part_id": pid, "quality": "coarse", "angular_tolerance_deg": "5.0" })),
+            ("angular_tolerance_deg", json!({ "part_id": pid, "angular_tolerance_deg": false })),
+            ("angular_tolerance_deg", json!({ "part_id": pid, "angular_tolerance_deg": -2.0 })),
+            ("max_edge_length", json!({ "part_id": pid, "quality": "coarse", "max_edge_length": "1.0" })),
+            ("max_edge_length", json!({ "part_id": pid, "max_edge_length": [] })),
+            ("max_edge_length", json!({ "part_id": pid, "max_edge_length": 0.0 })),
+        ];
+
+        for (expected_param, payload) in &invalid_cases {
+            let err = tessellate_part(payload, &mut state)
+                .expect_err(&format!("tessellate_part must reject payload={payload}"));
+            let body = err.to_error_body();
+            assert_eq!(body.code, "INVALID_ARGUMENT", "payload={payload}: {body:?}");
+            assert_eq!(
+                body.param.as_deref(),
+                Some(*expected_param),
+                "payload={payload}: {body:?}"
+            );
+
+            let p = state.parts.get(pid).unwrap();
+            assert_eq!(p.revision, rev_before, "revision changed: {payload}");
+            assert_eq!(
+                p.mesh().triangle_count(),
+                tris_before,
+                "part.tessellate must not run before validation: {payload}"
+            );
+            assert_eq!(
+                p.cached_settings, cached_settings_before,
+                "part.cached_settings must remain untouched: {payload}"
+            );
+        }
+
+        // Unknown (but well-formed) part_id still reports PART_NOT_FOUND.
+        let nf = tessellate_part(&json!({ "part_id": "missing_p5_t127" }), &mut state)
+            .expect_err("unknown part must fail");
+        assert_eq!(nf.to_error_body().code, "PART_NOT_FOUND");
+
+        // Valid: trimmed part_id, explicit nulls fall back to defaults ("medium").
+        let ok_default = tessellate_part(
+            &json!({
+                "part_id": "  tess_p5_t127  ",
+                "quality": null,
+                "chord_tolerance": null,
+                "angular_tolerance_deg": null,
+                "max_edge_length": null
+            }),
+            &mut state,
+        )
+        .expect("tessellate_part with null optional fields must succeed");
+        assert_eq!(ok_default["part_id"], pid);
+        assert_eq!(ok_default["quality_applied"], "medium");
+        assert_eq!(ok_default["revision"].as_u64(), Some(rev_before));
+
+        // Valid: trimmed quality preset.
+        let ok_coarse = tessellate_part(&json!({ "part_id": pid, "quality": " coarse " }), &mut state)
+            .expect("tessellate_part with padded quality must succeed");
+        assert_eq!(ok_coarse["quality_applied"], "coarse");
+
+        // Valid: custom numeric tolerances.
+        let ok_custom = tessellate_part(
+            &json!({
+                "part_id": pid,
+                "chord_tolerance": 0.05,
+                "angular_tolerance_deg": 5.0,
+                "max_edge_length": 4.0
+            }),
+            &mut state,
+        )
+        .expect("tessellate_part with custom tolerances must succeed");
+        assert_eq!(ok_custom["quality_applied"], "custom");
+        assert!(ok_custom["triangle_count"].as_u64().unwrap() > 0);
+        assert_eq!(state.parts.get(pid).unwrap().revision, rev_before);
     }
 }
