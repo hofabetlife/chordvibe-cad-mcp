@@ -6,7 +6,7 @@
 [![Platform](https://img.shields.io/badge/platform-Windows%20x64%20%7C%20Linux-blue.svg?logo=windows&logoColor=white)](https://www.microsoft.com/windows)
 [![Dependencies](https://img.shields.io/badge/dependencies-Zero%20C%2B%2B%20%2F%20Pure%20Rust-brightgreen.svg)](Cargo.toml)
 [![Protocol](https://img.shields.io/badge/MCP-2024--11--05-blueviolet.svg)](https://modelcontextprotocol.io)
-[![Tests](https://img.shields.io/badge/tests-Rust%20441%2F441%20%7C%20TS%20224%2F224-brightgreen.svg)](TASKS.md)
+[![Tests](https://img.shields.io/badge/tests-Rust%20441%2F441%20%7C%20TS%20225%2F225-brightgreen.svg)](TASKS.md)
 [![License](https://img.shields.io/badge/license-MIT%20%2F%20Apache--2.0-blue.svg)](LICENSE)
 
 **Первая в мире автономная инженерная среда 3D CAD/CAE на чистом Rust под Windows, спроектированная под прямое управление ИИ-агентами по протоколу Model Context Protocol (MCP).**
@@ -327,7 +327,7 @@ graph TD
 > **Требуемая версия Rust и фактическое состояние тестов:**
 > - Для сборки и тестирования используется **Rust `1.91`** (зафиксирован в [`rust-toolchain.toml`](rust-toolchain.toml) с компонентами `rustfmt`, `clippy`; зависимости в `Cargo.lock` требуют `rustc >= 1.89`, проверено на `rustc 1.91.1` и `rustc 1.97.1`).
 > - **Rust Workspace (базовая линия `441/441 PASS` на `P5-T43`, актуальные покрейтовые прогоны в [`TASKS.md`](TASKS.md))**: все тесты 5 крейтов (`mcp-cad-core`, `mcp-cad-fea`, `mcp-cad-physics`, `mcp-cad-viewer`, `mcp-cad-server`, включая `mcp_contract_tests`, `qa_wide_scan`, `gear_kinematic_test`, `bench_suite` и `phase5_verification_suite`) выполняются в многопоточном режиме `cargo test --workspace --no-fail-fast` (`qa_wide_scan` изолирован во временный каталог).
-> - **TypeScript / Web Studio (все 17 TS-сьютов в `npm test`)**: **224/224 PASS** (`0 failed`), `npm run lint` (`tsc --noEmit`) — **0** ошибок, `npm run build` — **PASS** (включая `src/cad/reference_views.test.ts` и `src/cad/__tests__/sculpt_engine.test.ts`, подключённые в `P5-T117`, и `P5-T125`).
+> - **TypeScript / Web Studio (все 17 TS-сьютов в `npm test`)**: **225/225 PASS** (`0 failed`), `npm run lint` (`tsc --noEmit`) — **0** ошибок, `npm run build` — **PASS** (включая `src/cad/reference_views.test.ts` и `src/cad/__tests__/sculpt_engine.test.ts`, подключённые в `P5-T117`, и `P5-T128`).
 > - **Clippy (`cargo clippy --workspace --all-targets -- -D warnings`)**: **0** предупреждений и **0** ошибок во всём workspace (`mcp-cad-core`, `mcp-cad-fea`, `mcp-cad-physics`, `mcp-cad-viewer`, `mcp-cad-server`; предсуществующие предупреждения в коде скульптинга устранены в `P5-T107` и `P5-T109`).
 > - Актуальный источник истины по статусу тестов, точным счётчикам и открытым задачам — [`TASKS.md`](TASKS.md) и [`PROJECT_CONTEXT.md`](PROJECT_CONTEXT.md) (раздел 7; исторические отчёты в каталоге `qa/` устарели).
 

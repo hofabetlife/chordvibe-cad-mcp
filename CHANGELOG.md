@@ -5,6 +5,10 @@ All notable changes to `chordvibe-cad-mcp` are documented in this file.
 ## [Unreleased] - 2026-12-06
 
 ### Added & Changed
+- **Strict `angle_unit` Validation in TS `sweep_joint` (`P5-T128`)**:
+  - Added `parseAngleUnitArg` to [`src/cad/mcp_dispatcher.ts`](src/cad/mcp_dispatcher.ts) and switched `sweep_joint` from `String(params.angle_unit ?? 'deg')` to it: non-string values (`['deg']`, `123`, `true`, `{}`), empty/whitespace and unknown strings are now rejected with `INVALID_ARGUMENT` instead of being coerced; `null`/`undefined` still default to `deg`, and strings are trimmed and accept the `degree(s)` / `radian(s)` aliases, in parity with Rust `physics.rs`.
+  - Documented the validation rules for `angle_unit` in `sweep_joint` (§40) of [`docs/MCP_API_REFERENCE.md`](docs/MCP_API_REFERENCE.md).
+  - Added regression test `verifies P5-T128` in [`src/cad/cad_engine.test.ts`](src/cad/cad_engine.test.ts) (`npm test`: `225/225 PASS`, `npm run lint`: `0` errors, `npm run build`: PASS). Logged follow-up `P5-T139` (lenient `joint_id` / `from` / `to` / `steps` / `ignore_adjacent` / `part_ids` parsing and divergent `ignore_adjacent` default in TS `sweep_joint`).
 - **Strict Argument Validation in Rust `tessellate_part` (`P5-T127`)**:
   - `tessellate_part` in [`crates/mcp-cad-server/src/tools/cad.rs`](crates/mcp-cad-server/src/tools/cad.rs) now parses `part_id` / `quality` via `parse_opt_str_strict` (trimmed, non-empty) and `chord_tolerance` / `angular_tolerance_deg` / `max_edge_length` via `parse_opt_f64_strict`, so wrong-typed or empty non-null arguments (`quality: 123`, `chord_tolerance: "0.1"`, `part_id: "   "`) are rejected with `INVALID_ARGUMENT` (and the proper `param`) before `part.tessellate(...)` instead of silently falling back to the `medium` preset; explicit `null` still means "use default". A failed tessellation now rolls back `mesh`, `cached_mesh`, `cached_settings` and `revision` (parity with `export_stl`).
   - Fixed the `tessellate_part` section of [`docs/MCP_API_REFERENCE.md`](docs/MCP_API_REFERENCE.md) (tolerances are in the active `length_unit`, not meters; added `length_unit`, a validation note and an up-to-date response example).

@@ -668,6 +668,37 @@ function parseLengthUnitArg(
 }
 
 /**
+ * P5-T128: strict parsing of the optional `angle_unit` argument in parity with
+ * Rust `physics.rs` (`sweep_joint`): `null`/`undefined` → `'deg'`; any other
+ * non-string JSON value (arrays, numbers, booleans, objects) is rejected instead
+ * of being silently coerced via `String(...)`; strings are trimmed and matched
+ * case-insensitively against `deg|degree|degrees` and `rad|radian|radians`;
+ * empty/whitespace-only strings are rejected.
+ */
+function parseAngleUnitArg(raw: unknown): 'deg' | 'rad' {
+  if (raw === undefined || raw === null) {
+    return 'deg';
+  }
+  if (typeof raw !== 'string') {
+    throw new Error(
+      `INVALID_ARGUMENT: 'angle_unit' must be a string ('deg' or 'rad'), got ${
+        Array.isArray(raw) ? 'array' : typeof raw
+      }`
+    );
+  }
+  const normalized = raw.trim().toLowerCase();
+  if (normalized === 'deg' || normalized === 'degree' || normalized === 'degrees') {
+    return 'deg';
+  }
+  if (normalized === 'rad' || normalized === 'radian' || normalized === 'radians') {
+    return 'rad';
+  }
+  throw new Error(
+    `INVALID_ARGUMENT: Unsupported angle_unit '${raw}'. Supported: deg, rad`
+  );
+}
+
+/**
  * Pure, transactional MCP tool executor that operates on EngineStateSnapshot.
  * Matches all 27 tools in crates/mcp-cad-server with atomic rollback on error (BUG-008, BUG-009, BUG-010).
  */
@@ -2177,10 +2208,7 @@ export function executeMcpToolOnEngineState(
 
     case 'sweep_joint': {
       const rawLenUnit = parseLengthUnitArg(params.length_unit);
-      const rawAngUnit = String(params.angle_unit ?? 'deg').toLowerCase();
-      if (rawAngUnit !== 'deg' && rawAngUnit !== 'rad') {
-        throw new Error(`Unsupported angle_unit '${rawAngUnit}'. Supported: deg, rad`);
-      }
+      const rawAngUnit = parseAngleUnitArg(params.angle_unit);
       const kLenFromM = rawLenUnit === 'mm' ? 1000.0 : 1.0;
       const kLenToM = rawLenUnit === 'mm' ? 0.001 : 1.0;
       const kVolFromM3 = Math.pow(kLenFromM, 3);

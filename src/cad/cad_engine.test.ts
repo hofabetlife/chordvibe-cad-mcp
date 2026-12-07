@@ -10685,6 +10685,97 @@ describe('MCP-CAD Core Geometry & Topological Verification Suite', () => {
     }
   });
 
+  it('verifies P5-T128: TS sweep_joint strictly validates string angle_unit in parity with Rust physics.rs', () => {
+    let ws: EngineStateSnapshot = {
+      parts: [],
+      selectedPartId: '',
+      joints: [],
+      materials: [...DEFAULT_MATERIALS],
+      feaResult: null,
+      physicsFrames: [],
+      quality: 'standard',
+      renderMode: 'shaded',
+    };
+    ws = executeMcpToolOnEngineState(ws, 'create_part', {
+      part_id: 'part_a_t128',
+      name: 'Part A T128',
+      material: 'steel_1045',
+    }).nextState;
+    ws = executeMcpToolOnEngineState(ws, 'add_feature_primitive', {
+      part_id: 'part_a_t128',
+      primitive_type: 'box',
+      params: { width: 0.02, height: 0.02, depth: 0.02, position: [0, 0, 0] },
+    }).nextState;
+    ws = executeMcpToolOnEngineState(ws, 'create_joint', {
+      joint_id: 'j_t128',
+      joint_type: 'revolute',
+      part_a: 'ground',
+      part_b: 'part_a_t128',
+      axis: [0, 0, 1],
+    }).nextState;
+
+    const baseArgs = { joint_id: 'j_t128', from: 0, to: 30, steps: 3 };
+    const invalidUnits: unknown[] = [
+      ['deg'],
+      ['rad'],
+      123,
+      0,
+      true,
+      false,
+      {},
+      { unit: 'deg' },
+      '',
+      '   ',
+      'grad',
+      'turns',
+    ];
+    for (const badUnit of invalidUnits) {
+      assert.throws(
+        () => executeMcpToolOnEngineState(ws, 'sweep_joint', { ...baseArgs, angle_unit: badUnit }),
+        /INVALID_ARGUMENT: .*angle_unit/,
+        `Expected sweep_joint to reject angle_unit=${JSON.stringify(badUnit)}`
+      );
+    }
+
+    // null / undefined → 'deg'
+    for (const unit of [null, undefined]) {
+      const res = executeMcpToolOnEngineState(ws, 'sweep_joint', { ...baseArgs, angle_unit: unit });
+      assert.equal(res.response.angle_unit, 'deg');
+      assert.equal(res.response.joint_coordinate_unit, 'deg');
+    }
+
+    // Case-insensitive, trimmed, Rust-compatible aliases
+    const accepted: Array<[string, 'deg' | 'rad']> = [
+      ['DEG', 'deg'],
+      [' degrees ', 'deg'],
+      ['Degree', 'deg'],
+      ['rad', 'rad'],
+      [' RAD ', 'rad'],
+      ['radians', 'rad'],
+      ['radian', 'rad'],
+    ];
+    for (const [unit, expected] of accepted) {
+      const res = executeMcpToolOnEngineState(ws, 'sweep_joint', { ...baseArgs, angle_unit: unit });
+      assert.equal(res.response.angle_unit, expected, `angle_unit='${unit}' must map to '${expected}'`);
+      assert.equal(res.response.joint_coordinate_unit, expected);
+    }
+
+    // Degrees and radians must describe the same physical sweep
+    const resDeg = executeMcpToolOnEngineState(ws, 'sweep_joint', {
+      ...baseArgs,
+      angle_unit: 'deg',
+    });
+    const resRad = executeMcpToolOnEngineState(ws, 'sweep_joint', {
+      ...baseArgs,
+      to: Math.PI / 6,
+      angle_unit: 'rad',
+    });
+    const lastDeg = resDeg.response.samples[resDeg.response.samples.length - 1];
+    const lastRad = resRad.response.samples[resRad.response.samples.length - 1];
+    assert.ok(Math.abs(lastDeg.value - 30) < 1e-9);
+    assert.ok(Math.abs(lastRad.value - Math.PI / 6) < 1e-9);
+  });
+
   it('verifies P5-T117: package.json "test" runs all 17 *.test.ts suites under src/ and README.md matches', () => {
     const repoRoot = process.cwd();
     const pkg = JSON.parse(fs.readFileSync(path.resolve(repoRoot, 'package.json'), 'utf8')) as {
