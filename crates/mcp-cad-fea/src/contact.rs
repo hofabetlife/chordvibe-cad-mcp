@@ -5293,7 +5293,7 @@ impl MaskedContactSession {
             if final_res_opt.is_none() {
                 self.restore_snapshot(base_snapshot, bodies);
                 let (err, last_res) = last_err.unwrap_or((None, f64::NAN));
-                return Err(err.unwrap_or(FeaError::SolverConvergenceFailed {
+                return Err(err.unwrap_or(FeaError::NewtonConvergenceFailed {
                     iterations: total_newton_iters,
                     residual: last_res,
                     tolerance: options.newton_rel_tol,
@@ -5518,7 +5518,7 @@ impl MaskedContactSession {
                         } else {
                             let last_res = res.final_res_norm;
                             self.restore_snapshot(snapshot, bodies);
-                            return Err(FeaError::SolverConvergenceFailed {
+                            return Err(FeaError::NewtonConvergenceFailed {
                                 iterations: total_newton_iters,
                                 residual: last_res,
                                 tolerance: options.newton_rel_tol,
@@ -5565,7 +5565,7 @@ impl MaskedContactSession {
                             step_converged = false;
                             final_res_opt = Some(fb_res);
                         } else {
-                            return Err(err.unwrap_or(FeaError::SolverConvergenceFailed {
+                            return Err(err.unwrap_or(FeaError::NewtonConvergenceFailed {
                                 iterations: total_newton_iters,
                                 residual: last_res,
                                 tolerance: options.newton_rel_tol,

@@ -7,10 +7,14 @@ import {
   MeshGeometryData,
   RenderMode,
 } from '../types/cad';
-import { parseStlBuffer, rescaleMeshForDensity } from './primitives';
+import {
+  computeMeshMetrics,
+  parseStlBuffer,
+  rescaleMeshForDensity,
+} from './mesh_metrics';
 export { rescaleMeshForDensity };
 import { getMaterialById } from './materials';
-import { MCP_TOOLS_CATALOG } from './mcp_dispatcher';
+import { DEFAULT_MCP_TOOLS_CATALOG } from './mcp_catalog_ui';
 import {
   type RustCoupledSimBakeSummaryJson,
   type RustCoupledSimFrameJson,
@@ -28,7 +32,7 @@ import {
 } from './rust_scene_sync';
 
 export const RUST_MCP_TOOLS_COUNT = 45;
-export const TS_MCP_TOOLS_COUNT = MCP_TOOLS_CATALOG.length;
+export const TS_MCP_TOOLS_COUNT = DEFAULT_MCP_TOOLS_CATALOG.length;
 
 export type EngineRuntimeMode =
   | 'windows_exe_connected'
@@ -1374,6 +1378,444 @@ export async function bakeNativeCoupledSimulation(
 
   onProgress?.(100, 'Rust FEM f64 кэш готов');
   return assembler.buildCache();
+}
+
+// ============================================================================
+// Thin Web Studio Rust HTTP / Binary / SSE Client Helpers (P6-T1 / OPT-11)
+// ============================================================================
+
+export const MCPM_BINARY_MAGIC = 0x4d43504d; // "MCPM"
+
+export interface RustSceneBoundingBox {
+  min: [number, number, number];
+  max: [number, number, number];
+  dimensions: [number, number, number];
+}
+
+export interface RustScenePartSummary {
+  id: string;
+  name: string;
+  material_id: string;
+  material: Record<string, unknown>;
+  is_fixed: boolean;
+  revision: number;
+  dag_nodes_count: number;
+  triangles_count: number;
+  vertices_count: number;
+  bounding_box: RustSceneBoundingBox;
+  volume_m3: number;
+  mass_kg: number;
+  is_watertight: boolean;
+  fea_status: 'none' | 'fresh' | 'stale' | string;
+}
+
+export interface RustSceneFeaSummary {
+  revision: number;
+  max_von_mises_mpa: number;
+  max_displacement_m: number;
+  min_safety_factor: number;
+  verdict: string;
+  equilibrium_error_pct: number;
+}
+
+export interface RustSceneJointSummary {
+  id: string;
+  part_a: string;
+  part_b: string;
+  joint_type: string;
+  anchor_a_m?: [number, number, number] | null;
+  anchor_b_m?: [number, number, number] | null;
+  axis?: [number, number, number] | null;
+  limits?: [number, number] | null;
+  ratio?: number | null;
+  axis_a?: [number, number, number] | null;
+  axis_b?: [number, number, number] | null;
+  motor_target_velocity?: number | null;
+  motor_max_force?: number | null;
+}
+
+export interface RustScenePhysicsSummary {
+  gravity_m_s2: [number, number, number];
+  current_time_s: number;
+  step_count: number;
+  has_simulation: boolean;
+}
+
+export interface RustSceneStateResponse {
+  parts: RustScenePartSummary[];
+  materials: Array<Record<string, unknown>>;
+  joints: RustSceneJointSummary[];
+  fea: Record<string, RustSceneFeaSummary>;
+  physics: RustScenePhysicsSummary;
+  length_unit: 'mm' | 'm' | string;
+}
+
+export interface RustSceneEventHandlers {
+  onReady?: (payload: { channel?: string }) => void;
+  onStateChanged?: (payload: { revision: number }) => void;
+  onCoupledSim?: (payload: Record<string, unknown>) => void;
+  onError?: (err: Event) => void;
+}
+
+export interface RustSceneEventsSubscription {
+  close: () => void;
+  eventSource: EventSource | null;
+}
+
+export interface RustPartFeaFieldResponse {
+  part_id: string;
+  fea_revision: number;
+  part_revision: number;
+  is_stale: boolean;
+  max_von_mises_mpa: number;
+  max_displacement_m: number;
+  min_safety_factor: number;
+  safety_status: 'SAFE' | 'WARNING_HIGH_STRESS' | 'FAILURE_YIELD_EXCEEDED' | string;
+  verdict?: string;
+  element_order: number;
+  equilibrium_error_pct: number;
+  vertex_stress_mpa: number[];
+  vertex_displacements_m: Array<[number, number, number]>;
+}
+
+export interface RustPhysicsBodyPose {
+  position: [number, number, number];
+  quaternion: [number, number, number, number];
+}
+
+export interface RustPhysicsStepResponse {
+  time_s: number;
+  step_count: number;
+  bodies: Record<string, RustPhysicsBodyPose>;
+  collisions: Array<Record<string, unknown>>;
+}
+
+export interface RustPhysicsTrajectoryResponse {
+  has_simulation: boolean;
+  summary: Record<string, unknown> | null;
+}
+
+export interface RustImportStlOptions {
+  name?: string;
+  material?: string;
+  partId?: string;
+  stlUnit?: 'mm' | 'm';
+  isFixed?: boolean;
+  endpointUrl?: string;
+  signal?: AbortSignal;
+}
+
+export interface RustImportStlResponse {
+  part_id: string;
+  name: string;
+  material_id: string;
+  is_fixed: boolean;
+  revision: number;
+  triangles_count: number;
+  vertices_count: number;
+  volume_m3: number;
+  mass_kg: number;
+  bounding_box: RustSceneBoundingBox;
+  stl_unit: 'mm' | 'm' | string;
+  status: string;
+}
+
+function resolveStudioApiBase(endpointUrl: string = ''): string {
+  const resolved = resolveRustEndpoint(endpointUrl);
+  if (!resolved.ok) {
+    throw new Error(resolved.error);
+  }
+  return resolved.endpointUrl;
+}
+
+async function readRustErrorText(res: Response): Promise<string> {
+  let msg = `HTTP ${res.status}`;
+  try {
+    const data = await res.json();
+    if (typeof data?.error === 'string' && data.error) {
+      msg = data.error;
+    }
+  } catch {
+    // Keep HTTP status fallback
+  }
+  return msg;
+}
+
+/**
+ * Fetches the authoritative Rust scene snapshot (`GET /api/state`).
+ */
+export async function fetchRustSceneState(
+  endpointUrl: string = '',
+  signal?: AbortSignal
+): Promise<RustSceneStateResponse> {
+  const base = resolveStudioApiBase(endpointUrl);
+  const res = await fetch(`${base}/api/state`, { cache: 'no-store', signal });
+  if (!res.ok) {
+    throw new Error(`GET /api/state failed: ${await readRustErrorText(res)}`);
+  }
+  return (await res.json()) as RustSceneStateResponse;
+}
+
+/**
+ * Subscribes to Rust Studio SSE events (`GET /api/events`) for `ready`, `state_changed`, and `coupled_sim`.
+ */
+export function subscribeRustSceneEvents(
+  handlersOrEndpoint: RustSceneEventHandlers | string = {},
+  maybeHandlers?: RustSceneEventHandlers
+): RustSceneEventsSubscription {
+  const endpointUrl =
+    typeof handlersOrEndpoint === 'string' ? handlersOrEndpoint : '';
+  const handlers: RustSceneEventHandlers =
+    typeof handlersOrEndpoint === 'string'
+      ? maybeHandlers ?? {}
+      : handlersOrEndpoint;
+
+  if (typeof EventSource !== 'function') {
+    return { close: () => {}, eventSource: null };
+  }
+
+  const base = resolveStudioApiBase(endpointUrl);
+  const es = new EventSource(`${base}/api/events`);
+
+  es.addEventListener('ready', (evt) => {
+    try {
+      const data = JSON.parse((evt as MessageEvent).data);
+      handlers.onReady?.(data);
+    } catch {
+      handlers.onReady?.({});
+    }
+  });
+
+  es.addEventListener('state_changed', (evt) => {
+    try {
+      const data = JSON.parse((evt as MessageEvent).data);
+      handlers.onStateChanged?.(data);
+    } catch {
+      // Ignore malformed SSE event payload
+    }
+  });
+
+  es.addEventListener('coupled_sim', (evt) => {
+    try {
+      const data = JSON.parse((evt as MessageEvent).data);
+      handlers.onCoupledSim?.(data);
+    } catch {
+      // Ignore malformed SSE event payload
+    }
+  });
+
+  if (handlers.onError) {
+    es.onerror = handlers.onError;
+  }
+
+  return {
+    eventSource: es,
+    close: () => {
+      es.close();
+    },
+  };
+}
+
+/**
+ * Decodes an `MCPM` 16-byte header + little-endian typed binary mesh payload into `MeshGeometryData`.
+ */
+export function decodeMcpmMeshBuffer(
+  buffer: ArrayBuffer,
+  density: number = 7850,
+  skipPlanarFaces: boolean = false
+): MeshGeometryData {
+  if (buffer.byteLength < 16) {
+    throw new Error(`Invalid MCPM mesh buffer: expected >= 16 bytes, got ${buffer.byteLength}`);
+  }
+  const view = new DataView(buffer);
+  const magic = view.getUint32(0, true);
+  if (magic !== MCPM_BINARY_MAGIC) {
+    throw new Error(`Invalid MCPM mesh magic: 0x${magic.toString(16)}`);
+  }
+
+  const vertexCount = view.getUint32(4, true);
+  const indexCount = view.getUint32(8, true);
+  const boundaryVertexCount = view.getUint32(12, true);
+
+  const posBytes = vertexCount * 12;
+  const normBytes = vertexCount * 12;
+  const idxBytes = indexCount * 4;
+  const boundaryBytes = boundaryVertexCount * 12;
+  const expectedBytes = 16 + posBytes + normBytes + idxBytes + boundaryBytes;
+  if (buffer.byteLength < expectedBytes) {
+    throw new Error(
+      `Truncated MCPM mesh buffer: expected ${expectedBytes} bytes, got ${buffer.byteLength}`
+    );
+  }
+
+  let offset = 16;
+  const vertices = new Float32Array(buffer, offset, vertexCount * 3);
+  offset += posBytes;
+  const normals = new Float32Array(buffer, offset, vertexCount * 3);
+  offset += normBytes;
+  const indices = new Uint32Array(buffer, offset, indexCount);
+  offset += idxBytes;
+  const boundaryEdgePositions = new Float32Array(
+    buffer,
+    offset,
+    boundaryVertexCount * 3
+  );
+
+  const metrics = computeMeshMetrics(
+    vertices,
+    normals,
+    indices,
+    density,
+    undefined,
+    { skipPlanarFaces }
+  );
+
+  return {
+    ...metrics,
+    boundaryEdgePositions,
+  };
+}
+
+/**
+ * Fetches a part's packed `MCPM` binary mesh (`GET /api/parts/:part_id/mesh`) and decodes it
+ * directly into `MeshGeometryData` without ASCII/STL parsing overhead.
+ */
+export async function fetchRustPartMeshBinary(
+  partId: string,
+  options: {
+    endpointUrl?: string;
+    density?: number;
+    skipPlanarFaces?: boolean;
+    signal?: AbortSignal;
+  } = {}
+): Promise<MeshGeometryData> {
+  const base = resolveStudioApiBase(options.endpointUrl ?? '');
+  const res = await fetch(
+    `${base}/api/parts/${encodeURIComponent(partId)}/mesh`,
+    { cache: 'no-store', signal: options.signal }
+  );
+  if (!res.ok) {
+    throw new Error(
+      `GET /api/parts/${partId}/mesh failed: ${await readRustErrorText(res)}`
+    );
+  }
+  const buffer = await res.arrayBuffer();
+  return decodeMcpmMeshBuffer(
+    buffer,
+    options.density ?? 7850,
+    options.skipPlanarFaces ?? false
+  );
+}
+
+/**
+ * Fetches projected nodal FEA stress (`MPa`) and displacement (`m`) fields for a part
+ * (`GET /api/parts/:part_id/fea-field`).
+ */
+export async function fetchRustPartFeaField(
+  partId: string,
+  endpointUrl: string = '',
+  signal?: AbortSignal
+): Promise<RustPartFeaFieldResponse> {
+  const base = resolveStudioApiBase(endpointUrl);
+  const res = await fetch(
+    `${base}/api/parts/${encodeURIComponent(partId)}/fea-field`,
+    { cache: 'no-store', signal }
+  );
+  if (!res.ok) {
+    throw new Error(
+      `GET /api/parts/${partId}/fea-field failed: ${await readRustErrorText(res)}`
+    );
+  }
+  return (await res.json()) as RustPartFeaFieldResponse;
+}
+
+/**
+ * Advances the Rust `f64` rigid-body `PhysicsWorld` (`POST /api/physics/step`).
+ */
+export async function stepRustPhysics(
+  dtMs: number = 16.6667,
+  options: {
+    dtS?: number;
+    durationS?: number;
+    endpointUrl?: string;
+    signal?: AbortSignal;
+  } = {}
+): Promise<RustPhysicsStepResponse> {
+  const base = resolveStudioApiBase(options.endpointUrl ?? '');
+  const payload: Record<string, number> = { dt_ms: dtMs };
+  if (options.dtS !== undefined) {
+    payload.dt_s = options.dtS;
+  }
+  if (options.durationS !== undefined) {
+    payload.duration_s = options.durationS;
+  }
+  const res = await fetch(`${base}/api/physics/step`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(payload),
+    signal: options.signal,
+  });
+  if (!res.ok) {
+    throw new Error(`POST /api/physics/step failed: ${await readRustErrorText(res)}`);
+  }
+  return (await res.json()) as RustPhysicsStepResponse;
+}
+
+/**
+ * Fetches the latest Rust physics simulation telemetry summary (`GET /api/physics/trajectory`).
+ */
+export async function fetchRustPhysicsTrajectory(
+  endpointUrl: string = '',
+  signal?: AbortSignal
+): Promise<RustPhysicsTrajectoryResponse> {
+  const base = resolveStudioApiBase(endpointUrl);
+  const res = await fetch(`${base}/api/physics/trajectory`, {
+    cache: 'no-store',
+    signal,
+  });
+  if (!res.ok) {
+    throw new Error(
+      `GET /api/physics/trajectory failed: ${await readRustErrorText(res)}`
+    );
+  }
+  return (await res.json()) as RustPhysicsTrajectoryResponse;
+}
+
+/**
+ * Uploads raw STL bytes directly to Rust (`POST /api/parts/import-stl-bytes`) with unit scaling.
+ */
+export async function importStlBytesToRust(
+  bytes: ArrayBuffer | Uint8Array,
+  options: RustImportStlOptions = {}
+): Promise<RustImportStlResponse> {
+  const base = resolveStudioApiBase(options.endpointUrl ?? '');
+  const sp = new URLSearchParams();
+  if (options.name) sp.set('name', options.name);
+  if (options.material) sp.set('material', options.material);
+  if (options.partId) sp.set('part_id', options.partId);
+  if (options.stlUnit) sp.set('stl_unit', options.stlUnit);
+  if (options.isFixed !== undefined) sp.set('is_fixed', String(options.isFixed));
+
+  const qs = sp.toString();
+  const bodyBytes =
+    bytes instanceof Uint8Array
+      ? new Uint8Array(bytes)
+      : new Uint8Array(bytes);
+  const res = await fetch(
+    `${base}/api/parts/import-stl-bytes${qs ? `?${qs}` : ''}`,
+    {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/octet-stream' },
+      body: bodyBytes,
+      signal: options.signal,
+    }
+  );
+  if (!res.ok) {
+    throw new Error(
+      `POST /api/parts/import-stl-bytes failed: ${await readRustErrorText(res)}`
+    );
+  }
+  return (await res.json()) as RustImportStlResponse;
 }
 
 

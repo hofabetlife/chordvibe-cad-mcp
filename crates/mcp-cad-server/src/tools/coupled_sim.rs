@@ -36,7 +36,8 @@ use mcp_cad_physics::{
 
 use crate::error::ServerError;
 use crate::live_sync::{
-    now_unix_ms, publish_live_coupled_sim_progress, LiveCoupledSimProgress,
+    clear_live_coupled_sim_files, now_unix_ms, publish_live_coupled_sim_progress,
+    LiveCoupledSimProgress,
 };
 use crate::state::{EngineState, LengthUnit};
 
@@ -1657,19 +1658,38 @@ pub fn prepare_coupled_bake_from_parts_with_physics(
         let is_gear_part = applied_gear_couplings
             .iter()
             .any(|g| g.part_a == *pid || g.part_b == *pid);
+        let spur_gear_teeth = part.dag.nodes.iter().find_map(|node| match &node.op {
+            mcp_cad_core::dag::FeatureOp::AddSpurGear { teeth, .. } => Some(*teeth),
+            _ => None,
+        });
         let part_acc_mode = if is_gear_part && matches!(acc_mode, AccuracyMode::Fast) {
             AccuracyMode::Standard
         } else {
             acc_mode
         };
-        let part_mesh_density = if is_gear_part
-            && mesh_density_opt.is_none()
+        let part_mesh_density = if mesh_density_opt.is_none()
             && matches!(mesh_density, MeshDensity::Coarse)
+            && (is_gear_part || (matches!(part_acc_mode, AccuracyMode::High) && spur_gear_teeth.is_some()))
         {
             let dims = part.bounding_box().dimensions();
             let max_dim = dims[0].max(dims[1]).max(dims[2]);
             let min_dim = dims[0].min(dims[1]).min(dims[2]);
-            let h_gear = (max_dim / 14.0).min(min_dim / 3.0).max(1e-4);
+            let h_gear = if matches!(part_acc_mode, AccuracyMode::High) {
+                // Ultra (AccuracyMode::High, 2-level octree + TET10): target leaf cell size ~= 0.68*module
+                // so every tooth flank, tip, root valley, circular bore, and keyway is sub-module resolved
+                // while keeping Z layers compact and DOF count bounded.
+                if let Some(teeth) = spur_gear_teeth {
+                    let module_est = max_dim / (teeth as f64 + 2.0);
+                    (0.68 * module_est)
+                        .min(max_dim / 26.0)
+                        .max(max_dim / 40.0)
+                        .max(1e-4)
+                } else {
+                    (max_dim / 32.0).min(min_dim / 4.0).max(1e-4)
+                }
+            } else {
+                (max_dim / 14.0).min(min_dim / 3.0).max(1e-4)
+            };
             MeshDensity::Custom {
                 max_element_size: h_gear,
             }
@@ -2360,6 +2380,14 @@ pub fn execute_prepared_bake_blocking(
         let mut m = manager.write();
         m.begin_live_build(sim_id.clone(), initial_record)
     };
+
+    // Clear stale coupled_sim.json from disk bus and publish initial 0-frame running status
+    // so Web Studio shows original CAD geometry until frame 0 of this simulation arrives.
+    clear_live_coupled_sim_files();
+    if let Some(status) = manager.read().job_status(Some(&job_id)) {
+        let live_prog = build_live_progress_snapshot(&status);
+        publish_live_coupled_sim_progress(&live_prog, None);
+    }
 
     let _ = events_tx.send(CoupledSimSseEvent::Started {
         job_id: job_id.clone(),
@@ -3319,6 +3347,102 @@ mod tests {
         assert_eq!(
             CoupledAccuracyLevel::Ultra.mesh_preset(),
             (MeshDensity::Coarse, AccuracyMode::High)
+        );
+    }
+
+    #[test]
+    fn test_ultra_coupled_gear_mesh_preserves_all_teeth_and_circular_hub() {
+        let mat = MaterialRegistry::new()
+            .get("brass_c360")
+            .expect("brass_c360 preset")
+            .clone();
+        let mut gear = Part::new("gear_z22", "Gear Z22", mat);
+        gear.dag.add_feature(
+            FeatureOp::AddSpurGear {
+                module: 0.0022,
+                teeth: 22,
+                pressure_angle_deg: 20.0,
+                face_width: 0.016,
+                bore_radius: Some(0.007),
+                keyway_width: Some(0.004),
+                keyway_depth: Some(0.0018),
+                hub_diameter: Some(0.028),
+                hub_length: Some(0.006),
+                position: None,
+                rotation_deg: None,
+            },
+            Some("Spur Gear Z22".to_string()),
+        );
+        gear.rebuild().expect("rebuild gear_z22 must succeed");
+
+        let mut parts = HashMap::new();
+        parts.insert("gear_z22".to_string(), gear);
+
+        let args = json!({
+            "part_ids": ["gear_z22"],
+            "accuracy_level": "ultra",
+            "duration_s": 0.01
+        });
+        let prep = prepare_coupled_bake_from_parts(&args, &parts, LengthUnit::M)
+            .expect("ultra gear bake prep must succeed");
+        let tet_mesh = &prep.bodies[0].mesh;
+        assert!(tet_mesh.is_tet10(), "Ultra gear mesh must be quadratic TET10");
+        assert!(tet_mesh.is_boundary_conforming());
+
+        let surf_tris = tet_mesh.extract_surface_triangles();
+        let mut surf_nodes = HashSet::new();
+        for &[a, b, c] in &surf_tris {
+            surf_nodes.insert(a);
+            surf_nodes.insert(b);
+            surf_nodes.insert(c);
+        }
+
+        let mut sector_max_r = [0.0_f64; 22];
+        let mut hub_max_err_mm = 0.0_f64;
+        for &nid in &surf_nodes {
+            let p = tet_mesh.nodes[nid].position;
+            let r = (p[0] * p[0] + p[1] * p[1]).sqrt();
+            if p[2].abs() < 0.007 {
+                let ang = (p[1].atan2(p[0]) + std::f64::consts::PI) / (2.0 * std::f64::consts::PI);
+                let s = ((ang * 22.0) as usize).min(21);
+                if r > sector_max_r[s] {
+                    sector_max_r[s] = r;
+                }
+            }
+            if p[2] > 0.0085 && p[2] < 0.0135 && r > 0.010 {
+                hub_max_err_mm = hub_max_err_mm.max((r - 0.014).abs() * 1000.0);
+            }
+        }
+        let min_peak_mm = sector_max_r.iter().copied().fold(f64::INFINITY, f64::min) * 1000.0;
+        assert!(
+            min_peak_mm >= 25.6,
+            "All 22 teeth must be captured near 26.40mm outer addendum, got min={min_peak_mm:.2}mm"
+        );
+        assert!(
+            hub_max_err_mm < 0.5,
+            "Circular hub wall must not have voxel staircase notches, got max_err={hub_max_err_mm:.3}mm"
+        );
+
+        let cad_mesh = &parts["gear_z22"].mesh;
+        let dev = mcp_cad_fea::evaluate_bidirectional_surface_deviation(tet_mesh, cad_mesh);
+        assert_eq!(dev.open_edges, 0);
+        assert_eq!(dev.non_manifold_edges, 0);
+        assert_eq!(dev.non_manifold_vertices, 0);
+        assert!(
+            dev.mesh_to_cad_rms_mm <= 0.08 && dev.cad_to_mesh_rms_mm <= 0.12,
+            "Ultra coupled gear bidirectional RMS too high: m2c={:.3}mm c2m={:.3}mm",
+            dev.mesh_to_cad_rms_mm,
+            dev.cad_to_mesh_rms_mm
+        );
+        assert!(
+            dev.hausdorff_mm <= 0.80,
+            "Ultra coupled gear Hausdorff {:.3}mm exceeds 0.80mm",
+            dev.hausdorff_mm
+        );
+        assert!(
+            dev.volume_error_pct.abs() <= 1.5,
+            "Ultra coupled gear volume error {:+.2}% exceeds +-1.5%",
+            dev.volume_error_pct
         );
     }
 

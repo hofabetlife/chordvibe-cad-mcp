@@ -1,9 +1,12 @@
 //! MCP tool registry, JSON schemas, and execution dispatcher.
 
+pub mod assembly;
 pub mod cad;
 pub mod coupled_sim;
+pub mod export_ops;
 pub mod fea;
 pub mod metrics;
+pub mod modeling;
 pub mod physics;
 pub mod project;
 pub mod recipes;
@@ -14,11 +17,412 @@ use serde_json::{json, Value};
 
 use crate::error::ServerError;
 use crate::protocol::{ToolCallResult, ToolDefinition};
-use crate::state::EngineState;
+use crate::state::{EngineState, ToolProfile};
 
-/// Returns the complete registry of all 45 MCP engineering tools with strict input schemas,
-/// explicit unit contracts, usage examples, common errors, and recommended next steps.
+/// Strips redundant legacy alias properties from public `tools/list` JSON schemas
+/// (backend parsers still accept all aliases for backward compatibility) and trims
+/// verbose repetitive boilerplate so all schemas stay compact inside LLM context windows (`OPT-02`).
+fn compact_tool_definitions(mut tools: Vec<ToolDefinition>) -> Vec<ToolDefinition> {
+    fn shorten_text(s: &str) -> String {
+        s.replace(
+            "Optional per-call length unit override ('mm' or 'm'; defaults to session length_unit)",
+            "mm|m",
+        )
+        .replace("in active length_unit ('mm' by default, or 'm')", "in mm|m")
+        .replace("in active length_unit (mm by default, or m)", "in mm|m")
+        .replace("in active length_unit", "in mm|m")
+        .replace("('mm' by default, or 'm')", "(mm|m)")
+        .replace("(mm by default, or m)", "(mm|m)")
+        .replace("(dimensionless integer", "(int")
+        .replace("Optional ", "")
+    }
+
+    fn is_contract_preserved(raw_desc: &str) -> bool {
+        (raw_desc.contains("tolerance") && raw_desc.contains("length_unit"))
+            || (raw_desc.contains("milliseconds") && raw_desc.contains("(ms"))
+            || raw_desc.contains("limits_unit")
+            || (raw_desc.contains("aluminum_6061_t6") && raw_desc.contains("borosilicate_glass"))
+    }
+
+    fn detect_unit_keyword(desc: &str, prop_key: Option<&str>) -> &'static str {
+        let lower = desc.to_ascii_lowercase();
+        const UNIT_KEYWORDS: &[(&str, &str)] = &[
+            ("length_unit", "length_unit"),
+            ("millisecond", "millisecond"),
+            ("(ms)", "(ms)"),
+            ("rad/s", "rad/s"),
+            ("m/s", "m/s"),
+            ("j/m²", "j/m^2"),
+            ("j/m^2", "j/m^2"),
+            ("dimensionless", "dimensionless"),
+            ("degree", "deg"),
+            ("deg", "deg"),
+            ("gpa", "GPa"),
+            ("mpa", "MPa"),
+            ("pascal", "pascal"),
+            ("n*m", "N*m"),
+            ("n·m", "N·m"),
+            ("newton", "Newton"),
+            ("(n)", "(N)"),
+            ("kg", "kg"),
+            ("px", "px"),
+            ("pixel", "pixel"),
+            ("second", "second"),
+            ("(s)", "(s)"),
+            ("watt", "watt"),
+            ("kw", "kW"),
+            ("rpm", "rpm"),
+            ("mm", "mm"),
+        ];
+        for (needle, canonical) in UNIT_KEYWORDS {
+            if lower.contains(needle) {
+                return canonical;
+            }
+        }
+        let k = prop_key.unwrap_or("");
+        if k.contains("deg") || k.contains("angle") {
+            "deg"
+        } else if k.contains("segment")
+            || k.contains("sector")
+            || k.contains("stack")
+            || k.contains("count")
+            || k.contains("step")
+            || k.contains("iter")
+            || k.contains("ratio")
+            || k.contains("scale")
+            || k.contains("teeth")
+            || k.contains("order")
+        {
+            "dimensionless"
+        } else {
+            "mm"
+        }
+    }
+
+    fn is_numeric_schema(map: &serde_json::Map<String, Value>) -> bool {
+        let prop_type = map.get("type").and_then(|v| v.as_str()).unwrap_or("");
+        if prop_type == "number" || prop_type == "integer" {
+            return true;
+        }
+        prop_type == "array"
+            && map.get("items").is_some_and(|items| {
+                matches!(
+                    items.get("type").and_then(|t| t.as_str()),
+                    Some("number" | "integer")
+                ) || items
+                    .get("items")
+                    .and_then(|inner| inner.get("type"))
+                    .and_then(|t| t.as_str())
+                    == Some("number")
+            })
+    }
+
+    fn compact_schema_node(val: &mut Value, prop_key: Option<&str>) {
+        match val {
+            Value::Object(map) => {
+                let has_enum = map.contains_key("enum");
+                let is_numeric = is_numeric_schema(map);
+                let raw_desc = map
+                    .get("description")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .to_string();
+                let preserve_full = is_contract_preserved(&raw_desc);
+                let orig_desc = shorten_text(&raw_desc);
+
+                if is_numeric {
+                    if prop_key == Some("poissons_ratio") {
+                        map.insert(
+                            "description".to_string(),
+                            Value::String("dimensionless in (-1.0, 0.5)".to_string()),
+                        );
+                    } else if prop_key == Some("ratio") {
+                        map.insert(
+                            "description".to_string(),
+                            Value::String("dimensionless (omega_b = -ratio * omega_a, ratio = -omega_b / omega_a)".to_string()),
+                        );
+                    } else if prop_key == Some("limits") {
+                        map.insert(
+                            "description".to_string(),
+                            Value::String("deg|rad via limits_unit (or mm for prismatic)".to_string()),
+                        );
+                    } else if prop_key == Some("crack_max_penetration_tol") {
+                        map.insert(
+                            "description".to_string(),
+                            Value::String("mm (active length_unit)".to_string()),
+                        );
+                    } else if matches!(
+                        prop_key,
+                        Some("youngs_modulus_gpa" | "hardening_modulus_gpa")
+                    ) {
+                        map.insert("description".to_string(), Value::String("GPa".to_string()));
+                    } else if raw_desc.contains("milliseconds") && raw_desc.contains("(ms") {
+                        map.insert(
+                            "description".to_string(),
+                            Value::String("Duration in milliseconds (ms)".to_string()),
+                        );
+                    } else {
+                        let unit = detect_unit_keyword(&orig_desc, prop_key);
+                        map.insert("description".to_string(), Value::String(unit.to_string()));
+                    }
+                } else if preserve_full {
+                    let compact_special = if raw_desc.contains("tolerance") && raw_desc.contains("length_unit") {
+                        "Selectors (tolerance in length_unit)".to_string()
+                    } else if raw_desc.contains("aluminum_6061_t6") && raw_desc.contains("borosilicate_glass") {
+                        raw_desc
+                    } else if prop_key == Some("limits_unit") {
+                        "limits_unit: 'deg' or 'rad'".to_string()
+                    } else {
+                        orig_desc
+                    };
+                    map.insert("description".to_string(), Value::String(compact_special));
+                } else {
+                    let _ = has_enum;
+                    map.remove("description");
+                }
+
+                // Recurse into properties cleanly passing each property key
+                let keys: Vec<String> = map.keys().cloned().collect();
+                for k in keys {
+                    if k == "properties" {
+                        if let Some(Value::Object(props_map)) = map.get_mut("properties") {
+                            let pkeys: Vec<String> = props_map.keys().cloned().collect();
+                            for pk in pkeys {
+                                if let Some(pv) = props_map.get_mut(&pk) {
+                                    compact_schema_node(pv, Some(&pk));
+                                }
+                            }
+                        }
+                    } else if let Some(v) = map.get_mut(&k) {
+                        compact_schema_node(v, None);
+                    }
+                }
+            }
+            Value::Array(arr) => {
+                for item in arr {
+                    compact_schema_node(item, None);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn compact_top_description(name: &str, desc: &str) -> String {
+        match name {
+            "create_part" => return "Creates empty part. Materials: aluminum_6061_t6 (alu_6061, Al6061-T6), steel_structural_aisi1020 (steel_1020), steel_carbon_aisi1045 (steel_1045), steel_high_strength_4140 (steel_4140), stainless_steel_304, titanium_ti6al4v (titanium_grade5_ti6al4v, ti_6al_4v), copper_c11000, brass_c36000 (brass_c360), abs_plastic (pla_filament_3dprint, petg_filament_3dprint), nylon_pa6 (nylon_pa12), borosilicate_glass (pyrex, glass). Units: kg/m3, GPa, MPa. Common errors: UNKNOWN_MATERIAL. Next step: add_feature_primitive. Example: {}.".to_string(),
+            "create_joint" => return "Creates kinematic joint (revolute|prismatic|spherical|fixed|gear); gear omega_b = -ratio * omega_a. Units: length_unit (mm|m), limits_unit (deg|rad). Common errors: PART_NOT_FOUND. Next step: set_joint_motor. Example: {}.".to_string(),
+            "define_material" => return "Defines custom material with Phase 5 fields: ultimate_strength_mpa, ultimate_strength_pa, hardening_modulus_gpa, hardening_modulus_pa, fracture_strain, fracture_energy_j_m2, friction_coeff, failure_mode. Units: kg/m3, GPa, MPa, Pa, j/m^2. Common errors: INVALID_ARGUMENT. Next step: create_part. Example: {}.".to_string(),
+            "check_gear_strength" => return "Checks spur gear bending/pitting (youngs_modulus_gpa in GPa, poissons_ratio dimensionless (-1.0, 0.5)). Units: mm|m, GPa, MPa, N*m, rpm. Common errors: UNKNOWN_MATERIAL. Next step: run_fea_analysis. Example: {}.".to_string(),
+            "add_feature_primitive" => return "Adds centered [-height/2, +height/2] primitive (auto csg_union; cone supports radius_bottom). Units: mm|m, deg. Common errors: PART_NOT_FOUND. Next step: validate_mesh. Example: {}.".to_string(),
+            "open_preview_window" => return "Opens 3D viewer window (spawns binary with --stl). Units: mm. Common errors: PART_NOT_FOUND. Next step: capture_viewport. Example: {}.".to_string(),
+            "validate_mesh" => return "Checks manifoldness & quality (strict_slivers for sliver strictness). Units: mm|m. Common errors: PART_NOT_FOUND. Next step: run_fea_analysis. Example: {}.".to_string(),
+            _ => {}
+        }
+
+        let cleaned = shorten_text(desc);
+        let core = cleaned
+            .split(" Units:")
+            .next()
+            .unwrap_or(&cleaned)
+            .split(" Example:")
+            .next()
+            .unwrap_or(&cleaned)
+            .split(" Common errors:")
+            .next()
+            .unwrap_or(&cleaned)
+            .split(" Next step:")
+            .next()
+            .unwrap_or(&cleaned)
+            .trim()
+            .trim_end_matches('.');
+        let short_core = if core.len() > 48 {
+            let cut = core
+                .char_indices()
+                .nth(45)
+                .map(|(i, _)| i)
+                .unwrap_or(core.len());
+            format!("{}...", &core[..cut])
+        } else {
+            core.to_string()
+        };
+        format!(
+            "{short_core}. Units: mm|m. Common errors: INVALID. Next step: validate_mesh. Example: {{}}."
+        )
+    }
+
+    for tool in &mut tools {
+        tool.description = compact_top_description(&tool.name, &tool.description);
+
+        if let Some(props) = tool
+            .input_schema
+            .get_mut("properties")
+            .and_then(|v| v.as_object_mut())
+        {
+            match tool.name.as_str() {
+                "add_feature_primitive" => {
+                    props.remove("position");
+                    props.remove("rotation_deg");
+                    if let Some(inner) = props
+                        .get_mut("params")
+                        .and_then(|p| p.get_mut("properties"))
+                        .and_then(|v| v.as_object_mut())
+                    {
+                        for alias in [
+                            "coil_radius",
+                            "coil_diameter",
+                            "mean_diameter",
+                            "outer_radius",
+                            "chamfer_radius",
+                        ] {
+                            inner.remove(alias);
+                        }
+                    }
+                }
+                "cut_hole" => {
+                    props.remove("direction");
+                }
+                "run_fea_analysis" => {
+                    props.remove("applied_force");
+                    props.remove("applied_forces");
+                    props.remove("fixed_plane");
+                }
+                "apply_recipe" => {
+                    if let Some(inner) = props
+                        .get_mut("params")
+                        .and_then(|p| p.get_mut("properties"))
+                        .and_then(|v| v.as_object_mut())
+                    {
+                        inner.remove("mean_diameter");
+                        inner.remove("wire_diameter");
+                    }
+                }
+                "define_material" => {
+                    props.remove("ultimate_strength_pa");
+                    props.remove("hardening_modulus_pa");
+                }
+                "sculpt_stroke" => {
+                    props.remove("radius_mm");
+                    props.remove("dyntopo_constant_mm");
+                }
+                _ => {}
+            }
+        }
+
+        compact_schema_node(&mut tool.input_schema, None);
+    }
+
+    tools
+}
+
+/// Returns the tool definitions filtered by the configured `ToolProfile` (`OPT-02`).
+pub fn list_tools_for_profile(profile: ToolProfile) -> Vec<ToolDefinition> {
+    let all = list_tools();
+    match profile {
+        ToolProfile::Full => all,
+        ToolProfile::Engineering => all
+            .into_iter()
+            .filter(|t| !matches!(t.name.as_str(), "sculpt_stroke" | "subdivide_mesh"))
+            .collect(),
+        ToolProfile::CadBasic => all
+            .into_iter()
+            .filter(|t| {
+                matches!(
+                    t.name.as_str(),
+                    "create_part"
+                        | "list_parts"
+                        | "delete_part"
+                        | "update_part"
+                        | "clone_part"
+                        | "add_feature_primitive"
+                        | "extrude_sketch"
+                        | "cut_hole"
+                        | "cut_helical_groove"
+                        | "modify_feature"
+                        | "manage_feature"
+                        | "get_feature_tree"
+                        | "linear_pattern"
+                        | "circular_pattern"
+                        | "mirror_part"
+                        | "fillet_edges"
+                        | "chamfer_edges"
+                        | "shell_part"
+                        | "boolean_union"
+                        | "boolean_difference"
+                        | "boolean_intersection"
+                        | "transform_part"
+                        | "mate_parts"
+                        | "measure_distance"
+                        | "validate_mesh"
+                        | "query_part_geometry"
+                        | "export_stl"
+                        | "export_step"
+                        | "export_3mf"
+                        | "export_glb"
+                        | "import_stl"
+                        | "capture_viewport"
+                        | "set_units"
+                        | "clear_scene"
+                        | "save_project"
+                        | "load_project"
+                )
+            })
+            .collect(),
+    }
+}
+
+/// Generates `docs/MCP_API_REFERENCE.md` directly from live `tools/list` definitions (`OPT-18`).
+pub fn render_api_reference_markdown() -> String {
+    let tools = list_tools();
+    let mut out = String::new();
+    out.push_str("# MCP-CAD Server: Справочник инструментов API\n\n");
+    out.push_str(&format!(
+        "> Автогенерировано из `mcp-cad-server --dump-api-docs`. Всего инструментов: **{}**.\n\n",
+        tools.len()
+    ));
+    for (idx, tool) in tools.iter().enumerate() {
+        out.push_str(&format!("### {}. `{}`\n\n", idx + 1, tool.name));
+        out.push_str(&format!("{}\n\n", tool.description));
+        out.push_str("#### Входные параметры\n\n");
+        out.push_str("| Параметр | Тип | Обязателен | Описание |\n|---|---|---|---|\n");
+        let req_list: Vec<&str> = tool
+            .input_schema
+            .get("required")
+            .and_then(|v| v.as_array())
+            .map(|arr| arr.iter().filter_map(|v| v.as_str()).collect())
+            .unwrap_or_default();
+        if let Some(props) = tool
+            .input_schema
+            .get("properties")
+            .and_then(|v| v.as_object())
+        {
+            for (k, v) in props {
+                let ty = v
+                    .get("type")
+                    .and_then(|t| t.as_str())
+                    .unwrap_or("any");
+                let req = if req_list.contains(&k.as_str()) { "Да" } else { "Нет" };
+                let pdesc = v
+                    .get("description")
+                    .and_then(|d| d.as_str())
+                    .unwrap_or("")
+                    .replace('|', "\\|")
+                    .replace('\n', " ");
+                out.push_str(&format!("| `{k}` | `{ty}` | {req} | {pdesc} |\n"));
+            }
+        }
+        out.push_str("\n#### Пример запроса\n\n```json\n{\"name\": \"");
+        out.push_str(&tool.name);
+        out.push_str("\", \"arguments\": {}}\n```\n\n---\n\n");
+    }
+    out
+}
+
+/// Returns the complete registry of all MCP engineering tools (`OPT-02` compacted schemas).
 pub fn list_tools() -> Vec<ToolDefinition> {
+    compact_tool_definitions(build_all_tools())
+}
+
+fn build_all_tools() -> Vec<ToolDefinition> {
     vec![
         // 1. create_part
         ToolDefinition {
@@ -380,6 +784,14 @@ pub fn list_tools() -> Vec<ToolDefinition> {
                         "type": "string",
                         "enum": ["mm", "m"],
                         "description": "Optional per-call length unit override ('mm' or 'm'; defaults to session length_unit)"
+                    },
+                    "keep_tool": {
+                        "type": "boolean",
+                        "description": "If false, deletes 'tool_part_id' from the scene after the boolean (default: true)"
+                    },
+                    "new_part_id": {
+                        "type": "string",
+                        "description": "Optional non-empty output part ID to keep 'target_part_id' unmodified"
                     }
                 },
                 "required": ["target_part_id", "tool_part_id"]
@@ -519,6 +931,13 @@ pub fn list_tools() -> Vec<ToolDefinition> {
                         "type": "number",
                         "exclusiveMinimum": 0.0,
                         "description": "Discrete integration step size in milliseconds (ms, must be > 0, default 16.67 ms)"
+                    },
+                    "gravity": {
+                        "type": "array",
+                        "items": { "type": "number" },
+                        "minItems": 3,
+                        "maxItems": 3,
+                        "description": "Gravity acceleration vector [gx, gy, gz] in m/s^2 (Z-up default: [0.0, 0.0, -9.81])"
                     }
                 },
                 "required": ["duration_seconds"]
@@ -535,6 +954,26 @@ pub fn list_tools() -> Vec<ToolDefinition> {
                         "type": "string",
                         "description": "ID of part to analyze"
                     },
+                    "part_ids": {
+                        "type": "array",
+                        "items": { "type": "string" },
+                        "description": "IDs of multiple parts for coupled assembly FEA"
+                    },
+                    "tied_contacts": {
+                        "type": "array",
+                        "items": {
+                            "type": "object",
+                            "properties": {
+                                "part_a": { "type": "string" },
+                                "face_a": { "type": "string", "description": "Face name or AABB face on part_a" },
+                                "part_b": { "type": "string" },
+                                "face_b": { "type": "string", "description": "Face name or AABB face on part_b" },
+                                "tolerance": { "type": "number", "description": "Optional gap tolerance in active length_unit (mm or m)" }
+                            },
+                            "required": ["part_a", "part_b"]
+                        },
+                        "description": "Tied contact interfaces between parts (auto-detected if omitted)"
+                    },
                     "length_unit": {
                         "type": "string",
                         "enum": ["mm", "m"],
@@ -548,12 +987,12 @@ pub fn list_tools() -> Vec<ToolDefinition> {
                     "element_order": {
                         "type": "integer",
                         "enum": [1, 2],
-                        "description": "Finite element polynomial order (dimensionless integer): 1 for linear 4-node tetrahedra (TET4, default) or 2 for quadratic 10-node tetrahedra (TET10, eliminates shear locking in bending; automatic default when accuracy_mode='high')"
+                        "description": "Finite element polynomial order: 1 (linear TET4) or 2 (quadratic TET10, default when accuracy_mode is 'standard' or 'high')"
                     },
                     "accuracy_mode": {
                         "type": "string",
                         "enum": ["fast", "standard", "high"],
-                        "description": "Meshing and formulation accuracy preset: 'fast' (legacy voxel grid, default when omitted), 'standard' (boundary-conforming snapped mesh), or 'high' (boundary-conforming curved TET10 mesh with local adaptive refinement in holes, fillets, gear roots, and load zones)"
+                        "description": "Accuracy preset: 'fast' (voxel TET4), 'standard' (boundary-conforming TET10, default), or 'high' (adaptive curved TET10)"
                     },
                     "convergence_study": {
                         "type": "boolean",
@@ -645,7 +1084,7 @@ pub fn list_tools() -> Vec<ToolDefinition> {
                         "description": "Array of mechanical force loads (positions in active length_unit: mm or m, or named faces, force vectors in Newtons: N)"
                     }
                 },
-                "required": ["part_id"]
+                "required": []
             }),
         },
         // 14. get_fea_heatmap_image
@@ -661,9 +1100,24 @@ pub fn list_tools() -> Vec<ToolDefinition> {
                     },
                     "camera_preset": {
                         "type": "string",
-                        "enum": ["isometric", "iso", "front", "top", "right"],
+                        "enum": ["isometric", "iso", "front", "back", "left", "right", "top", "bottom"],
                         "description": "Camera viewpoint preset"
                     },
+                    "camera_orbit": {
+                        "type": "object",
+                        "properties": {
+                            "azimuth_deg": { "type": "number" },
+                            "elevation_deg": { "type": "number" },
+                            "zoom": { "type": "number" }
+                        },
+                        "description": "Custom orbit angles"
+                    },
+                    "camera_eye": { "type": "array", "items": { "type": "number" }, "minItems": 3, "maxItems": 3 },
+                    "camera_target": { "type": "array", "items": { "type": "number" }, "minItems": 3, "maxItems": 3 },
+                    "layout": { "type": "string", "enum": ["single", "multiview_2x2"], "description": "Single image or 2x2 multiview grid" },
+                    "clip_plane": { "description": "Section cut plane: 'mid_x'|'mid_y'|'mid_z' or {origin, normal}" },
+                    "show_annotations": { "type": "boolean", "description": "Overlay BC/load/joint markers" },
+                    "length_unit": { "type": "string", "enum": ["mm", "m"] },
                     "width": {
                         "type": "integer",
                         "minimum": 1,
@@ -689,9 +1143,23 @@ pub fn list_tools() -> Vec<ToolDefinition> {
                 "properties": {
                     "camera_preset": {
                         "type": "string",
-                        "enum": ["isometric", "iso", "front", "top", "right"],
+                        "enum": ["isometric", "iso", "front", "back", "left", "right", "top", "bottom"],
                         "description": "Camera viewpoint preset"
                     },
+                    "camera_orbit": {
+                        "type": "object",
+                        "properties": {
+                            "azimuth_deg": { "type": "number" },
+                            "elevation_deg": { "type": "number" },
+                            "zoom": { "type": "number" }
+                        }
+                    },
+                    "camera_eye": { "type": "array", "items": { "type": "number" }, "minItems": 3, "maxItems": 3 },
+                    "camera_target": { "type": "array", "items": { "type": "number" }, "minItems": 3, "maxItems": 3 },
+                    "layout": { "type": "string", "enum": ["single", "multiview_2x2"] },
+                    "clip_plane": { "description": "Section cut plane: 'mid_x'|'mid_y'|'mid_z' or {origin, normal}" },
+                    "show_annotations": { "type": "boolean" },
+                    "length_unit": { "type": "string", "enum": ["mm", "m"] },
                     "width": {
                         "type": "integer",
                         "minimum": 1,
@@ -760,6 +1228,11 @@ pub fn list_tools() -> Vec<ToolDefinition> {
                     "max_edge_length": {
                         "type": "number",
                         "description": "Optional positive maximum polygon edge length in active length_unit (mm by default, or m)"
+                    },
+                    "stl_unit": {
+                        "type": "string",
+                        "enum": ["mm", "m"],
+                        "description": "Vertex coordinate unit written into the STL file ('mm' default, or 'm')"
                     }
                 },
                 "required": ["part_id", "filepath"]
@@ -829,6 +1302,11 @@ pub fn list_tools() -> Vec<ToolDefinition> {
                         "type": "string",
                         "enum": ["mm", "m"],
                         "description": "Optional per-call length unit override ('mm' or 'm'; defaults to session length_unit)"
+                    },
+                    "stl_unit": {
+                        "type": "string",
+                        "enum": ["mm", "m", "auto"],
+                        "description": "Unit of vertex coordinates in the STL file ('mm' default, 'm', or 'auto')"
                     }
                 }
             }),
@@ -916,6 +1394,14 @@ pub fn list_tools() -> Vec<ToolDefinition> {
                         "type": "string",
                         "enum": ["mm", "m"],
                         "description": "Optional per-call length unit override ('mm' or 'm'; defaults to session length_unit)"
+                    },
+                    "keep_tool": {
+                        "type": "boolean",
+                        "description": "If false, deletes 'tool_part_id' from the scene after the boolean (default: true)"
+                    },
+                    "new_part_id": {
+                        "type": "string",
+                        "description": "Optional non-empty output part ID to keep 'target_part_id' unmodified"
                     }
                 },
                 "required": ["target_part_id", "tool_part_id"]
@@ -940,6 +1426,14 @@ pub fn list_tools() -> Vec<ToolDefinition> {
                         "type": "string",
                         "enum": ["mm", "m"],
                         "description": "Optional per-call length unit override ('mm' or 'm'; defaults to session length_unit)"
+                    },
+                    "keep_tool": {
+                        "type": "boolean",
+                        "description": "If false, deletes 'tool_part_id' from the scene after the boolean (default: true)"
+                    },
+                    "new_part_id": {
+                        "type": "string",
+                        "description": "Optional non-empty output part ID to keep 'target_part_id' unmodified"
                     }
                 },
                 "required": ["target_part_id", "tool_part_id"]
@@ -2201,6 +2695,293 @@ pub fn list_tools() -> Vec<ToolDefinition> {
                 "required": ["part_id"]
             }),
         },
+        // 46. manage_feature
+        ToolDefinition {
+            name: "manage_feature".to_string(),
+            description: "Deletes, suppresses, or unsuppresses a node in a part's FeatureTree with transactional rollback on rebuild failure and FEA STALE invalidation.".to_string(),
+            input_schema: json!({
+                "type": "object",
+                "properties": {
+                    "part_id": { "type": "string", "description": "Target part ID" },
+                    "feature_id": { "type": "string", "description": "UUID of the feature node" },
+                    "action": { "type": "string", "enum": ["delete", "suppress", "unsuppress"], "description": "Operation to perform on the feature node" },
+                    "length_unit": { "type": "string", "enum": ["mm", "m"], "description": "Optional per-call length unit override" }
+                },
+                "required": ["part_id", "feature_id", "action"]
+            }),
+        },
+        // 47. update_part
+        ToolDefinition {
+            name: "update_part".to_string(),
+            description: "Updates a part's name, engineering material (bumping revision and syncing mass/inertia), or fixed state in 1 call.".to_string(),
+            input_schema: json!({
+                "type": "object",
+                "properties": {
+                    "part_id": { "type": "string", "description": "Target part ID" },
+                    "name": { "type": "string", "description": "Optional new non-empty label" },
+                    "material": { "type": "string", "description": "Optional material ID or alias from registry" },
+                    "is_fixed": { "type": "boolean", "description": "Optional static fixation state in physics" }
+                },
+                "required": ["part_id"]
+            }),
+        },
+        // 48. clone_part
+        ToolDefinition {
+            name: "clone_part".to_string(),
+            description: "Deeply clones an existing part (DAG, material, mesh) with optional translation, rotation, fixed flag, and requirements copy.".to_string(),
+            input_schema: json!({
+                "type": "object",
+                "properties": {
+                    "source_part_id": { "type": "string", "description": "Source part ID to clone" },
+                    "new_part_id": { "type": "string", "description": "Optional unique destination part ID" },
+                    "name": { "type": "string", "description": "Optional new part label" },
+                    "translation": { "type": "array", "items": { "type": "number" }, "minItems": 3, "maxItems": 3, "description": "Optional [x,y,z] offset in active length_unit" },
+                    "rotation_deg": { "type": "array", "items": { "type": "number" }, "minItems": 3, "maxItems": 3, "description": "Optional [rx,ry,rz] rotation in degrees" },
+                    "is_fixed": { "type": "boolean", "description": "Optional override for is_fixed" },
+                    "copy_requirements": { "type": "boolean", "description": "Copy per-part design requirements (default false)" },
+                    "length_unit": { "type": "string", "enum": ["mm", "m"], "description": "Optional length unit override" }
+                },
+                "required": ["source_part_id"]
+            }),
+        },
+        // 49. manage_joint
+        ToolDefinition {
+            name: "manage_joint".to_string(),
+            description: "Deletes or modifies parameters (anchors, axes, limits, ratio, teeth) of an existing kinematic joint while preserving attached motors.".to_string(),
+            input_schema: json!({
+                "type": "object",
+                "properties": {
+                    "joint_id": { "type": "string", "description": "Target joint ID" },
+                    "action": { "type": "string", "enum": ["delete", "modify"], "description": "Joint management action" },
+                    "params": { "type": "object", "description": "Updated joint parameters for action='modify' (anchor_a, anchor_b, axis, axis_a, axis_b, limits, limits_unit, ratio, teeth_a, teeth_b)" },
+                    "length_unit": { "type": "string", "enum": ["mm", "m"], "description": "Optional length unit override" }
+                },
+                "required": ["joint_id", "action"]
+            }),
+        },
+        // 50. reset_physics_state
+        ToolDefinition {
+            name: "reset_physics_state".to_string(),
+            description: "Resets physics body poses, velocities, solver accumulators, and simulation clock to t=0 while keeping parts, joints, and motor settings.".to_string(),
+            input_schema: json!({
+                "type": "object",
+                "properties": {}
+            }),
+        },
+        // 51. clear_scene
+        ToolDefinition {
+            name: "clear_scene".to_string(),
+            description: "Clears all parts, joints, FEA results, coupled simulations, and requirements for a clean start.".to_string(),
+            input_schema: json!({
+                "type": "object",
+                "properties": {
+                    "clear_custom_materials": { "type": "boolean", "description": "Also reset custom materials (default false)" },
+                    "reset_units": { "type": "boolean", "description": "Reset active length_unit to 'mm' (default false)" }
+                }
+            }),
+        },
+        // 52. extrude_sketch
+        ToolDefinition {
+            name: "extrude_sketch".to_string(),
+            description: "Extrudes a closed 2D polygon profile with optional holes and 2D corner fillets along 'xy'|'xz'|'yz' into a watertight solid.".to_string(),
+            input_schema: json!({
+                "type": "object",
+                "properties": {
+                    "part_id": { "type": "string" },
+                    "profile": { "type": "array", "items": { "type": "array", "items": { "type": "number" }, "minItems": 2, "maxItems": 2 }, "minItems": 3 },
+                    "holes": { "type": "array", "items": { "type": "array", "items": { "type": "array", "items": { "type": "number" }, "minItems": 2, "maxItems": 2 }, "minItems": 3 } },
+                    "depth": { "type": "number", "exclusiveMinimum": 0.0 },
+                    "plane": { "type": "string", "enum": ["xy", "xz", "yz"] },
+                    "corner_fillet_radius": { "type": "number", "minimum": 0.0 },
+                    "centered": { "type": "boolean" },
+                    "position": { "type": "array", "items": { "type": "number" }, "minItems": 3, "maxItems": 3 },
+                    "rotation_deg": { "type": "array", "items": { "type": "number" }, "minItems": 3, "maxItems": 3 },
+                    "length_unit": { "type": "string", "enum": ["mm", "m"] }
+                },
+                "required": ["part_id", "profile", "depth"]
+            }),
+        },
+        // 53. linear_pattern
+        ToolDefinition {
+            name: "linear_pattern".to_string(),
+            description: "Creates a 1D or 2D linear pattern of a feature node or the entire solid part.".to_string(),
+            input_schema: json!({
+                "type": "object",
+                "properties": {
+                    "part_id": { "type": "string" },
+                    "feature_id": { "type": "string" },
+                    "direction": { "type": "array", "items": { "type": "number" }, "minItems": 3, "maxItems": 3 },
+                    "count": { "type": "integer", "minimum": 2 },
+                    "spacing": { "type": "number", "exclusiveMinimum": 0.0 },
+                    "direction_2": { "type": "array", "items": { "type": "number" }, "minItems": 3, "maxItems": 3 },
+                    "count_2": { "type": "integer", "minimum": 2 },
+                    "spacing_2": { "type": "number", "exclusiveMinimum": 0.0 },
+                    "length_unit": { "type": "string", "enum": ["mm", "m"] }
+                },
+                "required": ["part_id", "direction", "count", "spacing"]
+            }),
+        },
+        // 54. circular_pattern
+        ToolDefinition {
+            name: "circular_pattern".to_string(),
+            description: "Creates a circular array of a feature node or the entire solid part around an axis.".to_string(),
+            input_schema: json!({
+                "type": "object",
+                "properties": {
+                    "part_id": { "type": "string" },
+                    "feature_id": { "type": "string" },
+                    "axis_origin": { "type": "array", "items": { "type": "number" }, "minItems": 3, "maxItems": 3 },
+                    "axis_direction": { "type": "array", "items": { "type": "number" }, "minItems": 3, "maxItems": 3 },
+                    "count": { "type": "integer", "minimum": 2 },
+                    "total_angle_deg": { "type": "number" },
+                    "length_unit": { "type": "string", "enum": ["mm", "m"] }
+                },
+                "required": ["part_id", "count"]
+            }),
+        },
+        // 55. mirror_part
+        ToolDefinition {
+            name: "mirror_part".to_string(),
+            description: "Mirrors a part across a coordinate or custom plane, preserving outward normals (optionally keeping original or writing to new_part_id).".to_string(),
+            input_schema: json!({
+                "type": "object",
+                "properties": {
+                    "part_id": { "type": "string" },
+                    "plane": { "description": "Mirror plane: 'xy'|'xz'|'yz' or {origin, normal}" },
+                    "new_part_id": { "type": "string" },
+                    "keep_original": { "type": "boolean" },
+                    "length_unit": { "type": "string", "enum": ["mm", "m"] }
+                },
+                "required": ["part_id", "plane"]
+            }),
+        },
+        // 56. mate_parts
+        ToolDefinition {
+            name: "mate_parts".to_string(),
+            description: "Aligns two assembly parts face-to-face ('coincident' with optional offset/flush) or axis-to-axis ('concentric').".to_string(),
+            input_schema: json!({
+                "type": "object",
+                "properties": {
+                    "moving_part_id": { "type": "string" },
+                    "moving_face": { "description": "Named face or selector object on moving_part_id" },
+                    "target_part_id": { "type": "string" },
+                    "target_face": { "description": "Named face or selector object on target_part_id" },
+                    "mate_type": { "type": "string", "enum": ["coincident", "concentric"] },
+                    "flush": { "type": "boolean" },
+                    "offset": { "type": "number" },
+                    "axial_offset": { "type": "number" },
+                    "length_unit": { "type": "string", "enum": ["mm", "m"] }
+                },
+                "required": ["moving_part_id", "moving_face", "target_part_id", "target_face"]
+            }),
+        },
+        // 57. measure_distance
+        ToolDefinition {
+            name: "measure_distance".to_string(),
+            description: "Measures exact minimum surface distance, centroid distance, normal angle, and coaxiality between two parts or selected faces.".to_string(),
+            input_schema: json!({
+                "type": "object",
+                "properties": {
+                    "part_a": { "type": "string" },
+                    "face_a": { "description": "Optional face selector on part_a" },
+                    "part_b": { "type": "string" },
+                    "face_b": { "description": "Optional face selector on part_b" },
+                    "length_unit": { "type": "string", "enum": ["mm", "m"] }
+                },
+                "required": ["part_a", "part_b"]
+            }),
+        },
+        // 58. fillet_edges
+        ToolDefinition {
+            name: "fillet_edges".to_string(),
+            description: "Fillets sharp convex or concave edges on a part (optionally filtered by face_a/face_b) preserving watertightness and FEA convergence.".to_string(),
+            input_schema: json!({
+                "type": "object",
+                "properties": {
+                    "part_id": { "type": "string" },
+                    "radius": { "type": "number", "exclusiveMinimum": 0.0 },
+                    "face_a": { "type": "string", "description": "Optional face filter A" },
+                    "face_b": { "type": "string", "description": "Optional face filter B" },
+                    "segments": { "type": "integer", "minimum": 1 },
+                    "length_unit": { "type": "string", "enum": ["mm", "m"] }
+                },
+                "required": ["part_id", "radius"]
+            }),
+        },
+        // 59. chamfer_edges
+        ToolDefinition {
+            name: "chamfer_edges".to_string(),
+            description: "Chamfers sharp edges on a part (optionally filtered by face_a/face_b) with watertight planar bevels.".to_string(),
+            input_schema: json!({
+                "type": "object",
+                "properties": {
+                    "part_id": { "type": "string" },
+                    "distance": { "type": "number", "exclusiveMinimum": 0.0 },
+                    "face_a": { "type": "string", "description": "Optional face filter A" },
+                    "face_b": { "type": "string", "description": "Optional face filter B" },
+                    "length_unit": { "type": "string", "enum": ["mm", "m"] }
+                },
+                "required": ["part_id", "distance"]
+            }),
+        },
+        // 60. shell_part
+        ToolDefinition {
+            name: "shell_part".to_string(),
+            description: "Hollows out a solid part leaving uniform wall_thickness with specified open_faces removed.".to_string(),
+            input_schema: json!({
+                "type": "object",
+                "properties": {
+                    "part_id": { "type": "string" },
+                    "wall_thickness": { "type": "number", "exclusiveMinimum": 0.0 },
+                    "open_faces": { "type": "array", "items": { "type": "string" }, "description": "Faces to open" },
+                    "length_unit": { "type": "string", "enum": ["mm", "m"] }
+                },
+                "required": ["part_id", "wall_thickness"]
+            }),
+        },
+        // 61. export_step
+        ToolDefinition {
+            name: "export_step".to_string(),
+            description: "Exports analytical B-Rep CAD part(s) as ISO 10303-21 AP214 STEP in engineering millimeters.".to_string(),
+            input_schema: json!({
+                "type": "object",
+                "properties": {
+                    "part_id": { "type": "string" },
+                    "part_ids": { "type": "array", "items": { "type": "string" } },
+                    "filepath": { "type": "string" }
+                },
+                "required": ["filepath"]
+            }),
+        },
+        // 62. export_3mf
+        ToolDefinition {
+            name: "export_3mf".to_string(),
+            description: "Exports part(s) or full assembly as a 3MF container (millimeter unit, part names, material colors).".to_string(),
+            input_schema: json!({
+                "type": "object",
+                "properties": {
+                    "part_id": { "type": "string" },
+                    "part_ids": { "type": "array", "items": { "type": "string" } },
+                    "filepath": { "type": "string" }
+                },
+                "required": ["filepath"]
+            }),
+        },
+        // 63. export_glb
+        ToolDefinition {
+            name: "export_glb".to_string(),
+            description: "Exports part(s) or full assembly as a binary glTF 2.0 (.glb) file with PBR materials.".to_string(),
+            input_schema: json!({
+                "type": "object",
+                "properties": {
+                    "part_id": { "type": "string" },
+                    "part_ids": { "type": "array", "items": { "type": "string" } },
+                    "filepath": { "type": "string" },
+                    "glb_unit": { "type": "string", "enum": ["m", "mm"] }
+                },
+                "required": ["filepath"]
+            }),
+        },
     ]
 }
 
@@ -2393,6 +3174,101 @@ pub fn dispatch_tool(
             let res = cad::subdivide_mesh(args, state)?;
             ToolCallResult::json(&res).map_err(ServerError::Json)
         }
+        "manage_feature" => {
+            let res = cad::manage_feature(args, state)?;
+            ToolCallResult::json(&res).map_err(ServerError::Json)
+        }
+        "update_part" => {
+            let res = cad::update_part(args, state)?;
+            ToolCallResult::json(&res).map_err(ServerError::Json)
+        }
+        "clone_part" => {
+            let res = cad::clone_part(args, state)?;
+            ToolCallResult::json(&res).map_err(ServerError::Json)
+        }
+        "manage_joint" => {
+            let res = physics::manage_joint(args, state)?;
+            ToolCallResult::json(&res).map_err(ServerError::Json)
+        }
+        "reset_physics_state" => {
+            let res = physics::reset_physics_state(args, state)?;
+            ToolCallResult::json(&res).map_err(ServerError::Json)
+        }
+        "clear_scene" => {
+            let res = project::clear_scene(args, state)?;
+            ToolCallResult::json(&res).map_err(ServerError::Json)
+        }
+        "extrude_sketch" => {
+            let res = modeling::extrude_sketch(args, state)?;
+            ToolCallResult::json(&res).map_err(ServerError::Json)
+        }
+        "linear_pattern" => {
+            let res = modeling::linear_pattern(args, state)?;
+            ToolCallResult::json(&res).map_err(ServerError::Json)
+        }
+        "circular_pattern" => {
+            let res = modeling::circular_pattern(args, state)?;
+            ToolCallResult::json(&res).map_err(ServerError::Json)
+        }
+        "mirror_part" => {
+            let res = modeling::mirror_part(args, state)?;
+            ToolCallResult::json(&res).map_err(ServerError::Json)
+        }
+        "mate_parts" => {
+            let res = assembly::mate_parts(args, state)?;
+            ToolCallResult::json(&res).map_err(ServerError::Json)
+        }
+        "measure_distance" => {
+            let res = assembly::measure_distance(args, state)?;
+            ToolCallResult::json(&res).map_err(ServerError::Json)
+        }
+        "fillet_edges" => {
+            let res = modeling::fillet_edges(args, state)?;
+            ToolCallResult::json(&res).map_err(ServerError::Json)
+        }
+        "chamfer_edges" => {
+            let res = modeling::chamfer_edges(args, state)?;
+            ToolCallResult::json(&res).map_err(ServerError::Json)
+        }
+        "shell_part" => {
+            let res = modeling::shell_part(args, state)?;
+            ToolCallResult::json(&res).map_err(ServerError::Json)
+        }
+        "export_step" => {
+            let res = export_ops::export_step(args, state)?;
+            ToolCallResult::json(&res).map_err(ServerError::Json)
+        }
+        "export_3mf" => {
+            let res = export_ops::export_3mf(args, state)?;
+            ToolCallResult::json(&res).map_err(ServerError::Json)
+        }
+        "export_glb" => {
+            let res = export_ops::export_glb(args, state)?;
+            ToolCallResult::json(&res).map_err(ServerError::Json)
+        }
         other => Err(ServerError::ToolNotFound(other.to_string())),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_opt02_tools_list_compact_budget_and_profiles() {
+        let full = list_tools_for_profile(ToolProfile::Full);
+        let json_bytes = serde_json::to_vec(&full).expect("serialize full tools/list");
+        assert!(
+            json_bytes.len() <= 52_000,
+            "Expected compacted tools/list <= 52000 bytes, got {} bytes across {} tools",
+            json_bytes.len(),
+            full.len()
+        );
+        let eng = list_tools_for_profile(ToolProfile::Engineering);
+        let basic = list_tools_for_profile(ToolProfile::CadBasic);
+        assert!(eng.len() < full.len());
+        assert!(basic.len() < eng.len());
+        assert!(!eng.iter().any(|t| t.name == "sculpt_stroke"));
+        assert!(!basic.iter().any(|t| t.name == "run_fea_analysis"));
     }
 }

@@ -4,19 +4,433 @@ use serde_json::{json, Value};
 
 use mcp_cad_core::primitives::create_box;
 use mcp_cad_core::topology::TriangleMesh;
+use mcp_cad_physics::CadJointType;
+use mcp_cad_viewer::camera::CameraPreset;
+use mcp_cad_viewer::offscreen::{
+    ClipPlane, ClipPlaneInput, ClipPlanePreset, ViewportAnnotation, ViewportCameraSpec,
+    ViewportLayoutMode, ViewportRenderOptions,
+};
 
 use crate::error::ServerError;
 use crate::state::EngineState;
-use crate::tools::fea::parse_camera_preset;
+use crate::tools::fea::parse_camera_preset_strict;
+
+/// Strictly parses an optional `part_id` (`None` or `Value::Null` => `Ok(None)`).
+fn parse_optional_part_id_strict(args: &Value) -> Result<Option<&str>, ServerError> {
+    let Some(val) = args.get("part_id") else {
+        return Ok(None);
+    };
+    if val.is_null() {
+        return Ok(None);
+    }
+    let raw = val.as_str().ok_or_else(|| {
+        ServerError::InvalidArgument("Invalid 'part_id': must be a non-empty string".to_string())
+    })?;
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err(ServerError::InvalidArgument(
+            "Invalid 'part_id': must be a non-empty string".to_string(),
+        ));
+    }
+    Ok(Some(trimmed))
+}
+
+/// Strictly parses an optional `debug_mode` string (`None` or `Value::Null` => `DebugRenderMode::None`).
+fn parse_debug_mode_strict(val: Option<&Value>) -> Result<mcp_cad_viewer::DebugRenderMode, ServerError> {
+    let Some(v) = val else {
+        return Ok(mcp_cad_viewer::DebugRenderMode::None);
+    };
+    if v.is_null() {
+        return Ok(mcp_cad_viewer::DebugRenderMode::None);
+    }
+    let s = v.as_str().ok_or_else(|| {
+        ServerError::InvalidArgument("Invalid 'debug_mode': must be a string".to_string())
+    })?;
+    match s.trim().to_ascii_lowercase().as_str() {
+        "none" | "solid" | "shaded" => Ok(mcp_cad_viewer::DebugRenderMode::None),
+        "wireframe" => Ok(mcp_cad_viewer::DebugRenderMode::Wireframe),
+        "normals" => Ok(mcp_cad_viewer::DebugRenderMode::Normals),
+        "backfaces" => Ok(mcp_cad_viewer::DebugRenderMode::Backfaces),
+        "boundary_edges" | "boundary" => Ok(mcp_cad_viewer::DebugRenderMode::BoundaryEdges),
+        "flat_shading" | "flat" => Ok(mcp_cad_viewer::DebugRenderMode::FlatShading),
+        other => Err(ServerError::InvalidArgument(format!(
+            "Invalid 'debug_mode' value '{other}': expected 'none', 'solid', 'shaded', 'wireframe', 'normals', 'backfaces', 'boundary_edges', or 'flat_shading'"
+        ))),
+    }
+}
+
+/// Strictly parses an optional boolean argument by key (`None` or `Value::Null` => `Ok(None)`).
+fn parse_opt_bool_strict(args: &Value, field: &str) -> Result<Option<bool>, ServerError> {
+    let Some(v) = args.get(field) else {
+        return Ok(None);
+    };
+    if v.is_null() {
+        return Ok(None);
+    }
+    v.as_bool()
+        .map(Some)
+        .ok_or_else(|| ServerError::InvalidArgument(format!("Invalid '{field}': must be a boolean")))
+}
+
+/// Strictly parses a 3-element array of finite `f64` numbers from a JSON value.
+fn parse_vec3_value_strict(v: &Value, field: &str) -> Result<[f64; 3], ServerError> {
+    let arr = v.as_array().ok_or_else(|| {
+        ServerError::InvalidArgument(format!(
+            "Invalid '{field}': expected a 3-element array [x, y, z] of finite numbers"
+        ))
+    })?;
+    if arr.len() != 3 {
+        return Err(ServerError::InvalidArgument(format!(
+            "Invalid '{field}': expected a 3-element array [x, y, z] of finite numbers"
+        )));
+    }
+    let mut out = [0.0; 3];
+    for (i, item) in arr.iter().enumerate() {
+        out[i] = item.as_f64().filter(|x| x.is_finite()).ok_or_else(|| {
+            ServerError::InvalidArgument(format!(
+                "Invalid '{field}': element at index {i} must be a finite number"
+            ))
+        })?;
+    }
+    Ok(out)
+}
+
+/// Strictly parses an optional `[x, y, z]` vector field from `args` (`None` or `Value::Null` => `Ok(None)`).
+fn parse_opt_vec3_strict(args: &Value, field: &str) -> Result<Option<[f64; 3]>, ServerError> {
+    let Some(v) = args.get(field) else {
+        return Ok(None);
+    };
+    if v.is_null() {
+        return Ok(None);
+    }
+    parse_vec3_value_strict(v, field).map(Some)
+}
+
+/// Strictly parses optional `layout` (`"single"` | `"multiview_2x2"`).
+pub(crate) fn parse_layout_strict(val: Option<&Value>) -> Result<ViewportLayoutMode, ServerError> {
+    let Some(v) = val else {
+        return Ok(ViewportLayoutMode::Single);
+    };
+    if v.is_null() {
+        return Ok(ViewportLayoutMode::Single);
+    }
+    let s = v.as_str().ok_or_else(|| {
+        ServerError::InvalidArgument(
+            "Invalid 'layout': expected 'single' or 'multiview_2x2'".to_string(),
+        )
+    })?;
+    match s.trim().to_ascii_lowercase().as_str() {
+        "single" => Ok(ViewportLayoutMode::Single),
+        "multiview_2x2" => Ok(ViewportLayoutMode::Multiview2x2),
+        other => Err(ServerError::InvalidArgument(format!(
+            "Invalid 'layout' value '{other}': expected 'single' or 'multiview_2x2'"
+        ))),
+    }
+}
+
+/// Strictly parses optional `clip_plane` (`"mid_x" | "mid_y" | "mid_z"` or `{ origin, normal }`).
+pub(crate) fn parse_clip_plane_strict(
+    val: Option<&Value>,
+    k_to_m: f64,
+) -> Result<Option<ClipPlaneInput>, ServerError> {
+    let Some(v) = val else {
+        return Ok(None);
+    };
+    if v.is_null() {
+        return Ok(None);
+    }
+    if let Some(s) = v.as_str() {
+        return match s.trim().to_ascii_lowercase().as_str() {
+            "mid_x" => Ok(Some(ClipPlaneInput::Preset(ClipPlanePreset::MidX))),
+            "mid_y" => Ok(Some(ClipPlaneInput::Preset(ClipPlanePreset::MidY))),
+            "mid_z" => Ok(Some(ClipPlaneInput::Preset(ClipPlanePreset::MidZ))),
+            other => Err(ServerError::InvalidArgument(format!(
+                "Invalid 'clip_plane' value '{other}': expected 'mid_x', 'mid_y', 'mid_z', or {{ origin, normal }}"
+            ))),
+        };
+    }
+    if let Some(obj) = v.as_object() {
+        let origin_val = obj.get("origin").ok_or_else(|| {
+            ServerError::InvalidArgument(
+                "Invalid 'clip_plane': object requires 'origin' [x, y, z]".to_string(),
+            )
+        })?;
+        let normal_val = obj.get("normal").ok_or_else(|| {
+            ServerError::InvalidArgument(
+                "Invalid 'clip_plane': object requires 'normal' [nx, ny, nz]".to_string(),
+            )
+        })?;
+        let origin_raw = parse_vec3_value_strict(origin_val, "clip_plane")?;
+        let normal = parse_vec3_value_strict(normal_val, "clip_plane")?;
+        let origin_m = [
+            origin_raw[0] * k_to_m,
+            origin_raw[1] * k_to_m,
+            origin_raw[2] * k_to_m,
+        ];
+        let plane = ClipPlane::new(origin_m, normal).map_err(|e| {
+            ServerError::InvalidArgument(format!("Invalid 'clip_plane': {e}"))
+        })?;
+        return Ok(Some(ClipPlaneInput::Plane(plane)));
+    }
+    Err(ServerError::InvalidArgument(
+        "Invalid 'clip_plane': expected 'mid_x', 'mid_y', 'mid_z', or { origin, normal }"
+            .to_string(),
+    ))
+}
+
+/// Strictly parses optional `camera_orbit` (`{ azimuth_deg, elevation_deg, zoom? }`).
+fn parse_camera_orbit_strict(val: Option<&Value>) -> Result<Option<ViewportCameraSpec>, ServerError> {
+    let Some(v) = val else {
+        return Ok(None);
+    };
+    if v.is_null() {
+        return Ok(None);
+    }
+    let obj = v.as_object().ok_or_else(|| {
+        ServerError::InvalidArgument(
+            "Invalid 'camera_orbit': expected an object { azimuth_deg, elevation_deg, zoom? }"
+                .to_string(),
+        )
+    })?;
+    let az = obj
+        .get("azimuth_deg")
+        .and_then(|x| x.as_f64())
+        .filter(|x| x.is_finite())
+        .ok_or_else(|| {
+            ServerError::InvalidArgument(
+                "Invalid 'camera_orbit': 'azimuth_deg' must be a finite number".to_string(),
+            )
+        })?;
+    let el = obj
+        .get("elevation_deg")
+        .and_then(|x| x.as_f64())
+        .filter(|x| x.is_finite())
+        .ok_or_else(|| {
+            ServerError::InvalidArgument(
+                "Invalid 'camera_orbit': 'elevation_deg' must be a finite number".to_string(),
+            )
+        })?;
+    let zoom = match obj.get("zoom") {
+        None | Some(Value::Null) => 1.0,
+        Some(zv) => zv
+            .as_f64()
+            .filter(|z| z.is_finite() && *z > 0.0)
+            .ok_or_else(|| {
+                ServerError::InvalidArgument(
+                    "Invalid 'camera_orbit': 'zoom' must be a positive finite number".to_string(),
+                )
+            })?,
+    };
+    Ok(Some(ViewportCameraSpec::Orbit {
+        azimuth_deg: az as f32,
+        elevation_deg: el as f32,
+        zoom: zoom as f32,
+    }))
+}
+
+/// Parses shared OPT-10 viewport rendering parameters (`camera_preset`, `camera_orbit`,
+/// `camera_eye`, `camera_target`, `layout`, `clip_plane`, `show_annotations`).
+pub(crate) fn parse_viewport_render_options(
+    args: &Value,
+    debug_mode: mcp_cad_viewer::DebugRenderMode,
+    k_to_m: f64,
+) -> Result<(ViewportRenderOptions, CameraPreset), ServerError> {
+    let preset = parse_camera_preset_strict(args.get("camera_preset"))?;
+    let orbit_opt = parse_camera_orbit_strict(args.get("camera_orbit"))?;
+    let eye_opt = parse_opt_vec3_strict(args, "camera_eye")?;
+    let target_opt = parse_opt_vec3_strict(args, "camera_target")?;
+
+    if target_opt.is_some() && eye_opt.is_none() {
+        return Err(ServerError::InvalidArgument(
+            "Invalid 'camera_target': requires 'camera_eye' to also be specified".to_string(),
+        ));
+    }
+    if orbit_opt.is_some() && eye_opt.is_some() {
+        return Err(ServerError::InvalidArgument(
+            "Invalid 'camera_orbit': cannot specify both 'camera_orbit' and 'camera_eye'"
+                .to_string(),
+        ));
+    }
+
+    let camera = if let Some(orbit) = orbit_opt {
+        orbit
+    } else if let Some(eye_raw) = eye_opt {
+        let eye = [
+            (eye_raw[0] * k_to_m) as f32,
+            (eye_raw[1] * k_to_m) as f32,
+            (eye_raw[2] * k_to_m) as f32,
+        ];
+        let target = target_opt.map(|t| {
+            [
+                (t[0] * k_to_m) as f32,
+                (t[1] * k_to_m) as f32,
+                (t[2] * k_to_m) as f32,
+            ]
+        });
+        ViewportCameraSpec::EyeTarget { eye, target }
+    } else {
+        ViewportCameraSpec::Preset(preset)
+    };
+
+    let layout = parse_layout_strict(args.get("layout"))?;
+    let clip_plane = parse_clip_plane_strict(args.get("clip_plane"), k_to_m)?;
+    let show_annotations = parse_opt_bool_strict(args, "show_annotations")?.unwrap_or(false);
+
+    Ok((
+        ViewportRenderOptions {
+            camera,
+            debug_mode,
+            layout,
+            clip_plane,
+            annotations: Vec::new(),
+            show_annotations,
+        },
+        preset,
+    ))
+}
+
+fn rotate_by_quat_xyzw(q: [f64; 4], v: [f64; 3]) -> [f64; 3] {
+    let (qx, qy, qz, qw) = (q[0], q[1], q[2], q[3]);
+    let tx = 2.0 * (qy * v[2] - qz * v[1]);
+    let ty = 2.0 * (qz * v[0] - qx * v[2]);
+    let tz = 2.0 * (qx * v[1] - qy * v[0]);
+    [
+        v[0] + qw * tx + (qy * tz - qz * ty),
+        v[1] + qw * ty + (qz * tx - qx * tz),
+        v[2] + qw * tz + (qx * ty - qy * tx),
+    ]
+}
+
+fn transform_local_point_and_dir(
+    state: &EngineState,
+    part_id: &str,
+    local_pt: [f64; 3],
+    local_dir: [f64; 3],
+) -> ([f64; 3], [f64; 3]) {
+    let pos = state.physics_world.part_position(part_id).unwrap_or([0.0, 0.0, 0.0]);
+    let quat = state
+        .physics_world
+        .part_orientation(part_id)
+        .unwrap_or([0.0, 0.0, 0.0, 1.0]);
+    let rp = rotate_by_quat_xyzw(quat, local_pt);
+    let wp = [rp[0] + pos[0], rp[1] + pos[1], rp[2] + pos[2]];
+    let wd = rotate_by_quat_xyzw(quat, local_dir);
+    (wp, wd)
+}
+
+/// Collects kinematic joint axis annotations from `state.physics_world`.
+pub(crate) fn collect_physics_annotations(
+    state: &EngineState,
+    part_id: Option<&str>,
+) -> Vec<ViewportAnnotation> {
+    let mut anns = Vec::new();
+    let mut keys: Vec<&String> = state.physics_world.joints().keys().collect();
+    keys.sort();
+    for key in keys {
+        let rec = &state.physics_world.joints()[key];
+        if let Some(pid) = part_id {
+            if rec.part_a != pid && rec.part_b != pid {
+                continue;
+            }
+        }
+        let (local_pt, local_dir, kind) = match &rec.joint_type {
+            CadJointType::Revolute { anchor_a, axis, .. } => (*anchor_a, *axis, "REV"),
+            CadJointType::Prismatic { anchor_a, axis, .. } => (*anchor_a, *axis, "PRIS"),
+            CadJointType::Spherical { anchor_a, .. } => (*anchor_a, [0.0, 1.0, 0.0], "SPH"),
+            CadJointType::Fixed { anchor_a, .. } => (*anchor_a, [0.0, 1.0, 0.0], "FIX"),
+            CadJointType::Gear { axis_a, .. } => ([0.0, 0.0, 0.0], *axis_a, "GEAR"),
+        };
+        let (origin, axis) = transform_local_point_and_dir(state, &rec.part_a, local_pt, local_dir);
+        anns.push(ViewportAnnotation::JointAxis {
+            origin,
+            axis,
+            kind: kind.to_string(),
+        });
+    }
+    anns
+}
+
+/// Collects FEA support and load annotations for `part_id` from cached FEA report & tet mesh.
+pub(crate) fn collect_fea_annotations(state: &EngineState, part_id: &str) -> Vec<ViewportAnnotation> {
+    let mut anns = Vec::new();
+    let (Some(report), Some(tet_mesh)) = (state.fea.reports.get(part_id), state.fea.meshes.get(part_id))
+    else {
+        return anns;
+    };
+
+    if let Some(ref src) = report.source {
+        for j in &src.joints {
+            let f_mag = (j.force[0] * j.force[0] + j.force[1] * j.force[1] + j.force[2] * j.force[2])
+                .sqrt();
+            if f_mag > 1e-9 {
+                anns.push(ViewportAnnotation::ForceVector {
+                    origin: j.anchor_local,
+                    direction: j.force,
+                    label: Some(format!("{f_mag:.0}N")),
+                });
+            }
+        }
+        if let Some([n1, n2, n3]) = src.support_nodes_321 {
+            for idx in [n1, n2, n3] {
+                if let Some(node) = tet_mesh.nodes.get(idx) {
+                    anns.push(ViewportAnnotation::FixedConstraint {
+                        position: node.position,
+                        normal: [0.0, 1.0, 0.0],
+                    });
+                }
+            }
+        }
+        return anns;
+    }
+
+    // Standard FEA solve: infer constrained support centroid & representative applied force vector
+    let mut fixed_sum = [0.0f64; 3];
+    let mut fixed_count = 0usize;
+    if report.max_displacement_m > 0.0 {
+        for (idx, disp) in report.nodal_displacements.iter().enumerate() {
+            if disp[0] == 0.0 && disp[1] == 0.0 && disp[2] == 0.0 {
+                if let Some(node) = tet_mesh.nodes.get(idx) {
+                    fixed_sum[0] += node.position[0];
+                    fixed_sum[1] += node.position[1];
+                    fixed_sum[2] += node.position[2];
+                    fixed_count += 1;
+                }
+            }
+        }
+    }
+    if fixed_count > 0 {
+        let inv = (fixed_count as f64).recip();
+        anns.push(ViewportAnnotation::FixedConstraint {
+            position: [fixed_sum[0] * inv, fixed_sum[1] * inv, fixed_sum[2] * inv],
+            normal: [0.0, 1.0, 0.0],
+        });
+    }
+
+    let app = report.diagnostics.applied_total;
+    let app_mag = (app[0] * app[0] + app[1] * app[1] + app[2] * app[2]).sqrt();
+    if app_mag > 1e-9 {
+        if let Some(node) = tet_mesh.nodes.get(report.critical_node_displacement) {
+            anns.push(ViewportAnnotation::ForceVector {
+                origin: node.position,
+                direction: app,
+                label: Some(format!("{app_mag:.0}N")),
+            });
+        }
+    }
+
+    anns
+}
 
 /// 13. `capture_viewport`: Renders the CAD scene to PNG and returns it as a Base64 string.
 pub fn capture_viewport(args: &Value, state: &EngineState) -> Result<Value, ServerError> {
-    let preset = parse_camera_preset(args.get("camera_preset").and_then(|v| v.as_str()));
+    let unit = state.resolve_length_unit(args)?;
+    let k_to_m = unit.to_meters_factor();
     let (width, height) = crate::path_safety::validate_render_dimensions(args, 800, 600)?;
-    let debug_mode_str = args.get("debug_mode").and_then(|v| v.as_str());
-    let debug_mode = mcp_cad_viewer::DebugRenderMode::parse(debug_mode_str);
+    let debug_mode = parse_debug_mode_strict(args.get("debug_mode"))?;
+    let (mut options, preset) = parse_viewport_render_options(args, debug_mode, k_to_m)?;
+    let part_id_opt = parse_optional_part_id_strict(args)?;
 
-    let target_mesh = if let Some(part_id) = args.get("part_id").and_then(|v| v.as_str()) {
+    let target_mesh = if let Some(part_id) = part_id_opt {
         let part = state
             .parts
             .get(part_id)
@@ -48,15 +462,37 @@ pub fn capture_viewport(args: &Value, state: &EngineState) -> Result<Value, Serv
         }
     };
 
+    if options.show_annotations {
+        options.annotations = collect_physics_annotations(state, part_id_opt);
+        if let Some(pid) = part_id_opt {
+            options.annotations.extend(collect_fea_annotations(state, pid));
+        } else {
+            let mut fea_ids: Vec<&String> = state.parts.keys().collect();
+            fea_ids.sort();
+            for pid in fea_ids {
+                options.annotations.extend(collect_fea_annotations(state, pid));
+            }
+        }
+    }
+
     let image_base64 = state
         .offscreen_renderer
-        .render_mesh_base64_debug(&target_mesh, preset, debug_mode, width, height)?;
+        .render_mesh_base64_with_options(&target_mesh, &options, width, height)?;
+
+    let layout_str = match options.layout {
+        ViewportLayoutMode::Single => "single",
+        ViewportLayoutMode::Multiview2x2 => "multiview_2x2",
+    };
 
     Ok(json!({
         "image_base64": image_base64,
         "format": "image/png",
         "camera_preset": format!("{preset:?}"),
         "debug_mode": format!("{debug_mode:?}"),
+        "layout": layout_str,
+        "clip_plane_applied": options.clip_plane.is_some(),
+        "show_annotations": options.show_annotations,
+        "annotations_count": options.annotations.len(),
         "width": width,
         "height": height
     }))
@@ -64,7 +500,8 @@ pub fn capture_viewport(args: &Value, state: &EngineState) -> Result<Value, Serv
 
 /// 16. `open_preview_window`: Opens or focuses the interactive native 3D CAD preview window on Windows.
 pub fn open_preview_window(args: &Value, state: &EngineState) -> Result<Value, ServerError> {
-    let part_id_opt = args.get("part_id").and_then(|v| v.as_str());
+    let part_id_opt = parse_optional_part_id_strict(args)?;
+    let force_native = parse_opt_bool_strict(args, "force_native")?.unwrap_or(false);
     if let Some(part_id) = part_id_opt {
         if !state.parts.contains_key(part_id) {
             return Err(ServerError::PartNotFound(part_id.to_string()));
@@ -72,7 +509,6 @@ pub fn open_preview_window(args: &Value, state: &EngineState) -> Result<Value, S
     }
 
     if let Some(proxy) = &state.gui_proxy {
-        let part_id_opt = args.get("part_id").and_then(|v| v.as_str());
         if let Some(part_id) = part_id_opt {
             let part = state
                 .parts
@@ -127,7 +563,6 @@ pub fn open_preview_window(args: &Value, state: &EngineState) -> Result<Value, S
             }))
         }
     } else {
-        let part_id_opt = args.get("part_id").and_then(|v| v.as_str());
         let target_mesh = if let Some(part_id) = part_id_opt {
             let part = state
                 .parts
@@ -199,11 +634,6 @@ pub fn open_preview_window(args: &Value, state: &EngineState) -> Result<Value, S
             }));
         }
 
-        let force_native = args
-            .get("force_native")
-            .and_then(|v| v.as_bool())
-            .unwrap_or(false);
-
         if !force_native && crate::live_sync::is_web_studio_active() {
             return Ok(json!({
                 "status": "opened",
@@ -246,6 +676,237 @@ pub fn open_preview_window(args: &Value, state: &EngineState) -> Result<Value, S
                 "stl_path": preview_stl_path.to_string_lossy(),
                 "message": format!("Server failed to spawn GUI process: {err}. Preview STL exported.")
             })),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_p5_t138_capture_viewport_strict_validation() {
+        let state = EngineState::new().expect("EngineState init");
+
+        // Invalid part_id (non-string, empty, whitespace)
+        for bad_part in [json!(123), json!(true), json!(""), json!("   ")] {
+            let err = capture_viewport(&json!({ "part_id": bad_part }), &state)
+                .expect_err("capture_viewport must reject invalid part_id");
+            let body = err.to_error_body();
+            assert_eq!(body.code, "INVALID_ARGUMENT");
+            assert_eq!(body.param.as_deref(), Some("part_id"));
+        }
+
+        // Invalid camera_preset (non-string, empty, unknown)
+        for bad_preset in [json!(42), json!(false), json!(""), json!("   "), json!("diagonal")] {
+            let err = capture_viewport(&json!({ "camera_preset": bad_preset }), &state)
+                .expect_err("capture_viewport must reject invalid camera_preset");
+            let body = err.to_error_body();
+            assert_eq!(body.code, "INVALID_ARGUMENT");
+            assert_eq!(body.param.as_deref(), Some("camera_preset"));
+        }
+
+        // Valid extended camera_presets (back, left, bottom)
+        for (input, expected) in [
+            ("back", "Back"),
+            ("left", "Left"),
+            ("bottom", "Bottom"),
+        ] {
+            let ok = capture_viewport(
+                &json!({ "camera_preset": input, "width": 64, "height": 48 }),
+                &state,
+            )
+            .expect("Extended camera_preset must succeed");
+            assert_eq!(ok["camera_preset"], expected);
+        }
+
+        // Invalid debug_mode (non-string, empty, unknown)
+        for bad_mode in [json!(true), json!(7), json!(""), json!("   "), json!("xray")] {
+            let err = capture_viewport(&json!({ "debug_mode": bad_mode }), &state)
+                .expect_err("capture_viewport must reject invalid debug_mode");
+            let body = err.to_error_body();
+            assert_eq!(body.code, "INVALID_ARGUMENT");
+            assert_eq!(body.param.as_deref(), Some("debug_mode"));
+        }
+
+        // Valid debug_mode aliases & null/omitted
+        for (input, expected) in [
+            (None, mcp_cad_viewer::DebugRenderMode::None),
+            (Some(Value::Null), mcp_cad_viewer::DebugRenderMode::None),
+            (Some(json!("none")), mcp_cad_viewer::DebugRenderMode::None),
+            (Some(json!("solid")), mcp_cad_viewer::DebugRenderMode::None),
+            (Some(json!("SHADED")), mcp_cad_viewer::DebugRenderMode::None),
+            (Some(json!("wireframe")), mcp_cad_viewer::DebugRenderMode::Wireframe),
+            (Some(json!("normals")), mcp_cad_viewer::DebugRenderMode::Normals),
+            (Some(json!("backfaces")), mcp_cad_viewer::DebugRenderMode::Backfaces),
+            (Some(json!("boundary_edges")), mcp_cad_viewer::DebugRenderMode::BoundaryEdges),
+            (Some(json!("boundary")), mcp_cad_viewer::DebugRenderMode::BoundaryEdges),
+            (Some(json!("flat_shading")), mcp_cad_viewer::DebugRenderMode::FlatShading),
+            (Some(json!("flat")), mcp_cad_viewer::DebugRenderMode::FlatShading),
+        ] {
+            assert_eq!(parse_debug_mode_strict(input.as_ref()).unwrap(), expected);
+        }
+
+        // Valid capture_viewport smoke test with null optional params
+        let ok = capture_viewport(
+            &json!({
+                "part_id": null,
+                "camera_preset": "iso",
+                "debug_mode": "solid",
+                "width": 160,
+                "height": 120
+            }),
+            &state,
+        )
+        .expect("Valid capture_viewport call must succeed");
+        assert_eq!(ok["camera_preset"], "Isometric");
+        assert_eq!(ok["debug_mode"], "None");
+    }
+
+    #[test]
+    fn test_p5_t138_open_preview_window_strict_validation() {
+        let state = EngineState::new().expect("EngineState init");
+
+        // Invalid part_id (non-string, empty, whitespace)
+        for bad_part in [json!(99), json!([]), json!(""), json!("   ")] {
+            let err = open_preview_window(&json!({ "part_id": bad_part }), &state)
+                .expect_err("open_preview_window must reject invalid part_id");
+            let body = err.to_error_body();
+            assert_eq!(body.code, "INVALID_ARGUMENT");
+            assert_eq!(body.param.as_deref(), Some("part_id"));
+        }
+
+        // Invalid force_native (non-boolean)
+        for bad_flag in [json!("true"), json!(1), json!(0), json!([])] {
+            let err = open_preview_window(&json!({ "force_native": bad_flag }), &state)
+                .expect_err("open_preview_window must reject non-bool force_native");
+            let body = err.to_error_body();
+            assert_eq!(body.code, "INVALID_ARGUMENT");
+            assert_eq!(body.param.as_deref(), Some("force_native"));
+        }
+
+        // Valid force_native (omitted, null, true, false) on empty scene succeeds
+        for valid_args in [
+            json!({}),
+            json!({ "part_id": null, "force_native": null }),
+            json!({ "force_native": true }),
+            json!({ "force_native": false }),
+        ] {
+            let ok = open_preview_window(&valid_args, &state)
+                .expect("open_preview_window with valid args must succeed");
+            assert_eq!(ok["status"], "empty");
+        }
+    }
+
+    #[test]
+    fn test_opt10_capture_viewport_orbit_eye_layout_clip_annotations_and_validation() {
+        use base64::Engine;
+        let mut state = EngineState::new().expect("EngineState init");
+        crate::tools::cad::create_part(
+            &json!({
+                "part_id": "box_v",
+                "name": "BoxV",
+                "material": "steel_structural_aisi1020"
+            }),
+            &mut state,
+        )
+        .unwrap();
+        crate::tools::cad::add_feature_primitive(
+            &json!({
+                "part_id": "box_v",
+                "primitive_type": "box",
+                "width": 100.0,
+                "height": 40.0,
+                "depth": 30.0
+            }),
+            &mut state,
+        )
+        .unwrap();
+
+        // 1. camera_orbit
+        let orbit_ok = capture_viewport(
+            &json!({
+                "part_id": "box_v",
+                "camera_orbit": { "azimuth_deg": 35.0, "elevation_deg": 20.0, "zoom": 1.2 },
+                "width": 120,
+                "height": 90
+            }),
+            &state,
+        )
+        .expect("camera_orbit must succeed");
+        assert_eq!(orbit_ok["layout"], "single");
+
+        // 2. camera_eye + camera_target
+        let eye_ok = capture_viewport(
+            &json!({
+                "part_id": "box_v",
+                "camera_eye": [150.0, 80.0, 150.0],
+                "camera_target": [0.0, 0.0, 0.0],
+                "width": 120,
+                "height": 90
+            }),
+            &state,
+        )
+        .expect("camera_eye + camera_target must succeed");
+        assert!(eye_ok["image_base64"].as_str().unwrap().len() > 50);
+
+        // 3. multiview_2x2 layout + mid_x clip_plane + show_annotations
+        let mv_ok = capture_viewport(
+            &json!({
+                "part_id": "box_v",
+                "layout": "multiview_2x2",
+                "clip_plane": "mid_x",
+                "show_annotations": true,
+                "width": 200,
+                "height": 150
+            }),
+            &state,
+        )
+        .expect("multiview_2x2 + clip_plane + show_annotations must succeed");
+        assert_eq!(mv_ok["layout"], "multiview_2x2");
+        assert_eq!(mv_ok["clip_plane_applied"], true);
+        assert_eq!(mv_ok["show_annotations"], true);
+        let bytes = base64::prelude::BASE64_STANDARD
+            .decode(mv_ok["image_base64"].as_str().unwrap())
+            .unwrap();
+        assert_eq!(&bytes[0..8], &[0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A]);
+        let png_w = u32::from_be_bytes(bytes[16..20].try_into().unwrap());
+        let png_h = u32::from_be_bytes(bytes[20..24].try_into().unwrap());
+        assert_eq!((png_w, png_h), (200, 150));
+
+        // 4. Custom clip_plane { origin, normal }
+        let custom_clip = capture_viewport(
+            &json!({
+                "part_id": "box_v",
+                "clip_plane": { "origin": [0.0, 0.0, 0.0], "normal": [1.0, 1.0, 0.0] },
+                "width": 120,
+                "height": 90
+            }),
+            &state,
+        )
+        .expect("Custom clip_plane must succeed");
+        assert_eq!(custom_clip["clip_plane_applied"], true);
+
+        // 5. Strict validation errors
+        let bad_cases = [
+            (json!({ "camera_orbit": "invalid" }), "camera_orbit"),
+            (json!({ "camera_orbit": { "azimuth_deg": 45.0 } }), "camera_orbit"),
+            (json!({ "camera_orbit": { "azimuth_deg": 45.0, "elevation_deg": 20.0, "zoom": 0.0 } }), "camera_orbit"),
+            (json!({ "camera_orbit": { "azimuth_deg": 45.0, "elevation_deg": 20.0 }, "camera_eye": [100.0, 0.0, 0.0] }), "camera_orbit"),
+            (json!({ "camera_eye": [100.0, 0.0] }), "camera_eye"),
+            (json!({ "camera_target": [0.0, 0.0, 0.0] }), "camera_target"),
+            (json!({ "layout": "3x3" }), "layout"),
+            (json!({ "layout": 123 }), "layout"),
+            (json!({ "clip_plane": "mid_w" }), "clip_plane"),
+            (json!({ "clip_plane": { "origin": [0.0, 0.0, 0.0], "normal": [0.0, 0.0, 0.0] } }), "clip_plane"),
+            (json!({ "show_annotations": "yes" }), "show_annotations"),
+        ];
+        for (bad_args, expected_param) in bad_cases {
+            let err = capture_viewport(&bad_args, &state)
+                .expect_err("Invalid OPT-10 viewport argument must be rejected");
+            let body = err.to_error_body();
+            assert_eq!(body.code, "INVALID_ARGUMENT", "bad_args={bad_args:?}");
+            assert_eq!(body.param.as_deref(), Some(expected_param), "bad_args={bad_args:?}");
         }
     }
 }

@@ -10,16 +10,18 @@ import {
   QualityPreset,
   RenderMode,
 } from './types/cad';
-import { DEFAULT_MATERIALS } from './cad/materials';
+import { DEFAULT_MATERIALS, mergeRustMaterials } from './cad/materials';
 import { type RightInspectorTab } from './components/CadRightSidebar';
 import { PreviewWindowView } from './components/PreviewWindowView';
 import { StudioIdeView } from './components/StudioIdeView';
 import {
   DEFAULT_BRIDGE_STATUS,
+  fetchRustSceneState,
   getWindowsWgpuArtifactUrl,
   GOLDEN_WINDOWS_MAPPINGS,
   type NativeBridgeStatus,
   resolveInitialPresetId,
+  subscribeRustSceneEvents,
 } from './cad/native_bridge';
 import { useDestructionSim } from './hooks/useDestructionSim';
 import { useSculpting } from './hooks/useSculpting';
@@ -40,8 +42,12 @@ export function App() {
   });
   const [activeWorkbench, setActiveWorkbench] =
     useState<EngineeringWorkbench>('modeling');
-  const [showLeftPanel, setShowLeftPanel] = useState<boolean>(true);
-  const [showRightPanel, setShowRightPanel] = useState<boolean>(true);
+  const [showLeftPanel, setShowLeftPanel] = useState<boolean>(() =>
+    typeof window === 'undefined' ? true : window.innerWidth >= 1024
+  );
+  const [showRightPanel, setShowRightPanel] = useState<boolean>(() =>
+    typeof window === 'undefined' ? true : window.innerWidth >= 1024
+  );
   const [externalInspectorTab] = useState<RightInspectorTab | null>('optimizer');
   const [activePreset, setActivePreset] = useState<string>(() =>
     resolveInitialPresetId(
@@ -133,6 +139,39 @@ export function App() {
     qualityRef.current = quality;
   }, [quality]);
 
+  // Sync authoritative Rust material palette & subscribe to /api/events channel
+  useEffect(() => {
+    if (typeof fetch !== 'function' || !bridgeStatus.connectedToWindowsExe) {
+      return;
+    }
+    const ac = new AbortController();
+    void fetchRustSceneState(bridgeStatus.endpointUrl, ac.signal)
+      .then((state) => {
+        if (!ac.signal.aborted && Array.isArray(state.materials)) {
+          setMaterials((prev) => mergeRustMaterials(state.materials, prev));
+        }
+      })
+      .catch(() => null);
+
+    const sub = subscribeRustSceneEvents(bridgeStatus.endpointUrl, {
+      onStateChanged: () => {
+        if (ac.signal.aborted) return;
+        void fetchRustSceneState(bridgeStatus.endpointUrl, ac.signal)
+          .then((state) => {
+            if (!ac.signal.aborted && Array.isArray(state.materials)) {
+              setMaterials((prev) => mergeRustMaterials(state.materials, prev));
+            }
+          })
+          .catch(() => null);
+      },
+    });
+
+    return () => {
+      ac.abort();
+      sub.close();
+    };
+  }, [bridgeStatus.connectedToWindowsExe, bridgeStatus.endpointUrl]);
+
   const destructionSim = useDestructionSim({
     parts,
     joints,
@@ -162,6 +201,7 @@ export function App() {
   const scenePresets = useScenePresets({
     activePreset,
     setActivePreset,
+    endpointUrl: bridgeStatus.endpointUrl,
     parts,
     partsRef,
     materials,
@@ -402,8 +442,24 @@ export function App() {
       onChangeQuality={scenePresets.handleChangeQuality}
       onImportStlFile={scenePresets.handleImportStlFile}
       onLoadNativeStlUrl={scenePresets.handleLoadNativeStlUrl}
-      onToggleLeftPanel={() => setShowLeftPanel((v) => !v)}
-      onToggleRightPanel={() => setShowRightPanel((v) => !v)}
+      onToggleLeftPanel={() =>
+        setShowLeftPanel((v) => {
+          const next = !v;
+          if (next && typeof window !== 'undefined' && window.innerWidth < 1024) {
+            setShowRightPanel(false);
+          }
+          return next;
+        })
+      }
+      onToggleRightPanel={() =>
+        setShowRightPanel((v) => {
+          const next = !v;
+          if (next && typeof window !== 'undefined' && window.innerWidth < 1024) {
+            setShowLeftPanel(false);
+          }
+          return next;
+        })
+      }
       onSwitchToPreviewWindow={() => setUiMode('windows_preview')}
       onOpenHelp={() => setIsHelpOpen(true)}
       onCloseHelp={() => setIsHelpOpen(false)}

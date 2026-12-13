@@ -766,40 +766,120 @@ pub fn cut_hole_with_settings(
     };
 
     let center_vec = Vector3::new(center[0], center[1], center[2]);
-    let mut t_min = f64::INFINITY;
-    let mut t_max = f64::NEG_INFINITY;
-    for v in &mesh.vertices {
-        let t = (v.pos_vec() - center_vec).dot(&unit_norm);
-        if t < t_min {
-            t_min = t;
-        }
-        if t > t_max {
-            t_max = t;
-        }
-    }
-    let span = (t_max - t_min).max(0.0);
-    let margin = (depth * 0.05).clamp(1e-3, 0.05);
-
-    // Determine axial start/end along +unit_norm relative to center_vec:
-    // If depth covers the part span along unit_norm, treat as a through-hole spanning [t_min - margin, t_max + margin].
-    // Otherwise drill from the entry side (t_entry) inward by depth along -unit_norm.
-    let (t_high, t_low) = if span > 1e-9 && depth >= span - 1e-4 {
-        (t_max + margin, t_min - margin)
+    let up_ref = if unit_norm.y.abs() < 0.9 {
+        Vector3::new(0.0, 1.0, 0.0)
     } else {
-        let t_entry = if t_max.abs() <= 1e-4 { 0.0 } else { t_max };
-        let mut t_bottom = t_entry - depth;
-        if span > 1e-9 && (t_bottom - t_min).abs() < 5e-4 {
-            if depth >= span * 0.95 {
-                t_bottom = t_min - margin;
-            } else {
-                t_bottom = t_min + 1e-3;
-            }
+        Vector3::new(0.0, 0.0, 1.0)
+    };
+    let u_ax = unit_norm.cross(&up_ref).normalize();
+    let v_ax = unit_norm.cross(&u_ax).normalize();
+
+    let mut uvt = Vec::with_capacity(mesh.vertices.len());
+    let mut t_global_min = f64::INFINITY;
+    let mut t_global_max = f64::NEG_INFINITY;
+    for v in &mesh.vertices {
+        let d = v.pos_vec() - center_vec;
+        let t = d.dot(&unit_norm);
+        if t < t_global_min {
+            t_global_min = t;
         }
-        (t_entry + margin, t_bottom)
+        if t > t_global_max {
+            t_global_max = t;
+        }
+        uvt.push([d.dot(&u_ax), d.dot(&v_ax), t]);
+    }
+
+    let global_span = (t_global_max - t_global_min).max(0.0);
+    let margin = (depth * 0.05).clamp(1e-5, 0.05);
+    let global_coplanar_tol = (global_span * 1e-4).clamp(1e-7, 1e-5);
+
+    let intervals = extract_hole_ray_intervals(&uvt, &mesh.indices, radius, global_span);
+    let local_span_max = intervals
+        .iter()
+        .map(|(a, b)| (b - a).max(0.0))
+        .fold(0.0_f64, f64::max);
+    let ref_span = if local_span_max > 1e-9 {
+        local_span_max
+    } else {
+        global_span
+    };
+    let tol = (ref_span * 1e-3).clamp(1e-6, 1e-4);
+
+    // Determine (t_low, t_high, drill_dir) along +unit_norm relative to center_vec:
+    // - If depth covers the entire part span along unit_norm, cut a full through-hole.
+    // - Otherwise select the solid interval [a, b] along the local hole cylinder and respect
+    //   both `center` (`position`) and the sign of `normal`:
+    //   - `center` on/before `a` (`0 <= a + tol`): `normal` points into solid -> drill along `+unit_norm`.
+    //   - `center` on/after `b` (`0 >= b - tol`): `normal` is outward face normal -> drill along `-unit_norm`.
+    //   - `center` strictly inside `(a, b)`: drill inward from the nearer face (or `-unit_norm` on ties).
+    let (t_low, t_high, drill_dir) = if global_span > 1e-9
+        && depth >= global_span - global_coplanar_tol
+        && (intervals.is_empty()
+            || (0.0 >= t_global_min - tol && 0.0 <= t_global_max + tol))
+    {
+        (t_global_min - margin, t_global_max + margin, -unit_norm)
+    } else if let Some((a, b)) = select_hole_interval(&intervals, tol) {
+        let local_span = (b - a).max(0.0);
+        let coplanar_tol = (local_span * 1e-4).clamp(1e-7, 1e-5);
+
+        if 0.0 <= a + tol {
+            let t_start = if a.abs() <= tol { a } else { 0.0 };
+            let mut t_end = t_start + depth;
+            if local_span > 1e-9 && t_end >= b - coplanar_tol {
+                t_end = b.max(t_end) + margin;
+            } else if local_span > 1e-9 && (b - t_end).abs() < coplanar_tol {
+                t_end = b - coplanar_tol;
+            }
+            (t_start - margin, t_end, unit_norm)
+        } else if 0.0 >= b - tol {
+            let t_start = if b.abs() <= tol { b } else { 0.0 };
+            let mut t_end = t_start - depth;
+            if local_span > 1e-9 && t_end <= a + coplanar_tol {
+                t_end = a.min(t_end) - margin;
+            } else if local_span > 1e-9 && (t_end - a).abs() < coplanar_tol {
+                t_end = a + coplanar_tol;
+            }
+            (t_end, t_start + margin, -unit_norm)
+        } else if local_span > 1e-9 && depth >= local_span - coplanar_tol {
+            (a - margin, b + margin, unit_norm)
+        } else if (-a) < b {
+            let mut t_end = a + depth;
+            if local_span > 1e-9 && t_end >= b - coplanar_tol {
+                t_end = b + margin;
+            } else if local_span > 1e-9 && (b - t_end).abs() < coplanar_tol {
+                t_end = b - coplanar_tol;
+            }
+            (a - margin, t_end, unit_norm)
+        } else {
+            let mut t_end = b - depth;
+            if local_span > 1e-9 && t_end <= a + coplanar_tol {
+                t_end = a - margin;
+            } else if local_span > 1e-9 && (t_end - a).abs() < coplanar_tol {
+                t_end = a + coplanar_tol;
+            }
+            (t_end, b + margin, -unit_norm)
+        }
+    } else if global_span > 1e-9 && depth >= global_span - global_coplanar_tol {
+        (t_global_min - margin, t_global_max + margin, -unit_norm)
+    } else if global_span > 1e-9 && 0.0 <= t_global_min + tol {
+        let t_start = if t_global_min.abs() <= tol {
+            t_global_min
+        } else {
+            0.0
+        };
+        (t_start - margin, t_start + depth, unit_norm)
+    } else if global_span > 1e-9 && 0.0 >= t_global_max - tol {
+        let t_start = if t_global_max.abs() <= tol {
+            t_global_max
+        } else {
+            0.0
+        };
+        (t_start - depth, t_start + margin, -unit_norm)
+    } else {
+        (-margin, depth, unit_norm)
     };
 
     let tool_height = (t_high - t_low).max(1e-5);
-    let drill_dir = -unit_norm;
     let tool_center = center_vec + unit_norm * (0.5 * (t_high + t_low));
 
     let mut final_tool = if let (Some(kw), Some(kd)) = (keyway_width, keyway_depth) {
@@ -861,6 +941,156 @@ pub fn cut_hole_with_settings(
     }
 
     csg_difference(mesh, &final_tool)
+}
+
+/// Extracts sorted, disjoint solid intervals `[t_enter, t_exit]` along `+unit_norm`
+/// by intersecting axial rays inside the hole cylinder with `mesh` triangles.
+fn extract_hole_ray_intervals(
+    uvt: &[[f64; 3]],
+    indices: &[[u32; 3]],
+    radius: f64,
+    global_span: f64,
+) -> Vec<(f64, f64)> {
+    let r_bound = radius * 1.01;
+    let mut cand_tris: Vec<[usize; 3]> = Vec::new();
+    for &[i0, i1, i2] in indices {
+        let p0 = uvt[i0 as usize];
+        let p1 = uvt[i1 as usize];
+        let p2 = uvt[i2 as usize];
+        let u_min = p0[0].min(p1[0]).min(p2[0]);
+        let u_max = p0[0].max(p1[0]).max(p2[0]);
+        if u_max < -r_bound || u_min > r_bound {
+            continue;
+        }
+        let v_min = p0[1].min(p1[1]).min(p2[1]);
+        let v_max = p0[1].max(p1[1]).max(p2[1]);
+        if v_max < -r_bound || v_min > r_bound {
+            continue;
+        }
+        cand_tris.push([i0 as usize, i1 as usize, i2 as usize]);
+    }
+    if cand_tris.is_empty() {
+        return Vec::new();
+    }
+
+    let merge_tol = (global_span * 1e-7).clamp(1e-11, 1e-7);
+    let ray_intervals = |du: f64, dv: f64| -> Vec<(f64, f64)> {
+        let mut hits: Vec<(f64, bool)> = Vec::new();
+        for &[i0, i1, i2] in &cand_tris {
+            let p0 = uvt[i0];
+            let p1 = uvt[i1];
+            let p2 = uvt[i2];
+            let e1u = p1[0] - p0[0];
+            let e1v = p1[1] - p0[1];
+            let e2u = p2[0] - p0[0];
+            let e2v = p2[1] - p0[1];
+            let det = e1u * e2v - e1v * e2u;
+            let len_prod = (e1u * e1u + e1v * e1v).sqrt() * (e2u * e2u + e2v * e2v).sqrt();
+            if !det.is_finite() || det.abs() <= len_prod * 1e-10 + 1e-18 {
+                continue;
+            }
+            let w0 = ((p1[0] - du) * (p2[1] - dv) - (p1[1] - dv) * (p2[0] - du)) / det;
+            let w1 = ((p2[0] - du) * (p0[1] - dv) - (p2[1] - dv) * (p0[0] - du)) / det;
+            let w2 = 1.0 - w0 - w1;
+            if w0 >= -1e-9 && w1 >= -1e-9 && w2 >= -1e-9 {
+                let t_hit = w0 * p0[2] + w1 * p1[2] + w2 * p2[2];
+                if t_hit.is_finite() {
+                    hits.push((t_hit, det > 0.0));
+                }
+            }
+        }
+        if hits.len() < 2 {
+            return Vec::new();
+        }
+        hits.sort_by(|a, b| a.0.total_cmp(&b.0));
+
+        let mut clean: Vec<(f64, bool)> = Vec::with_capacity(hits.len());
+        for (t, is_exit) in hits {
+            if let Some(&(prev_t, prev_exit)) = clean.last() {
+                if (t - prev_t).abs() <= merge_tol {
+                    if prev_exit != is_exit {
+                        clean.pop();
+                    }
+                    continue;
+                }
+            }
+            clean.push((t, is_exit));
+        }
+
+        let mut out = Vec::new();
+        let mut open_enter: Option<f64> = None;
+        for (t, is_exit) in clean {
+            if !is_exit {
+                if open_enter.is_none() {
+                    open_enter = Some(t);
+                }
+            } else if let Some(t_in) = open_enter.take() {
+                if t > t_in + merge_tol {
+                    out.push((t_in, t));
+                }
+            }
+        }
+        out
+    };
+
+    let center_ivs = ray_intervals(0.0, 0.0);
+    if !center_ivs.is_empty() {
+        return center_ivs;
+    }
+
+    let mut all_ivs = Vec::new();
+    for (ring_idx, &frac) in [0.35_f64, 0.70, 0.92].iter().enumerate() {
+        let r = radius * frac;
+        let base_ang = 0.2 + (ring_idx as f64) * 0.37;
+        for k in 0..4 {
+            let ang = base_ang + (k as f64) * std::f64::consts::FRAC_PI_2;
+            all_ivs.extend(ray_intervals(r * ang.cos(), r * ang.sin()));
+        }
+    }
+    if all_ivs.is_empty() {
+        return all_ivs;
+    }
+    all_ivs.sort_by(|a, b| a.0.total_cmp(&b.0));
+    let mut merged: Vec<(f64, f64)> = Vec::with_capacity(all_ivs.len());
+    for (a, b) in all_ivs {
+        if let Some(last) = merged.last_mut() {
+            if a <= last.1 + merge_tol {
+                last.1 = last.1.max(b);
+                continue;
+            }
+        }
+        merged.push((a, b));
+    }
+    merged
+}
+
+/// Selects the primary solid interval `[a, b]` around `t = 0` along the hole axis.
+fn select_hole_interval(intervals: &[(f64, f64)], tol: f64) -> Option<(f64, f64)> {
+    if intervals.is_empty() {
+        return None;
+    }
+    let mut best_touching: Option<(f64, (f64, f64))> = None;
+    for &(a, b) in intervals {
+        if a - tol <= 0.0 && 0.0 <= b + tol {
+            let dist = if 0.0 < a {
+                a
+            } else if 0.0 > b {
+                -b
+            } else {
+                0.0
+            };
+            if best_touching.is_none_or(|(bd, _)| dist < bd) {
+                best_touching = Some((dist, (a, b)));
+            }
+        }
+    }
+    if let Some((_, iv)) = best_touching {
+        return Some(iv);
+    }
+    if let Some(ahead) = intervals.iter().copied().find(|&(a, _)| a > tol) {
+        return Some(ahead);
+    }
+    intervals.iter().copied().rfind(|&(_, b)| b < -tol)
 }
 
 /// Builds a single watertight manifold cutter prism consisting of a cylinder of `radius`

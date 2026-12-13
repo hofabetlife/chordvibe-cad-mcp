@@ -151,10 +151,10 @@ impl Default for PhysicsWorld {
 }
 
 impl PhysicsWorld {
-    /// Creates a new physics world with standard Earth gravity $g = [0, -9.81, 0]$ m/s².
+    /// Creates a new physics world with standard Earth gravity $g = [0, 0, -9.81]$ m/s² (Z-up).
     #[must_use]
     pub fn new() -> Self {
-        Self::with_gravity([0.0, -9.81, 0.0])
+        Self::with_gravity([0.0, 0.0, -9.81])
     }
 
     /// Creates a new physics world with custom gravity acceleration vector `[gx, gy, gz]`.
@@ -263,6 +263,65 @@ impl PhysicsWorld {
         self.step_counter = 0;
         self.last_step_succeeded = true;
         self.solver.reset();
+    }
+
+    /// Resets all rigid-body poses, velocities, external forces, joint accumulators, and simulation
+    /// time back to their initial $t = 0$ state while preserving registered parts, joints, motors,
+    /// contact properties, and gravity.
+    pub fn reset_to_initial(&mut self, parts: &HashMap<String, Part>) {
+        self.reset_time();
+
+        let body_entries: Vec<(String, BodyHandle)> = self
+            .part_to_body
+            .iter()
+            .filter(|(id, _)| *id != "ground" && *id != "world")
+            .map(|(id, &handle)| (id.clone(), handle))
+            .collect();
+
+        for (part_id, rb_handle) in body_entries {
+            if let Some(rb) = self.bodies.get_mut(rb_handle) {
+                rb.set_pose(Vector3::zeros(), UnitQuaternion::identity());
+                rb.set_linvel(Vector3::zeros());
+                rb.set_angvel(Vector3::zeros());
+                rb.clear_forces();
+                if let Some(part) = parts.get(&part_id) {
+                    if !part.mesh.vertices.is_empty() {
+                        rb.update_mass_properties_from_part(part, !part.is_fixed);
+                    }
+                }
+                rb.wake_up();
+            }
+
+            if let Some(col_handles) = self.part_to_colliders.get(&part_id) {
+                for &col_h in col_handles {
+                    if let Some(col) = self.colliders.get_mut(col_h) {
+                        col.update_world_pose(Vector3::zeros(), UnitQuaternion::identity());
+                    }
+                }
+            }
+        }
+
+        for rec in &mut self.solved_joints {
+            let initial_coord = rec
+                .joint_type
+                .current_coordinate(
+                    Vector3::zeros(),
+                    Matrix3::identity(),
+                    Vector3::zeros(),
+                    Matrix3::identity(),
+                )
+                .unwrap_or(0.0);
+            rec.initial_rel_rot = UnitQuaternion::identity();
+            rec.initial_coord = initial_coord;
+            rec.gear_theta_a = 0.0;
+            rec.gear_theta_b = 0.0;
+            rec.motor_accum_coord = initial_coord;
+            rec.motor_saturated = false;
+            rec.last_force_on_a = [0.0; 3];
+            rec.last_torque_on_a = [0.0; 3];
+            rec.last_force_on_b = [0.0; 3];
+            rec.last_torque_on_b = [0.0; 3];
+        }
     }
 
     /// Adds a CAD [`Part`] into the simulation world.

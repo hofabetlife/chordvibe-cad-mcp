@@ -8,6 +8,7 @@
 
 #![deny(unsafe_code)]
 
+pub mod assembly_fea;
 pub mod boundary;
 pub mod conforming_mesh;
 pub mod contact;
@@ -23,6 +24,10 @@ pub mod solver;
 pub mod sparse_solver;
 pub mod tetra_mesh;
 
+pub use assembly_fea::{
+    solve_multi_part_static_fea, AssemblyFeaDiagnostics, AssemblyFeaOptions, AssemblyFeaReport,
+    AssemblyPartInput, AssemblyPartResult, AssemblyTiedInterfaceSummary, TiedContactSpec,
+};
 pub use boundary::{
     build_simulation_boundary_conditions, compute_nodal_volume_weights, extract_face_triangles,
     match_joint_anchor_to_cad_face, match_surface_nodes_and_weights, point_to_triangle_distance_3d,
@@ -38,9 +43,10 @@ pub use contact::{
     HubCouplingResult, SelfContactSearchParams, SurfaceContactProjection,
 };
 pub use conforming_mesh::{
-    closest_point_on_segment_3d, closest_point_on_triangle_3d, evaluate_mesh_metrics,
-    snap_mesh_to_surface, tet_det_6v, tet_liu_joe_quality, tet_scaled_jacobian,
-    to_tet10_boundary_snapped, AccuracyMode, ConformingMeshOptions, LocalRefinementOptions,
+    closest_point_on_segment_3d, closest_point_on_triangle_3d,
+    evaluate_bidirectional_surface_deviation, evaluate_mesh_metrics, snap_mesh_to_surface,
+    tet_det_6v, tet_liu_joe_quality, tet_scaled_jacobian, to_tet10_boundary_snapped, AccuracyMode,
+    BidirectionalSurfaceDeviation, ConformingMeshOptions, LocalRefinementOptions,
     MeshQualityMetrics, RefinementZone, SnapOptions, SurfaceSpatialIndex,
 };
 pub use convergence::{

@@ -34,7 +34,7 @@ import {
   SCULPT_BRUSH_CATALOG,
   SCULPT_MATCAP_CATALOG,
   SculptMatcapId,
-} from '../cad/sculpt_engine';
+} from '../cad/sculpt_ui_catalog';
 import type {
   DestructionBundle,
   FeaBundle,

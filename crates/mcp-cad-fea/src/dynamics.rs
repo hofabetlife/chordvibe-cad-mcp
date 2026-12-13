@@ -13,7 +13,7 @@
 //!   adaptive step bisection on Newton non-convergence / plasticity / contact / fracture events,
 //!   real-time progress callbacks, and lock-free `AtomicBool` cancellation.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Instant;
 
@@ -43,7 +43,8 @@ use crate::fracture::{
 };
 use crate::solver::{CsrMatrix, SolverOptions};
 use crate::sparse_solver::{
-    solve_linear_robust, solve_spd_newton_cached, LinearSolverKind, SparseSolverCache,
+    solve_linear_robust, solve_pcg_with_ldlt_precond, solve_spd_newton_cached, LinearSolverKind,
+    SparseSolverCache,
 };
 use crate::tetra_mesh::TetrahedralMesh;
 
@@ -1758,6 +1759,12 @@ impl BodyRuntime {
         self.last_crack_self_contact_force_n = cp.last_crack_self_contact_force_n;
         if topo_changed {
             self.rebuild_mass_and_gravity(mass_kind);
+            if has_contacts {
+                self.surface = DeformedSurfaceMesh::from_tetra_mesh_filtered(
+                    &self.mesh,
+                    Some(&self.active_elements),
+                );
+            }
         }
         if has_contacts {
             self.surface.update_from_displacements(&self.mesh, &self.u);
@@ -3741,7 +3748,7 @@ type ContactOffsetKey = (usize, usize, usize);
 struct InitialContactOverlapState {
     mode: InitialContactOverlapMode,
     /// Per-node base gap offset $\Delta g_0 \ge 0$ (m).
-    offsets: HashMap<ContactOffsetKey, f64>,
+    offsets: BTreeMap<ContactOffsetKey, f64>,
     /// Number of slave nodes with raw geometric penetration $g_0 < -10^{-12}\text{ m}$ at $t = 0$.
     overlapping_node_count: usize,
     /// Maximum raw geometric penetration $(-g_0)^+$ detected at $t = 0$ (m).
@@ -3789,7 +3796,7 @@ fn detect_initial_contact_overlaps(
 ) -> InitialContactOverlapState {
     let mut state = InitialContactOverlapState {
         mode: opts.initial_overlap_mode,
-        offsets: HashMap::new(),
+        offsets: BTreeMap::new(),
         overlapping_node_count: 0,
         max_initial_penetration_m: 0.0,
     };
@@ -4057,6 +4064,7 @@ struct FrozenDeformableContact {
     eps_t: f64,
     delta_smooth: f64,
     gap_offset: f64,
+    gap_bias: f64,
     friction_coeff: f64,
 }
 
@@ -4143,7 +4151,10 @@ fn evaluate_dynamic_contacts(
                 x_m[2] += xi * (x0_m[2] + u_trial[mb][3 * mn + 2]);
             }
             let n = Vector3::from(fc.normal);
-            let raw_gap = (p[0] - x_m[0]) * n.x + (p[1] - x_m[1]) * n.y + (p[2] - x_m[2]) * n.z;
+            let raw_gap = (p[0] - x_m[0]) * n.x
+                + (p[1] - x_m[1]) * n.y
+                + (p[2] - x_m[2]) * n.z
+                + fc.gap_bias;
             let gap = raw_gap + fc.gap_offset;
             if gap >= fc.delta_smooth {
                 continue;
@@ -4546,6 +4557,9 @@ fn evaluate_dynamic_contacts(
                         let gap = proj.signed_gap + gap_offset;
                         if gap < 2.0 * delta_smooth {
                             if let Some(ref mut buf) = capture_frozen {
+                                let dot_gap = (p[0] - proj.closest_point[0]) * n.x
+                                    + (p[1] - proj.closest_point[1]) * n.y
+                                    + (p[2] - proj.closest_point[2]) * n.z;
                                 buf.push(FrozenDeformableContact {
                                     pair_idx,
                                     slave_body: sb,
@@ -4559,6 +4573,11 @@ fn evaluate_dynamic_contacts(
                                     eps_t,
                                     delta_smooth,
                                     gap_offset,
+                                    gap_bias: if sb == mb {
+                                        0.0
+                                    } else {
+                                        proj.signed_gap - dot_gap
+                                    },
                                     friction_coeff: *friction_coeff,
                                 });
                             }
@@ -6032,7 +6051,9 @@ where
     let mut linear_cache = SparseSolverCache::default();
     let mut cached_single_csr: Option<CachedSingleBodyTangentCsr> = None;
     let mut cached_single_dof_sys: Option<((usize, usize), DynamicDofSystem)> = None;
-    let mut single_force_ws = SingleBodyForceWorkspace::new();
+    let mut single_force_ws: Vec<SingleBodyForceWorkspace> =
+        (0..bodies.len()).map(|_| SingleBodyForceWorkspace::new()).collect();
+    let mut sticky_geo_stiffness = options.include_geometric_stiffness;
     let mut res_ws = ResidualWorkspace::default();
     let mut ls_res_ws = ResidualWorkspace::default();
     let mut ls_prev = SavedLsState::default();
@@ -6079,11 +6100,10 @@ where
                 && work_pairs.is_empty()
                 && !any_crack_stencils
                 && bodies[0].hubs.iter().all(|h| !h.is_pilot());
-            let curr_active_elems_step = if single_no_pilot {
-                bodies[0].active_elements.iter().filter(|&&a| a).count()
-            } else {
-                0
-            };
+            let curr_active_elems_step: usize = bodies
+                .iter()
+                .map(|b| b.active_elements.iter().filter(|&&a| a).count())
+                .sum();
             let curr_node_count_step = if single_no_pilot {
                 bodies[0].mesh.node_count()
             } else {
@@ -6258,11 +6278,12 @@ where
 
             if n_red > 0 {
                 let mut step_opts = options;
-                if options.corotated
-                    && !step_opts.include_geometric_stiffness
-                    && (step_bisections >= 1
-                        || max_stress_to_modulus_ratio(&bodies, None)
-                            >= AUTO_GEO_STIFFNESS_STRESS_RATIO)
+                if sticky_geo_stiffness
+                    || (options.corotated
+                        && !step_opts.include_geometric_stiffness
+                        && (step_bisections >= 1
+                            || max_stress_to_modulus_ratio(&bodies, None)
+                                >= AUTO_GEO_STIFFNESS_STRESS_RATIO))
                 {
                     step_opts.include_geometric_stiffness = true;
                 }
@@ -6289,7 +6310,7 @@ where
                 // self-penetration within `crack_max_penetration_tol` (`P5-T123`). Used as a
                 // fallback when a later Uzawa multiplier update drives Newton into active-set
                 // chattering (non-convergent cycling across contact switches), instead of
-                // rejecting an already admissible time step with `SolverConvergenceFailed`.
+                // rejecting an already admissible time step with `NewtonConvergenceFailed`.
                 #[allow(clippy::type_complexity)]
                 let mut al_admissible_snapshot: Option<(
                     Vec<Vec<f64>>,
@@ -6395,22 +6416,14 @@ where
                                 }
                             }
                         }
-                    } else if use_single_fast {
-                        let (f_int, gp, rots, we, wp) = evaluate_body_continuum_forces_ws(
-                            &bodies[0],
-                            &u_trial[0],
-                            &step_opts,
-                            &mut single_force_ws,
-                        );
-                        f_res_bodies.push(f_int);
-                        trial_gp_bodies.push(gp);
-                        trial_rot_bodies.push(rots);
-                        iter_we += we;
-                        iter_wp += wp;
                     } else {
                         for (b, body) in bodies.iter().enumerate() {
-                            let (f_int, gp, rots, we, wp) =
-                                evaluate_body_continuum_forces(body, &u_trial[b], &step_opts);
+                            let (f_int, gp, rots, we, wp) = evaluate_body_continuum_forces_ws(
+                                body,
+                                &u_trial[b],
+                                &step_opts,
+                                &mut single_force_ws[b],
+                            );
                             f_res_bodies.push(f_int);
                             trial_gp_bodies.push(gp);
                             trial_rot_bodies.push(rots);
@@ -6581,20 +6594,12 @@ where
                                 let mut wp_cand = 0.0_f64;
                                 for (b, body) in bodies.iter().enumerate() {
                                     let (fi_b, gp_b, rots_b, we_b, wp_b) =
-                                        if use_single_fast && b == 0 {
-                                            evaluate_body_continuum_forces_ws(
-                                                body,
-                                                &ls_cand.u[b],
-                                                &options,
-                                                &mut single_force_ws,
-                                            )
-                                        } else {
-                                            evaluate_body_continuum_forces(
-                                                body,
-                                                &ls_cand.u[b],
-                                                &options,
-                                            )
-                                        };
+                                        evaluate_body_continuum_forces_ws(
+                                            body,
+                                            &ls_cand.u[b],
+                                            &options,
+                                            &mut single_force_ws[b],
+                                        );
                                     f_cand.push(fi_b);
                                     gp_cand.push(gp_b);
                                     rots_cand.push(rots_b);
@@ -6670,11 +6675,11 @@ where
                                     std::mem::swap(&mut q_trial, &mut ls_cand.q);
                                     std::mem::swap(&mut q_dot_trial, &mut ls_cand.q_dot);
                                     std::mem::swap(&mut q_ddot_trial, &mut ls_cand.q_ddot);
-                                    if use_single_fast && f_res_bodies.len() == 1 {
-                                        single_force_ws.recycle(
-                                            std::mem::take(&mut f_res_bodies[0]),
-                                            std::mem::take(&mut trial_gp_bodies[0]),
-                                            std::mem::take(&mut trial_rot_bodies[0]),
+                                    for b in 0..f_res_bodies.len().min(single_force_ws.len()) {
+                                        single_force_ws[b].recycle(
+                                            std::mem::take(&mut f_res_bodies[b]),
+                                            std::mem::take(&mut trial_gp_bodies[b]),
+                                            std::mem::take(&mut trial_rot_bodies[b]),
                                         );
                                     }
                                     f_res_bodies = f_cand;
@@ -6688,12 +6693,14 @@ where
                                     std::mem::swap(&mut res_ws.r_red, &mut ls_res_ws.r_red);
                                     r_norm = rc_norm;
                                     rel_res = rel_cand;
-                                } else if use_single_fast && f_cand.len() == 1 {
-                                    single_force_ws.recycle(
-                                        std::mem::take(&mut f_cand[0]),
-                                        std::mem::take(&mut gp_cand[0]),
-                                        std::mem::take(&mut rots_cand[0]),
-                                    );
+                                } else {
+                                    for b in 0..f_cand.len().min(single_force_ws.len()) {
+                                        single_force_ws[b].recycle(
+                                            std::mem::take(&mut f_cand[b]),
+                                            std::mem::take(&mut gp_cand[b]),
+                                            std::mem::take(&mut rots_cand[b]),
+                                        );
+                                    }
                                 }
                                 if rc_norm.is_finite() && rc_norm < 0.98 * prev_r_norm {
                                     break;
@@ -6713,11 +6720,11 @@ where
                             && step_dt > dt_min * 1.5
                             && step_bisections < options.max_bisections_per_step
                         {
-                            if use_single_fast && f_res_bodies.len() == 1 {
-                                single_force_ws.recycle(
-                                    std::mem::take(&mut f_res_bodies[0]),
-                                    std::mem::take(&mut trial_gp_bodies[0]),
-                                    std::mem::take(&mut trial_rot_bodies[0]),
+                            for b in 0..f_res_bodies.len().min(single_force_ws.len()) {
+                                single_force_ws[b].recycle(
+                                    std::mem::take(&mut f_res_bodies[b]),
+                                    std::mem::take(&mut trial_gp_bodies[b]),
+                                    std::mem::take(&mut trial_rot_bodies[b]),
                                 );
                             }
                             break;
@@ -6784,7 +6791,7 @@ where
                             || (prev_r_norm.is_finite()
                                 && (r_norm <= 0.72 * prev_r_norm
                                     || (rel_res <= 5e-4 && r_norm <= 0.90 * prev_r_norm)))
-                    } else {
+                    } else if use_single_fast {
                         prev_r_norm.is_finite()
                             && ((iter == 1 && r_norm <= 1.35 * prev_r_norm)
                                 || r_norm <= 0.99 * prev_r_norm
@@ -6793,9 +6800,20 @@ where
                                     && r0_step_norm.is_finite()
                                     && r_norm <= 0.25 * r0_step_norm
                                     && r_norm <= 1.5 * prev_r_norm))
+                    } else {
+                        prev_r_norm.is_finite()
+                            && (r_norm <= 0.65 * prev_r_norm
+                                || (iter == 1 && r_norm <= 1.05 * prev_r_norm))
                     };
+                    let has_self_contact = work_pairs.iter().any(|p| {
+                        matches!(
+                            p,
+                            ContactPairSpec::DeformablePair { body_a, body_b, .. } if body_a == body_b
+                        )
+                    });
                     let allow_mod_newton = eval_forces_only
-                        && use_single_fast
+                        && !any_crack_stencils
+                        && !has_self_contact
                         && reusable_ldlt
                         && !ls_triggered_prev_iter
                         && cached_ldlt_reuse_count < MAX_CACHED_LDLT_REUSE
@@ -6892,8 +6910,9 @@ where
                                         }
                                     }
                                 }
+                                let freeze_iter = if has_self_contact { 4 } else { 10 };
                                 let capture_this_iter =
-                                    iter == 4 && frozen_contacts.is_none() && !work_pairs.is_empty();
+                                    iter == freeze_iter && frozen_contacts.is_none() && !work_pairs.is_empty();
                                 let mut captured_frozen = Vec::new();
                                 let _ = evaluate_dynamic_contacts(
                                     &bodies,
@@ -6980,38 +6999,79 @@ where
                             iter_solver_opts.tolerance = (0.05 * rel_res)
                                 .clamp(options.linear_solver_options.tolerance, 1e-3);
                         }
-                        step_factors_used += 1;
-                        let Ok(sol) = solve_spd_newton_cached(
-                            &k_eff,
-                            &res_ws.r_red,
-                            options.linear_solver,
-                            iter_solver_opts,
-                            &mut linear_cache,
-                        ) else {
+                        let sym_matches = linear_cache
+                            .symbolic_ldlt
+                            .as_ref()
+                            .is_some_and(|s| s.matches(&k_eff));
+                        let pcg_precond_sol = if !sym_matches
+                            && options.linear_solver == LinearSolverKind::Auto
+                            && !any_crack_stencils
+                            && !has_self_contact
+                            && last_ldlt_active_elems == curr_active_elems
+                            && linear_cache.last_ldlt_age <= 8
+                            && linear_cache.last_ldlt_dt > 0.0
+                            && (linear_cache.last_ldlt_dt - step_dt).abs() <= 0.35 * step_dt
+                        {
+                            if let Some(precond) = linear_cache.last_ldlt.as_ref() {
+                                let pcg_tol = (0.05 * rel_res)
+                                    .clamp(options.linear_solver_options.tolerance, 1e-4);
+                                solve_pcg_with_ldlt_precond(
+                                    &k_eff,
+                                    precond,
+                                    &res_ws.r_red,
+                                    pcg_tol,
+                                    48,
+                                    &mut linear_cache.pcg_scratch,
+                                )
+                            } else {
+                                None
+                            }
+                        } else {
+                            None
+                        };
+
+                        if let Some((sol, _pcg_iters)) = pcg_precond_sol {
                             if use_single_fast {
                                 if let Some(cached) = cached_single_csr.as_mut() {
                                     cached.reusable_k_eff = Some(k_eff);
                                 }
                             }
-                            break;
-                        };
-                        linear_cache.last_ldlt_dt = step_dt;
-                        linear_cache.last_ldlt_age = 0;
-                        last_ldlt_active_elems = curr_active_elems;
-                        if use_single_fast {
-                            if let Some(cached) = cached_single_csr.as_mut() {
-                                cached.reusable_k_eff = Some(k_eff);
+                            aa.reset_with_seed(&sol);
+                            sol
+                        } else {
+                            step_factors_used += 1;
+                            let Ok(sol) = solve_spd_newton_cached(
+                                &k_eff,
+                                &res_ws.r_red,
+                                options.linear_solver,
+                                iter_solver_opts,
+                                &mut linear_cache,
+                            ) else {
+                                if use_single_fast {
+                                    if let Some(cached) = cached_single_csr.as_mut() {
+                                        cached.reusable_k_eff = Some(k_eff);
+                                    }
+                                }
+                                break;
+                            };
+                            linear_cache.last_ldlt_dt = step_dt;
+                            linear_cache.last_ldlt_age = 0;
+                            last_ldlt_active_elems = curr_active_elems;
+                            if use_single_fast {
+                                if let Some(cached) = cached_single_csr.as_mut() {
+                                    cached.reusable_k_eff = Some(k_eff);
+                                }
                             }
+                            aa.reset_with_seed(&sol);
+                            sol
                         }
-                        aa.reset_with_seed(&sol);
-                        sol
                     };
 
-                    if use_single_fast && f_res_bodies.len() == 1 {
-                        single_force_ws.recycle(
-                            std::mem::take(&mut f_res_bodies[0]),
-                            std::mem::take(&mut trial_gp_bodies[0]),
-                            std::mem::take(&mut trial_rot_bodies[0]),
+                    for b in 0..f_res_bodies.len().min(single_force_ws.len()) {
+                        single_force_ws[b].recycle(
+                            std::mem::take(&mut f_res_bodies[b]),
+                            std::mem::take(&mut trial_gp_bodies[b]),
+                            std::mem::take(&mut trial_rot_bodies[b]),
                         );
                     }
 
@@ -7080,16 +7140,12 @@ where
                         let mut we_f = 0.0;
                         let mut wp_f = 0.0;
                         for (b, body) in bodies.iter().enumerate() {
-                            let (fi_b, gp, rots, we, wp) = if use_single_fast && b == 0 {
-                                evaluate_body_continuum_forces_ws(
-                                    body,
-                                    &u_trial[b],
-                                    &options,
-                                    &mut single_force_ws,
-                                )
-                            } else {
-                                evaluate_body_continuum_forces(body, &u_trial[b], &options)
-                            };
+                            let (fi_b, gp, rots, we, wp) = evaluate_body_continuum_forces_ws(
+                                body,
+                                &u_trial[b],
+                                &options,
+                                &mut single_force_ws[b],
+                            );
                             f_final.push(fi_b);
                             gp_final.push(gp);
                             rot_final.push(rots);
@@ -7277,6 +7333,9 @@ where
                     prev_crack_al_pen = worst_crack_pen;
                     prev_crack_rel_lam = rel_lam;
                 }
+                if converged && step_opts.include_geometric_stiffness {
+                    sticky_geo_stiffness = true;
+                }
             }
 
             // Check adaptive step-size criteria on plasticity & damage jumps
@@ -7415,7 +7474,7 @@ where
                     if converged {
                         // Accept at dt_min even with rapid fracture jump
                     } else {
-                        return Err(FeaError::SolverConvergenceFailed {
+                        return Err(FeaError::NewtonConvergenceFailed {
                             iterations: iters_used,
                             residual: last_rel_res,
                             tolerance: options.force_tolerance,
@@ -7519,7 +7578,6 @@ where
             }
 
             // Accept converged step: accumulate external work (trapezoidal) and commit states
-            let is_single_body = bodies.len() == 1;
             for (b, body) in bodies.iter_mut().enumerate() {
                 for d in 0..body.u.len() {
                     let du = u_trial[b][d] - body.u[d];
@@ -7533,11 +7591,11 @@ where
                 std::mem::swap(&mut body.f_ext_prev, &mut f_ext_next[b]);
                 std::mem::swap(&mut body.gp_states, &mut final_gp[b]);
                 std::mem::swap(&mut body.gp_rotations, &mut final_rots[b]);
-                if b == 0 && is_single_body {
-                    single_force_ws.recycle(
-                        std::mem::take(&mut final_f_res[0]),
-                        std::mem::take(&mut final_gp[0]),
-                        std::mem::take(&mut final_rots[0]),
+                if b < single_force_ws.len() {
+                    single_force_ws[b].recycle(
+                        std::mem::take(&mut final_f_res[b]),
+                        std::mem::take(&mut final_gp[b]),
+                        std::mem::take(&mut final_rots[b]),
                     );
                 }
                 body.last_crack_self_penetration_m = final_crack_pen_per_body[b];
@@ -7661,6 +7719,13 @@ where
                     body.rebuild_mass_and_gravity(options.mass_matrix_kind);
                     body.rebuild_rayleigh_k0(&options)?;
                     body.update_hub_inertia_estimates();
+                    if !work_pairs.is_empty() {
+                        body.surface = DeformedSurfaceMesh::from_tetra_mesh_filtered(
+                            &body.mesh,
+                            Some(&body.active_elements),
+                        );
+                        body.surface.update_from_displacements(&body.mesh, &body.u);
+                    }
                     cached_single_dof_sys = None;
                     cached_single_csr = None;
                     linear_cache.last_ldlt = None;
@@ -8083,7 +8148,7 @@ mod tests {
     #[test]
     fn test_p5_t23_initial_overlap_offset_ramp_and_strict_policies() {
         let key: ContactOffsetKey = (0, 0, 7);
-        let mut offsets = HashMap::new();
+        let mut offsets = BTreeMap::new();
         offsets.insert(key, 2.5e-4);
 
         let st_offset = InitialContactOverlapState {
@@ -8744,6 +8809,226 @@ mod tests {
             (energy_self - energy_sym).abs() / energy_sym.max(1e-18) < 1e-12
                 && (energy_self - energy_one_pass).abs() / energy_one_pass.max(1e-18) < 1e-12,
             "Self-contact total interface strain energy ({energy_self:.6e}) must match two-body contact ({energy_sym:.6e}, {energy_one_pass:.6e})"
+        );
+    }
+
+    #[test]
+    fn test_p5_t131_gear_clash_converges_with_tooth_stress() {
+        use mcp_cad_core::dag::FeatureOp;
+        use mcp_cad_core::material::MaterialRegistry;
+        use mcp_cad_core::TessellationSettings;
+        use mcp_cad_core::part::Part;
+        use crate::tetra_mesh::{AccuracyMode, MeshDensity};
+
+        let reg = MaterialRegistry::new();
+        let steel = reg.get("steel_high_strength_4140").unwrap().clone();
+        let brass = reg.get("brass_c360").unwrap().clone();
+
+        let x_left = -0.022275_f64;
+        let x_right = 0.022275_f64;
+
+        let mut p_left = Part::new("gear_clash_left", "Left Gear Z18", steel.clone());
+        p_left.dag.add_feature(
+            FeatureOp::AddSpurGear {
+                module: 0.0022,
+                teeth: 18,
+                pressure_angle_deg: 20.0,
+                face_width: 0.016,
+                bore_radius: Some(0.006),
+                keyway_width: Some(0.004),
+                keyway_depth: Some(0.0018),
+                hub_diameter: Some(0.024),
+                hub_length: Some(0.006),
+                position: Some([x_left, 0.0, 0.0]),
+                rotation_deg: None,
+            },
+            None,
+        );
+        p_left.tessellate(&TessellationSettings::default()).unwrap();
+
+        let mut p_right = Part::new("gear_clash_right", "Right Gear Z22", brass.clone());
+        p_right.dag.add_feature(
+            FeatureOp::AddSpurGear {
+                module: 0.0022,
+                teeth: 22,
+                pressure_angle_deg: 20.0,
+                face_width: 0.016,
+                bore_radius: Some(0.007),
+                keyway_width: Some(0.004),
+                keyway_depth: Some(0.0018),
+                hub_diameter: Some(0.028),
+                hub_length: Some(0.006),
+                position: Some([x_right, 0.0, 0.0]),
+                rotation_deg: Some([0.0, 0.0, 180.0 / 22.0]),
+            },
+            None,
+        );
+        p_right.tessellate(&TessellationSettings::default()).unwrap();
+
+        let build_gear_body = |part: &Part, pivot: [f64; 3], omega: f64| -> DynamicBodySpec {
+            let dims = part.bounding_box().dimensions();
+            let max_dim = dims[0].max(dims[1]).max(dims[2]);
+            let min_dim = dims[0].min(dims[1]).min(dims[2]);
+            let h_gear = (max_dim / 14.0).min(min_dim / 3.0).max(1e-4);
+            let tet_mesh = TetrahedralMesh::from_mesh_with_accuracy(
+                &part.mesh,
+                MeshDensity::Custom { max_element_size: h_gear },
+                AccuracyMode::Standard,
+            )
+            .unwrap();
+
+            let mut node_radii: Vec<(usize, f64)> = Vec::with_capacity(tet_mesh.node_count());
+            let mut r_min = f64::INFINITY;
+            let mut r_max = 0.0_f64;
+            for node in &tet_mesh.nodes {
+                let dx = node.position[0] - pivot[0];
+                let dy = node.position[1] - pivot[1];
+                let r = (dx * dx + dy * dy).sqrt();
+                r_min = r_min.min(r);
+                r_max = r_max.max(r);
+                node_radii.push((node.id, r));
+            }
+            let mut edge_sum = 0.0_f64;
+            let mut edge_cnt = 0usize;
+            for elem in tet_mesh.elements.iter().take(64) {
+                let p0 = tet_mesh.nodes[elem.node_indices[0]].position;
+                let p1 = tet_mesh.nodes[elem.node_indices[1]].position;
+                edge_sum += ((p1[0] - p0[0]).powi(2) + (p1[1] - p0[1]).powi(2) + (p1[2] - p0[2]).powi(2)).sqrt();
+                edge_cnt += 1;
+            }
+            let h_edge = edge_sum / edge_cnt.max(1) as f64;
+            let radial_span = (r_max - r_min).max(1e-9);
+            let band = (0.35 * h_edge).max(1e-4).min(0.25 * radial_span);
+            let r_cut = r_min + band;
+            let mut hub_nodes: Vec<usize> = node_radii
+                .iter()
+                .filter(|&&(_, r)| r <= r_cut)
+                .map(|&(id, _)| id)
+                .collect();
+            if hub_nodes.len() < 4 {
+                let r_cut_wide = r_min + 0.35 * radial_span;
+                hub_nodes = node_radii
+                    .iter()
+                    .filter(|&&(_, r)| r <= r_cut_wide)
+                    .map(|&(id, _)| id)
+                    .collect();
+            }
+            hub_nodes.sort_unstable();
+            hub_nodes.dedup();
+
+            let j2 = J2MaterialParams::from_material(&part.material).unwrap();
+            let dmg = DamageMaterialParams::from_material(&part.material).unwrap();
+            let hub = DynamicHubCoupling::Revolute {
+                name: Some(format!("drive_{}", part.id)),
+                pivot,
+                axis: [0.0, 0.0, 1.0],
+                selector: HubNodeSelector::Nodes(hub_nodes),
+                drive: DynamicRevoluteDrive::Motor {
+                    target_velocity_rad_s: omega,
+                    max_torque_nm: 185.0,
+                    velocity_gain_nm_s_per_rad: 0.0,
+                    ramp_duration_s: 0.004,
+                    limits: None,
+                },
+            };
+            DynamicBodySpec::new(part.id.clone(), tet_mesh, j2, part.material.density_kg_m3)
+                .with_gravity([0.0, -9.81, 0.0])
+                .with_hub_coupling(hub)
+                .with_damage(dmg)
+        };
+
+        let omega = 120.0 * 2.0 * std::f64::consts::PI / 60.0;
+        let b_left = build_gear_body(&p_left, [x_left, 0.0, 0.0], omega);
+        let b_right = build_gear_body(&p_right, [x_right, 0.0, 0.0], omega);
+
+        let avg_edge = |m: &TetrahedralMesh| -> f64 {
+            let mut sum = 0.0;
+            let mut cnt = 0usize;
+            for elem in m.elements.iter().take(64) {
+                let p0 = m.nodes[elem.node_indices[0]].position;
+                let p1 = m.nodes[elem.node_indices[1]].position;
+                sum += ((p1[0] - p0[0]).powi(2) + (p1[1] - p0[1]).powi(2) + (p1[2] - p0[2]).powi(2)).sqrt();
+                cnt += 1;
+            }
+            sum / cnt.max(1) as f64
+        };
+        let h_min = avg_edge(&b_left.mesh).min(avg_edge(&b_right.mesh));
+        eprintln!(
+            "[repro] left: {} nodes, {} elems; right: {} nodes, {} elems; h_min={:.4} mm",
+            b_left.mesh.node_count(),
+            b_left.mesh.element_count(),
+            b_right.mesh.node_count(),
+            b_right.mesh.element_count(),
+            h_min * 1e3
+        );
+
+        let pairs = [ContactPairSpec::DeformablePair {
+            body_a: 0,
+            body_b: 1,
+            friction_coeff: 0.2,
+            symmetric: true,
+            slave_a_nodes: None,
+            slave_b_nodes: None,
+            search_distance: Some(h_min.clamp(1e-3, 1e-2)),
+            max_normal_dot: Some(0.25),
+        }];
+        let opts = HhtOptions {
+            alpha: -0.05,
+            total_time_s: 0.05,
+            dt_initial_s: 2e-3,
+            dt_min_s: 1e-6,
+            dt_max_s: 1e-2,
+            force_tolerance: 5e-5,
+            output_interval_s: 1.0 / 600.0,
+            max_frames: 60,
+            enable_plasticity: true,
+            enable_fracture: true,
+            ..HhtOptions::default()
+        };
+
+        let report = solve_dynamic_hht_coupled(
+            vec![b_left, b_right],
+            &pairs,
+            opts,
+            None::<fn(DynamicProgressUpdate)>,
+            None,
+        )
+        .expect("gear clash HHT solve failed");
+        assert!(report.frames.len() >= 2);
+        let ee0 = report.frames[0].energy.elastic_j;
+        assert!(
+            ee0 < 0.05,
+            "Frame 0 elastic energy must be near zero (< 0.05 J), got {ee0:.4} J"
+        );
+        let last_frame = report.frames.last().unwrap();
+        let mut peak_vm_mpa = 0.0_f64;
+        for (idx, body_frame) in last_frame.bodies.iter().enumerate() {
+            peak_vm_mpa = peak_vm_mpa.max(body_frame.max_von_mises_pa * 1e-6);
+            let n = body_frame.deformed_positions.len().max(1) as f64;
+            let cx: f64 = body_frame.deformed_positions.iter().map(|p| p[0]).sum::<f64>() / n;
+            let cy: f64 = body_frame.deformed_positions.iter().map(|p| p[1]).sum::<f64>() / n;
+            let expected_x = if idx == 0 { x_left } else { x_right };
+            let drift_m = ((cx - expected_x).powi(2) + cy.powi(2)).sqrt();
+            assert!(
+                drift_m < 0.004,
+                "Gear {} drifted {:.2} mm away from shaft center",
+                body_frame.part_id,
+                drift_m * 1000.0
+            );
+        }
+        assert!(
+            peak_vm_mpa > 80.0,
+            "Counter-clashing gears must develop substantial tooth contact stress, got {peak_vm_mpa:.2} MPa"
+        );
+        eprintln!(
+            "[p5_t131] OK! elapsed={:.1}ms, steps={}, iters={}, bisections={}, min_dt={:.3e}, peak_vm={:.1}MPa, eroded={}",
+            report.elapsed_ms,
+            report.total_steps,
+            report.total_newton_iterations,
+            report.total_bisections,
+            report.min_dt_used_s,
+            peak_vm_mpa,
+            report.total_eroded_elements
         );
     }
 }

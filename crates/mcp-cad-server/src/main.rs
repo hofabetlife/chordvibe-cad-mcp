@@ -2,8 +2,9 @@
 
 use clap::Parser;
 use mcp_cad_server::sse::run_sse;
-use mcp_cad_server::state::EngineState;
+use mcp_cad_server::state::{EngineState, ToolProfile};
 use mcp_cad_server::stdio::run_stdio;
+use mcp_cad_server::tools::render_api_reference_markdown;
 
 /// Command-line arguments for the MCP-CAD server.
 #[derive(Parser, Debug)]
@@ -40,6 +41,14 @@ struct Args {
     /// Positional path to an STL file to open and display upon launch.
     #[arg(value_name = "STL_FILE")]
     file: Option<std::path::PathBuf>,
+
+    /// Tool profile exposed via MCP tools/list: full, engineering, or cad_basic.
+    #[arg(long, default_value = "full")]
+    tool_profile: String,
+
+    /// Print Markdown API reference generated from live tool schemas to stdout and exit.
+    #[arg(long, default_value_t = false)]
+    dump_api_docs: bool,
 }
 
 fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
@@ -55,6 +64,13 @@ fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
 
     let args = Args::parse();
 
+    if args.dump_api_docs {
+        println!("{}", render_api_reference_markdown());
+        return Ok(());
+    }
+
+    let tool_profile = ToolProfile::parse(&args.tool_profile)?;
+
     tracing::info!("Initializing MCP-CAD Engine...");
 
     let is_standalone = args.standalone;
@@ -66,6 +82,7 @@ fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         let proxy = event_loop.create_proxy();
 
         let engine = EngineState::new()?
+            .with_tool_profile(tool_profile)
             .with_gui_proxy(proxy.clone())
             .into_shared();
 
@@ -144,7 +161,9 @@ fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
             .build()?;
 
         rt.block_on(async {
-            let engine = EngineState::new()?.into_shared();
+            let engine = EngineState::new()?
+                .with_tool_profile(tool_profile)
+                .into_shared();
             if let Some(port) = args.port {
                 run_sse(engine, port).await?;
             } else if args.mode.to_lowercase() == "sse" {

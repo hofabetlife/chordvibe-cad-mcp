@@ -23,6 +23,32 @@ use crate::tools::coupled_sim::{
     CoupledSimSseEvent, CoupledSimulationManager, SharedCoupledSimManager,
 };
 
+/// Tool exposure profile controlling which tools are advertised via `tools/list` (`OPT-02`).
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ToolProfile {
+    /// All available CAD, FEA, Physics, Coupled Simulation, and Sculpting tools.
+    #[default]
+    Full,
+    /// Engineering subset (CAD + FEA + Kinematics + Assembly, omitting organic sculpting tools).
+    Engineering,
+    /// Minimal CAD modeling subset (~18 core geometry/validation/export tools for small local LLM contexts).
+    CadBasic,
+}
+
+impl ToolProfile {
+    /// Parses `"full"`, `"engineering"`, or `"cad_basic"` (case-insensitive).
+    pub fn parse(s: &str) -> Result<Self, ServerError> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "full" | "all" => Ok(Self::Full),
+            "engineering" | "eng" => Ok(Self::Engineering),
+            "cad_basic" | "basic" | "cad" => Ok(Self::CadBasic),
+            other => Err(ServerError::InvalidArgument(format!(
+                "Unsupported tool_profile '{other}'. Expected 'full', 'engineering', or 'cad_basic'."
+            ))),
+        }
+    }
+}
+
 /// Active linear dimension unit for the MCP boundary contract (`[DECISION-UNITS-1]`).
 /// Internal CAD/FEA/Physics kernels strictly operate in SI (`m`, `Pa`, `N`, `kg`, `s`).
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -232,6 +258,8 @@ pub struct EngineSnapshot {
 pub struct EngineState {
     /// Active linear length unit at the MCP boundary (defaults to `LengthUnit::Mm`).
     pub length_unit: LengthUnit,
+    /// Tool visibility profile for `tools/list` (`OPT-02`).
+    pub tool_profile: ToolProfile,
     /// Engineering materials database (AISI 1020, Al 6061-T6, Ti-6Al-4V, PLA, etc.).
     pub materials: MaterialRegistry,
     /// Active CAD parts keyed by `part_id`.
@@ -272,6 +300,7 @@ impl EngineState {
     pub fn with_renderer(renderer: Arc<OffscreenRenderer>) -> Self {
         Self {
             length_unit: LengthUnit::Mm,
+            tool_profile: ToolProfile::Full,
             materials: MaterialRegistry::new(),
             parts: HashMap::new(),
             physics_world: PhysicsWorld::new(),
@@ -401,6 +430,12 @@ impl EngineState {
     /// Attaches an interactive GUI event loop proxy to the state.
     pub fn with_gui_proxy(mut self, proxy: GuiProxy) -> Self {
         self.gui_proxy = Some(proxy);
+        self
+    }
+
+    /// Configures the advertised `tools/list` profile (`OPT-02`).
+    pub fn with_tool_profile(mut self, profile: ToolProfile) -> Self {
+        self.tool_profile = profile;
         self
     }
 

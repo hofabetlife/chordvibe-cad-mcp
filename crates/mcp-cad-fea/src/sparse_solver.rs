@@ -39,7 +39,12 @@ pub enum LinearSolverKind {
 #[inline]
 fn dot(a: &[f64], b: &[f64]) -> f64 {
     if a.len() >= 4096 {
-        a.par_iter().zip(b.par_iter()).map(|(&x, &y)| x * y).sum()
+        let partial: Vec<f64> = a
+            .par_chunks(2048)
+            .zip(b.par_chunks(2048))
+            .map(|(ca, cb)| ca.iter().zip(cb.iter()).map(|(&x, &y)| x * y).sum())
+            .collect();
+        partial.into_iter().sum()
     } else {
         a.iter().zip(b.iter()).map(|(&x, &y)| x * y).sum()
     }

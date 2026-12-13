@@ -22,7 +22,7 @@ import type {
   SimulationSolverBackend,
 } from '../types/cad';
 import type { RustAccuracyLevel } from '../cad/rust_scene_sync';
-import { formatCacheBytes } from '../cad/destruction_engine';
+import { formatCacheBytes } from '../cad/destruction_ui_config';
 import {
   buildEnergyBalanceSeries,
   DEFORMATION_SCALE_PRESETS,

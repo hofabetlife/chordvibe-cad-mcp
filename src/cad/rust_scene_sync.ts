@@ -518,7 +518,11 @@ export function mapDagNodeToRustOperation(
       const args: Record<string, unknown> = {
         part_id: partId,
         length_unit: 'm',
-        position: Array.isArray(p.position) ? p.position : [0, 0, 0],
+        position: Array.isArray(p.position)
+          ? p.position
+          : Array.isArray(p.center)
+            ? p.center
+            : [0, 0, 0],
         normal: Array.isArray(p.normal)
           ? p.normal
           : Array.isArray(p.direction)

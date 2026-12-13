@@ -622,6 +622,18 @@ fn map_fea_error(full_message: String, err: &mcp_cad_fea::FeaError) -> ErrorBody
                     "tolerance": tolerance
                 }))
         }
+        mcp_cad_fea::FeaError::NewtonConvergenceFailed { iterations, residual, tolerance } => {
+            ErrorBody::new("FEA_SOLVER_CONVERGENCE_FAILED", full_message)
+                .with_retryable(true)
+                .with_hint(format!(
+                    "Nonlinear Newton-Raphson solver did not converge in {iterations} iterations (residual: {residual:e}, tol: {tolerance:e}). Try reducing 'dt_min_ms', increasing damping or 'duration_s', checking 'initial_overlap_mode', or switching 'accuracy_level' to 'standard'."
+                ))
+                .with_details(json!({
+                    "iterations": iterations,
+                    "residual": residual,
+                    "tolerance": tolerance
+                }))
+        }
         mcp_cad_fea::FeaError::NoBoundaryNodesMatched { tolerance } => {
             ErrorBody::new("FEA_NO_BOUNDARY_NODES", full_message)
                 .with_param("fixed_faces")
@@ -1072,6 +1084,30 @@ mod tests {
         assert_eq!(body.code, "FEA_SOLVER_CONVERGENCE_FAILED");
         assert!(body.retryable);
         assert_eq!(body.details["iterations"], 500);
+    }
+
+    #[test]
+    fn test_p5_t132_to_error_body_fea_newton_convergence_failed() {
+        let err = ServerError::Fea(mcp_cad_fea::FeaError::NewtonConvergenceFailed {
+            iterations: 42,
+            residual: 1.25e-2,
+            tolerance: 1e-5,
+        });
+        let body = err.to_error_body();
+        assert_eq!(body.code, "FEA_SOLVER_CONVERGENCE_FAILED");
+        assert!(body.retryable);
+        assert!(body.message.contains("Nonlinear Newton-Raphson solver failed to converge"));
+        assert_eq!(body.details["iterations"], 42);
+        assert_eq!(body.details["residual"], 1.25e-2);
+        assert_eq!(body.details["tolerance"], 1e-5);
+        let hint = body.hint.as_deref().expect("Hint must be present");
+        assert!(!hint.to_ascii_lowercase().contains("linear solver"));
+        assert!(hint.contains("Nonlinear Newton-Raphson"));
+        assert!(hint.contains("dt_min_ms"));
+        assert!(hint.contains("duration_s"));
+        assert!(hint.contains("initial_overlap_mode"));
+        assert!(hint.contains("accuracy_level"));
+        assert!(hint.contains("standard"));
     }
 
     #[test]

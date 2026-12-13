@@ -6,27 +6,32 @@ import {
   IncrementalRustSimAssembler,
   liveProgressToSolveStatus,
 } from '../coupled_sim_stream';
-import { createBoxMesh, createSpurGearMesh } from '../primitives';
+import { computeMeshMetrics } from '../mesh_metrics';
 import { DEFAULT_MATERIALS } from '../materials';
-import {
-  bakeDestructionCacheAsync,
-  DEFAULT_DESTRUCTION_CONFIG,
-} from '../destruction_engine';
-import type { CadPart, KinematicJoint } from '../../types/cad';
+import { DEFAULT_DESTRUCTION_CONFIG } from '../destruction_ui_config';
+import type { CadPart, MeshGeometryData } from '../../types/cad';
 
-function makeTestGearPart(id: string, xOffset: number): CadPart {
-  return {
-    id,
-    name: `Gear ${id}`,
-    materialId: 'steel_1045',
-    dag: [],
-    mesh: createSpurGearMesh(18, 2.0, 20, 0.014, 0.01, 24),
-    visible: true,
-    isFixed: false,
-    position: [xOffset, 0, 0],
-    rotation: [0, 0, 0],
-    scale: [1, 1, 1],
-  };
+function makeTestBoxMesh(w: number, h: number, d: number, density = 7850): MeshGeometryData {
+  const hw = w / 2, hh = h / 2, hd = d / 2;
+  const vertices = new Float32Array([
+    -hw, -hh, -hd,  hw, -hh, -hd,  hw,  hh, -hd, -hw,  hh, -hd,
+    -hw, -hh,  hd,  hw, -hh,  hd,  hw,  hh,  hd, -hw,  hh,  hd,
+  ]);
+  const normals = new Float32Array(24);
+  for (let i = 0; i < 8; i++) {
+    const x = vertices[i * 3], y = vertices[i * 3 + 1], z = vertices[i * 3 + 2];
+    const len = Math.hypot(x, y, z) || 1;
+    normals[i * 3] = x / len; normals[i * 3 + 1] = y / len; normals[i * 3 + 2] = z / len;
+  }
+  const indices = new Uint32Array([
+    0, 2, 1, 0, 3, 2,
+    4, 5, 6, 4, 6, 7,
+    0, 1, 5, 0, 5, 4,
+    2, 3, 7, 2, 7, 6,
+    0, 4, 7, 0, 7, 3,
+    1, 2, 6, 1, 6, 5,
+  ]);
+  return computeMeshMetrics(vertices, normals, indices, density);
 }
 
 test('estimateRemainingMs and formatDurationMsRu compute and format ETAs cleanly', () => {
@@ -128,7 +133,7 @@ test('IncrementalRustSimAssembler keeps stable cache ID, pads late fragments acr
     name: 'Test Beam',
     materialId: 'steel_1045',
     dag: [],
-    mesh: createBoxMesh(0.05, 0.02, 0.02),
+    mesh: makeTestBoxMesh(0.05, 0.02, 0.02),
     visible: true,
     isFixed: false,
     position: [0, 0, 0],
@@ -229,91 +234,4 @@ test('IncrementalRustSimAssembler keeps stable cache ID, pads late fragments acr
   assert.equal(c2.shards.length, 1);
   assert.ok(c2.shards[0].indices.length >= fallbackIdxCount);
   assert.equal(c2.maxStressOverallMPa, 410);
-});
-
-test('bakeDestructionCacheAsync streams partial snapshots and supports AbortController cancellation', async () => {
-  const gearA = makeTestGearPart('gear_a', -0.02);
-  const gearB = makeTestGearPart('gear_b', 0.02);
-  const joints: KinematicJoint[] = [
-    {
-      id: 'j1',
-      name: 'Drive A',
-      type: 'revolute',
-      partA: 'world',
-      partB: 'gear_a',
-      anchor: [-0.02, 0, 0],
-      axis: [0, 0, 1],
-      motorSpeedRpm: 120,
-      motorTorqueNm: 180,
-      motorEnabled: true,
-      currentAngleRad: 0,
-    },
-    {
-      id: 'j2',
-      name: 'Drive B',
-      type: 'revolute',
-      partA: 'world',
-      partB: 'gear_b',
-      anchor: [0.02, 0, 0],
-      axis: [0, 0, 1],
-      motorSpeedRpm: -120,
-      motorTorqueNm: 180,
-      motorEnabled: true,
-      currentAngleRad: 0,
-    },
-  ];
-
-  const cfg = {
-    ...DEFAULT_DESTRUCTION_CONFIG,
-    durationSec: 0.4,
-    fps: 20,
-    shardCountPerPart: 6,
-  };
-
-  const emittedCounts: number[] = [];
-  const emittedPcts: number[] = [];
-  const fullCache = await bakeDestructionCacheAsync(
-    [gearA, gearB],
-    joints,
-    DEFAULT_MATERIALS,
-    cfg,
-    (pct) => emittedPcts.push(pct),
-    {
-      yieldEveryFrames: 3,
-      onPartialCache: (partial, latestIdx) => {
-        emittedCounts.push(partial.frames.length);
-        assert.equal(latestIdx, partial.frames.length - 1);
-        assert.equal(partial.totalFrames, partial.frames.length - 1);
-      },
-    }
-  );
-
-  assert.ok(emittedCounts.length >= 3);
-  assert.equal(emittedCounts[0], 1);
-  assert.equal(emittedCounts[emittedCounts.length - 1], fullCache.frames.length);
-  assert.equal(emittedPcts[emittedPcts.length - 1], 100);
-
-  // Cancellation mid-bake via AbortSignal
-  const ac = new AbortController();
-  let seen = 0;
-  await assert.rejects(
-    () =>
-      bakeDestructionCacheAsync(
-        [gearA, gearB],
-        joints,
-        DEFAULT_MATERIALS,
-        cfg,
-        undefined,
-        {
-          signal: ac.signal,
-          yieldEveryFrames: 2,
-          onPartialCache: () => {
-            seen += 1;
-            if (seen === 2) ac.abort();
-          },
-        }
-      ),
-    (err: unknown) => err instanceof Error && err.name === 'AbortError'
-  );
-  assert.equal(seen, 2);
 });

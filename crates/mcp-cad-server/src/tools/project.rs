@@ -539,6 +539,65 @@ pub fn load_project(args: &Value, state: &mut EngineState) -> Result<Value, Serv
     }))
 }
 
+fn parse_opt_bool_strict(args: &Value, field: &str) -> Result<Option<bool>, ServerError> {
+    let Some(v) = args.get(field) else {
+        return Ok(None);
+    };
+    if v.is_null() {
+        return Ok(None);
+    }
+    v.as_bool()
+        .map(Some)
+        .ok_or_else(|| ServerError::InvalidArgument(format!("Invalid '{field}': must be a boolean")))
+}
+
+/// Clears all parts, physics bodies/joints, FEA caches, coupled simulation caches, and requirements.
+pub fn clear_scene(args: &Value, state: &mut EngineState) -> Result<Value, ServerError> {
+    let clear_custom_materials = parse_opt_bool_strict(args, "clear_custom_materials")?.unwrap_or(false);
+    let reset_units = parse_opt_bool_strict(args, "reset_units")?.unwrap_or(false);
+
+    state.parts.clear();
+    state.physics_world = PhysicsWorld::new();
+    state.fea.clear();
+    state.last_simulation = None;
+    state.requirements = crate::tools::requirements::RequirementsState::default();
+
+    {
+        let mut sim_guard = state.coupled_sim.write();
+        let active_job_ids: Vec<String> = sim_guard
+            .list_jobs()
+            .into_iter()
+            .map(|j| j.job_id)
+            .collect();
+        for job_id in active_job_ids {
+            sim_guard.cancel_job(&job_id);
+        }
+        *sim_guard = crate::tools::coupled_sim::CoupledSimulationManager::new();
+    }
+    crate::live_sync::clear_live_coupled_sim_files();
+
+    if clear_custom_materials {
+        state.materials = MaterialRegistry::new();
+    }
+    if reset_units {
+        state.length_unit = LengthUnit::Mm;
+    }
+
+    state.send_gui_mesh(&TriangleMesh::empty());
+    let _ = state.live_scene_events_tx.send(0);
+
+    Ok(json!({
+        "status": "cleared",
+        "parts_count": 0,
+        "joints_count": 0,
+        "materials_count": state.materials.len(),
+        "clear_custom_materials": clear_custom_materials,
+        "reset_units": reset_units,
+        "length_unit": state.length_unit.as_str(),
+        "units": state.length_unit.units_metadata(),
+    }))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -883,6 +942,72 @@ mod tests {
         assert!(j_gear["limits_unit"].is_null());
 
         let _ = std::fs::remove_dir_all(temp_dir);
+    }
+
+    #[test]
+    fn test_opt04_clear_scene_defaults_and_optional_resets() {
+        let mut state = test_engine_state();
+        state.length_unit = LengthUnit::M;
+
+        let custom_mat = Material::new("custom_clear_mat", 120.0, 0.3, 500.0, 4000.0, "Custom");
+        state.materials.register(custom_mat.clone());
+
+        let mut p = Part::new("box_c", "Box C", custom_mat);
+        p.dag.add_feature(
+            FeatureOp::AddBox {
+                width: 0.05,
+                height: 0.05,
+                depth: 0.05,
+                position: None,
+                rotation_deg: None,
+            },
+            None,
+        );
+        p.rebuild().unwrap();
+        state.physics_world.add_part(&p, true).unwrap();
+        state.parts.insert(p.id.clone(), p);
+        state
+            .physics_world
+            .add_joint(
+                "j_c",
+                "ground",
+                "box_c",
+                CadJointType::Fixed {
+                    anchor_a: [0.0; 3],
+                    anchor_b: [0.0; 3],
+                },
+                None,
+            )
+            .unwrap();
+        state.requirements.auto_check = true;
+        state.last_simulation = Some(state.physics_world.simulate(0.05, 0.01));
+
+        // Invalid boolean arguments must fail without clearing state
+        let err = clear_scene(&json!({ "clear_custom_materials": "yes" }), &mut state).unwrap_err();
+        assert_eq!(err.to_error_body().code, "INVALID_ARGUMENT");
+        assert_eq!(state.parts.len(), 1);
+
+        // Default clear preserves custom materials and active units
+        let res_default = clear_scene(&json!({}), &mut state).unwrap();
+        assert_eq!(res_default["status"], "cleared");
+        assert_eq!(res_default["parts_count"], 0);
+        assert_eq!(res_default["joints_count"], 0);
+        assert_eq!(res_default["length_unit"], "m");
+        assert!(state.parts.is_empty());
+        assert!(state.physics_world.joints().is_empty());
+        assert!(state.last_simulation.is_none());
+        assert!(state.requirements.is_empty());
+        assert!(state.materials.contains("custom_clear_mat"));
+        assert_eq!(state.physics_world.gravity(), [0.0, 0.0, -9.81]);
+
+        // Clear with clear_custom_materials=true & reset_units=true
+        let res_full = clear_scene(
+            &json!({ "clear_custom_materials": true, "reset_units": true }),
+            &mut state,
+        )
+        .unwrap();
+        assert_eq!(res_full["length_unit"], "mm");
+        assert!(!state.materials.contains("custom_clear_mat"));
     }
 }
 

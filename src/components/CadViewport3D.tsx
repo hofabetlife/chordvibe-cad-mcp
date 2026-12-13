@@ -60,17 +60,13 @@ import {
 } from '../cad/reference_views';
 import { CadReferenceViewsPanel } from './CadReferenceViewsPanel';
 import {
-  createSculptStrokeSessionFromBuffers,
-  finishSculptStrokeSession,
   resolveSculptDyntopoConfig,
   SCULPT_BRUSH_CATALOG,
   SCULPT_MATCAP_CATALOG,
   SculptBrushConfig,
   SculptMatcapId,
   SculptStrokePoint,
-  SculptStrokeSession,
-  stepSculptStrokeSession,
-} from '../cad/sculpt_engine';
+} from '../cad/sculpt_ui_catalog';
 
 import type {
   DestructionActions,
@@ -438,7 +434,6 @@ export const CadViewport3D: React.FC<CadViewport3DProps> = ({
   const sculptSessionRef = useRef<{
     partId: string;
     meshObj: THREE.Mesh;
-    sculptSession: SculptStrokeSession;
     effectiveConfig: SculptBrushConfig;
     points: SculptStrokePoint[];
     lastLocalPos: [number, number, number];
@@ -2494,75 +2489,6 @@ export const CadViewport3D: React.FC<CadViewport3DProps> = ({
     };
   };
 
-  const syncSessionToMeshObj = (
-    meshObj: THREE.Mesh,
-    sculptSession: SculptStrokeSession,
-    topologyChanged: boolean,
-    stampLocalPos?: [number, number, number],
-    brushRadiusM?: number
-  ) => {
-    const geom = meshObj.geometry as THREE.BufferGeometry;
-    const { dynMesh } = sculptSession;
-
-    const existingPos = geom.getAttribute('position') as THREE.BufferAttribute | undefined;
-    const existingNorm = geom.getAttribute('normal') as THREE.BufferAttribute | undefined;
-    const existingIdx = geom.getIndex() as THREE.BufferAttribute | null;
-
-    const res = dynMesh.exportCompactBuffersInto(
-      existingPos?.array as Float32Array | undefined,
-      existingNorm?.array as Float32Array | undefined,
-      existingIdx?.array as Uint32Array | undefined
-    );
-
-    if (res.reallocated || !existingPos || !existingNorm || !existingIdx) {
-      geom.setAttribute('position', new THREE.BufferAttribute(res.vertices, 3));
-      geom.setAttribute('normal', new THREE.BufferAttribute(res.normals, 3));
-      geom.setIndex(new THREE.BufferAttribute(res.indices, 1));
-    } else {
-      existingPos.needsUpdate = true;
-      existingNorm.needsUpdate = true;
-      if (topologyChanged) {
-        existingIdx.needsUpdate = true;
-      }
-    }
-    geom.setDrawRange(0, res.indexCount);
-
-    // Keep Polyframe wireframe overlay updated live using reusable growable buffer + drawRange
-    for (const sub of meshObj.children) {
-      if (sub instanceof THREE.LineSegments && sub.userData?.isWfOverlay && sub.visible) {
-        const wfPosAttr = sub.geometry.getAttribute('position') as THREE.BufferAttribute | undefined;
-        const wfRes = dynMesh.exportWireframeEdgePositionsInto(
-          wfPosAttr?.array as Float32Array | undefined
-        );
-        if (wfRes.reallocated || !wfPosAttr) {
-          sub.geometry.setAttribute(
-            'position',
-            new THREE.BufferAttribute(wfRes.positions, 3)
-          );
-        } else {
-          wfPosAttr.needsUpdate = true;
-        }
-        sub.geometry.setDrawRange(0, wfRes.vertexCount);
-      }
-    }
-
-    // Incrementally expand boundingSphere in O(1) so Raycaster stays valid without full O(V) scans per frame
-    if (stampLocalPos && brushRadiusM && geom.boundingSphere) {
-      const bs = geom.boundingSphere;
-      const distToStamp = Math.hypot(
-        stampLocalPos[0] - bs.center.x,
-        stampLocalPos[1] - bs.center.y,
-        stampLocalPos[2] - bs.center.z
-      );
-      const neededR = distToStamp + brushRadiusM * 1.65;
-      if (neededR > bs.radius) {
-        bs.radius = neededR;
-      }
-    } else if (!geom.boundingSphere) {
-      geom.computeBoundingSphere();
-    }
-  };
-
   const updateSculptCursor3D = (
     hit: {
       worldPoint: THREE.Vector3;
@@ -2651,32 +2577,10 @@ export const CadViewport3D: React.FC<CadViewport3DProps> = ({
               ? !sculpting.config.invert
               : sculpting.config.invert,
           };
-          const sculptSession = createSculptStrokeSessionFromBuffers(
-            posAttr.array as Float32Array,
-            indexAttr.array as Uint32Array,
-            effectiveConfig
-          );
           const firstPoint: SculptStrokePoint = {
             position: hit.localPosition,
             normal: hit.localNormal,
           };
-          const stepRes = stepSculptStrokeSession(sculptSession, firstPoint);
-          const brushRadiusM = Math.max(0.0005, effectiveConfig.radiusMm * 0.001);
-          hit.meshObj.frustumCulled = false;
-          syncSessionToMeshObj(
-            hit.meshObj,
-            sculptSession,
-            stepRes.topologyChanged,
-            firstPoint.position,
-            brushRadiusM
-          );
-
-          // Hide CAD edge wireframe sub-children during live sculpting so edges don't lag
-          for (const sub of hit.meshObj.children) {
-            if (sub.userData?.isCadEdgesOverlay) {
-              sub.visible = false;
-            }
-          }
 
           const rayCam =
             layoutRef.current === 'single' && projRef.current === 'orthographic'
@@ -2696,7 +2600,6 @@ export const CadViewport3D: React.FC<CadViewport3DProps> = ({
           sculptSessionRef.current = {
             partId: hit.partId,
             meshObj: hit.meshObj,
-            sculptSession,
             effectiveConfig,
             points: [firstPoint],
             lastLocalPos: hit.localPosition,
@@ -2705,7 +2608,8 @@ export const CadViewport3D: React.FC<CadViewport3DProps> = ({
           };
           setIsSculptingStroke(true);
           if (sculptTriCountElRef.current) {
-            sculptTriCountElRef.current.textContent = `· ${sculptSession.dynMesh.activeTriangleCount.toLocaleString('ru-RU')} тр.`;
+            const triCount = Math.floor(indexAttr.count / 3);
+            sculptTriCountElRef.current.textContent = `· ${triCount.toLocaleString('ru-RU')} тр.`;
           }
           return;
         }
@@ -2756,12 +2660,10 @@ export const CadViewport3D: React.FC<CadViewport3DProps> = ({
         const dist = Math.hypot(nx - lx, ny - ly, nz - lz);
         const minSpacing = Math.max(0.0004, brushRadiusM * 0.16);
         if (dist >= minSpacing) {
-          // For fast mouse sweeps with Snake Hook, interpolate at most 2 substeps so pulled necks stay smooth
           const substeps =
             session.effectiveConfig.brush === 'snake_hook' && dist > brushRadiusM * 0.7
               ? 2
               : 1;
-          let anyTopoChanged = false;
           const stepDx = (nx - lx) / substeps;
           const stepDy = (ny - ly) / substeps;
           const stepDz = (nz - lz) / substeps;
@@ -2776,21 +2678,9 @@ export const CadViewport3D: React.FC<CadViewport3DProps> = ({
               normal: session.lastLocalNormal,
               delta: [stepDx, stepDy, stepDz],
             };
-            const stepRes = stepSculptStrokeSession(session.sculptSession, strokePt);
-            if (stepRes.topologyChanged) anyTopoChanged = true;
             session.points.push(strokePt);
           }
-          syncSessionToMeshObj(
-            session.meshObj,
-            session.sculptSession,
-            anyTopoChanged,
-            planeHit.localPosition,
-            brushRadiusM
-          );
           session.lastLocalPos = planeHit.localPosition;
-          if (sculptTriCountElRef.current) {
-            sculptTriCountElRef.current.textContent = `· ${session.sculptSession.dynMesh.activeTriangleCount.toLocaleString('ru-RU')} тр.`;
-          }
         }
       }
       return;
@@ -2809,20 +2699,9 @@ export const CadViewport3D: React.FC<CadViewport3DProps> = ({
           normal: hit.localNormal,
           delta: [nx - lx, ny - ly, nz - lz],
         };
-        const stepRes = stepSculptStrokeSession(session.sculptSession, strokePt);
-        syncSessionToMeshObj(
-          session.meshObj,
-          session.sculptSession,
-          stepRes.topologyChanged,
-          hit.localPosition,
-          brushRadiusM
-        );
         session.points.push(strokePt);
         session.lastLocalPos = hit.localPosition;
         session.lastLocalNormal = hit.localNormal;
-        if (sculptTriCountElRef.current) {
-          sculptTriCountElRef.current.textContent = `· ${session.sculptSession.dynMesh.activeTriangleCount.toLocaleString('ru-RU')} тр.`;
-        }
       }
     }
   };
@@ -2988,15 +2867,7 @@ export const CadViewport3D: React.FC<CadViewport3DProps> = ({
 
     setIsSculptingStroke(false);
     if (sculpting && session.points.length > 0) {
-      const targetPart = parts.find((p) => p.id === session.partId);
-      const density = targetPart
-        ? getMaterialById(targetPart.materialId, materials).density
-        : 1800;
-      const finalMesh = finishSculptStrokeSession(session.sculptSession, density);
-      if (sculptTriCountElRef.current) {
-        sculptTriCountElRef.current.textContent = `· ${finalMesh.triangleCount.toLocaleString('ru-RU')} тр.`;
-      }
-      sculpting.onCommitStroke(session.points, session.effectiveConfig, finalMesh);
+      sculpting.onCommitStroke(session.points, session.effectiveConfig);
     }
   };
 

@@ -552,6 +552,10 @@ pub fn run_physics_simulation(args: &Value, state: &mut EngineState) -> Result<V
     let unit = state.resolve_length_unit(args)?;
     let k_from_m = unit.from_meters_factor();
 
+    if let Some(g) = parse_opt_vec3_strict(args, "gravity")? {
+        state.physics_world.set_gravity(g);
+    }
+
     // Synchronize any parts with valid mesh not yet in physics world
     for part in state.parts.values() {
         if !part.mesh.vertices.is_empty() {
@@ -576,6 +580,388 @@ pub fn run_physics_simulation(args: &Value, state: &mut EngineState) -> Result<V
         "peak_joint_forces": summary.peak_joint_forces,
         "collisions": summary.collisions,
         "steps_simulated": summary.step_count,
+        "gravity_m_s2": state.physics_world.gravity(),
+        "length_unit": unit.as_str(),
+        "units": unit.units_metadata(),
+    }))
+}
+
+fn parse_opt_vec3_strict(val: &Value, key: &str) -> Result<Option<[f64; 3]>, ServerError> {
+    let Some(raw) = val.get(key) else {
+        return Ok(None);
+    };
+    if raw.is_null() {
+        return Ok(None);
+    }
+    let arr = raw
+        .as_array()
+        .ok_or_else(|| ServerError::InvalidArgument(format!("'{key}' must be an array [x, y, z]")))?;
+    if arr.len() != 3 {
+        return Err(ServerError::InvalidArgument(format!(
+            "'{key}' must contain 3 elements"
+        )));
+    }
+    let mut out = [0.0_f64; 3];
+    for (idx, item) in arr.iter().enumerate() {
+        let v = item.as_f64().ok_or_else(|| {
+            ServerError::InvalidArgument(format!("'{key}[{idx}]' must be a finite number"))
+        })?;
+        if !v.is_finite() {
+            return Err(ServerError::InvalidArgument(format!(
+                "'{key}' components must be finite numbers"
+            )));
+        }
+        out[idx] = v;
+    }
+    Ok(Some(out))
+}
+
+fn parse_opt_str_strict<'a>(val: &'a Value, key: &str) -> Result<Option<&'a str>, ServerError> {
+    let Some(v) = val.get(key) else {
+        return Ok(None);
+    };
+    if v.is_null() {
+        return Ok(None);
+    }
+    v.as_str()
+        .map(Some)
+        .ok_or_else(|| ServerError::InvalidArgument(format!("Invalid '{key}': must be a string")))
+}
+
+fn parse_opt_f64_strict(val: &Value, key: &str) -> Result<Option<f64>, ServerError> {
+    let Some(v) = val.get(key) else {
+        return Ok(None);
+    };
+    if v.is_null() {
+        return Ok(None);
+    }
+    v.as_f64()
+        .filter(|x| x.is_finite())
+        .map(Some)
+        .ok_or_else(|| {
+            ServerError::InvalidArgument(format!("Invalid '{key}': must be a finite number"))
+        })
+}
+
+fn parse_limits_override(val: &Value, key: &str) -> Result<Option<Option<[f64; 2]>>, ServerError> {
+    let Some(v) = val.get(key) else {
+        return Ok(None);
+    };
+    if v.is_null() {
+        return Ok(Some(None));
+    }
+    let arr = v
+        .as_array()
+        .ok_or_else(|| ServerError::InvalidArgument("'limits' must be an array [min, max]".into()))?;
+    if arr.len() != 2 {
+        return Err(ServerError::InvalidArgument(
+            "'limits' must contain 2 elements [min, max]".into(),
+        ));
+    }
+    let l0 = arr[0]
+        .as_f64()
+        .ok_or_else(|| ServerError::InvalidArgument("'limits[0]' must be a finite number".into()))?;
+    let l1 = arr[1]
+        .as_f64()
+        .ok_or_else(|| ServerError::InvalidArgument("'limits[1]' must be a finite number".into()))?;
+    if !l0.is_finite() || !l1.is_finite() {
+        return Err(ServerError::InvalidArgument(
+            "'limits' components must be finite numbers".into(),
+        ));
+    }
+    Ok(Some(Some([l0, l1])))
+}
+
+fn parse_limits_unit_nested(params: &Value, args: &Value) -> Result<&'static str, ServerError> {
+    let raw_val = params
+        .get("limits_unit")
+        .filter(|v| !v.is_null())
+        .or_else(|| args.get("limits_unit").filter(|v| !v.is_null()));
+    let Some(v) = raw_val else {
+        return Ok("deg");
+    };
+    let raw = v.as_str().ok_or_else(|| {
+        ServerError::InvalidArgument("Argument 'limits_unit' must be a string ('deg' or 'rad')".to_string())
+    })?;
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "deg" => Ok("deg"),
+        "rad" => Ok("rad"),
+        _ => Err(ServerError::InvalidArgument(format!(
+            "Unsupported limits_unit '{raw}'. Supported values for 'limits_unit' are 'deg' and 'rad'."
+        ))),
+    }
+}
+
+/// Deletes or modifies an existing kinematic/dynamic joint while preserving motors and rolling back on error.
+pub fn manage_joint(args: &Value, state: &mut EngineState) -> Result<Value, ServerError> {
+    let joint_id = match parse_opt_str_strict(args, "joint_id")? {
+        Some(s) => {
+            let trimmed = s.trim();
+            if trimmed.is_empty() {
+                return Err(ServerError::InvalidArgument(
+                    "Argument 'joint_id' cannot be empty".to_string(),
+                ));
+            }
+            trimmed
+        }
+        None => {
+            return Err(ServerError::InvalidArgument(
+                "Missing required argument 'joint_id'".to_string(),
+            ));
+        }
+    };
+
+    let action = match parse_opt_str_strict(args, "action")? {
+        Some(s) => {
+            let lower = s.trim().to_ascii_lowercase();
+            if lower.is_empty() {
+                return Err(ServerError::InvalidArgument(
+                    "Argument 'action' cannot be empty".to_string(),
+                ));
+            }
+            lower
+        }
+        None => {
+            return Err(ServerError::InvalidArgument(
+                "Missing required argument 'action'".to_string(),
+            ));
+        }
+    };
+
+    match action.as_str() {
+        "delete" => {
+            state.physics_world.remove_joint(joint_id)?;
+            state.last_simulation = None;
+            let unit = state.length_unit;
+            let mut resp = json!({
+                "status": "joint_deleted",
+                "joint_id": joint_id,
+                "length_unit": unit.as_str(),
+                "units": unit.units_metadata(),
+            });
+            super::requirements::attach_auto_check_if_enabled(state, None, &mut resp);
+            Ok(resp)
+        }
+        "modify" => {
+            let params = match args.get("params") {
+                None | Some(Value::Null) => args,
+                Some(v) if v.is_object() => v,
+                Some(_) => {
+                    return Err(ServerError::InvalidArgument(
+                        "Invalid 'params': must be an object".to_string(),
+                    ));
+                }
+            };
+
+            let unit = state.resolve_nested_length_unit(params, args)?;
+            let k_to_m = unit.to_meters_factor();
+
+            let existing = state
+                .physics_world
+                .joints()
+                .get(joint_id)
+                .cloned()
+                .ok_or_else(|| ServerError::JointNotFound(joint_id.to_string()))?;
+
+            for unsupported in ["stiffness", "damping", "rest_length"] {
+                if parse_opt_f64_strict(params, unsupported)?.is_some() {
+                    return Err(ServerError::InvalidArgument(format!(
+                        "Parameter '{unsupported}' is not supported on joint '{joint_id}'"
+                    )));
+                }
+            }
+
+            let scale_opt = |v: Option<[f64; 3]>| v.map(|a| [a[0] * k_to_m, a[1] * k_to_m, a[2] * k_to_m]);
+            let opt_anchor_a = scale_opt(parse_opt_vec3_strict(params, "anchor_a")?);
+            let opt_anchor_b = scale_opt(parse_opt_vec3_strict(params, "anchor_b")?);
+            let opt_axis = parse_opt_vec3_strict(params, "axis")?;
+            let opt_axis_a = parse_opt_vec3_strict(params, "axis_a")?;
+            let opt_axis_b = parse_opt_vec3_strict(params, "axis_b")?;
+            let opt_limits = parse_limits_override(params, "limits")?;
+            let limits_unit = parse_limits_unit_nested(params, args)?;
+            let opt_ratio = parse_opt_f64_strict(params, "ratio")?;
+            let opt_teeth_a = parse_opt_f64_strict(params, "teeth_a")?;
+            let opt_teeth_b = parse_opt_f64_strict(params, "teeth_b")?;
+
+            let updated_joint_type = match &existing.joint_type {
+                CadJointType::Revolute {
+                    anchor_a,
+                    anchor_b,
+                    axis,
+                    limits,
+                } => {
+                    let new_limits = match opt_limits {
+                        None => *limits,
+                        Some(None) => None,
+                        Some(Some([l0, l1])) => Some(if limits_unit == "rad" {
+                            [l0, l1]
+                        } else {
+                            [l0.to_radians(), l1.to_radians()]
+                        }),
+                    };
+                    CadJointType::Revolute {
+                        anchor_a: opt_anchor_a.unwrap_or(*anchor_a),
+                        anchor_b: opt_anchor_b.unwrap_or(*anchor_b),
+                        axis: opt_axis.unwrap_or(*axis),
+                        limits: new_limits,
+                    }
+                }
+                CadJointType::Prismatic {
+                    anchor_a,
+                    anchor_b,
+                    axis,
+                    limits,
+                } => {
+                    let new_limits = match opt_limits {
+                        None => *limits,
+                        Some(None) => None,
+                        Some(Some([l0, l1])) => Some([l0 * k_to_m, l1 * k_to_m]),
+                    };
+                    CadJointType::Prismatic {
+                        anchor_a: opt_anchor_a.unwrap_or(*anchor_a),
+                        anchor_b: opt_anchor_b.unwrap_or(*anchor_b),
+                        axis: opt_axis.unwrap_or(*axis),
+                        limits: new_limits,
+                    }
+                }
+                CadJointType::Spherical { anchor_a, anchor_b } => CadJointType::Spherical {
+                    anchor_a: opt_anchor_a.unwrap_or(*anchor_a),
+                    anchor_b: opt_anchor_b.unwrap_or(*anchor_b),
+                },
+                CadJointType::Fixed { anchor_a, anchor_b } => CadJointType::Fixed {
+                    anchor_a: opt_anchor_a.unwrap_or(*anchor_a),
+                    anchor_b: opt_anchor_b.unwrap_or(*anchor_b),
+                },
+                CadJointType::Gear {
+                    ratio,
+                    axis_a,
+                    axis_b,
+                } => {
+                    let new_ratio = if let Some(r) = opt_ratio {
+                        if !r.is_finite() || r.abs() < 1e-9 {
+                            return Err(ServerError::InvalidArgument(
+                                "Gear 'ratio' must be a non-zero finite number".into(),
+                            ));
+                        }
+                        r
+                    } else if opt_teeth_a.is_some() || opt_teeth_b.is_some() {
+                        let ta = opt_teeth_a.ok_or_else(|| {
+                            ServerError::InvalidArgument(
+                                "Argument 'teeth_a' must be a positive finite number (> 0)".into(),
+                            )
+                        })?;
+                        let tb = opt_teeth_b.ok_or_else(|| {
+                            ServerError::InvalidArgument(
+                                "Argument 'teeth_b' must be a positive finite number (> 0)".into(),
+                            )
+                        })?;
+                        if ta <= 0.0 {
+                            return Err(ServerError::InvalidArgument(
+                                "Argument 'teeth_a' must be a positive finite number (> 0)".into(),
+                            ));
+                        }
+                        if tb <= 0.0 {
+                            return Err(ServerError::InvalidArgument(
+                                "Argument 'teeth_b' must be a positive finite number (> 0)".into(),
+                            ));
+                        }
+                        let r = ta / tb;
+                        if !r.is_finite() || r.abs() < 1e-9 {
+                            return Err(ServerError::InvalidArgument(
+                                "Calculated gear ratio (teeth_a / teeth_b) must be a non-zero finite number"
+                                    .into(),
+                            ));
+                        }
+                        r
+                    } else {
+                        *ratio
+                    };
+
+                    let new_axis_a = opt_axis_a.or(opt_axis).unwrap_or(*axis_a);
+                    let new_axis_b = opt_axis_b.or(opt_axis).unwrap_or(*axis_b);
+                    let norm_a = (new_axis_a[0] * new_axis_a[0]
+                        + new_axis_a[1] * new_axis_a[1]
+                        + new_axis_a[2] * new_axis_a[2])
+                        .sqrt();
+                    if norm_a < 1e-7 || !norm_a.is_finite() {
+                        return Err(ServerError::InvalidArgument(
+                            "Gear joint 'axis_a' cannot be a zero vector".into(),
+                        ));
+                    }
+                    let norm_b = (new_axis_b[0] * new_axis_b[0]
+                        + new_axis_b[1] * new_axis_b[1]
+                        + new_axis_b[2] * new_axis_b[2])
+                        .sqrt();
+                    if norm_b < 1e-7 || !norm_b.is_finite() {
+                        return Err(ServerError::InvalidArgument(
+                            "Gear joint 'axis_b' cannot be a zero vector".into(),
+                        ));
+                    }
+
+                    CadJointType::Gear {
+                        ratio: new_ratio,
+                        axis_a: new_axis_a,
+                        axis_b: new_axis_b,
+                    }
+                }
+            };
+
+            updated_joint_type.build_generic_joint(existing.motor)?;
+
+            state.physics_world.remove_joint(joint_id)?;
+            if let Err(err) = state.physics_world.add_joint(
+                joint_id.to_string(),
+                &existing.part_a,
+                &existing.part_b,
+                updated_joint_type.clone(),
+                existing.motor,
+            ) {
+                let _ = state.physics_world.add_joint(
+                    existing.id,
+                    &existing.part_a,
+                    &existing.part_b,
+                    existing.joint_type,
+                    existing.motor,
+                );
+                return Err(ServerError::Physics(err));
+            }
+            state.last_simulation = None;
+
+            let mut resp = json!({
+                "status": "joint_modified",
+                "joint_id": joint_id,
+                "part_a": existing.part_a,
+                "part_b": existing.part_b,
+                "has_motor": existing.motor.is_some(),
+                "length_unit": unit.as_str(),
+                "units": unit.units_metadata(),
+            });
+            super::requirements::attach_auto_check_if_enabled(state, None, &mut resp);
+            Ok(resp)
+        }
+        other => Err(ServerError::InvalidArgument(format!(
+            "Unsupported 'action' '{other}'. Supported actions: delete, modify"
+        ))),
+    }
+}
+
+/// Resets rigid-body poses, velocities, forces, joint accumulators, and simulation time to $t = 0$
+/// while preserving all parts, joints, motors, and gravity.
+pub fn reset_physics_state(args: &Value, state: &mut EngineState) -> Result<Value, ServerError> {
+    let unit = state.resolve_length_unit(args)?;
+    state.physics_world.reset_to_initial(&state.parts);
+    state.last_simulation = None;
+
+    let bodies_count = state.physics_world.body_registry().len().saturating_sub(1);
+    let joints_count = state.physics_world.joints().len();
+    let time_s = state.physics_world.current_time();
+
+    Ok(json!({
+        "status": "reset",
+        "bodies_count": bodies_count,
+        "joints_count": joints_count,
+        "time_s": time_s,
+        "gravity_m_s2": state.physics_world.gravity(),
         "length_unit": unit.as_str(),
         "units": unit.units_metadata(),
     }))
@@ -2156,6 +2542,132 @@ mod tests {
             CadJointType::Gear { ratio, .. } => assert!((ratio - 1.0).abs() < 1e-12),
             ref other => panic!("Expected Gear joint, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn test_opt04_opt05_manage_joint_reset_physics_state_and_gravity() {
+        let mut state = EngineState::new().unwrap();
+        assert_eq!(state.physics_world.gravity(), [0.0, 0.0, -9.81]);
+
+        crate::tools::cad::create_part(
+            &json!({ "part_id": "arm_1", "name": "Arm 1", "material": "aluminum_6061_t6" }),
+            &mut state,
+        )
+        .unwrap();
+        crate::tools::cad::add_feature_primitive(
+            &json!({
+                "part_id": "arm_1",
+                "primitive_type": "box",
+                "params": { "width": 100.0, "height": 20.0, "depth": 20.0 }
+            }),
+            &mut state,
+        )
+        .unwrap();
+
+        create_joint(
+            &json!({
+                "joint_id": "j_arm",
+                "joint_type": "revolute",
+                "part_a": "ground",
+                "part_b": "arm_1",
+                "anchor_a": [0.0, 0.0, 0.0],
+                "anchor_b": [0.0, 0.0, 0.0],
+                "axis": [0.0, 1.0, 0.0],
+                "limits": [-30.0, 30.0]
+            }),
+            &mut state,
+        )
+        .unwrap();
+        set_joint_motor(
+            &json!({ "joint_id": "j_arm", "target_velocity": 2.0, "max_force": 50.0 }),
+            &mut state,
+        )
+        .unwrap();
+
+        // Simulate with custom gravity
+        let sim_res = run_physics_simulation(
+            &json!({
+                "duration_seconds": 0.1,
+                "step_size_ms": 10.0,
+                "gravity": [0.0, -9.81, 0.0]
+            }),
+            &mut state,
+        )
+        .unwrap();
+        assert_eq!(sim_res["gravity_m_s2"], json!([0.0, -9.81, 0.0]));
+        assert!(state.physics_world.current_time() > 0.0);
+        assert!(state.last_simulation.is_some());
+
+        // Reset physics state preserves bodies, joints, motors, and gravity
+        let reset_res = reset_physics_state(&json!({}), &mut state).unwrap();
+        assert_eq!(reset_res["status"], "reset");
+        assert_eq!(reset_res["bodies_count"], 1);
+        assert_eq!(reset_res["joints_count"], 1);
+        assert_eq!(reset_res["time_s"], 0.0);
+        assert_eq!(reset_res["gravity_m_s2"], json!([0.0, -9.81, 0.0]));
+        assert!(state.last_simulation.is_none());
+        assert_eq!(state.physics_world.part_position("arm_1").unwrap(), [0.0, 0.0, 0.0]);
+        assert!(state.physics_world.joints()["j_arm"].motor.is_some());
+
+        // Modify joint via manage_joint preserving motor
+        let mod_res = manage_joint(
+            &json!({
+                "joint_id": "j_arm",
+                "action": "modify",
+                "params": {
+                    "axis": [0.0, 0.0, 1.0],
+                    "limits": [-45.0, 90.0]
+                }
+            }),
+            &mut state,
+        )
+        .unwrap();
+        assert_eq!(mod_res["status"], "joint_modified");
+        assert_eq!(mod_res["has_motor"], true);
+        match &state.physics_world.joints()["j_arm"].joint_type {
+            CadJointType::Revolute { axis, limits, .. } => {
+                assert_eq!(*axis, [0.0, 0.0, 1.0]);
+                let lim = limits.unwrap();
+                assert!((lim[0] - (-45.0_f64).to_radians()).abs() < 1e-9);
+                assert!((lim[1] - 90.0_f64.to_radians()).abs() < 1e-9);
+            }
+            other => panic!("Expected Revolute, got {other:?}"),
+        }
+
+        // Invalid modify (zero axis) rolls back cleanly keeping old joint & motor
+        let bad_mod = manage_joint(
+            &json!({
+                "joint_id": "j_arm",
+                "action": "modify",
+                "params": { "axis": [0.0, 0.0, 0.0] }
+            }),
+            &mut state,
+        )
+        .unwrap_err();
+        assert_eq!(bad_mod.to_error_body().code, "INVALID_JOINT_CONFIGURATION");
+        assert!(state.physics_world.joints().contains_key("j_arm"));
+
+        // Invalid gravity rejected cleanly
+        let bad_g = run_physics_simulation(
+            &json!({ "duration_seconds": 0.1, "gravity": [0.0, 0.0] }),
+            &mut state,
+        )
+        .unwrap_err();
+        assert_eq!(bad_g.to_error_body().code, "INVALID_ARGUMENT");
+
+        // Delete joint
+        let del_res = manage_joint(
+            &json!({ "joint_id": "j_arm", "action": "DELETE" }),
+            &mut state,
+        )
+        .unwrap();
+        assert_eq!(del_res["status"], "joint_deleted");
+        assert!(!state.physics_world.joints().contains_key("j_arm"));
+
+        // Deleting again returns JOINT_NOT_FOUND
+        let nf = manage_joint(&json!({ "joint_id": "j_arm", "action": "delete" }), &mut state)
+            .unwrap_err();
+        assert_eq!(nf.to_error_body().code, "JOINT_NOT_FOUND");
     }
 }
 

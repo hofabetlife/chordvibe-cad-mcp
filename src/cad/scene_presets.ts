@@ -9,18 +9,9 @@ import {
   RenderMode,
   SimulationSubMode,
 } from '../types/cad';
-import { getMaterialById } from './materials';
-import {
-  createBoxMesh,
-  createLightbulbRevolveMesh,
-  createRevolveMesh,
-  createSculptBustBlankMesh,
-  createSculptClaySphereMesh,
-  evaluateFeatureTree,
-} from './primitives';
-import { runLinearFeaSolver } from './fea_solver';
-import { getPresetDestructionConfig } from './destruction_engine';
-import { AI_UNOPTIMIZED_SCENARIOS } from './query_optimizer';
+import { createEmptyMeshGeometry } from './mesh_metrics';
+import { getPresetDestructionConfig } from './destruction_ui_config';
+import { AI_UNOPTIMIZED_SCENARIOS } from './optimizer_scenarios';
 
 export const NATIVE_STL_MATERIAL_BY_URL: Record<string, string> = {
   '/output/v8_racing_piston.stl': 'alu_6061',
@@ -36,23 +27,53 @@ export interface ScenePresetBuildResult {
   selectedPartId: string;
   joints: KinematicJoint[];
   feaResult: FeaSimulationResult | null;
+  feaConditions?: FeaBoundaryCondition[];
   renderModeOverride?: RenderMode;
   destructionConfigOverride?: DestructionSimConfig;
   simulationSubModeOverride?: SimulationSubMode;
   clearSculptStacks?: boolean;
 }
 
+function buildLightbulbProfile(
+  bulbDiameter = 0.06,
+  totalHeight = 0.11
+): [number, number][] {
+  const rMax = bulbDiameter * 0.5;
+  const rBase = rMax * 0.45;
+  const profile: [number, number][] = [];
+  const N = 40;
+  for (let i = 0; i <= N; i++) {
+    const t = i / N;
+    const y = (t - 0.5) * totalHeight;
+    let r = rBase;
+    if (t < 0.06) {
+      r = rBase * (t / 0.06) * 0.65;
+    } else if (t < 0.28) {
+      const threadWave = Math.sin(t * Math.PI * 30) * 0.0012;
+      r = rBase + threadWave;
+    } else if (t < 0.56) {
+      const neckT = (t - 0.28) / 0.28;
+      const smooth = neckT * neckT * (3 - 2 * neckT);
+      r = rBase + (rMax - rBase) * smooth;
+    } else {
+      const domeT = (t - 0.56) / 0.44;
+      r = rMax * Math.sqrt(Math.max(0, 1 - domeT * domeT));
+    }
+    profile.push([Number(r.toFixed(6)), Number(y.toFixed(6))]);
+  }
+  return profile;
+}
+
 /**
- * Builds the pure scene geometry, DAG, joints, and optional FEA/destruction configuration
- * for a named Web Studio / QA preset with Windows WGPU Z-axis parity.
+ * Builds the declarative scene specification (DAG, materials, joints, and optional FEA/destruction
+ * overrides) for a named Web Studio / QA preset. Surface meshes are hydrated from the Rust engine.
  */
 export function buildScenePresetData(
   presetId: string,
-  q: QualityPreset,
-  materials: MaterialSpec[]
+  _q: QualityPreset,
+  _materials: MaterialSpec[]
 ): ScenePresetBuildResult | null {
   if (presetId === 'spur_gear') {
-    // Exact match to qa_wide_scan.rs line 1134 (spur_gear_hub_keyway)
     const dag = [
       {
         id: 'node_1',
@@ -72,13 +93,12 @@ export function buildScenePresetData(
         enabled: true,
       },
     ];
-    const gearMesh = evaluateFeatureTree(dag, q, 7850);
     const gearPart: CadPart = {
       id: 'spur_gear_1',
       name: 'Involute Spur Gear Z20',
       materialId: 'steel_1045',
       dag,
-      mesh: gearMesh,
+      mesh: createEmptyMeshGeometry(),
       visible: true,
       position: [0, 0, 0],
       rotation: [0, 0, 0],
@@ -147,13 +167,12 @@ export function buildScenePresetData(
         enabled: true,
       },
     ];
-    const nutMesh = evaluateFeatureTree(dag, q, 7850);
     const nutPart: CadPart = {
       id: 'nut_m10',
       name: 'M10 Hex Nut (DIN 934)',
       materialId: 'steel_4140',
       dag,
-      mesh: nutMesh,
+      mesh: createEmptyMeshGeometry(),
       visible: true,
       position: [0, 0, 0],
       rotation: [0, 0, 0],
@@ -182,7 +201,6 @@ export function buildScenePresetData(
   }
 
   if (presetId === 'qa_hex_chamfer') {
-    // Exact match to qa_wide_scan.rs line 1081 (polygon_prism_hex_chamfer)
     const dag = [
       {
         id: 'node_hex_chamfer',
@@ -198,13 +216,12 @@ export function buildScenePresetData(
         enabled: true,
       },
     ];
-    const prismMesh = evaluateFeatureTree(dag, q, 7850);
     const prismPart: CadPart = {
       id: 'polygon_prism_hex_chamfer',
       name: 'Hex Prism Chamfer (BUG-005)',
       materialId: 'steel_1045',
       dag,
-      mesh: prismMesh,
+      mesh: createEmptyMeshGeometry(),
       visible: true,
       position: [0, 0, 0],
       rotation: [0, 0, 0],
@@ -258,7 +275,7 @@ export function buildScenePresetData(
         name: 'Piston Pin Bore Ø22mm',
         type: 'cut_hole' as const,
         params: {
-          center: [-0.05, 0, 0.025],
+          position: [-0.05, 0, 0.025],
           normal: [1, 0, 0],
           radius: 0.011,
           depth: 0.1,
@@ -266,13 +283,12 @@ export function buildScenePresetData(
         enabled: true,
       },
     ];
-    const pistonMesh = evaluateFeatureTree(dag, q, 2700);
     const pistonPart: CadPart = {
       id: 'piston_01',
       name: 'V8 Racing Piston (Al 6061-T6)',
-      materialId: 'al_6061',
+      materialId: 'alu_6061',
       dag,
-      mesh: pistonMesh,
+      mesh: createEmptyMeshGeometry(),
       visible: true,
       position: [0, 0, 0],
       rotation: [0, 0, 0],
@@ -310,13 +326,12 @@ export function buildScenePresetData(
         enabled: true,
       },
     ];
-    const drillMesh = evaluateFeatureTree(dag, q, 4430);
     const drillPart: CadPart = {
       id: 'drill_10mm',
       name: 'HSS Twist Drill Ø10mm',
       materialId: 'ti_6al_4v',
       dag,
-      mesh: drillMesh,
+      mesh: createEmptyMeshGeometry(),
       visible: true,
       position: [0, 0, 0],
       rotation: [0, 0, 0],
@@ -345,7 +360,6 @@ export function buildScenePresetData(
   }
 
   if (presetId === 'wheel_rim') {
-    // Exact match to qa_wide_scan.rs line 1214 (wheel_rim_5spoke)
     const dag = [
       {
         id: 'node_1',
@@ -368,13 +382,12 @@ export function buildScenePresetData(
         enabled: true,
       },
     ];
-    const rimMesh = evaluateFeatureTree(dag, q, 2700);
     const rimPart: CadPart = {
       id: 'wheel_rim_18',
       name: '5-Spoke Alloy Rim 18"',
       materialId: 'steel_1045',
       dag,
-      mesh: rimMesh,
+      mesh: createEmptyMeshGeometry(),
       visible: true,
       position: [0, 0, 0],
       rotation: [0, 0, 0],
@@ -420,16 +433,14 @@ export function buildScenePresetData(
         enabled: true,
       },
     ];
-    const springMesh = evaluateFeatureTree(dag, q, 7850);
-    const yOffset = Math.max(0, -springMesh.boundingBox.min[1]);
     const springPart: CadPart = {
       id: 'coil_spring_1',
       name: 'Винтовая пружина (R=17.5, r=2.5, P=12)',
       materialId: 'steel_1045',
       dag,
-      mesh: springMesh,
+      mesh: createEmptyMeshGeometry(),
       visible: true,
-      position: [0, yOffset, 0],
+      position: [0, 0.03, 0],
       rotation: [0, 0, 0],
       scale: [1, 1, 1],
     };
@@ -447,17 +458,21 @@ export function buildScenePresetData(
         id: 'node_1',
         name: 'Revolve Envelope A60 (360°)',
         type: 'revolve' as const,
-        params: { bulb_diameter: 0.06, total_height: 0.11, angle_deg: 360 },
+        params: {
+          profile: buildLightbulbProfile(0.06, 0.11),
+          bulb_diameter: 0.06,
+          total_height: 0.11,
+          angle_deg: 360,
+        },
         enabled: true,
       },
     ];
-    const bulbMesh = createLightbulbRevolveMesh(0.06, 0.11, 2500);
     const bulbPart: CadPart = {
       id: 'bulb_e27',
       name: 'E27 A60 Lightbulb + Base',
       materialId: 'borosilicate_glass',
       dag,
-      mesh: bulbMesh,
+      mesh: createEmptyMeshGeometry(),
       visible: true,
       position: [0, 0, 0],
       rotation: [0, 0, 0],
@@ -486,7 +501,6 @@ export function buildScenePresetData(
   }
 
   if (presetId === 'gear_transmission') {
-    // Matches examples/gear_transmission.json: Z1=20, Z2=40, m=2mm, center distance a=60mm (0.06m)
     const pinionDag = [
       {
         id: 'node_p1',
@@ -540,7 +554,7 @@ export function buildScenePresetData(
       name: 'Driving Pinion (Z1=20)',
       materialId: 'steel_4140',
       dag: pinionDag,
-      mesh: evaluateFeatureTree(pinionDag, q, 7850),
+      mesh: createEmptyMeshGeometry(),
       visible: true,
       position: [-0.03, 0, 0],
       rotation: [0, 0, 0],
@@ -551,10 +565,10 @@ export function buildScenePresetData(
       name: 'Driven Gear (Z2=40)',
       materialId: 'brass_c360',
       dag: drivenDag,
-      mesh: evaluateFeatureTree(drivenDag, q, 8500),
+      mesh: createEmptyMeshGeometry(),
       visible: true,
       position: [0.03, 0, 0],
-      rotation: [0, 0, Math.PI / 40], // 4.5 deg tooth valley alignment
+      rotation: [0, 0, Math.PI / 40],
       scale: [1, 1, 1],
     };
     const basePart: CadPart = {
@@ -562,11 +576,12 @@ export function buildScenePresetData(
       name: 'Gearbox Backplate',
       materialId: 'alu_6061',
       dag: baseDag,
-      mesh: evaluateFeatureTree(baseDag, q, 2700),
+      mesh: createEmptyMeshGeometry(),
       visible: true,
       position: [0, 0, -0.016],
       rotation: [0, 0, 0],
       scale: [1, 1, 1],
+      isFixed: true,
     };
 
     return {
@@ -627,37 +642,29 @@ export function buildScenePresetData(
         enabled: true,
       },
     ];
-    const bracketMesh = evaluateFeatureTree(dag, q, 2700);
     const bracketPart: CadPart = {
       id: 'cantilever_bracket',
       name: 'Aerospace Cantilever Beam',
       materialId: 'alu_6061',
       dag,
-      mesh: bracketMesh,
+      mesh: createEmptyMeshGeometry(),
       visible: true,
       position: [0, 0, 0],
       rotation: [0, 0, 0],
       scale: [1, 1, 1],
     };
 
-    const mat = getMaterialById('alu_6061', materials);
-    const conds: FeaBoundaryCondition[] = [
+    const feaConditions: FeaBoundaryCondition[] = [
       { region: 'min_x', type: 'fixed' },
       { region: 'max_x', type: 'force', forceVector: [0, -1000, 0] },
     ];
-    const { result, stressMPa, displacements } = runLinearFeaSolver(
-      bracketPart,
-      mat,
-      conds
-    );
-    bracketPart.mesh.feaStressMPa = stressMPa;
-    bracketPart.mesh.feaDisplacements = displacements;
 
     return {
       parts: [bracketPart],
       selectedPartId: bracketPart.id,
       joints: [],
-      feaResult: result,
+      feaResult: null,
+      feaConditions,
       renderModeOverride: 'fea_heatmap',
     };
   }
@@ -676,11 +683,12 @@ export function buildScenePresetData(
           enabled: true,
         },
       ],
-      mesh: createBoxMesh(0.24, 0.03, 0.012, 2700),
+      mesh: createEmptyMeshGeometry(),
       visible: true,
       position: [0, 0, -0.016],
       rotation: [0, 0, 0],
       scale: [1, 1, 1],
+      isFixed: true,
     };
     const crankPart: CadPart = {
       id: 'crank_arm',
@@ -695,7 +703,7 @@ export function buildScenePresetData(
           enabled: true,
         },
       ],
-      mesh: createBoxMesh(0.05, 0.016, 0.01, 7850),
+      mesh: createEmptyMeshGeometry(),
       visible: true,
       position: [-0.045, 0, 0],
       rotation: [0, 0, 0],
@@ -714,7 +722,7 @@ export function buildScenePresetData(
           enabled: true,
         },
       ],
-      mesh: createBoxMesh(0.095, 0.012, 0.008, 4430),
+      mesh: createEmptyMeshGeometry(),
       visible: true,
       position: [0.0175, 0, 0.008],
       rotation: [0, 0, 0],
@@ -733,7 +741,7 @@ export function buildScenePresetData(
           enabled: true,
         },
       ],
-      mesh: createBoxMesh(0.032, 0.024, 0.02, 8500),
+      mesh: createEmptyMeshGeometry(),
       visible: true,
       position: [0.065, 0, 0],
       rotation: [0, 0, 0],
@@ -776,7 +784,6 @@ export function buildScenePresetData(
   }
 
   if (presetId === 'qa_revolve_180') {
-    // Exact match to qa_wide_scan.rs line 943 (revolve_partial_180, BUG-003)
     const profile: [number, number][] = [
       [0.01, -0.02],
       [0.03, -0.02],
@@ -795,13 +802,12 @@ export function buildScenePresetData(
         enabled: true,
       },
     ];
-    const revMesh = createRevolveMesh(profile, 180, q, 7850);
     const revPart: CadPart = {
       id: 'revolve_partial_180',
       name: 'Partial Revolve 180° Solid',
       materialId: 'steel_1045',
       dag,
-      mesh: revMesh,
+      mesh: createEmptyMeshGeometry(),
       visible: true,
       position: [0, 0, 0],
       rotation: [0, 0, 0],
@@ -816,7 +822,6 @@ export function buildScenePresetData(
   }
 
   if (presetId === 'qa_csg_two_holes') {
-    // Exact match to qa_wide_scan.rs lines 1278 & 1309 (csg_chain_two_holes, BUG-006, Genus g=2)
     const dag = [
       {
         id: 'node_box',
@@ -852,13 +857,12 @@ export function buildScenePresetData(
         enabled: true,
       },
     ];
-    const csgMesh = evaluateFeatureTree(dag, q, 7850);
     const csgPart: CadPart = {
       id: 'csg_chain_two_holes',
       name: 'CSG Dual-Bore Block (g=2)',
       materialId: 'steel_1045',
       dag,
-      mesh: csgMesh,
+      mesh: createEmptyMeshGeometry(),
       visible: true,
       position: [0, 0, 0],
       rotation: [0, 0, 0],
@@ -873,7 +877,6 @@ export function buildScenePresetData(
   }
 
   if (presetId === 'gears_clash_destruction') {
-    // Opposing-gears destructive clash rig: Z1=18 (m=2.2, R1=19.8mm) & Z2=22 (m=2.2, R2=24.2mm), center distance a=44mm
     const leftGearDag = [
       {
         id: 'node_gcl_1',
@@ -927,7 +930,7 @@ export function buildScenePresetData(
       name: 'Шестерня A (Сталь 4140, Z=18)',
       materialId: 'steel_4140',
       dag: leftGearDag,
-      mesh: evaluateFeatureTree(leftGearDag, q, 7850),
+      mesh: createEmptyMeshGeometry(),
       visible: true,
       position: [-0.0254, 0, 0],
       rotation: [0, 0, 0],
@@ -938,7 +941,7 @@ export function buildScenePresetData(
       name: 'Шестерня B (Латунь C360, Z=22)',
       materialId: 'brass_c360',
       dag: rightGearDag,
-      mesh: evaluateFeatureTree(rightGearDag, q, 8500),
+      mesh: createEmptyMeshGeometry(),
       visible: true,
       position: [0.0254, 0, 0],
       rotation: [0, 0, Math.PI / 22],
@@ -949,7 +952,7 @@ export function buildScenePresetData(
       name: 'Плита испытательного стенда',
       materialId: 'steel_4140',
       dag: benchDag,
-      mesh: evaluateFeatureTree(benchDag, q, 7850),
+      mesh: createEmptyMeshGeometry(),
       visible: true,
       position: [0, -0.048, 0],
       rotation: [0, 0, 0],
@@ -995,7 +998,6 @@ export function buildScenePresetData(
   }
 
   if (presetId === 'gear_overload_burst') {
-    // High-torque overload destruction rig: Steel Z1=20 + Aluminum Z2=30, m=2.0mm, a=50mm
     const pinionDag = [
       {
         id: 'node_ov_p1',
@@ -1049,7 +1051,7 @@ export function buildScenePresetData(
       name: 'Шестерня-привод Z=20 (Сталь)',
       materialId: 'steel_4140',
       dag: pinionDag,
-      mesh: evaluateFeatureTree(pinionDag, q, 7850),
+      mesh: createEmptyMeshGeometry(),
       visible: true,
       position: [-0.025, 0, 0],
       rotation: [0, 0, 0],
@@ -1060,7 +1062,7 @@ export function buildScenePresetData(
       name: 'Ведомое колесо Z=30 (Al 6061)',
       materialId: 'alu_6061',
       dag: drivenDag,
-      mesh: evaluateFeatureTree(drivenDag, q, 2700),
+      mesh: createEmptyMeshGeometry(),
       visible: true,
       position: [0.025, 0, 0],
       rotation: [0, 0, Math.PI / 30],
@@ -1071,7 +1073,7 @@ export function buildScenePresetData(
       name: 'Плита испытательного стенда',
       materialId: 'steel_1045',
       dag: benchDag,
-      mesh: evaluateFeatureTree(benchDag, q, 7850),
+      mesh: createEmptyMeshGeometry(),
       visible: true,
       position: [0, -0.052, 0],
       rotation: [0, 0, 0],
@@ -1126,13 +1128,12 @@ export function buildScenePresetData(
         enabled: true,
       },
     ];
-    const clayMesh = createSculptClaySphereMesh(0.036, 4, 1800);
     const clayPart: CadPart = {
       id: 'sculpt_clay_sphere',
       name: 'Шар глины DynaMesh',
       materialId: 'steel_1045',
       dag,
-      mesh: clayMesh,
+      mesh: createEmptyMeshGeometry(),
       visible: true,
       position: [0, 0, 0],
       rotation: [0, 0, 0],
@@ -1157,13 +1158,12 @@ export function buildScenePresetData(
         enabled: true,
       },
     ];
-    const bustMesh = createSculptBustBlankMesh(0.036, 4, 1800);
     const bustPart: CadPart = {
       id: 'sculpt_bust_blank',
       name: 'Скульптурный бюст Z-Bust',
       materialId: 'steel_1045',
       dag,
-      mesh: bustMesh,
+      mesh: createEmptyMeshGeometry(),
       visible: true,
       position: [0, 0, 0],
       rotation: [0, 0, 0],
@@ -1182,15 +1182,14 @@ export function buildScenePresetData(
   if (aiScen) {
     const clonedDag = aiScen.dag.map((n) => ({
       ...n,
-      params: JSON.parse(JSON.stringify(n.params)),
+      params: structuredClone(n.params),
     }));
-    const mesh = evaluateFeatureTree(clonedDag, q, aiScen.density);
     const aiPart: CadPart = {
       id: aiScen.id,
       name: aiScen.title.split(' (')[0],
       materialId: aiScen.materialId,
       dag: clonedDag,
-      mesh,
+      mesh: createEmptyMeshGeometry(),
       visible: true,
       position: [0, 0, 0],
       rotation: [0, 0, 0],

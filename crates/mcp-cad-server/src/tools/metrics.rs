@@ -767,22 +767,22 @@ mod tests {
         assert_eq!(m_mm["current_metrics"]["joints_count"], 0);
         assert_eq!(m_mm["current_metrics"]["physics"]["joints_count"], 0);
         assert_eq!(
-            m_mm["current_metrics"]["physics"]["gravity"][1].as_f64().unwrap(),
+            m_mm["current_metrics"]["physics"]["gravity"][2].as_f64().unwrap(),
             -9810.0
         );
         assert_eq!(
-            m_mm["current_metrics"]["physics"]["gravity_m_s2"][1].as_f64().unwrap(),
+            m_mm["current_metrics"]["physics"]["gravity_m_s2"][2].as_f64().unwrap(),
             -9.81
         );
 
         // 2. Override unit: 'm' -> gravity in m/s²
         let m_m = get_simulation_metrics_json(&json!({ "length_unit": "m" }), &state).unwrap();
         assert_eq!(
-            m_m["current_metrics"]["physics"]["gravity"][1].as_f64().unwrap(),
+            m_m["current_metrics"]["physics"]["gravity"][2].as_f64().unwrap(),
             -9.81
         );
         assert_eq!(
-            m_m["current_metrics"]["physics"]["gravity_m_s2"][1].as_f64().unwrap(),
+            m_m["current_metrics"]["physics"]["gravity_m_s2"][2].as_f64().unwrap(),
             -9.81
         );
 

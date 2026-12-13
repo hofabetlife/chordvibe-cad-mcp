@@ -600,8 +600,8 @@ pub(crate) fn render_cad_mesh_png_cpu(
     let shade_ctx = CadShadeContext {
         camera_pos: [camera.camera_pos[0], camera.camera_pos[1], camera.camera_pos[2]],
         material,
-        light_dir1: normalize3([0.5, 0.8, 0.6]),
-        light_dir2: normalize3([-0.4, -0.3, -0.5]),
+        light_dir1: normalize3([0.5, -0.6, 0.8]),
+        light_dir2: normalize3([-0.4, 0.5, -0.3]),
     };
 
     let clip_verts: Vec<ClipVertex> = vertices
@@ -690,7 +690,7 @@ pub(crate) fn render_fea_heatmap_png_cpu(
     let wf = width as f32;
     let hf = height as f32;
     let camera_pos = [camera.camera_pos[0], camera.camera_pos[1], camera.camera_pos[2]];
-    let light_dir = normalize3([0.5, 0.8, 0.6]);
+    let light_dir = normalize3([0.5, -0.6, 0.8]);
 
     let clip_verts: Vec<ClipVertex> = vertices
         .iter()

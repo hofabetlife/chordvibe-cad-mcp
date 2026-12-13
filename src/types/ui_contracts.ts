@@ -21,14 +21,14 @@ import type {
 } from './cad';
 import type { RustAccuracyLevel } from '../cad/rust_scene_sync';
 import type { LiveFemSolveStatus } from '../cad/coupled_sim_stream';
-import type { AiUnoptimizedScenario } from '../cad/query_optimizer';
+import type { AiUnoptimizedScenario } from '../cad/optimizer_scenarios';
 import type {
   SculptBrushConfig,
   SculptBrushType,
   SculptDyntopoConfig,
   SculptStrokePoint,
   SculptSymmetryConfig,
-} from '../cad/sculpt_engine';
+} from '../cad/sculpt_ui_catalog';
 
 export type PlaybackSpeed = 0.1 | 0.25 | 0.5 | 1 | 2;
 

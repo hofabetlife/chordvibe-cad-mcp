@@ -26,7 +26,7 @@ import type {
   ViewportDisplayActions,
 } from '../types/ui_contracts';
 import type { LiveSceneSnapshot } from '../cad/live_sync_adapter';
-import type { AiUnoptimizedScenario } from '../cad/query_optimizer';
+import type { AiUnoptimizedScenario } from '../cad/optimizer_scenarios';
 import type { NativeStlLoadOptions } from '../cad/native_bridge';
 import { CadTitleBar } from './CadTitleBar';
 import { CadRibbonToolbar } from './CadRibbonToolbar';
@@ -370,27 +370,29 @@ export function StudioIdeView({
       {/* 3. Main Workspace: Contextual Left Sidebar + 3D Viewport + Contextual Right Inspector */}
       <div className="flex-1 flex min-h-0 overflow-hidden relative">
         {showLeftPanel && (
-          <CadLeftSidebar
-            activeWorkbench={activeWorkbench}
-            parts={parts}
-            selectedPartId={selectedPartId}
-            onSelectPart={onSelectPart}
-            onTogglePartVisibility={onTogglePartVisibility}
-            onDeletePart={(id) =>
-              onExecuteMcpTool('delete_part', { part_id: id })
-            }
-            onUpdateDagNodeParams={onUpdateDagNodeParams}
-            onToggleDagNode={onToggleDagNode}
-            onDeleteDagNode={onDeleteDagNode}
-            materials={materials}
-            onAssignMaterial={onAssignMaterial}
-            onDefineMaterial={onDefineMaterial}
-            joints={joints}
-            onUpdateJointMotor={onUpdateJointMotor}
-            onAddJoint={onAddJoint}
-            onDeleteJoint={onDeleteJoint}
-            sculpting={sculptingBundle}
-          />
+          <div className="absolute inset-y-0 left-0 z-30 lg:static lg:z-auto flex h-full shadow-2xl lg:shadow-none">
+            <CadLeftSidebar
+              activeWorkbench={activeWorkbench}
+              parts={parts}
+              selectedPartId={selectedPartId}
+              onSelectPart={onSelectPart}
+              onTogglePartVisibility={onTogglePartVisibility}
+              onDeletePart={(id) =>
+                onExecuteMcpTool('delete_part', { part_id: id })
+              }
+              onUpdateDagNodeParams={onUpdateDagNodeParams}
+              onToggleDagNode={onToggleDagNode}
+              onDeleteDagNode={onDeleteDagNode}
+              materials={materials}
+              onAssignMaterial={onAssignMaterial}
+              onDefineMaterial={onDefineMaterial}
+              joints={joints}
+              onUpdateJointMotor={onUpdateJointMotor}
+              onAddJoint={onAddJoint}
+              onDeleteJoint={onDeleteJoint}
+              sculpting={sculptingBundle}
+            />
+          </div>
         )}
 
         <div className="flex-1 relative min-w-0 h-full flex">
@@ -450,20 +452,21 @@ export function StudioIdeView({
         </div>
 
         {showRightPanel && (
-          <CadRightSidebar
-            activeWorkbench={activeWorkbench}
-            scene={sceneBundle}
-            quality={quality}
-            physics={physicsBundle}
-            fea={feaBundle}
-            mcp={{
-              history: mcpHistory,
-              onExecuteTool: onExecuteMcpTool,
-            }}
-            destruction={destructionBundle}
-            rustBridge={rustBridgeBundle}
-            externalActiveTab={externalInspectorTab}
-            referenceViews={referenceViewsBundle}
+          <div className="absolute inset-y-0 right-0 z-30 lg:static lg:z-auto flex h-full shadow-2xl lg:shadow-none">
+            <CadRightSidebar
+              activeWorkbench={activeWorkbench}
+              scene={sceneBundle}
+              quality={quality}
+              physics={physicsBundle}
+              fea={feaBundle}
+              mcp={{
+                history: mcpHistory,
+                onExecuteTool: onExecuteMcpTool,
+              }}
+              destruction={destructionBundle}
+              rustBridge={rustBridgeBundle}
+              externalActiveTab={externalInspectorTab}
+              referenceViews={referenceViewsBundle}
             automation={{
               onApplyOptimizedDag: (partId) => {
                 onExecuteMcpTool('optimize_feature_tree', {
@@ -487,6 +490,7 @@ export function StudioIdeView({
             }}
             sculpting={sculptingBundle}
           />
+          </div>
         )}
       </div>
 

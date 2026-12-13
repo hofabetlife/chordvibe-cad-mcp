@@ -288,10 +288,17 @@ export class LiveSyncStore extends EventEmitter {
     if (!candidate) {
       return { active: false, sourceKind: 'none', snapshot: null };
     }
+    const coupledFileExists =
+      candidate.sourceKind === 'manifest' &&
+      fs.existsSync(path.join(candidate.sourceDir, 'coupled_sim.json'));
+    const snapshot =
+      candidate.snapshot.coupled_simulation && !coupledFileExists
+        ? { ...candidate.snapshot, coupled_simulation: null }
+        : candidate.snapshot;
     return {
       active: true,
       sourceKind: candidate.sourceKind,
-      snapshot: candidate.snapshot,
+      snapshot,
     };
   }
 
@@ -550,6 +557,22 @@ export class LiveSyncStore extends EventEmitter {
     return snapshot;
   }
 
+  public clearCoupledSimCache(): void {
+    for (const dir of this.getManifestDirs()) {
+      for (const fileName of ['coupled_sim.json', 'coupled_sim_progress.json']) {
+        const filePath = path.join(dir, fileName);
+        try {
+          if (fs.existsSync(filePath)) {
+            fs.unlinkSync(filePath);
+          }
+        } catch {
+          // Ignore
+        }
+      }
+    }
+    this.checkForUpdates();
+  }
+
   public clearSnapshot(clearLegacyStl = false): void {
     for (const dir of this.getManifestDirs()) {
       for (const fileName of ['scene.json', 'coupled_sim.json', 'coupled_sim_progress.json']) {
@@ -639,11 +662,19 @@ export class LiveSyncStore extends EventEmitter {
           frames?: unknown[];
         };
         this.emit('coupled_frames', {
+          active: true,
           simulation_id: payload?.summary?.simulation_id ?? '',
           frame_count: Array.isArray(payload?.frames)
             ? payload.frames.length
             : (payload?.summary?.frame_count ?? 0),
           payload: coupledFrames.payload,
+        });
+      } else {
+        this.emit('coupled_frames', {
+          active: false,
+          simulation_id: '',
+          frame_count: 0,
+          payload: null,
         });
       }
     }
@@ -654,6 +685,8 @@ export class LiveSyncStore extends EventEmitter {
       this.lastCoupledProgressSignature = nextProgSig;
       if (coupledProgress) {
         this.emit('coupled_progress', coupledProgress.progress);
+      } else {
+        this.emit('coupled_progress', { active: false, progress: null });
       }
     }
   }

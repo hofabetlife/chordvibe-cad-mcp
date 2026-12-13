@@ -4,7 +4,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
 use crate::state::SharedState;
-use crate::tools::{dispatch_tool, list_tools};
+use crate::tools::{dispatch_tool, list_tools_for_profile};
 
 /// MCP JSON-RPC 2.0 Request envelope.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -169,28 +169,24 @@ impl ToolCallResult {
 }
 
 /// Concise agent operating instructions returned in the MCP `initialize` response (`instructions` field).
-/// Summarizes the full guide in `docs/AGENT_GUIDE.md` (~1580 characters).
+/// Summarizes `docs/AGENT_GUIDE.md` (~1550 chars).
 pub const AGENT_INSTRUCTIONS: &str = "\
-MCP-CAD Guide (docs/AGENT_GUIDE.md, SKILL.md, docs/MCP_API_REFERENCE.md):
-DO NOT read Rust in crates/ — all contracts are here.
+MCP-CAD Guide (docs/AGENT_GUIDE.md, SKILL.md): DO NOT read crates/ — contracts are in tool schemas.
 1. PRIMITIVES (Z-up, [0,0,0], [-height/2, +height/2]):
-- box: X[-width/2,+width/2], Y[-height/2,+height/2], Z[-depth/2,+depth/2]
-- cylinder: r, Z[-height/2,+height/2] (cap_bottom/cap_top)
-- cone: radius_bottom at -height/2, radius_top at +height/2
-- sphere: r; revolve: [[r,z]] around Z; polygon_prism: N-gon, chamfer_radius
-- spur_gear: DIN 867, face_width; wheel_rim: rim_width, PCD
-- helix (coil_spring): wire_radius, helix_radius, pitch, height/turns
-2. DAG & RECIPES:
-- 1st add_feature_primitive=base; next calls on part_id auto-apply csg_union.
-- cut_hole (through:true) & cut_helical_groove auto-apply csg_difference.
-- apply_recipe: flanged_bushing | stepped_shaft | gear_transmission | coil_spring.
-3. VIEW & SIMULATIONS:
-- capture_viewport: Base64 PNG; open_preview_window: WGPU 3D window.
-- run_physics_simulation & bake_coupled_simulation: ALWAYS simulate full multi-frame duration in 1 call (never 1 frame at a time); use accuracy_level='standard' & wait_timeout_ms:30000 until completed (frames_cached=1,step_count=0 is t=0 while step 1 solves).
-4. UNITS & WORKFLOW:
-- length_unit='mm' (N, N*m, MPa, GPa, kg, deg; STL=m).
-- Cycle: get_scene_summary -> set_requirements(auto_check:true) -> batch_cad_operations -> validate_mesh -> query_part_geometry -> run_fea_analysis (rerun if STALE) -> save_project.
-- Errors: result.isError=true JSON {code,param,hint,details}.";
+- box: X[-w/2,+w/2], Y[-h/2,+h/2], Z[-d/2,+d/2]
+- cylinder: r, Z[-h/2,+h/2]; cone: radius_bottom(-h/2)..radius_top(+h/2)
+- sphere, revolve([[r,z]]/Z), polygon_prism, spur_gear, wheel_rim, helix/coil_spring, sculpt_clay_sphere/sculpt_bust_blank
+- extrude_sketch: 2D profile+holes+corner_fillet_radius (xy|xz|yz); linear_pattern/circular_pattern/mirror_part; fillet_edges/chamfer_edges/shell_part
+2. DAG & ASSEMBLY:
+- 1st add_feature_primitive=base; next=auto csg_union; cut_hole/cut_helical_groove=auto csg_difference.
+- CRUD: manage_feature(delete|suppress|unsuppress), update_part, clone_part, manage_joint, clear_scene.
+- Assembly: mate_parts(coincident|concentric), measure_distance, create_joint, reset_physics_state; apply_recipe(flanged_bushing|stepped_shaft|gear_transmission|coil_spring).
+3. UNITS, VIEW & SIM:
+- length_unit='mm' (N, N*m, MPa, GPa, kg, deg; export_stl/import_stl default stl_unit='mm'; STEP/3MF='mm').
+- Physics gravity=[0,0,-9.81] m/s^2; FEA defaults to standard TET10 (part_id or part_ids+tied_contacts).
+- capture_viewport/get_fea_heatmap_image: 6 views+iso, camera_orbit, multiview_2x2, clip_plane, show_annotations; open_preview_window(--stl).
+- Cycle: get_scene_summary -> set_requirements(auto_check:true) -> batch_cad_operations -> validate_mesh -> query_part_geometry -> run_fea_analysis -> save_project.
+- Edit bumps revision (FEA STALE); run_physics_simulation/bake_coupled_simulation run full duration; errors: isError=true JSON.";
 
 /// Dispatches an MCP request and returns the optional JSON-RPC response.
 pub async fn handle_request(req: JsonRpcRequest, state: &SharedState) -> Option<JsonRpcResponse> {
@@ -230,7 +226,8 @@ pub async fn handle_request(req: JsonRpcRequest, state: &SharedState) -> Option<
         }
         "ping" => Some(JsonRpcResponse::success(id, json!({}))),
         "tools/list" => {
-            let tools = list_tools();
+            let profile = state.read().tool_profile;
+            let tools = list_tools_for_profile(profile);
             Some(JsonRpcResponse::success(id, json!({ "tools": tools })))
         }
         "tools/call" => {

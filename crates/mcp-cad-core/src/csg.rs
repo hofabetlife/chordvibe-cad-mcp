@@ -839,7 +839,7 @@ fn collect_active_verts(tris: &[([u32; 3], Vector3<f64>, u32)]) -> Vec<u32> {
     verts
 }
 
-fn has_sliver_above_budget(
+pub(crate) fn has_sliver_above_budget(
     tris: &[([u32; 3], Vector3<f64>, u32)],
     canon_pos: &[Vector3<f64>],
 ) -> bool {
@@ -863,7 +863,7 @@ fn has_sliver_above_budget(
     (lt_5 as f64) / (tris.len().max(1) as f64) > 0.0085
 }
 
-fn optimize_csg_mesh_quality(
+pub(crate) fn optimize_csg_mesh_quality(
     tris: &mut Vec<([u32; 3], Vector3<f64>, u32)>,
     canon_pos: &mut Vec<Vector3<f64>>,
     diag: f64,
@@ -4557,7 +4557,34 @@ fn try_cut_coaxial_helical_groove_local(
 }
 
 /// Computes Boolean Union of two meshes: A ∪ B.
+///
+/// Uses `manifold-rust` as the primary CSG boolean kernel when `kernel_manifold` is enabled,
+/// falling back cleanly to the internal BSP boolean kernel if an input is open or non-manifold.
 pub fn csg_union(a: &TriangleMesh, b: &TriangleMesh) -> TriangleMesh {
+    if a.indices.is_empty() {
+        return b.clone();
+    }
+    if b.indices.is_empty() {
+        return a.clone();
+    }
+
+    #[cfg(feature = "kernel_manifold")]
+    {
+        if let Ok(mesh) = crate::manifold_adapter::manifold_boolean(
+            a,
+            b,
+            crate::manifold_adapter::ManifoldBoolOp::Union,
+            None,
+        ) {
+            return mesh;
+        }
+    }
+
+    bsp_csg_union(a, b)
+}
+
+/// Internal BSP-tree Boolean Union fallback: A ∪ B.
+pub(crate) fn bsp_csg_union(a: &TriangleMesh, b: &TriangleMesh) -> TriangleMesh {
     if a.indices.is_empty() {
         return b.clone();
     }
@@ -4601,7 +4628,42 @@ pub fn csg_union(a: &TriangleMesh, b: &TriangleMesh) -> TriangleMesh {
 }
 
 /// Computes Boolean Difference of two meshes: A \ B (A minus B).
+///
+/// Uses `manifold-rust` as the primary CSG boolean kernel when `kernel_manifold` is enabled,
+/// falling back cleanly to the internal BSP boolean kernel if an input is open or non-manifold.
 pub fn csg_difference(a: &TriangleMesh, b: &TriangleMesh) -> TriangleMesh {
+    if a.indices.is_empty() {
+        return TriangleMesh::empty();
+    }
+    if b.indices.is_empty() {
+        return a.clone();
+    }
+
+    if HelicalGrooveParams::from_cutter_mesh(b).is_some() {
+        let (id_offset, combined_faces) = merge_csg_face_registries(a, b, true);
+        if let Some(helical_mesh) = try_cut_coaxial_helical_groove(a, b, id_offset, &combined_faces)
+        {
+            return helical_mesh;
+        }
+    }
+
+    #[cfg(feature = "kernel_manifold")]
+    {
+        if let Ok(mesh) = crate::manifold_adapter::manifold_boolean(
+            a,
+            b,
+            crate::manifold_adapter::ManifoldBoolOp::Difference,
+            None,
+        ) {
+            return mesh;
+        }
+    }
+
+    bsp_csg_difference(a, b)
+}
+
+/// Internal BSP-tree Boolean Difference fallback: A \ B.
+pub(crate) fn bsp_csg_difference(a: &TriangleMesh, b: &TriangleMesh) -> TriangleMesh {
     if a.indices.is_empty() {
         return TriangleMesh::empty();
     }
@@ -4651,7 +4713,31 @@ pub fn csg_difference(a: &TriangleMesh, b: &TriangleMesh) -> TriangleMesh {
 }
 
 /// Computes Boolean Intersection of two meshes: A ∩ B.
+///
+/// Uses `manifold-rust` as the primary CSG boolean kernel when `kernel_manifold` is enabled,
+/// falling back cleanly to the internal BSP boolean kernel if an input is open or non-manifold.
 pub fn csg_intersection(a: &TriangleMesh, b: &TriangleMesh) -> TriangleMesh {
+    if a.indices.is_empty() || b.indices.is_empty() {
+        return TriangleMesh::empty();
+    }
+
+    #[cfg(feature = "kernel_manifold")]
+    {
+        if let Ok(mesh) = crate::manifold_adapter::manifold_boolean(
+            a,
+            b,
+            crate::manifold_adapter::ManifoldBoolOp::Intersection,
+            None,
+        ) {
+            return mesh;
+        }
+    }
+
+    bsp_csg_intersection(a, b)
+}
+
+/// Internal BSP-tree Boolean Intersection fallback: A ∩ B.
+pub(crate) fn bsp_csg_intersection(a: &TriangleMesh, b: &TriangleMesh) -> TriangleMesh {
     if a.indices.is_empty() || b.indices.is_empty() {
         return TriangleMesh::empty();
     }

@@ -195,6 +195,33 @@ fn parse_opt_bool_strict(args: &Value, field: &str) -> Result<Option<bool>, Serv
         .ok_or_else(|| ServerError::InvalidArgument(format!("Invalid '{field}': must be a boolean")))
 }
 
+/// Strictly parses an optional 3-element finite vector `[x, y, z]` (`None` or `Value::Null` => `Ok(None)`).
+fn parse_opt_vec3_strict(args: &Value, field: &str) -> Result<Option<[f64; 3]>, ServerError> {
+    let Some(v) = args.get(field) else {
+        return Ok(None);
+    };
+    if v.is_null() {
+        return Ok(None);
+    }
+    let arr = v
+        .as_array()
+        .ok_or_else(|| ServerError::InvalidArgument(format!("Invalid '{field}': must be an array [x, y, z]")))?;
+    if arr.len() != 3 {
+        return Err(ServerError::InvalidArgument(format!(
+            "Invalid '{field}': must contain 3 elements [x, y, z]"
+        )));
+    }
+    let mut out = [0.0_f64; 3];
+    for (idx, item) in arr.iter().enumerate() {
+        out[idx] = item.as_f64().filter(|x| x.is_finite()).ok_or_else(|| {
+            ServerError::InvalidArgument(format!(
+                "Invalid '{field}': element [{idx}] must be a finite number"
+            ))
+        })?;
+    }
+    Ok(Some(out))
+}
+
 /// Strictly parses optional `part_id` (and alias `id`), validating every supplied non-null alias
 /// against non-string, empty/whitespace-only, and reserved `"ground"`/`"world"` values.
 fn resolve_optional_part_id(args: &Value) -> Result<String, ServerError> {
@@ -624,6 +651,102 @@ fn scale_feature_op_from_meters(op: &FeatureOp, k_from_m: f64) -> FeatureOp {
             rotation_deg: *rotation_deg,
             scale: *scale,
         },
+        FeatureOp::ExtrudeSketch {
+            profile,
+            holes,
+            depth,
+            plane,
+            corner_fillet_radius,
+            centered,
+            position,
+            rotation_deg,
+        } => FeatureOp::ExtrudeSketch {
+            profile: profile
+                .iter()
+                .map(|pt| [pt[0] * k_from_m, pt[1] * k_from_m])
+                .collect(),
+            holes: holes
+                .iter()
+                .map(|loop_pts| {
+                    loop_pts
+                        .iter()
+                        .map(|pt| [pt[0] * k_from_m, pt[1] * k_from_m])
+                        .collect()
+                })
+                .collect(),
+            depth: depth * k_from_m,
+            plane: *plane,
+            corner_fillet_radius: corner_fillet_radius * k_from_m,
+            centered: *centered,
+            position: position.map(|p| scale_vec3(p, k_from_m)),
+            rotation_deg: *rotation_deg,
+        },
+        FeatureOp::LinearPattern {
+            direction,
+            count,
+            spacing,
+            direction_2,
+            count_2,
+            spacing_2,
+            feature_id,
+        } => FeatureOp::LinearPattern {
+            direction: *direction,
+            count: *count,
+            spacing: spacing * k_from_m,
+            direction_2: *direction_2,
+            count_2: *count_2,
+            spacing_2: spacing_2.map(|s| s * k_from_m),
+            feature_id: *feature_id,
+        },
+        FeatureOp::CircularPattern {
+            axis_origin,
+            axis_direction,
+            count,
+            total_angle_deg,
+            feature_id,
+        } => FeatureOp::CircularPattern {
+            axis_origin: scale_vec3(*axis_origin, k_from_m),
+            axis_direction: *axis_direction,
+            count: *count,
+            total_angle_deg: *total_angle_deg,
+            feature_id: *feature_id,
+        },
+        FeatureOp::Mirror {
+            plane_origin,
+            plane_normal,
+            keep_original,
+        } => FeatureOp::Mirror {
+            plane_origin: scale_vec3(*plane_origin, k_from_m),
+            plane_normal: *plane_normal,
+            keep_original: *keep_original,
+        },
+        FeatureOp::FilletEdges {
+            face_a,
+            face_b,
+            radius,
+            segments,
+        } => FeatureOp::FilletEdges {
+            face_a: face_a.clone(),
+            face_b: face_b.clone(),
+            radius: radius * k_from_m,
+            segments: *segments,
+        },
+        FeatureOp::ChamferEdges {
+            face_a,
+            face_b,
+            distance,
+        } => FeatureOp::ChamferEdges {
+            face_a: face_a.clone(),
+            face_b: face_b.clone(),
+            distance: distance * k_from_m,
+        },
+        FeatureOp::ShellPart {
+            open_faces,
+            wall_thickness,
+        } => FeatureOp::ShellPart {
+            open_faces: open_faces.clone(),
+            wall_thickness: wall_thickness * k_from_m,
+        },
     }
 }
 
@@ -789,6 +912,293 @@ pub fn delete_part(args: &Value, state: &mut EngineState) -> Result<Value, Serve
         "deleted_part_id": part_id
     });
     super::requirements::attach_auto_check_if_enabled(state, None, &mut resp);
+    Ok(resp)
+}
+
+/// Updates metadata (`name`, `material`, `is_fixed`) of an existing part, bumping revision on material change.
+pub fn update_part(args: &Value, state: &mut EngineState) -> Result<Value, ServerError> {
+    let part_id = require_nonempty_part_id(args)?.to_string();
+
+    let new_name = match parse_opt_str_strict(args, "name")? {
+        Some(raw) => {
+            let trimmed = raw.trim();
+            if trimmed.is_empty() {
+                return Err(ServerError::InvalidArgument(
+                    "Argument 'name' cannot be empty".to_string(),
+                ));
+            }
+            Some(trimmed.to_string())
+        }
+        None => None,
+    };
+
+    let new_material = match parse_opt_str_strict(args, "material")? {
+        Some(raw_mat) => {
+            let mat_name = raw_mat.trim();
+            if mat_name.is_empty() {
+                return Err(ServerError::InvalidArgument(
+                    "Invalid 'material': cannot be empty".to_string(),
+                ));
+            }
+            let mat = state.materials.get(mat_name).cloned().ok_or_else(|| {
+                let available: Vec<_> = state
+                    .materials
+                    .list()
+                    .into_iter()
+                    .map(|m| m.name.as_str())
+                    .collect();
+                ServerError::InvalidArgument(format!(
+                    "Material '{}' not found in registry. Available presets: {}",
+                    mat_name,
+                    available.join(", ")
+                ))
+            })?;
+            Some(mat)
+        }
+        None => None,
+    };
+
+    let new_is_fixed = parse_opt_bool_strict(args, "is_fixed")?;
+
+    if new_name.is_none() && new_material.is_none() && new_is_fixed.is_none() {
+        return Err(ServerError::InvalidArgument(
+            "At least one of 'name', 'material', or 'is_fixed' must be provided".to_string(),
+        ));
+    }
+
+    let unit = state.resolve_length_unit(args)?;
+
+    let (
+        updated_name,
+        updated_material_name,
+        updated_is_fixed,
+        mass_kg,
+        volume_m3,
+        part_rev,
+        mesh_clone,
+        physics_resync,
+    ) = {
+        let part = state
+            .parts
+            .get_mut(&part_id)
+            .ok_or_else(|| ServerError::PartNotFound(part_id.clone()))?;
+
+        let material_changed = new_material.as_ref().is_some_and(|m| m != &part.material);
+        let is_fixed_changed = new_is_fixed.is_some_and(|f| f != part.is_fixed);
+
+        if let Some(name) = new_name {
+            part.name = name;
+        }
+        if let Some(mat) = new_material {
+            if material_changed {
+                part.material = mat;
+                part.bump_revision();
+            }
+        }
+        if let Some(fixed) = new_is_fixed {
+            part.is_fixed = fixed;
+        }
+
+        let summary = part.summary();
+        (
+            part.name.clone(),
+            part.material.name.clone(),
+            part.is_fixed,
+            summary.mass,
+            summary.volume,
+            part.revision,
+            part.mesh.clone(),
+            (material_changed || is_fixed_changed) && !part.mesh.vertices.is_empty(),
+        )
+    };
+
+    if physics_resync {
+        if let Some(part) = state.parts.get(&part_id) {
+            let _ = state.physics_world.update_part_collider(part);
+        }
+    }
+    if !mesh_clone.vertices.is_empty() {
+        state.send_gui_mesh(&mesh_clone);
+    }
+
+    let fea_status = state
+        .fea
+        .report_with_revision(&part_id)
+        .map(|(_, fea_rev)| if fea_rev == part_rev { "FRESH" } else { "STALE" });
+
+    let mut resp = json!({
+        "part_id": part_id,
+        "name": updated_name,
+        "material": updated_material_name,
+        "is_fixed": updated_is_fixed,
+        "mass_kg": mass_kg,
+        "volume_m3": volume_m3,
+        "revision": part_rev,
+        "status": "updated",
+        "fea_status": fea_status,
+        "length_unit": unit.as_str(),
+        "units": unit.units_metadata(),
+    });
+    super::requirements::attach_auto_check_if_enabled(state, Some(&part_id), &mut resp);
+    Ok(resp)
+}
+
+/// Deeply clones an existing part with optional new ID, name, spatial transform, fixed flag, and requirements.
+pub fn clone_part(args: &Value, state: &mut EngineState) -> Result<Value, ServerError> {
+    let source_part_id = match parse_opt_str_strict(args, "source_part_id")? {
+        Some(raw) => {
+            let trimmed = raw.trim();
+            if trimmed.is_empty() {
+                return Err(ServerError::InvalidArgument(
+                    "Argument 'source_part_id' cannot be empty".to_string(),
+                ));
+            }
+            trimmed.to_string()
+        }
+        None => {
+            return Err(ServerError::InvalidArgument(
+                "Missing required argument 'source_part_id'".to_string(),
+            ));
+        }
+    };
+
+    let unit = state.resolve_length_unit(args)?;
+    let k_to_m = unit.to_meters_factor();
+
+    let new_part_id = match parse_opt_str_strict(args, "new_part_id")? {
+        Some(raw) => {
+            let trimmed = raw.trim();
+            if trimmed.is_empty() {
+                return Err(ServerError::InvalidArgument(
+                    "Argument 'new_part_id' cannot be empty".to_string(),
+                ));
+            }
+            if trimmed.eq_ignore_ascii_case("ground") || trimmed.eq_ignore_ascii_case("world") {
+                return Err(ServerError::InvalidArgument(format!(
+                    "Part id '{trimmed}' is reserved ('ground' and 'world' are reserved static physics anchors)"
+                )));
+            }
+            if state.parts.contains_key(trimmed) {
+                return Err(ServerError::InvalidArgument(format!(
+                    "Part with id '{trimmed}' already exists"
+                )));
+            }
+            trimmed.to_string()
+        }
+        None => {
+            let mut idx = 1usize;
+            loop {
+                let candidate = format!("{source_part_id}_copy_{idx}");
+                if !state.parts.contains_key(&candidate) {
+                    break candidate;
+                }
+                idx += 1;
+            }
+        }
+    };
+
+    let opt_name = match parse_opt_str_strict(args, "name")? {
+        Some(raw) => {
+            let trimmed = raw.trim();
+            if trimmed.is_empty() {
+                return Err(ServerError::InvalidArgument(
+                    "Argument 'name' cannot be empty".to_string(),
+                ));
+            }
+            Some(trimmed.to_string())
+        }
+        None => None,
+    };
+
+    let opt_translation_m = parse_opt_vec3_strict(args, "translation")?.map(|t| scale_vec3(t, k_to_m));
+    let opt_rotation_deg = parse_opt_vec3_strict(args, "rotation_deg")?;
+    let opt_is_fixed = parse_opt_bool_strict(args, "is_fixed")?;
+    let copy_requirements = parse_opt_bool_strict(args, "copy_requirements")?.unwrap_or(false);
+
+    let source_part = state
+        .parts
+        .get(&source_part_id)
+        .ok_or_else(|| ServerError::PartNotFound(source_part_id.clone()))?;
+
+    let mut cloned = source_part.clone();
+    cloned.id = new_part_id.clone();
+    cloned.name = opt_name.unwrap_or_else(|| format!("{} (Copy)", source_part.name));
+    if let Some(fixed) = opt_is_fixed {
+        cloned.is_fixed = fixed;
+    }
+
+    if opt_translation_m.is_some() || opt_rotation_deg.is_some() {
+        cloned.ensure_imported_mesh_in_dag();
+        cloned.dag.add_feature(
+            FeatureOp::Transform {
+                translation: opt_translation_m.unwrap_or([0.0, 0.0, 0.0]),
+                rotation_deg: opt_rotation_deg.unwrap_or([0.0, 0.0, 0.0]),
+                scale: [1.0, 1.0, 1.0],
+            },
+            None,
+        );
+        cloned.rebuild().map_err(ServerError::Cad)?;
+    }
+    cloned.revision = 1;
+
+    if !cloned.mesh.vertices.is_empty() {
+        state
+            .physics_world
+            .add_part(&cloned, !cloned.is_fixed)
+            .map_err(ServerError::Physics)?;
+    }
+
+    let mesh_clone = cloned.mesh.clone();
+    let mut resp = part_summary_in_unit(&cloned, unit);
+    if let Some(obj) = resp.as_object_mut() {
+        let dims = cloned.bounding_box().dimensions();
+        if let Some(bbox_obj) = obj.get_mut("bounding_box").and_then(|v| v.as_object_mut()) {
+            bbox_obj.insert(
+                "dimensions".to_string(),
+                json!(scale_vec3(dims, unit.from_meters_factor())),
+            );
+        }
+        obj.insert("source_part_id".to_string(), json!(source_part_id));
+        obj.insert("status".to_string(), json!("cloned"));
+        obj.insert("units".to_string(), unit.units_metadata());
+    }
+
+    state.parts.insert(new_part_id.clone(), cloned);
+
+    if copy_requirements {
+        if let Some(reqs) = state
+            .requirements
+            .part_requirements
+            .get(&source_part_id)
+            .cloned()
+        {
+            let cloned_reqs: Vec<_> = reqs
+                .into_iter()
+                .map(|mut r| {
+                    if r.part_id.is_some() {
+                        r.part_id = Some(new_part_id.clone());
+                    }
+                    r
+                })
+                .collect();
+            state
+                .requirements
+                .part_requirements
+                .insert(new_part_id.clone(), cloned_reqs);
+        }
+        if let Some(&auto_flag) = state.requirements.part_auto_check.get(&source_part_id) {
+            state
+                .requirements
+                .part_auto_check
+                .insert(new_part_id.clone(), auto_flag);
+        }
+    }
+
+    if !mesh_clone.vertices.is_empty() {
+        state.send_gui_mesh(&mesh_clone);
+    }
+
+    super::requirements::attach_auto_check_if_enabled(state, Some(&new_part_id), &mut resp);
     Ok(resp)
 }
 
@@ -2298,16 +2708,24 @@ pub fn modify_feature(args: &Value, state: &mut EngineState) -> Result<Value, Se
                 iterations,
                 smooth_factor,
             } => {
-                let new_iter = params
-                    .get("iterations")
-                    .and_then(|v| v.as_u64())
-                    .map(|i| (i as usize).clamp(1, 3))
-                    .unwrap_or(*iterations);
-                let new_smooth = params
-                    .get("smooth_factor")
-                    .and_then(|v| v.as_f64())
-                    .map(|s| s.clamp(0.0, 1.0))
-                    .unwrap_or(*smooth_factor);
+                let new_iter = match parse_opt_u64_strict(params, "iterations")? {
+                    None => *iterations,
+                    Some(i) if (1..=3).contains(&i) => i as usize,
+                    Some(_) => {
+                        return Err(ServerError::InvalidArgument(
+                            "Parameter 'iterations' must be an integer in range 1..=3".to_string(),
+                        ));
+                    }
+                };
+                let new_smooth = match parse_opt_f64_strict(params, "smooth_factor")? {
+                    None => *smooth_factor,
+                    Some(s) if (0.0..=1.0).contains(&s) => s,
+                    Some(_) => {
+                        return Err(ServerError::InvalidArgument(
+                            "'smooth_factor' must be in [0.0, 1.0]".to_string(),
+                        ));
+                    }
+                };
                 FeatureOp::SubdivideMesh {
                     iterations: new_iter,
                     smooth_factor: new_smooth,
@@ -2332,75 +2750,122 @@ pub fn modify_feature(args: &Value, state: &mut EngineState) -> Result<Value, Se
                 dyntopo_collapse_factor,
                 points,
             } => {
-                let new_brush = if let Some(b) = params.get("brush").and_then(|v| v.as_str()) {
-                    parse_sculpt_brush_type(b)?
-                } else {
-                    *brush
-                };
-                let new_radius = if let Some(r) = params.get("radius").and_then(|v| v.as_f64()) {
-                    r * k_to_m
-                } else if let Some(r_mm) = params.get("radius_mm").and_then(|v| v.as_f64()) {
-                    r_mm * 0.001
-                } else {
-                    *radius
-                };
-                if !new_radius.is_finite() || new_radius <= 0.0 {
-                    return Err(ServerError::InvalidArgument("sculpt_stroke radius must be > 0".to_string()));
+                let new_brush = parse_opt_str_strict(params, "brush")?
+                    .map(parse_sculpt_brush_type)
+                    .transpose()?
+                    .unwrap_or(*brush);
+                let radius_val = parse_opt_f64_strict(params, "radius")?;
+                let radius_mm_val = parse_opt_f64_strict(params, "radius_mm")?;
+                if radius_val.is_some_and(|r| r <= 0.0) {
+                    return Err(ServerError::InvalidArgument(
+                        "Sculpt brush 'radius' must be finite and > 0".to_string(),
+                    ));
                 }
-                let new_strength = params
-                    .get("strength")
-                    .and_then(|v| v.as_f64())
-                    .map(|s| s.clamp(0.0, 2.0))
-                    .unwrap_or(*strength);
-                let new_invert = params.get("invert").and_then(|v| v.as_bool()).unwrap_or(*invert);
-                let new_falloff = if let Some(f) = params.get("falloff").and_then(|v| v.as_str()) {
-                    parse_sculpt_falloff_type(f)?
-                } else {
-                    *falloff
+                if radius_mm_val.is_some_and(|r| r <= 0.0) {
+                    return Err(ServerError::InvalidArgument(
+                        "Sculpt brush 'radius_mm' must be finite and > 0".to_string(),
+                    ));
+                }
+                let new_radius = radius_val
+                    .map(|r| r * k_to_m)
+                    .or_else(|| radius_mm_val.map(|r_mm| r_mm * 0.001))
+                    .unwrap_or(*radius);
+                if !new_radius.is_finite() || new_radius <= 0.0 {
+                    return Err(ServerError::InvalidArgument(
+                        "Sculpt brush 'radius' must be finite and > 0".to_string(),
+                    ));
+                }
+                let new_strength = match parse_opt_f64_strict(params, "strength")? {
+                    None => *strength,
+                    Some(s) if (0.0..=2.0).contains(&s) => s,
+                    Some(_) => {
+                        return Err(ServerError::InvalidArgument(
+                            "Sculpt brush 'strength' must be in [0.0, 2.0]".to_string(),
+                        ));
+                    }
                 };
-                let new_sx = params.get("symmetry_x").and_then(|v| v.as_bool()).unwrap_or(*symmetry_x);
-                let new_sy = params.get("symmetry_y").and_then(|v| v.as_bool()).unwrap_or(*symmetry_y);
-                let new_sz = params.get("symmetry_z").and_then(|v| v.as_bool()).unwrap_or(*symmetry_z);
-                let new_radial = params
-                    .get("radial_count")
-                    .and_then(|v| v.as_u64())
-                    .map(|c| (c as usize).clamp(1, 32))
-                    .unwrap_or(*radial_count);
-                let new_auto_sub = params
-                    .get("auto_subdivide")
-                    .and_then(|v| v.as_bool())
-                    .unwrap_or(*auto_subdivide);
-                let new_dyn_en = params
-                    .get("dyntopo_enabled")
-                    .and_then(|v| v.as_bool())
-                    .unwrap_or(*dyntopo_enabled);
-                let new_dyn_mode = if let Some(m) = params.get("dyntopo_mode").and_then(|v| v.as_str()) {
-                    parse_dyntopo_mode(m)?
-                } else {
-                    *dyntopo_mode
+                let new_invert = parse_opt_bool_strict(params, "invert")?.unwrap_or(*invert);
+                let new_falloff = parse_opt_str_strict(params, "falloff")?
+                    .map(parse_sculpt_falloff_type)
+                    .transpose()?
+                    .unwrap_or(*falloff);
+                let new_sx = parse_opt_bool_strict(params, "symmetry_x")?.unwrap_or(*symmetry_x);
+                let new_sy = parse_opt_bool_strict(params, "symmetry_y")?.unwrap_or(*symmetry_y);
+                let new_sz = parse_opt_bool_strict(params, "symmetry_z")?.unwrap_or(*symmetry_z);
+                let new_radial = match parse_opt_u64_strict(params, "radial_count")? {
+                    None => *radial_count,
+                    Some(c) if (1..=32).contains(&c) => c as usize,
+                    Some(_) => {
+                        return Err(ServerError::InvalidArgument(
+                            "Parameter 'radial_count' must be an integer in range 1..=32"
+                                .to_string(),
+                        ));
+                    }
                 };
-                let new_dyn_ratio = params
-                    .get("dyntopo_detail_ratio")
-                    .and_then(|v| v.as_f64())
-                    .map(|v| v.clamp(0.05, 2.0))
-                    .unwrap_or(*dyntopo_detail_ratio);
-                let new_dyn_const = if let Some(c) = params.get("dyntopo_constant_detail").and_then(|v| v.as_f64()) {
-                    c * k_to_m
-                } else if let Some(c_mm) = params.get("dyntopo_constant_mm").and_then(|v| v.as_f64()) {
-                    c_mm * 0.001
-                } else {
-                    *dyntopo_constant_detail_m
+                let new_auto_sub =
+                    parse_opt_bool_strict(params, "auto_subdivide")?.unwrap_or(*auto_subdivide);
+                let new_dyn_en =
+                    parse_opt_bool_strict(params, "dyntopo_enabled")?.unwrap_or(*dyntopo_enabled);
+                let new_dyn_mode = parse_opt_str_strict(params, "dyntopo_mode")?
+                    .map(parse_dyntopo_mode)
+                    .transpose()?
+                    .unwrap_or(*dyntopo_mode);
+                let new_dyn_ratio = match parse_opt_f64_strict(params, "dyntopo_detail_ratio")? {
+                    None => *dyntopo_detail_ratio,
+                    Some(v) if v > 0.0 => v,
+                    Some(_) => {
+                        return Err(ServerError::InvalidArgument(
+                            "'dyntopo_detail_ratio' must be finite and > 0".to_string(),
+                        ));
+                    }
                 };
-                let new_split_f = params
-                    .get("dyntopo_split_factor")
-                    .and_then(|v| v.as_f64())
-                    .unwrap_or(*dyntopo_split_factor);
-                let new_col_f = params
-                    .get("dyntopo_collapse_factor")
-                    .and_then(|v| v.as_f64())
-                    .unwrap_or(*dyntopo_collapse_factor);
-                let new_points = if params.get("points").is_some() {
-                    parse_sculpt_points(params, k_to_m)?
+                let dyn_const_val = parse_opt_f64_strict(params, "dyntopo_constant_detail")?;
+                let dyn_const_mm_val = parse_opt_f64_strict(params, "dyntopo_constant_mm")?;
+                if dyn_const_val.is_some_and(|v| v <= 0.0) {
+                    return Err(ServerError::InvalidArgument(
+                        "'dyntopo_constant_detail' must be finite and > 0".to_string(),
+                    ));
+                }
+                if dyn_const_mm_val.is_some_and(|v| v <= 0.0) {
+                    return Err(ServerError::InvalidArgument(
+                        "'dyntopo_constant_mm' must be finite and > 0".to_string(),
+                    ));
+                }
+                let new_dyn_const = dyn_const_val
+                    .map(|c| c * k_to_m)
+                    .or_else(|| dyn_const_mm_val.map(|c_mm| c_mm * 0.001))
+                    .unwrap_or(*dyntopo_constant_detail_m);
+                if !new_dyn_const.is_finite() || new_dyn_const <= 0.0 {
+                    return Err(ServerError::InvalidArgument(
+                        "'dyntopo_constant_detail' must be finite and > 0".to_string(),
+                    ));
+                }
+                let new_split_f = match parse_opt_f64_strict(params, "dyntopo_split_factor")? {
+                    None => *dyntopo_split_factor,
+                    Some(v) if v > 0.0 => v,
+                    Some(_) => {
+                        return Err(ServerError::InvalidArgument(
+                            "'dyntopo_split_factor' must be finite and > 0".to_string(),
+                        ));
+                    }
+                };
+                let new_col_f = match parse_opt_f64_strict(params, "dyntopo_collapse_factor")? {
+                    None => *dyntopo_collapse_factor,
+                    Some(v) if v > 0.0 => v,
+                    Some(_) => {
+                        return Err(ServerError::InvalidArgument(
+                            "'dyntopo_collapse_factor' must be finite and > 0".to_string(),
+                        ));
+                    }
+                };
+                let new_points = if params.get("points").is_some_and(|v| !v.is_null()) {
+                    let pts = parse_sculpt_points(params, k_to_m)?;
+                    if pts.is_empty() {
+                        return Err(ServerError::InvalidArgument(
+                            "Invalid 'points': must contain at least one stroke sample".to_string(),
+                        ));
+                    }
+                    pts
                 } else {
                     points.clone()
                 };
@@ -2422,6 +2887,272 @@ pub fn modify_feature(args: &Value, state: &mut EngineState) -> Result<Value, Se
                     dyntopo_split_factor: new_split_f,
                     dyntopo_collapse_factor: new_col_f,
                     points: new_points,
+                }
+            }
+            FeatureOp::ExtrudeSketch {
+                profile,
+                holes,
+                depth,
+                plane,
+                corner_fillet_radius,
+                centered,
+                position,
+                rotation_deg,
+            } => {
+                let parse_2d_loop = |arr: &[Value], label: &str| -> Result<Vec<[f64; 2]>, ServerError> {
+                    let mut out = Vec::with_capacity(arr.len());
+                    for (idx, item) in arr.iter().enumerate() {
+                        let pair = item.as_array().ok_or_else(|| {
+                            ServerError::InvalidArgument(format!("{label}[{idx}] must be [u, v]"))
+                        })?;
+                        if pair.len() != 2 {
+                            return Err(ServerError::InvalidArgument(format!(
+                                "{label}[{idx}] must have 2 coordinates [u, v]"
+                            )));
+                        }
+                        let u = pair[0].as_f64().filter(|x| x.is_finite()).ok_or_else(|| {
+                            ServerError::InvalidArgument(format!("{label}[{idx}][0] must be a finite number"))
+                        })?;
+                        let v = pair[1].as_f64().filter(|x| x.is_finite()).ok_or_else(|| {
+                            ServerError::InvalidArgument(format!("{label}[{idx}][1] must be a finite number"))
+                        })?;
+                        out.push([u * k_to_m, v * k_to_m]);
+                    }
+                    Ok(out)
+                };
+                let new_profile = if let Some(v) = params.get("profile").filter(|v| !v.is_null()) {
+                    let arr = v.as_array().ok_or_else(|| {
+                        ServerError::InvalidArgument("Invalid 'profile': must be an array of [u, v] points".to_string())
+                    })?;
+                    parse_2d_loop(arr, "profile")?
+                } else {
+                    profile.clone()
+                };
+                let new_holes = if let Some(v) = params.get("holes").filter(|v| !v.is_null()) {
+                    let arr = v.as_array().ok_or_else(|| {
+                        ServerError::InvalidArgument("Invalid 'holes': must be an array of 2D loops".to_string())
+                    })?;
+                    let mut out_holes = Vec::with_capacity(arr.len());
+                    for (h_idx, h_val) in arr.iter().enumerate() {
+                        let loop_arr = h_val.as_array().ok_or_else(|| {
+                            ServerError::InvalidArgument(format!("Invalid 'holes[{h_idx}]': must be an array of [u, v] points"))
+                        })?;
+                        out_holes.push(parse_2d_loop(loop_arr, &format!("holes[{h_idx}]"))?);
+                    }
+                    out_holes
+                } else {
+                    holes.clone()
+                };
+                let new_depth = parse_opt_f64_strict(params, "depth")?
+                    .map(|d| d * k_to_m)
+                    .unwrap_or(*depth);
+                let new_plane = parse_opt_str_strict(params, "plane")?
+                    .map(|s| mcp_cad_core::SketchPlane::from_str_ignore_case(s).map_err(ServerError::Cad))
+                    .transpose()?
+                    .unwrap_or(*plane);
+                let new_fillet = parse_opt_nonneg_f64_strict(params, "corner_fillet_radius")?
+                    .map(|r| r * k_to_m)
+                    .unwrap_or(*corner_fillet_radius);
+                let new_centered = parse_opt_bool_strict(params, "centered")?.unwrap_or(*centered);
+                let new_pos = parse_opt_vec3_strict(params, "position")?
+                    .map(|p| scale_vec3(p, k_to_m))
+                    .or(*position);
+                let new_rot = parse_opt_vec3_strict(params, "rotation_deg")?.or(*rotation_deg);
+                extra_dims_m.push(new_depth);
+                FeatureOp::ExtrudeSketch {
+                    profile: new_profile,
+                    holes: new_holes,
+                    depth: new_depth,
+                    plane: new_plane,
+                    corner_fillet_radius: new_fillet,
+                    centered: new_centered,
+                    position: new_pos,
+                    rotation_deg: new_rot,
+                }
+            }
+            FeatureOp::LinearPattern {
+                direction,
+                count,
+                spacing,
+                direction_2,
+                count_2,
+                spacing_2,
+                feature_id,
+            } => {
+                let new_dir = parse_opt_vec3_strict(params, "direction")?.unwrap_or(*direction);
+                let new_count = parse_opt_u64_strict(params, "count")?
+                    .map(|c| c as usize)
+                    .unwrap_or(*count);
+                let new_spacing = parse_opt_f64_strict(params, "spacing")?
+                    .map(|s| s * k_to_m)
+                    .unwrap_or(*spacing);
+                let new_dir2 = parse_opt_vec3_strict(params, "direction_2")?.or(*direction_2);
+                let new_count2 = parse_opt_u64_strict(params, "count_2")?
+                    .map(|c| c as usize)
+                    .or(*count_2);
+                let new_spacing2 = parse_opt_f64_strict(params, "spacing_2")?
+                    .map(|s| s * k_to_m)
+                    .or(*spacing_2);
+                FeatureOp::LinearPattern {
+                    direction: new_dir,
+                    count: new_count,
+                    spacing: new_spacing,
+                    direction_2: new_dir2,
+                    count_2: new_count2,
+                    spacing_2: new_spacing2,
+                    feature_id: *feature_id,
+                }
+            }
+            FeatureOp::CircularPattern {
+                axis_origin,
+                axis_direction,
+                count,
+                total_angle_deg,
+                feature_id,
+            } => {
+                let new_origin = parse_opt_vec3_strict(params, "axis_origin")?
+                    .map(|p| scale_vec3(p, k_to_m))
+                    .unwrap_or(*axis_origin);
+                let new_dir = parse_opt_vec3_strict(params, "axis_direction")?.unwrap_or(*axis_direction);
+                let new_count = parse_opt_u64_strict(params, "count")?
+                    .map(|c| c as usize)
+                    .unwrap_or(*count);
+                let new_angle = parse_opt_f64_strict(params, "total_angle_deg")?.unwrap_or(*total_angle_deg);
+                FeatureOp::CircularPattern {
+                    axis_origin: new_origin,
+                    axis_direction: new_dir,
+                    count: new_count,
+                    total_angle_deg: new_angle,
+                    feature_id: *feature_id,
+                }
+            }
+            FeatureOp::Mirror {
+                plane_origin,
+                plane_normal,
+                keep_original,
+            } => {
+                let new_origin = parse_opt_vec3_strict(params, "plane_origin")?
+                    .map(|p| scale_vec3(p, k_to_m))
+                    .unwrap_or(*plane_origin);
+                let new_normal = parse_opt_vec3_strict(params, "plane_normal")?.unwrap_or(*plane_normal);
+                let new_keep = parse_opt_bool_strict(params, "keep_original")?.unwrap_or(*keep_original);
+                FeatureOp::Mirror {
+                    plane_origin: new_origin,
+                    plane_normal: new_normal,
+                    keep_original: new_keep,
+                }
+            }
+            FeatureOp::FilletEdges {
+                face_a,
+                face_b,
+                radius,
+                segments,
+            } => {
+                let new_radius = parse_opt_f64_strict(params, "radius")?
+                    .map(|r| r * k_to_m)
+                    .unwrap_or(*radius);
+                if new_radius <= 0.0 {
+                    return Err(ServerError::InvalidArgument(
+                        "Argument 'radius' must be finite and > 0".to_string(),
+                    ));
+                }
+                let new_segments = match parse_opt_u64_strict(params, "segments")? {
+                    Some(s) if s < 2 => {
+                        return Err(ServerError::InvalidArgument(format!(
+                            "Argument 'segments' must be >= 2, got {s}"
+                        )));
+                    }
+                    Some(s) => s as usize,
+                    None => *segments,
+                };
+                let new_face_a = match params.get("face_a") {
+                    Some(v) if v.is_null() => None,
+                    Some(_) => parse_opt_str_strict(params, "face_a")?.map(|s| s.trim().to_string()),
+                    None => face_a.clone(),
+                };
+                let new_face_b = match params.get("face_b") {
+                    Some(v) if v.is_null() => None,
+                    Some(_) => parse_opt_str_strict(params, "face_b")?.map(|s| s.trim().to_string()),
+                    None => face_b.clone(),
+                };
+                extra_dims_m.push(new_radius);
+                FeatureOp::FilletEdges {
+                    face_a: new_face_a,
+                    face_b: new_face_b,
+                    radius: new_radius,
+                    segments: new_segments,
+                }
+            }
+            FeatureOp::ChamferEdges {
+                face_a,
+                face_b,
+                distance,
+            } => {
+                let new_distance = parse_opt_f64_strict(params, "distance")?
+                    .map(|d| d * k_to_m)
+                    .unwrap_or(*distance);
+                if new_distance <= 0.0 {
+                    return Err(ServerError::InvalidArgument(
+                        "Argument 'distance' must be finite and > 0".to_string(),
+                    ));
+                }
+                let new_face_a = match params.get("face_a") {
+                    Some(v) if v.is_null() => None,
+                    Some(_) => parse_opt_str_strict(params, "face_a")?.map(|s| s.trim().to_string()),
+                    None => face_a.clone(),
+                };
+                let new_face_b = match params.get("face_b") {
+                    Some(v) if v.is_null() => None,
+                    Some(_) => parse_opt_str_strict(params, "face_b")?.map(|s| s.trim().to_string()),
+                    None => face_b.clone(),
+                };
+                extra_dims_m.push(new_distance);
+                FeatureOp::ChamferEdges {
+                    face_a: new_face_a,
+                    face_b: new_face_b,
+                    distance: new_distance,
+                }
+            }
+            FeatureOp::ShellPart {
+                open_faces,
+                wall_thickness,
+            } => {
+                let new_wall = parse_opt_f64_strict(params, "wall_thickness")?
+                    .map(|t| t * k_to_m)
+                    .unwrap_or(*wall_thickness);
+                if new_wall <= 0.0 {
+                    return Err(ServerError::InvalidArgument(
+                        "Argument 'wall_thickness' must be finite and > 0".to_string(),
+                    ));
+                }
+                let new_open_faces = if let Some(v) = params.get("open_faces") {
+                    if v.is_null() {
+                        Vec::new()
+                    } else {
+                        let arr = v.as_array().ok_or_else(|| {
+                            ServerError::InvalidArgument(
+                                "Invalid 'open_faces': must be an array of face name strings"
+                                    .to_string(),
+                            )
+                        })?;
+                        let mut out = Vec::with_capacity(arr.len());
+                        for (idx, item) in arr.iter().enumerate() {
+                            let s = item.as_str().map(str::trim).filter(|s| !s.is_empty()).ok_or_else(|| {
+                                ServerError::InvalidArgument(format!(
+                                    "Invalid 'open_faces[{idx}]': must be a non-empty string"
+                                ))
+                            })?;
+                            out.push(s.to_string());
+                        }
+                        out
+                    }
+                } else {
+                    open_faces.clone()
+                };
+                extra_dims_m.push(new_wall);
+                FeatureOp::ShellPart {
+                    open_faces: new_open_faces,
+                    wall_thickness: new_wall,
                 }
             }
         };
@@ -2500,6 +3231,147 @@ pub fn modify_feature(args: &Value, state: &mut EngineState) -> Result<Value, Se
         "warnings": warnings,
     });
     super::requirements::attach_auto_check_if_enabled(state, Some(part_id), &mut resp);
+    Ok(resp)
+}
+
+/// Deletes, suppresses, or unsuppresses a feature node in a part's DAG with transactional rollback.
+pub fn manage_feature(args: &Value, state: &mut EngineState) -> Result<Value, ServerError> {
+    let part_id = require_nonempty_part_id(args)?.to_string();
+
+    let feat_str = match parse_opt_str_strict(args, "feature_id")? {
+        Some(raw) => {
+            let trimmed = raw.trim();
+            if trimmed.is_empty() {
+                return Err(ServerError::InvalidArgument(
+                    "Argument 'feature_id' cannot be empty".to_string(),
+                ));
+            }
+            trimmed.to_string()
+        }
+        None => {
+            return Err(ServerError::InvalidArgument(
+                "Missing required argument 'feature_id'".to_string(),
+            ));
+        }
+    };
+    let feature_id = Uuid::parse_str(&feat_str)
+        .map_err(|e| ServerError::InvalidArgument(format!("Invalid UUID 'feature_id': {e}")))?;
+
+    let action = match parse_opt_str_strict(args, "action")? {
+        Some(raw) => {
+            let lower = raw.trim().to_ascii_lowercase();
+            if lower.is_empty() {
+                return Err(ServerError::InvalidArgument(
+                    "Argument 'action' cannot be empty".to_string(),
+                ));
+            }
+            lower
+        }
+        None => {
+            return Err(ServerError::InvalidArgument(
+                "Missing required argument 'action'".to_string(),
+            ));
+        }
+    };
+
+    if !matches!(action.as_str(), "delete" | "suppress" | "unsuppress") {
+        return Err(ServerError::InvalidArgument(format!(
+            "Unsupported 'action' '{action}'. Supported actions: delete, suppress, unsuppress"
+        )));
+    }
+
+    let unit = state.resolve_length_unit(args)?;
+
+    let (enabled_after, remaining_features, part_rev, mesh_clone, mesh_is_empty) = {
+        let part = state
+            .parts
+            .get_mut(&part_id)
+            .ok_or_else(|| ServerError::PartNotFound(part_id.clone()))?;
+
+        if part.dag.get_feature(feature_id).is_none() {
+            return Err(ServerError::FeatureNotFound(feat_str));
+        }
+
+        let snapshot = part.clone();
+        let enabled_after = match action.as_str() {
+            "delete" => {
+                part.dag.remove_feature(feature_id)?;
+                false
+            }
+            "suppress" => {
+                part.dag.set_feature_enabled(feature_id, false)?;
+                false
+            }
+            "unsuppress" => {
+                part.dag.set_feature_enabled(feature_id, true)?;
+                true
+            }
+            _ => unreachable!(),
+        };
+
+        if part.dag.nodes.is_empty() {
+            part.mesh = mcp_cad_core::topology::TriangleMesh::empty();
+            part.invalidate_cache();
+            part.bump_revision();
+        } else {
+            let any_enabled = part.dag.nodes.iter().any(|n| n.enabled);
+            if let Err(e) = part.rebuild() {
+                *part = snapshot;
+                return Err(ServerError::Cad(e));
+            }
+            if any_enabled && part.mesh.vertices.is_empty() {
+                *part = snapshot;
+                return Err(ServerError::InvalidArgument(
+                    "Feature operation resulted in an empty mesh while other enabled features depend on it"
+                        .to_string(),
+                ));
+            }
+        }
+
+        (
+            enabled_after,
+            part.dag.nodes.len(),
+            part.revision,
+            part.mesh.clone(),
+            part.mesh.vertices.is_empty(),
+        )
+    };
+
+    if mesh_is_empty {
+        let _ = state.physics_world.remove_part(&part_id);
+    } else if let Some(part) = state.parts.get(&part_id) {
+        let _ = state.physics_world.update_part_collider(part);
+    }
+
+    state.send_gui_mesh(&mesh_clone);
+
+    let fea_status = state
+        .fea
+        .report_with_revision(&part_id)
+        .map(|(_, fea_rev)| if fea_rev == part_rev { "FRESH" } else { "STALE" });
+
+    let status_str = match action.as_str() {
+        "delete" => "feature_deleted",
+        "suppress" => "feature_suppressed",
+        "unsuppress" => "feature_unsuppressed",
+        _ => "updated",
+    };
+
+    let mut resp = json!({
+        "status": status_str,
+        "part_id": part_id,
+        "feature_id": feature_id.to_string(),
+        "action": action,
+        "enabled": enabled_after,
+        "remaining_features": remaining_features,
+        "revision": part_rev,
+        "fea_status": fea_status,
+        "vertices_count": mesh_clone.vertices.len(),
+        "triangles_count": mesh_clone.triangle_count(),
+        "length_unit": unit.as_str(),
+        "units": unit.units_metadata(),
+    });
+    super::requirements::attach_auto_check_if_enabled(state, Some(&part_id), &mut resp);
     Ok(resp)
 }
 
@@ -2732,17 +3604,55 @@ pub fn cut_helical_groove(args: &Value, state: &mut EngineState) -> Result<Value
     Ok(resp)
 }
 
-/// 9. `boolean_difference`: Subtracts tool_part from target_part.
-pub fn boolean_difference(args: &Value, state: &mut EngineState) -> Result<Value, ServerError> {
-    let target_part_id = args
-        .get("target_part_id")
-        .and_then(|v| v.as_str())
-        .ok_or_else(|| ServerError::InvalidArgument("Missing required argument 'target_part_id'".to_string()))?;
+#[derive(Clone, Copy)]
+enum BooleanOpKind {
+    Difference,
+    Union,
+    Intersection,
+}
 
-    let tool_part_id = args
-        .get("tool_part_id")
-        .and_then(|v| v.as_str())
-        .ok_or_else(|| ServerError::InvalidArgument("Missing required argument 'tool_part_id'".to_string()))?;
+impl BooleanOpKind {
+    fn status_str(self) -> &'static str {
+        match self {
+            Self::Difference => "boolean_difference_applied",
+            Self::Union => "union_applied",
+            Self::Intersection => "intersection_applied",
+        }
+    }
+
+    fn make_op(self, tool_mesh: mcp_cad_core::topology::TriangleMesh) -> FeatureOp {
+        match self {
+            Self::Difference => FeatureOp::BooleanDifferenceMesh { tool_mesh },
+            Self::Union => FeatureOp::BooleanUnionMesh { tool_mesh },
+            Self::Intersection => FeatureOp::BooleanIntersectionMesh { tool_mesh },
+        }
+    }
+}
+
+fn require_nonempty_str_arg<'a>(args: &'a Value, field: &str) -> Result<&'a str, ServerError> {
+    match parse_opt_str_strict(args, field)? {
+        Some(raw) => {
+            let trimmed = raw.trim();
+            if trimmed.is_empty() {
+                return Err(ServerError::InvalidArgument(format!(
+                    "Argument '{field}' cannot be empty"
+                )));
+            }
+            Ok(trimmed)
+        }
+        None => Err(ServerError::InvalidArgument(format!(
+            "Missing required argument '{field}'"
+        ))),
+    }
+}
+
+fn execute_boolean_op(
+    kind: BooleanOpKind,
+    args: &Value,
+    state: &mut EngineState,
+) -> Result<Value, ServerError> {
+    let target_part_id = require_nonempty_str_arg(args, "target_part_id")?.to_string();
+    let tool_part_id = require_nonempty_str_arg(args, "tool_part_id")?.to_string();
 
     if target_part_id == tool_part_id {
         return Err(ServerError::InvalidArgument(
@@ -2750,77 +3660,142 @@ pub fn boolean_difference(args: &Value, state: &mut EngineState) -> Result<Value
         ));
     }
 
+    let keep_tool = parse_opt_bool_strict(args, "keep_tool")?.unwrap_or(true);
+    let new_part_id = match parse_opt_str_strict(args, "new_part_id")? {
+        Some(raw) => {
+            let trimmed = raw.trim();
+            if trimmed.is_empty() {
+                return Err(ServerError::InvalidArgument(
+                    "Argument 'new_part_id' cannot be empty".to_string(),
+                ));
+            }
+            if trimmed.eq_ignore_ascii_case("ground") || trimmed.eq_ignore_ascii_case("world") {
+                return Err(ServerError::InvalidArgument(format!(
+                    "Part id '{trimmed}' is reserved ('ground' and 'world' are reserved static physics anchors)"
+                )));
+            }
+            if state.parts.contains_key(trimmed) {
+                return Err(ServerError::InvalidArgument(format!(
+                    "Part with id '{trimmed}' already exists"
+                )));
+            }
+            Some(trimmed.to_string())
+        }
+        None => None,
+    };
+
     let unit = state.resolve_length_unit(args)?;
     let k_from_m = unit.from_meters_factor();
 
     let tool_mesh = {
         let tool_part = state
             .parts
-            .get(tool_part_id)
-            .ok_or_else(|| ServerError::PartNotFound(tool_part_id.to_string()))?;
-        tool_part.mesh.clone()
+            .get(&tool_part_id)
+            .ok_or_else(|| ServerError::PartNotFound(tool_part_id.clone()))?;
+        tool_part.mesh().clone()
     };
 
-    let (feature_id, vertices_count, triangles_count, aabb, volume_m3, mesh_clone, part_rev) = {
-        let target_part = state
-            .parts
-            .get_mut(target_part_id)
-            .ok_or_else(|| ServerError::PartNotFound(target_part_id.to_string()))?;
+    if !state.parts.contains_key(&target_part_id) {
+        return Err(ServerError::PartNotFound(target_part_id));
+    }
 
-        let prev_dag = target_part.dag.clone();
-        let prev_mesh = target_part.mesh.clone();
-        let prev_cached_mesh = target_part.cached_mesh.clone();
-        let prev_cached_settings = target_part.cached_settings.clone();
-        let prev_revision = target_part.revision;
-        target_part.ensure_imported_mesh_in_dag();
-        let feature_id = target_part.dag.add_feature(
-            FeatureOp::BooleanDifferenceMesh { tool_mesh },
-            None,
-        );
-        if let Err(e) = target_part.rebuild() {
-            target_part.dag = prev_dag;
-            target_part.mesh = prev_mesh;
-            target_part.cached_mesh = prev_cached_mesh;
-            target_part.cached_settings = prev_cached_settings;
-            target_part.revision = prev_revision;
-            return Err(ServerError::Cad(e));
-        }
+    let (result_part_id, feature_id, vertices_count, triangles_count, aabb, volume_m3, mesh_clone, part_rev) =
+        if let Some(ref nid) = new_part_id {
+            let mut cloned_target = state.parts[&target_part_id].clone();
+            cloned_target.id = nid.clone();
+            cloned_target.ensure_imported_mesh_in_dag();
+            let feature_id = cloned_target.dag.add_feature(kind.make_op(tool_mesh), None);
+            cloned_target.rebuild().map_err(ServerError::Cad)?;
+            cloned_target.revision = 1;
 
-        let aabb = target_part.bounding_box();
-        let volume_m3 = target_part.volume();
-        let mesh = target_part.mesh().clone();
-        let part_rev = target_part.revision;
-        (
-            feature_id,
-            mesh.vertices.len(),
-            mesh.triangle_count(),
-            aabb,
-            volume_m3,
-            mesh,
-            part_rev,
-        )
+            let aabb = cloned_target.bounding_box();
+            let volume_m3 = cloned_target.volume();
+            let mesh = cloned_target.mesh().clone();
+            let part_rev = cloned_target.revision;
+            let verts = mesh.vertices.len();
+            let tris = mesh.triangle_count();
+            state.parts.insert(nid.clone(), cloned_target);
+            (
+                nid.clone(),
+                feature_id,
+                verts,
+                tris,
+                aabb,
+                volume_m3,
+                mesh,
+                part_rev,
+            )
+        } else {
+            let target_part = state
+                .parts
+                .get_mut(&target_part_id)
+                .ok_or_else(|| ServerError::PartNotFound(target_part_id.clone()))?;
+
+            let prev_dag = target_part.dag.clone();
+            let prev_mesh = target_part.mesh.clone();
+            let prev_cached_mesh = target_part.cached_mesh.clone();
+            let prev_cached_settings = target_part.cached_settings.clone();
+            let prev_revision = target_part.revision;
+            target_part.ensure_imported_mesh_in_dag();
+            let feature_id = target_part.dag.add_feature(kind.make_op(tool_mesh), None);
+            if let Err(e) = target_part.rebuild() {
+                target_part.dag = prev_dag;
+                target_part.mesh = prev_mesh;
+                target_part.cached_mesh = prev_cached_mesh;
+                target_part.cached_settings = prev_cached_settings;
+                target_part.revision = prev_revision;
+                return Err(ServerError::Cad(e));
+            }
+
+            let aabb = target_part.bounding_box();
+            let volume_m3 = target_part.volume();
+            let mesh = target_part.mesh().clone();
+            let part_rev = target_part.revision;
+            (
+                target_part_id.clone(),
+                feature_id,
+                mesh.vertices.len(),
+                mesh.triangle_count(),
+                aabb,
+                volume_m3,
+                mesh,
+                part_rev,
+            )
+        };
+
+    let deleted_tool = if !keep_tool {
+        state.parts.remove(&tool_part_id);
+        let _ = state.physics_world.remove_part(&tool_part_id);
+        state.fea.remove_part(&tool_part_id);
+        state.requirements.part_requirements.remove(&tool_part_id);
+        state.requirements.part_auto_check.remove(&tool_part_id);
+        true
+    } else {
+        false
     };
 
-    let warnings = if let Some(target_part) = state.parts.get(target_part_id) {
-        state.check_scale_sanity(target_part, &[], None, unit)
+    let warnings = if let Some(result_part) = state.parts.get(&result_part_id) {
+        state.check_scale_sanity(result_part, &[], None, unit)
     } else {
         Vec::new()
     };
 
     state.send_gui_mesh(&mesh_clone);
 
-    if let Some(target_part) = state.parts.get(target_part_id) {
-        if !target_part.mesh().vertices.is_empty() {
-            let _ = state.physics_world.update_part_collider(target_part);
+    if let Some(result_part) = state.parts.get(&result_part_id) {
+        if !result_part.mesh().vertices.is_empty() {
+            let _ = state.physics_world.update_part_collider(result_part);
         }
     }
 
     let mut resp = json!({
-        "part_id": target_part_id,
+        "part_id": result_part_id,
         "target_part_id": target_part_id,
+        "tool_part_id": tool_part_id,
+        "keep_tool": keep_tool,
         "feature_id": feature_id.to_string(),
         "revision": part_rev,
-        "status": "boolean_difference_applied",
+        "status": kind.status_str(),
         "vertices_count": vertices_count,
         "triangles_count": triangles_count,
         "bounding_box": {
@@ -2834,8 +3809,28 @@ pub fn boolean_difference(args: &Value, state: &mut EngineState) -> Result<Value
         "units": unit.units_metadata(),
         "warnings": warnings,
     });
-    super::requirements::attach_auto_check_if_enabled(state, Some(target_part_id), &mut resp);
+    if let Some(obj) = resp.as_object_mut() {
+        if new_part_id.is_some() {
+            obj.insert("new_part_id".to_string(), json!(result_part_id));
+        }
+        if deleted_tool {
+            obj.insert("deleted_tool".to_string(), json!(true));
+        }
+    }
+    super::requirements::attach_auto_check_if_enabled(state, Some(&result_part_id), &mut resp);
     Ok(resp)
+}
+
+/// 9. `boolean_difference`: Subtracts tool_part from target_part.
+pub fn boolean_difference(args: &Value, state: &mut EngineState) -> Result<Value, ServerError> {
+    execute_boolean_op(BooleanOpKind::Difference, args, state)
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ImportStlUnit {
+    Mm,
+    M,
+    Auto,
 }
 
 /// `import_stl`: Imports an external 3D STL file (ASCII or binary) as a new Part and displays it in the viewport.
@@ -2905,6 +3900,20 @@ pub fn import_stl(args: &Value, state: &mut EngineState) -> Result<Value, Server
 
     let is_fixed = parse_opt_bool_strict(args, "is_fixed")?.unwrap_or(false);
 
+    let stl_unit_mode = match parse_opt_str_strict(args, "stl_unit")? {
+        None => ImportStlUnit::Mm,
+        Some(s) => match s.trim().to_ascii_lowercase().as_str() {
+            "mm" | "millimeter" | "millimeters" | "millimetre" | "millimetres" => ImportStlUnit::Mm,
+            "m" | "meter" | "meters" | "metre" | "metres" => ImportStlUnit::M,
+            "auto" => ImportStlUnit::Auto,
+            other => {
+                return Err(ServerError::InvalidArgument(format!(
+                    "Invalid 'stl_unit' '{other}'. Supported values are 'mm', 'm', and 'auto'."
+                )));
+            }
+        },
+    };
+
     let unit = state.resolve_length_unit(args)?;
     let k_from_m = unit.from_meters_factor();
 
@@ -2917,7 +3926,23 @@ pub fn import_stl(args: &Value, state: &mut EngineState) -> Result<Value, Server
         .unwrap_or_else(|| "imported_stl".to_string());
     let part_name = explicit_name.unwrap_or(default_name);
 
-    let mesh = mcp_cad_core::import_stl_file(path)?;
+    let mut mesh = mcp_cad_core::import_stl_file(path)?;
+    let raw_dims = mesh.bounding_box().dimensions();
+    let max_extent = raw_dims[0].abs().max(raw_dims[1].abs()).max(raw_dims[2].abs());
+    let stl_unit_applied = match stl_unit_mode {
+        ImportStlUnit::Mm => "mm",
+        ImportStlUnit::M => "m",
+        ImportStlUnit::Auto => {
+            if max_extent > 10.0 {
+                "mm"
+            } else {
+                "m"
+            }
+        }
+    };
+    if stl_unit_applied == "mm" {
+        mesh.scale([0.001, 0.001, 0.001]);
+    }
 
     let mut part = Part::new(&part_id, &part_name, material);
     part.is_fixed = is_fixed;
@@ -2956,6 +3981,7 @@ pub fn import_stl(args: &Value, state: &mut EngineState) -> Result<Value, Server
         "mass_kg": mass_kg,
         "mass": mass_kg,
         "status": "stl_imported",
+        "stl_unit_applied": stl_unit_applied,
         "length_unit": unit.as_str(),
         "units": unit.units_metadata(),
         "warnings": warnings,
@@ -3067,6 +4093,19 @@ pub fn export_stl(args: &Value, state: &mut EngineState) -> Result<Value, Server
 
     let binary = parse_opt_bool_strict(args, "binary")?.unwrap_or(true);
 
+    let stl_unit = match parse_opt_str_strict(args, "stl_unit")? {
+        None => LengthUnit::Mm,
+        Some(s) => match s.trim().to_ascii_lowercase().as_str() {
+            "mm" | "millimeter" | "millimeters" | "millimetre" | "millimetres" => LengthUnit::Mm,
+            "m" | "meter" | "meters" | "metre" | "metres" => LengthUnit::M,
+            other => {
+                return Err(ServerError::InvalidArgument(format!(
+                    "Invalid 'stl_unit' '{other}'. Supported values are 'mm' and 'm'."
+                )));
+            }
+        },
+    };
+
     let quality = match parse_opt_str_strict(args, "quality")? {
         Some(raw_q) => {
             let trimmed = raw_q.trim();
@@ -3147,11 +4186,17 @@ pub fn export_stl(args: &Value, state: &mut EngineState) -> Result<Value, Server
             }
         }
 
-        let mesh = part.mesh();
-        let write_res = if binary {
-            write_stl_binary_file(mesh, path)
+        let scaled_export;
+        let export_mesh = if stl_unit == LengthUnit::Mm {
+            scaled_export = scale_mesh_from_meters(part.mesh(), 1000.0);
+            &scaled_export
         } else {
-            write_stl_ascii_file(mesh, &part.name, path)
+            part.mesh()
+        };
+        let write_res = if binary {
+            write_stl_binary_file(export_mesh, path)
+        } else {
+            write_stl_ascii_file(export_mesh, &part.name, path)
         };
         if let Err(e) = write_res {
             part.mesh = prev_mesh;
@@ -3180,7 +4225,8 @@ pub fn export_stl(args: &Value, state: &mut EngineState) -> Result<Value, Server
         "triangle_count": triangles_count,
         "quality": quality_applied,
         "quality_applied": quality_applied,
-        "stl_vertex_unit": "m",
+        "stl_unit": stl_unit.as_str(),
+        "stl_vertex_unit": stl_unit.as_str(),
         "length_unit": unit.as_str(),
         "units": unit.units_metadata(),
     }))
@@ -3703,214 +4749,12 @@ pub fn validate_mesh_tool(args: &Value, state: &mut EngineState) -> Result<Value
 
 /// 22. `boolean_union`: Combines tool_part into target_part using CSG union.
 pub fn boolean_union(args: &Value, state: &mut EngineState) -> Result<Value, ServerError> {
-    let target_part_id = args
-        .get("target_part_id")
-        .and_then(|v| v.as_str())
-        .ok_or_else(|| ServerError::InvalidArgument("Missing required argument 'target_part_id'".to_string()))?;
-
-    let tool_part_id = args
-        .get("tool_part_id")
-        .and_then(|v| v.as_str())
-        .ok_or_else(|| ServerError::InvalidArgument("Missing required argument 'tool_part_id'".to_string()))?;
-
-    if target_part_id == tool_part_id {
-        return Err(ServerError::InvalidArgument(
-            "target_part_id and tool_part_id must be different parts".to_string(),
-        ));
-    }
-
-    let unit = state.resolve_length_unit(args)?;
-    let k_from_m = unit.from_meters_factor();
-
-    let tool_mesh = {
-        let tool_part = state
-            .parts
-            .get(tool_part_id)
-            .ok_or_else(|| ServerError::PartNotFound(tool_part_id.to_string()))?;
-        tool_part.mesh().clone()
-    };
-
-    let (feature_id, vertices_count, triangles_count, aabb, volume_m3, mesh_clone, part_rev) = {
-        let target_part = state
-            .parts
-            .get_mut(target_part_id)
-            .ok_or_else(|| ServerError::PartNotFound(target_part_id.to_string()))?;
-
-        let prev_dag = target_part.dag.clone();
-        let prev_mesh = target_part.mesh.clone();
-        let prev_cached_mesh = target_part.cached_mesh.clone();
-        let prev_cached_settings = target_part.cached_settings.clone();
-        let prev_revision = target_part.revision;
-        target_part.ensure_imported_mesh_in_dag();
-        let feature_id = target_part.dag.add_feature(
-            FeatureOp::BooleanUnionMesh { tool_mesh },
-            None,
-        );
-        if let Err(e) = target_part.rebuild() {
-            target_part.dag = prev_dag;
-            target_part.mesh = prev_mesh;
-            target_part.cached_mesh = prev_cached_mesh;
-            target_part.cached_settings = prev_cached_settings;
-            target_part.revision = prev_revision;
-            return Err(ServerError::Cad(e));
-        }
-
-        let aabb = target_part.bounding_box();
-        let volume_m3 = target_part.volume();
-        let mesh = target_part.mesh().clone();
-        let part_rev = target_part.revision;
-        (
-            feature_id,
-            mesh.vertices.len(),
-            mesh.triangle_count(),
-            aabb,
-            volume_m3,
-            mesh,
-            part_rev,
-        )
-    };
-
-    let warnings = if let Some(target_part) = state.parts.get(target_part_id) {
-        state.check_scale_sanity(target_part, &[], None, unit)
-    } else {
-        Vec::new()
-    };
-
-    state.send_gui_mesh(&mesh_clone);
-
-    if let Some(target_part) = state.parts.get(target_part_id) {
-        if !target_part.mesh().vertices.is_empty() {
-            let _ = state.physics_world.update_part_collider(target_part);
-        }
-    }
-
-    let mut resp = json!({
-        "part_id": target_part_id,
-        "target_part_id": target_part_id,
-        "feature_id": feature_id.to_string(),
-        "revision": part_rev,
-        "status": "union_applied",
-        "vertices_count": vertices_count,
-        "triangles_count": triangles_count,
-        "bounding_box": {
-            "min": scale_vec3(aabb.min, k_from_m),
-            "max": scale_vec3(aabb.max, k_from_m),
-            "dimensions": scale_vec3(aabb.dimensions(), k_from_m),
-        },
-        "volume": volume_m3 * k_from_m.powi(3),
-        "volume_m3": volume_m3,
-        "length_unit": unit.as_str(),
-        "units": unit.units_metadata(),
-        "warnings": warnings,
-    });
-    super::requirements::attach_auto_check_if_enabled(state, Some(target_part_id), &mut resp);
-    Ok(resp)
+    execute_boolean_op(BooleanOpKind::Union, args, state)
 }
 
 /// 23. `boolean_intersection`: Intersects tool_part with target_part using CSG intersection.
 pub fn boolean_intersection(args: &Value, state: &mut EngineState) -> Result<Value, ServerError> {
-    let target_part_id = args
-        .get("target_part_id")
-        .and_then(|v| v.as_str())
-        .ok_or_else(|| ServerError::InvalidArgument("Missing required argument 'target_part_id'".to_string()))?;
-
-    let tool_part_id = args
-        .get("tool_part_id")
-        .and_then(|v| v.as_str())
-        .ok_or_else(|| ServerError::InvalidArgument("Missing required argument 'tool_part_id'".to_string()))?;
-
-    if target_part_id == tool_part_id {
-        return Err(ServerError::InvalidArgument(
-            "target_part_id and tool_part_id must be different parts".to_string(),
-        ));
-    }
-
-    let unit = state.resolve_length_unit(args)?;
-    let k_from_m = unit.from_meters_factor();
-
-    let tool_mesh = {
-        let tool_part = state
-            .parts
-            .get(tool_part_id)
-            .ok_or_else(|| ServerError::PartNotFound(tool_part_id.to_string()))?;
-        tool_part.mesh().clone()
-    };
-
-    let (feature_id, vertices_count, triangles_count, aabb, volume_m3, mesh_clone, part_rev) = {
-        let target_part = state
-            .parts
-            .get_mut(target_part_id)
-            .ok_or_else(|| ServerError::PartNotFound(target_part_id.to_string()))?;
-
-        let prev_dag = target_part.dag.clone();
-        let prev_mesh = target_part.mesh.clone();
-        let prev_cached_mesh = target_part.cached_mesh.clone();
-        let prev_cached_settings = target_part.cached_settings.clone();
-        let prev_revision = target_part.revision;
-        target_part.ensure_imported_mesh_in_dag();
-        let feature_id = target_part.dag.add_feature(
-            FeatureOp::BooleanIntersectionMesh { tool_mesh },
-            None,
-        );
-        if let Err(e) = target_part.rebuild() {
-            target_part.dag = prev_dag;
-            target_part.mesh = prev_mesh;
-            target_part.cached_mesh = prev_cached_mesh;
-            target_part.cached_settings = prev_cached_settings;
-            target_part.revision = prev_revision;
-            return Err(ServerError::Cad(e));
-        }
-
-        let aabb = target_part.bounding_box();
-        let volume_m3 = target_part.volume();
-        let mesh = target_part.mesh().clone();
-        let part_rev = target_part.revision;
-        (
-            feature_id,
-            mesh.vertices.len(),
-            mesh.triangle_count(),
-            aabb,
-            volume_m3,
-            mesh,
-            part_rev,
-        )
-    };
-
-    let warnings = if let Some(target_part) = state.parts.get(target_part_id) {
-        state.check_scale_sanity(target_part, &[], None, unit)
-    } else {
-        Vec::new()
-    };
-
-    state.send_gui_mesh(&mesh_clone);
-
-    if let Some(target_part) = state.parts.get(target_part_id) {
-        if !target_part.mesh().vertices.is_empty() {
-            let _ = state.physics_world.update_part_collider(target_part);
-        }
-    }
-
-    let mut resp = json!({
-        "part_id": target_part_id,
-        "target_part_id": target_part_id,
-        "feature_id": feature_id.to_string(),
-        "revision": part_rev,
-        "status": "intersection_applied",
-        "vertices_count": vertices_count,
-        "triangles_count": triangles_count,
-        "bounding_box": {
-            "min": scale_vec3(aabb.min, k_from_m),
-            "max": scale_vec3(aabb.max, k_from_m),
-            "dimensions": scale_vec3(aabb.dimensions(), k_from_m),
-        },
-        "volume": volume_m3 * k_from_m.powi(3),
-        "volume_m3": volume_m3,
-        "length_unit": unit.as_str(),
-        "units": unit.units_metadata(),
-        "warnings": warnings,
-    });
-    super::requirements::attach_auto_check_if_enabled(state, Some(target_part_id), &mut resp);
-    Ok(resp)
+    execute_boolean_op(BooleanOpKind::Intersection, args, state)
 }
 
 /// 24. `transform_part`: Applies translation, rotation (RPY deg), and scale to a part's DAG.
@@ -4099,46 +4943,40 @@ pub fn transform_part(args: &Value, state: &mut EngineState) -> Result<Value, Se
 
 /// 25. `define_material`: Registers a new engineering material with physical and mechanical properties.
 pub fn define_material(args: &Value, state: &mut EngineState) -> Result<Value, ServerError> {
-    let id = args
-        .get("id")
-        .and_then(|v| v.as_str())
+    let id = parse_opt_str_strict(args, "id")?
         .ok_or_else(|| ServerError::InvalidArgument("Missing required argument 'id'".to_string()))?;
 
     if id.trim().is_empty() {
         return Err(ServerError::InvalidArgument("Material 'id' cannot be empty".to_string()));
     }
 
-    let young_modulus_gpa = args
-        .get("young_modulus_gpa")
-        .and_then(|v| v.as_f64())
-        .ok_or_else(|| ServerError::InvalidArgument("Missing required argument 'young_modulus_gpa'".to_string()))?;
+    let young_modulus_gpa = parse_opt_f64_strict(args, "young_modulus_gpa")?.ok_or_else(|| {
+        ServerError::InvalidArgument("Missing required argument 'young_modulus_gpa'".to_string())
+    })?;
 
     if young_modulus_gpa <= 0.0 || !young_modulus_gpa.is_finite() {
         return Err(ServerError::InvalidArgument("Young's modulus must be greater than zero".to_string()));
     }
 
-    let poisson_ratio = args
-        .get("poisson_ratio")
-        .and_then(|v| v.as_f64())
-        .ok_or_else(|| ServerError::InvalidArgument("Missing required argument 'poisson_ratio'".to_string()))?;
+    let poisson_ratio = parse_opt_f64_strict(args, "poisson_ratio")?.ok_or_else(|| {
+        ServerError::InvalidArgument("Missing required argument 'poisson_ratio'".to_string())
+    })?;
 
     if poisson_ratio <= 0.0 || poisson_ratio >= 0.5 || !poisson_ratio.is_finite() {
         return Err(ServerError::InvalidArgument("Poisson's ratio must be in range (0.0, 0.5)".to_string()));
     }
 
-    let yield_strength_mpa = args
-        .get("yield_strength_mpa")
-        .and_then(|v| v.as_f64())
-        .ok_or_else(|| ServerError::InvalidArgument("Missing required argument 'yield_strength_mpa'".to_string()))?;
+    let yield_strength_mpa = parse_opt_f64_strict(args, "yield_strength_mpa")?.ok_or_else(|| {
+        ServerError::InvalidArgument("Missing required argument 'yield_strength_mpa'".to_string())
+    })?;
 
     if yield_strength_mpa <= 0.0 || !yield_strength_mpa.is_finite() {
         return Err(ServerError::InvalidArgument("Yield strength must be greater than zero".to_string()));
     }
 
-    let density_kg_m3 = args
-        .get("density_kg_m3")
-        .and_then(|v| v.as_f64())
-        .ok_or_else(|| ServerError::InvalidArgument("Missing required argument 'density_kg_m3'".to_string()))?;
+    let density_kg_m3 = parse_opt_f64_strict(args, "density_kg_m3")?.ok_or_else(|| {
+        ServerError::InvalidArgument("Missing required argument 'density_kg_m3'".to_string())
+    })?;
 
     if density_kg_m3 <= 0.0 || !density_kg_m3.is_finite() {
         return Err(ServerError::InvalidArgument("Density must be greater than zero".to_string()));
@@ -7176,6 +8014,20 @@ mod tests {
         assert_eq!(hole_m_resp["length_unit"], "m");
         assert!((hole_m_resp["depth"].as_f64().unwrap() - 0.025).abs() < 1e-9);
         assert!((hole_m_resp["depth_m"].as_f64().unwrap() - 0.025).abs() < 1e-9);
+        let shaft_hb = state
+            .parts
+            .get("shaft_p2t35")
+            .unwrap()
+            .mesh
+            .faces
+            .iter()
+            .find(|f| f.role == "hole_bottom")
+            .expect("Blind hole in shaft_p2t35 must have hole_bottom");
+        assert!(
+            (shaft_hb.centroid[2] - 0.025).abs() < 1e-5,
+            "Blind hole from Z=+0.05m with normal [0,0,-1] and depth 0.025m must end at Z=+0.025m, got {}",
+            shaft_hb.centroid[2]
+        );
 
         // 4. cut_helical_groove: returns part_id, feature_id, revision, start_z, bounding_box, volume, volume_m3
         let groove_resp = cut_helical_groove(
@@ -9284,5 +10136,401 @@ mod tests {
         assert_eq!(ok_custom["quality_applied"], "custom");
         assert!(ok_custom["triangle_count"].as_u64().unwrap() > 0);
         assert_eq!(state.parts.get(pid).unwrap().revision, rev_before);
+    }
+
+    #[test]
+    fn test_opt03_manage_feature_update_part_and_clone_part() {
+        let mut state = EngineState::new().expect("EngineState init");
+
+        create_part(
+            &json!({
+                "part_id": "base_opt03",
+                "name": "Base Bracket",
+                "material": "aluminum_6061_t6"
+            }),
+            &mut state,
+        )
+        .unwrap();
+        let box_res = add_feature_primitive(
+            &json!({
+                "part_id": "base_opt03",
+                "primitive_type": "box",
+                "params": { "width": 40.0, "height": 20.0, "depth": 10.0 }
+            }),
+            &mut state,
+        )
+        .unwrap();
+        let box_feat_id = box_res["feature_id"].as_str().unwrap().to_string();
+
+        let hole_res = cut_hole(
+            &json!({
+                "part_id": "base_opt03",
+                "position": [0.0, 0.0, 5.0],
+                "normal": [0.0, 0.0, -1.0],
+                "radius": 4.0,
+                "through": true
+            }),
+            &mut state,
+        )
+        .unwrap();
+        let hole_feat_id = hole_res["feature_id"].as_str().unwrap().to_string();
+
+        // Run FEA so we can check STALE reporting on manage_feature and update_part
+        crate::tools::fea::run_fea_analysis(
+            &json!({
+                "part_id": "base_opt03",
+                "mesh_density": "coarse",
+                "fixed_faces": ["min_x"],
+                "applied_forces": [{ "face": "max_x", "force_vector": [0.0, 0.0, -100.0] }]
+            }),
+            &mut state,
+        )
+        .unwrap();
+
+        // 1. Suppressing base box with dependent hole must fail and rollback cleanly
+        let bad_suppress = manage_feature(
+            &json!({
+                "part_id": "base_opt03",
+                "feature_id": box_feat_id,
+                "action": "suppress"
+            }),
+            &mut state,
+        )
+        .unwrap_err();
+        assert_eq!(bad_suppress.to_error_body().code, "CAD_EVALUATION_ERROR");
+        assert!(state.parts["base_opt03"].dag.nodes[0].enabled);
+
+        // 2. Suppressing hole succeeds, bumps revision, marks FEA STALE
+        let sup_res = manage_feature(
+            &json!({
+                "part_id": "base_opt03",
+                "feature_id": hole_feat_id,
+                "action": "SUPPRESS"
+            }),
+            &mut state,
+        )
+        .unwrap();
+        assert_eq!(sup_res["status"], "feature_suppressed");
+        assert_eq!(sup_res["enabled"], false);
+        assert_eq!(sup_res["remaining_features"], 2);
+        assert_eq!(sup_res["fea_status"], "STALE");
+        assert_eq!(sup_res["revision"], 3);
+
+        // 3. Unsuppressing restores hole
+        let unsup_res = manage_feature(
+            &json!({
+                "part_id": "base_opt03",
+                "feature_id": hole_feat_id,
+                "action": "unsuppress"
+            }),
+            &mut state,
+        )
+        .unwrap();
+        assert_eq!(unsup_res["status"], "feature_unsuppressed");
+        assert_eq!(unsup_res["enabled"], true);
+        assert_eq!(unsup_res["revision"], 4);
+
+        // 4. Deleting hole succeeds; deleting base box with dependent hole would fail, so delete hole first
+        let del_res = manage_feature(
+            &json!({
+                "part_id": "base_opt03",
+                "feature_id": hole_feat_id,
+                "action": "delete"
+            }),
+            &mut state,
+        )
+        .unwrap();
+        assert_eq!(del_res["status"], "feature_deleted");
+        assert_eq!(del_res["remaining_features"], 1);
+        assert_eq!(del_res["revision"], 5);
+
+        // 5. update_part: requires at least one updatable field
+        let empty_upd = update_part(&json!({ "part_id": "base_opt03" }), &mut state).unwrap_err();
+        assert_eq!(empty_upd.to_error_body().code, "INVALID_ARGUMENT");
+
+        let upd_res = update_part(
+            &json!({
+                "part_id": "base_opt03",
+                "name": "Renamed Steel Bracket",
+                "material": "steel_structural_aisi1020",
+                "is_fixed": true
+            }),
+            &mut state,
+        )
+        .unwrap();
+        assert_eq!(upd_res["status"], "updated");
+        assert_eq!(upd_res["name"], "Renamed Steel Bracket");
+        assert_eq!(upd_res["material"], "steel_structural_aisi1020");
+        assert_eq!(upd_res["is_fixed"], true);
+        assert_eq!(upd_res["revision"], 6);
+        assert_eq!(upd_res["fea_status"], "STALE");
+        assert!(!state.physics_world.is_part_dynamic("base_opt03").unwrap());
+
+        // 6. clone_part with requirements & translation
+        crate::tools::requirements::set_requirements(
+            &json!({
+                "part_id": "base_opt03",
+                "requirements": [{ "id": "req_mass", "type": "mass_max", "kg": 1.0 }]
+            }),
+            &mut state,
+        )
+        .unwrap();
+
+        let clone_res = clone_part(
+            &json!({
+                "source_part_id": "base_opt03",
+                "translation": [100.0, 0.0, 0.0],
+                "is_fixed": false,
+                "copy_requirements": true
+            }),
+            &mut state,
+        )
+        .unwrap();
+        assert_eq!(clone_res["part_id"], "base_opt03_copy_1");
+        assert_eq!(clone_res["source_part_id"], "base_opt03");
+        assert_eq!(clone_res["revision"], 1);
+        assert_eq!(clone_res["is_fixed"], false);
+        assert!(state.physics_world.is_part_dynamic("base_opt03_copy_1").unwrap());
+        assert!(state.requirements.part_requirements.contains_key("base_opt03_copy_1"));
+        let min_x = clone_res["bounding_box"]["min"][0].as_f64().unwrap();
+        assert!((min_x - 80.0).abs() < 1e-3);
+    }
+
+    #[test]
+    fn test_opt05_stl_units_and_boolean_options() {
+        let mut state = EngineState::new().expect("EngineState init");
+
+        create_part(
+            &json!({ "part_id": "b_target", "name": "Target", "material": "aluminum_6061_t6" }),
+            &mut state,
+        )
+        .unwrap();
+        add_feature_primitive(
+            &json!({
+                "part_id": "b_target",
+                "primitive_type": "box",
+                "params": { "width": 20.0, "height": 20.0, "depth": 20.0 }
+            }),
+            &mut state,
+        )
+        .unwrap();
+
+        create_part(
+            &json!({ "part_id": "b_tool", "name": "Tool", "material": "aluminum_6061_t6" }),
+            &mut state,
+        )
+        .unwrap();
+        add_feature_primitive(
+            &json!({
+                "part_id": "b_tool",
+                "primitive_type": "box",
+                "params": { "width": 10.0, "height": 10.0, "depth": 10.0, "position": [10.0, 0.0, 0.0] }
+            }),
+            &mut state,
+        )
+        .unwrap();
+
+        // 1. Export STL in mm (default) -> file coordinates are 1000x larger, part.mesh stays in SI meters
+        let tmp_dir = std::env::temp_dir().join(format!("mcpcad_opt05_{}", Uuid::new_v4().simple()));
+        let stl_mm_path = tmp_dir.join("target_mm.stl");
+        let exp_mm = export_stl(
+            &json!({
+                "part_id": "b_target",
+                "filepath": stl_mm_path.to_str().unwrap(),
+                "binary": true
+            }),
+            &mut state,
+        )
+        .unwrap();
+        assert_eq!(exp_mm["stl_unit"], "mm");
+        let raw_mm_mesh = mcp_cad_core::import_stl_file(&stl_mm_path).unwrap();
+        let raw_mm_dims = raw_mm_mesh.bounding_box().dimensions();
+        assert!((raw_mm_dims[0] - 20.0).abs() < 1e-4);
+        assert!((state.parts["b_target"].bounding_box().dimensions()[0] - 0.02).abs() < 1e-6);
+
+        // 2. Import with stl_unit: "auto" -> detects max_extent=20 > 10 => applies "mm"
+        let imp_auto = import_stl(
+            &json!({
+                "filepath": stl_mm_path.to_str().unwrap(),
+                "part_id": "imp_auto_mm",
+                "stl_unit": "auto"
+            }),
+            &mut state,
+        )
+        .unwrap();
+        assert_eq!(imp_auto["stl_unit_applied"], "mm");
+        assert!((imp_auto["bounding_box"]["dimensions"][0].as_f64().unwrap() - 20.0).abs() < 1e-3);
+
+        // 3. Export STL in meters & import with stl_unit: "m"
+        let stl_m_path = tmp_dir.join("target_m.stl");
+        let exp_m = export_stl(
+            &json!({
+                "part_id": "b_target",
+                "filepath": stl_m_path.to_str().unwrap(),
+                "stl_unit": "m"
+            }),
+            &mut state,
+        )
+        .unwrap();
+        assert_eq!(exp_m["stl_unit"], "m");
+        let imp_m = import_stl(
+            &json!({
+                "filepath": stl_m_path.to_str().unwrap(),
+                "part_id": "imp_m",
+                "stl_unit": "m"
+            }),
+            &mut state,
+        )
+        .unwrap();
+        assert_eq!(imp_m["stl_unit_applied"], "m");
+        assert!((imp_m["bounding_box"]["dimensions"][0].as_f64().unwrap() - 20.0).abs() < 1e-3);
+
+        // 4. Boolean with new_part_id & keep_tool: false
+        let bool_res = boolean_difference(
+            &json!({
+                "target_part_id": "b_target",
+                "tool_part_id": "b_tool",
+                "new_part_id": "b_cut_out",
+                "keep_tool": false
+            }),
+            &mut state,
+        )
+        .unwrap();
+        assert_eq!(bool_res["part_id"], "b_cut_out");
+        assert_eq!(bool_res["target_part_id"], "b_target");
+        assert_eq!(bool_res["tool_part_id"], "b_tool");
+        assert_eq!(bool_res["keep_tool"], false);
+        assert_eq!(bool_res["deleted_tool"], true);
+        assert!(state.parts.contains_key("b_target"));
+        assert!(state.parts.contains_key("b_cut_out"));
+        assert!(!state.parts.contains_key("b_tool"));
+
+        let _ = std::fs::remove_dir_all(tmp_dir);
+    }
+
+    #[test]
+    fn test_p5_t133_t136_strict_modify_sculpt_subdivide_and_define_material() {
+        let mut state = EngineState::new().expect("EngineState init");
+
+        // P5-T136: define_material distinguishes missing/null vs wrong JSON type
+        let missing_err = define_material(&json!({}), &mut state).unwrap_err();
+        assert!(missing_err.to_string().contains("Missing required argument 'id'"));
+
+        let wrong_id_err = define_material(
+            &json!({
+                "id": 123,
+                "young_modulus_gpa": 200.0,
+                "poisson_ratio": 0.3,
+                "yield_strength_mpa": 400.0,
+                "density_kg_m3": 7850.0
+            }),
+            &mut state,
+        )
+        .unwrap_err();
+        let wrong_id_body = wrong_id_err.to_error_body();
+        assert_eq!(wrong_id_body.code, "INVALID_ARGUMENT");
+        assert_eq!(wrong_id_body.param.as_deref(), Some("id"));
+        assert!(wrong_id_err.to_string().contains("Invalid 'id': must be a string"));
+
+        let wrong_e_err = define_material(
+            &json!({
+                "id": "mat_136",
+                "young_modulus_gpa": "200.0",
+                "poisson_ratio": 0.3,
+                "yield_strength_mpa": 400.0,
+                "density_kg_m3": 7850.0
+            }),
+            &mut state,
+        )
+        .unwrap_err();
+        let wrong_e_body = wrong_e_err.to_error_body();
+        assert_eq!(wrong_e_body.code, "INVALID_ARGUMENT");
+        assert_eq!(wrong_e_body.param.as_deref(), Some("young_modulus_gpa"));
+        assert!(wrong_e_err
+            .to_string()
+            .contains("Invalid 'young_modulus_gpa': must be a finite number"));
+
+        // P5-T133: modify_feature strict validation for SubdivideMesh and SculptStroke
+        create_part(
+            &json!({ "part_id": "sculpt_133", "name": "Sculpt Part", "material": "aluminum_6061_t6" }),
+            &mut state,
+        )
+        .unwrap();
+        add_feature_primitive(
+            &json!({
+                "part_id": "sculpt_133",
+                "primitive_type": "box",
+                "params": { "width": 20.0, "height": 20.0, "depth": 20.0 }
+            }),
+            &mut state,
+        )
+        .unwrap();
+        let sub_res = subdivide_mesh(
+            &json!({ "part_id": "sculpt_133", "iterations": 1, "smooth_factor": 0.1 }),
+            &mut state,
+        )
+        .unwrap();
+        let sub_feat_id = sub_res["feature_id"].as_str().unwrap().to_string();
+
+        let stroke_res = sculpt_stroke(
+            &json!({
+                "part_id": "sculpt_133",
+                "radius": 5.0,
+                "strength": 0.5
+            }),
+            &mut state,
+        )
+        .unwrap();
+        let stroke_feat_id = stroke_res["feature_id"].as_str().unwrap().to_string();
+        let rev_before = state.parts["sculpt_133"].revision;
+
+        for bad_sub in [
+            json!({ "iterations": 0 }),
+            json!({ "iterations": 4 }),
+            json!({ "iterations": "2" }),
+            json!({ "smooth_factor": -0.1 }),
+            json!({ "smooth_factor": 1.5 }),
+            json!({ "smooth_factor": "0.5" }),
+        ] {
+            let err = modify_feature(
+                &json!({
+                    "part_id": "sculpt_133",
+                    "feature_id": sub_feat_id,
+                    "params": bad_sub
+                }),
+                &mut state,
+            )
+            .unwrap_err();
+            assert_eq!(err.to_error_body().code, "INVALID_ARGUMENT");
+            assert_eq!(state.parts["sculpt_133"].revision, rev_before);
+        }
+
+        for bad_stroke in [
+            json!({ "strength": -0.2 }),
+            json!({ "strength": 2.5 }),
+            json!({ "strength": "0.5" }),
+            json!({ "radial_count": 0 }),
+            json!({ "radial_count": 33 }),
+            json!({ "invert": "true" }),
+            json!({ "symmetry_x": 1 }),
+            json!({ "brush": "nonexistent_brush" }),
+            json!({ "falloff": "bad_falloff" }),
+            json!({ "dyntopo_mode": "bad_mode" }),
+            json!({ "dyntopo_detail_ratio": 0.0 }),
+            json!({ "dyntopo_split_factor": -1.0 }),
+            json!({ "dyntopo_collapse_factor": 0.0 }),
+        ] {
+            let err = modify_feature(
+                &json!({
+                    "part_id": "sculpt_133",
+                    "feature_id": stroke_feat_id,
+                    "params": bad_stroke
+                }),
+                &mut state,
+            )
+            .unwrap_err();
+            assert_eq!(err.to_error_body().code, "INVALID_ARGUMENT");
+            assert_eq!(state.parts["sculpt_133"].revision, rev_before);
+        }
     }
 }

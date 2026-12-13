@@ -141,8 +141,8 @@ async fn test_mcp_tools_list() {
         .as_array()
         .expect("tools must be an array");
 
-    // Must declare all 45 tools
-    assert_eq!(tools.len(), 45, "Server must expose exactly 45 MCP tools");
+    // Must declare all 63 tools
+    assert_eq!(tools.len(), 63, "Server must expose exactly 63 MCP tools");
 
     let expected_tools = [
         "create_part",
@@ -190,6 +190,24 @@ async fn test_mcp_tools_list() {
         "query_simulation_frame",
         "sculpt_stroke",
         "subdivide_mesh",
+        "manage_feature",
+        "update_part",
+        "clone_part",
+        "manage_joint",
+        "reset_physics_state",
+        "clear_scene",
+        "extrude_sketch",
+        "linear_pattern",
+        "circular_pattern",
+        "mirror_part",
+        "mate_parts",
+        "measure_distance",
+        "fillet_edges",
+        "chamfer_edges",
+        "shell_part",
+        "export_step",
+        "export_3mf",
+        "export_glb",
     ];
 
     let mut found_names = HashSet::new();
@@ -2751,7 +2769,7 @@ async fn test_bug015_create_joint_and_create_part_schema_contract() {
     })).await;
 
     let tools = list_resp["result"]["tools"].as_array().unwrap();
-    assert_eq!(tools.len(), 45, "tools/list must expose all 45 MCP tools");
+    assert_eq!(tools.len(), 63, "tools/list must expose all 63 MCP tools");
 
     let create_part_tool = tools.iter().find(|t| t["name"] == "create_part").unwrap();
     assert!(
@@ -4912,7 +4930,7 @@ async fn test_mcp_p2_t10_initialize_instructions_and_tool_descriptions_contract(
     let tools = list_resp["result"]["tools"]
         .as_array()
         .expect("tools must be an array");
-    assert_eq!(tools.len(), 45);
+    assert_eq!(tools.len(), 63);
 
     for tool in tools {
         let name = tool["name"].as_str().unwrap();
@@ -9210,11 +9228,11 @@ async fn test_mcp_p2_t32_feature_tree_validate_mesh_and_metrics_gravity_scaling(
     assert_eq!(metrics_mm["current_metrics"]["joints_count"], 0);
     assert_eq!(metrics_mm["current_metrics"]["physics"]["joints_count"], 0);
     assert_eq!(
-        metrics_mm["current_metrics"]["physics"]["gravity"][1].as_f64().unwrap(),
+        metrics_mm["current_metrics"]["physics"]["gravity"][2].as_f64().unwrap(),
         -9810.0
     );
     assert_eq!(
-        metrics_mm["current_metrics"]["physics"]["gravity_m_s2"][1].as_f64().unwrap(),
+        metrics_mm["current_metrics"]["physics"]["gravity_m_s2"][2].as_f64().unwrap(),
         -9.81
     );
 
@@ -9238,11 +9256,11 @@ async fn test_mcp_p2_t32_feature_tree_validate_mesh_and_metrics_gravity_scaling(
     let metrics_m = parse_content(&metrics_m_resp);
     assert_eq!(metrics_m["length_unit"], "m");
     assert_eq!(
-        metrics_m["current_metrics"]["physics"]["gravity"][1].as_f64().unwrap(),
+        metrics_m["current_metrics"]["physics"]["gravity"][2].as_f64().unwrap(),
         -9.81
     );
     assert_eq!(
-        metrics_m["current_metrics"]["physics"]["gravity_m_s2"][1].as_f64().unwrap(),
+        metrics_m["current_metrics"]["physics"]["gravity_m_s2"][2].as_f64().unwrap(),
         -9.81
     );
 }
@@ -9866,8 +9884,8 @@ async fn test_mcp_p2_t36_optimize_feature_tree_dag_scaling_delete_part_id_and_gr
     .await;
     assert_ne!(sim_mm_resp["result"]["isError"], json!(true));
     let sim_mm = parse_content(&sim_mm_resp);
-    assert_eq!(sim_mm["current_metrics"]["physics"]["gravity"][1].as_f64().unwrap(), -9810.0);
-    assert_eq!(sim_mm["current_metrics"]["physics"]["gravity_m_s2"][1].as_f64().unwrap(), -9.81);
+    assert_eq!(sim_mm["current_metrics"]["physics"]["gravity"][2].as_f64().unwrap(), -9810.0);
+    assert_eq!(sim_mm["current_metrics"]["physics"]["gravity_m_s2"][2].as_f64().unwrap(), -9.81);
 
     // 5. Verify delete_part returns status, part_id, and deleted_part_id
     let del_resp = rpc_call(
@@ -10002,7 +10020,8 @@ async fn test_mcp_p3_t6_get_part_load_cases_contract() {
                 "name": "run_physics_simulation",
                 "arguments": {
                     "duration_seconds": 0.4,
-                    "step_size_ms": 5.0
+                    "step_size_ms": 5.0,
+                    "gravity": [0.0, -9.81, 0.0]
                 }
             }
         }),
@@ -15411,4 +15430,381 @@ async fn test_mcp_p5_t124_sculpt_stroke_and_subdivide_mesh_strict_validation_con
     .await;
     assert_ne!(stroke_ok["result"]["isError"], json!(true), "stroke_ok={stroke_ok:?}");
     assert_eq!(parse_content(&stroke_ok)["part_id"], pid);
+}
+
+#[tokio::test]
+async fn test_opt01_skill_and_docs_match_tools_list() {
+    let state = EngineState::new()
+        .expect("EngineState initialization failed")
+        .into_shared();
+    let list_resp = rpc_call(
+        &state,
+        json!({ "jsonrpc": "2.0", "id": 13001, "method": "tools/list" }),
+    )
+    .await;
+    let tools = list_resp["result"]["tools"]
+        .as_array()
+        .expect("tools/list must return an array");
+    assert_eq!(tools.len(), 63, "Server must expose 63 tools");
+
+    let repo_root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .unwrap()
+        .parent()
+        .unwrap();
+    let skill_md = std::fs::read_to_string(repo_root.join("SKILL.md"))
+        .expect("SKILL.md must exist at repo root");
+    let agent_guide_md = std::fs::read_to_string(repo_root.join("docs/AGENT_GUIDE.md"))
+        .expect("docs/AGENT_GUIDE.md must exist");
+    let readme_md = std::fs::read_to_string(repo_root.join("README.md"))
+        .expect("README.md must exist at repo root");
+
+    assert!(
+        skill_md.contains("63 tools"),
+        "SKILL.md must declare 63 tools"
+    );
+
+    for tool in tools {
+        let name = tool["name"].as_str().expect("tool name must be string");
+        assert!(
+            skill_md.contains(name),
+            "SKILL.md is missing documented MCP tool '{name}'"
+        );
+        assert!(
+            readme_md.contains(name),
+            "README.md is missing documented MCP tool '{name}'"
+        );
+    }
+
+    let add_prim = tools
+        .iter()
+        .find(|t| t["name"] == "add_feature_primitive")
+        .expect("add_feature_primitive tool missing");
+    let prim_enum = add_prim["inputSchema"]["properties"]["primitive_type"]["enum"]
+        .as_array()
+        .expect("primitive_type must be an enum array");
+    assert_eq!(prim_enum.len(), 12, "Expected 12 primitives in schema");
+    for prim in prim_enum {
+        let p = prim.as_str().unwrap();
+        assert!(
+            skill_md.contains(p),
+            "SKILL.md missing primitive_type '{p}'"
+        );
+        assert!(
+            agent_guide_md.contains(p),
+            "docs/AGENT_GUIDE.md missing primitive_type '{p}'"
+        );
+    }
+
+    let apply_recipe_tool = tools
+        .iter()
+        .find(|t| t["name"] == "apply_recipe")
+        .expect("apply_recipe tool missing");
+    let recipe_enum = apply_recipe_tool["inputSchema"]["properties"]["recipe"]["enum"]
+        .as_array()
+        .expect("recipe must be an enum array");
+    assert_eq!(recipe_enum.len(), 4, "Expected 4 recipes in schema");
+    for recipe in recipe_enum {
+        let r = recipe.as_str().unwrap();
+        assert!(
+            skill_md.contains(r),
+            "SKILL.md missing apply_recipe option '{r}'"
+        );
+    }
+}
+
+#[tokio::test]
+async fn test_waves_1_to_4_new_tools_jsonrpc_contract() {
+    let state = EngineState::new()
+        .expect("EngineState initialization failed")
+        .into_shared();
+    let mut rpc_id = 14000i64;
+    let mut call = |name: &str, arguments: Value| {
+        rpc_id += 1;
+        let id = rpc_id;
+        let st = state.clone();
+        let tool_name = name.to_string();
+        async move {
+            let resp = rpc_call(
+                &st,
+                json!({
+                    "jsonrpc": "2.0",
+                    "id": id,
+                    "method": "tools/call",
+                    "params": { "name": tool_name, "arguments": arguments }
+                }),
+            )
+            .await;
+            assert_ne!(
+                resp["result"]["isError"],
+                json!(true),
+                "Tool '{tool_name}' failed unexpectedly: {resp:?}"
+            );
+            parse_content(&resp)
+        }
+    };
+
+    // Wave 2: extrude_sketch (L-bracket with hole & corner fillet)
+    call(
+        "create_part",
+        json!({ "part_id": "w_bracket", "name": "L-Bracket", "material": "aluminum_6061_t6" }),
+    )
+    .await;
+    let ext = call(
+        "extrude_sketch",
+        json!({
+            "part_id": "w_bracket",
+            "profile": [[0.0, 0.0], [60.0, 0.0], [60.0, 15.0], [15.0, 15.0], [15.0, 50.0], [0.0, 50.0]],
+            "holes": [[[7.5, 7.5], [10.5, 7.5], [10.5, 10.5], [7.5, 10.5]]],
+            "depth": 20.0,
+            "corner_fillet_radius": 2.0,
+            "plane": "xy",
+            "centered": true
+        }),
+    )
+    .await;
+    assert_eq!(ext["part_id"], "w_bracket");
+
+    // Wave 4: fillet_edges, chamfer_edges, shell_part, export_step, export_3mf, export_glb
+    call(
+        "create_part",
+        json!({ "part_id": "w_box", "name": "Box", "material": "steel_structural_aisi1020" }),
+    )
+    .await;
+    let _ = call(
+        "add_feature_primitive",
+        json!({ "part_id": "w_box", "primitive_type": "box", "params": { "width": 40.0, "height": 40.0, "depth": 40.0 } }),
+    )
+    .await;
+    let cloned = call(
+        "clone_part",
+        json!({ "source_part_id": "w_box", "new_part_id": "w_box_shell", "name": "Box Shell" }),
+    )
+    .await;
+    assert_eq!(cloned["part_id"], "w_box_shell");
+    call(
+        "shell_part",
+        json!({ "part_id": "w_box_shell", "wall_thickness": 2.0, "open_faces": ["max_z"] }),
+    )
+    .await;
+
+    let box_hole = call(
+        "cut_hole",
+        json!({ "part_id": "w_box", "position": [-12.0, 0.0, 0.0], "normal": [0.0, 0.0, 1.0], "radius": 2.0, "through": true }),
+    )
+    .await;
+    let hole_feat_id = box_hole["feature_id"]
+        .as_str()
+        .expect("cut_hole must return feature_id")
+        .to_string();
+
+    let chamfered = call(
+        "chamfer_edges",
+        json!({ "part_id": "w_box", "distance": 1.5 }),
+    )
+    .await;
+    assert_eq!(chamfered["part_id"], "w_box");
+
+    call(
+        "create_part",
+        json!({ "part_id": "w_box_fillet", "name": "Fillet Box", "material": "aluminum_6061_t6" }),
+    )
+    .await;
+    call(
+        "add_feature_primitive",
+        json!({ "part_id": "w_box_fillet", "primitive_type": "box", "params": { "width": 30.0, "height": 30.0, "depth": 30.0 } }),
+    )
+    .await;
+    let filleted = call(
+        "fillet_edges",
+        json!({ "part_id": "w_box_fillet", "radius": 1.5 }),
+    )
+    .await;
+    assert_eq!(filleted["part_id"], "w_box_fillet");
+
+    // Wave 1: update_part, manage_feature, manage_joint, reset_physics_state
+    let upd = call(
+        "update_part",
+        json!({ "part_id": "w_box", "name": "Updated Box", "is_fixed": true }),
+    )
+    .await;
+    assert_eq!(upd["name"], "Updated Box");
+    assert_eq!(upd["is_fixed"], true);
+
+    call(
+        "manage_feature",
+        json!({ "part_id": "w_box", "action": "suppress", "feature_id": hole_feat_id }),
+    )
+    .await;
+    call(
+        "manage_feature",
+        json!({ "part_id": "w_box", "action": "unsuppress", "feature_id": hole_feat_id }),
+    )
+    .await;
+
+    // Wave 2: linear_pattern, circular_pattern, mirror_part, mate_parts, measure_distance, capture_viewport
+    call(
+        "linear_pattern",
+        json!({ "part_id": "w_box", "feature_id": hole_feat_id, "direction": [0.0, 1.0, 0.0], "count": 2, "spacing": 8.0 }),
+    )
+    .await;
+    call(
+        "circular_pattern",
+        json!({ "part_id": "w_box", "feature_id": hole_feat_id, "axis_origin": [0.0, 0.0, 0.0], "axis_direction": [0.0, 0.0, 1.0], "count": 4, "total_angle_deg": 360.0 }),
+    )
+    .await;
+    call(
+        "mirror_part",
+        json!({ "part_id": "w_box", "plane": "yz", "new_part_id": "w_box_mir", "keep_original": true }),
+    )
+    .await;
+    // Wave 2/3/1: clean mate_parts, measure_distance, multi-part FEA, capture_viewport, joints
+    call(
+        "create_part",
+        json!({ "part_id": "w_mate_a", "name": "Mate A", "material": "aluminum_6061_t6", "is_fixed": true }),
+    )
+    .await;
+    call(
+        "add_feature_primitive",
+        json!({ "part_id": "w_mate_a", "primitive_type": "box", "params": { "width": 40.0, "height": 40.0, "depth": 40.0 } }),
+    )
+    .await;
+    call(
+        "create_part",
+        json!({ "part_id": "w_mate_b", "name": "Mate B", "material": "aluminum_6061_t6" }),
+    )
+    .await;
+    call(
+        "add_feature_primitive",
+        json!({ "part_id": "w_mate_b", "primitive_type": "box", "params": { "width": 40.0, "height": 40.0, "depth": 40.0 } }),
+    )
+    .await;
+
+    let mated = call(
+        "mate_parts",
+        json!({
+            "moving_part_id": "w_mate_b",
+            "moving_face": "min_x",
+            "target_part_id": "w_mate_a",
+            "target_face": "max_x",
+            "mate_type": "coincident",
+            "offset": 5.0
+        }),
+    )
+    .await;
+    assert_eq!(mated["moving_part_id"], "w_mate_b");
+
+    let measured = call(
+        "measure_distance",
+        json!({
+            "part_a": "w_mate_a",
+            "part_b": "w_mate_b",
+            "face_a": "max_x",
+            "face_b": "min_x"
+        }),
+    )
+    .await;
+    assert!(measured["min_surface_distance"].as_f64().is_some());
+
+    let view = call(
+        "capture_viewport",
+        json!({
+            "layout": "multiview_2x2",
+            "clip_plane": { "origin": [0.0, 0.0, 0.0], "normal": [0.0, 0.0, 1.0] },
+            "show_annotations": true,
+            "width": 320,
+            "height": 240
+        }),
+    )
+    .await;
+    assert_eq!(view["layout"], "multiview_2x2");
+    assert_eq!(view["clip_plane_applied"], true);
+    assert_eq!(view["show_annotations"], true);
+
+    // Wave 3: Multi-part static FEA with tied_contacts
+    call(
+        "mate_parts",
+        json!({
+            "moving_part_id": "w_mate_b",
+            "moving_face": "min_x",
+            "target_part_id": "w_mate_a",
+            "target_face": "max_x",
+            "mate_type": "coincident"
+        }),
+    )
+    .await;
+    let mp_fea = call(
+        "run_fea_analysis",
+        json!({
+            "part_ids": ["w_mate_a", "w_mate_b"],
+            "tied_contacts": [{ "part_a": "w_mate_a", "face_a": "max_x", "part_b": "w_mate_b", "face_b": "min_x", "tolerance": 2.0 }],
+            "fixed": [{ "part_id": "w_mate_a", "face": "min_x" }],
+            "loads": [{ "part_id": "w_mate_b", "face": "max_x", "force": [0.0, 0.0, -500.0] }],
+            "mesh_density": "coarse",
+            "accuracy_mode": "fast"
+        }),
+    )
+    .await;
+    assert!(mp_fea["max_von_mises_mpa"].as_f64().is_some());
+
+    // Wave 1: joints & reset_physics_state
+    call(
+        "create_joint",
+        json!({ "joint_id": "j_w1", "joint_type": "revolute", "part_a": "ground", "part_b": "w_mate_b" }),
+    )
+    .await;
+    call(
+        "manage_joint",
+        json!({ "joint_id": "j_w1", "action": "modify", "params": { "limits": [-30.0, 30.0], "limits_unit": "deg" } }),
+    )
+    .await;
+    call(
+        "run_physics_simulation",
+        json!({ "duration_seconds": 0.05, "step_size_ms": 10.0 }),
+    )
+    .await;
+    call("reset_physics_state", json!({})).await;
+    call(
+        "manage_joint",
+        json!({ "joint_id": "j_w1", "action": "delete" }),
+    )
+    .await;
+
+    // Wave 4: Industrial exports (STEP, 3MF, GLB)
+    let tmp_dir = std::env::temp_dir().join(format!("mcpcad_w4_exp_{}", uuid::Uuid::new_v4().simple()));
+    std::fs::create_dir_all(&tmp_dir).unwrap();
+    let step_path = tmp_dir.join("bracket.step");
+    let threemf_path = tmp_dir.join("scene.3mf");
+    let glb_path = tmp_dir.join("bracket.glb");
+
+    let step_res = call(
+        "export_step",
+        json!({ "part_id": "w_bracket", "filepath": step_path.to_str().unwrap() }),
+    )
+    .await;
+    assert_eq!(step_res["status"], "exported");
+    assert!(step_path.exists());
+
+    let threemf_res = call(
+        "export_3mf",
+        json!({ "filepath": threemf_path.to_str().unwrap() }),
+    )
+    .await;
+    assert_eq!(threemf_res["status"], "exported");
+    assert!(threemf_path.exists());
+
+    let glb_res = call(
+        "export_glb",
+        json!({ "part_id": "w_bracket", "filepath": glb_path.to_str().unwrap() }),
+    )
+    .await;
+    assert_eq!(glb_res["status"], "exported");
+    assert!(glb_path.exists());
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+
+    // Wave 1: clear_scene
+    let cleared = call("clear_scene", json!({})).await;
+    assert_eq!(cleared["status"], "cleared");
+    let listed = call("list_parts", json!({})).await;
+    assert_eq!(listed["parts"].as_array().unwrap().len(), 0);
 }

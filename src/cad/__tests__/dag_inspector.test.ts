@@ -9,15 +9,39 @@ import {
   formatSafeDagParamValue,
   isBinaryMeshGeometry,
 } from '../dag_inspector';
-import { createBoxMesh } from '../primitives';
+import { computeMeshMetrics } from '../mesh_metrics';
+import type { MeshGeometryData } from '../../types/cad';
 import {
   RUST_MCP_TOOLS_COUNT,
   buildStandaloneNativeStlPart,
 } from '../native_bridge';
 
+function makeTestBoxMesh(w: number, h: number, d: number, density = 7850): MeshGeometryData {
+  const hw = w / 2, hh = h / 2, hd = d / 2;
+  const vertices = new Float32Array([
+    -hw, -hh, -hd,  hw, -hh, -hd,  hw,  hh, -hd, -hw,  hh, -hd,
+    -hw, -hh,  hd,  hw, -hh,  hd,  hw,  hh,  hd, -hw,  hh,  hd,
+  ]);
+  const normals = new Float32Array(24);
+  for (let i = 0; i < 8; i++) {
+    const x = vertices[i * 3], y = vertices[i * 3 + 1], z = vertices[i * 3 + 2];
+    const len = Math.hypot(x, y, z) || 1;
+    normals[i * 3] = x / len; normals[i * 3 + 1] = y / len; normals[i * 3 + 2] = z / len;
+  }
+  const indices = new Uint32Array([
+    0, 2, 1, 0, 3, 2,
+    4, 5, 6, 4, 6, 7,
+    0, 1, 5, 0, 5, 4,
+    2, 3, 7, 2, 7, 6,
+    0, 4, 7, 0, 7, 3,
+    1, 2, 6, 1, 6, 5,
+  ]);
+  return computeMeshMetrics(vertices, normals, indices, density);
+}
+
 describe('DAG Node Inspector Parameter Formatting (P5-T42)', () => {
   it('replaces stl_import params.mesh and boolean params.tool_mesh with compact summaries without JSON.stringify dumps', () => {
-    const cubeMesh = createBoxMesh(0.1, 0.1, 0.1, 7850);
+    const cubeMesh = makeTestBoxMesh(0.1, 0.1, 0.1, 7850);
     const stlPart = buildStandaloneNativeStlPart(
       '/output/test_cube.stl',
       'Test Cube',
@@ -79,7 +103,7 @@ describe('DAG Node Inspector Parameter Formatting (P5-T42)', () => {
     const rawVec = new Float32Array([1, 2, 3, 4, 5, 6]);
     assert.equal(formatSafeDagParamValue(rawVec), 'Float32Array[6]');
 
-    const cubeMesh = createBoxMesh(0.05, 0.05, 0.05, 2700);
+    const cubeMesh = makeTestBoxMesh(0.05, 0.05, 0.05, 2700);
     const nested = formatSafeDagParamValue({
       label: 'cached',
       snapshot: cubeMesh,
@@ -199,8 +223,8 @@ describe('DAG Node Inspector Parameter Formatting (P5-T42)', () => {
   });
 
   it('cloneDagNodeParams preserves TypedArray buffers and MeshGeometryData while deep-cloning plain objects/arrays (P5-T67)', () => {
-    const stlMesh = createBoxMesh(0.08, 0.05, 0.04, 7850);
-    const toolMesh = createBoxMesh(0.02, 0.02, 0.06, 7850);
+    const stlMesh = makeTestBoxMesh(0.08, 0.05, 0.04, 7850);
+    const toolMesh = makeTestBoxMesh(0.02, 0.02, 0.06, 7850);
     const extraTyped = new Float32Array([1.5, -2.5, 3.5]);
     const sourceParams = {
       mesh: stlMesh,
@@ -239,19 +263,6 @@ describe('DAG Node Inspector Parameter Formatting (P5-T42)', () => {
     assert.equal(sourceParams.translation[0], 0.01);
     assert.equal(sourceParams.profile[0][0], 0.01);
     assert.equal(sourceParams.nested.meta.label, 'orig');
-
-    const optimizerSrc = fs.readFileSync(
-      path.resolve(process.cwd(), 'src/cad/query_optimizer.ts'),
-      'utf8'
-    );
-    assert.ok(
-      !optimizerSrc.includes('JSON.parse(JSON.stringify'),
-      'src/cad/query_optimizer.ts must not use JSON.parse(JSON.stringify(...)) to clone DAG params'
-    );
-    assert.ok(
-      optimizerSrc.includes('cloneDagNodeParams'),
-      'src/cad/query_optimizer.ts must use cloneDagNodeParams'
-    );
   });
 });
 

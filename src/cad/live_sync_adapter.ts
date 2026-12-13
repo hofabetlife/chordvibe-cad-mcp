@@ -10,9 +10,7 @@ import type {
 } from '../types/cad.ts';
 import {
   DEFAULT_MATERIALS,
-  normalizeMaterialSpec,
   resolveMaterialAlias,
-  validateMaterialSpec,
 } from './materials.ts';
 
 export const MCP_LIVE_PRESET_ID = '__mcp_live__';
@@ -300,6 +298,120 @@ export function upsertMaterialsList(
   return changed ? next : (existing as MaterialSpec[]);
 }
 
+function finitePositiveOr(
+  raw: unknown,
+  fallback: number,
+  minValue = 1e-12
+): number {
+  const num = Number(raw);
+  return Number.isFinite(num) && num >= minValue ? num : fallback;
+}
+
+function finiteNonNegativeOr(raw: unknown, fallback: number): number {
+  const num = Number(raw);
+  return Number.isFinite(num) && num >= 0 ? num : fallback;
+}
+
+function buildDirectMaterialSpec(params: {
+  id: string;
+  name: string;
+  category: MaterialSpec['category'];
+  info: LiveMaterialInfo;
+  fallback?: MaterialSpec;
+  preserveFallbackNonlinear?: boolean;
+}): MaterialSpec {
+  const { id, name, category, info, fallback, preserveFallbackNonlinear } = params;
+  const density = finitePositiveOr(
+    info.density_kg_m3,
+    fallback?.density ?? 7850,
+    1e-6
+  );
+  const youngsModulus =
+    finitePositiveOr(
+      Number(info.youngs_modulus_gpa) * 1e9,
+      fallback?.youngsModulus ?? 205e9,
+      1e3
+    );
+  const rawNu = Number(info.poissons_ratio);
+  const poissonsRatio =
+    Number.isFinite(rawNu) && rawNu > 0 && rawNu < 0.5
+      ? rawNu
+      : fallback?.poissonsRatio ?? 0.29;
+  const yieldStrength = finitePositiveOr(
+    Number(info.yield_strength_mpa) * 1e6,
+    fallback?.yieldStrength ?? 350e6,
+    1e3
+  );
+  const failureMode: MaterialFailureMode =
+    normalizeLiveFailureMode(info.failure_mode) ??
+    fallback?.failureMode ??
+    'ductile';
+
+  const defaultUlt =
+    failureMode === 'brittle' ? yieldStrength : yieldStrength * 1.35;
+  const defaultHardening =
+    failureMode === 'brittle' ? 0 : youngsModulus * 0.008;
+  const defaultStrain = failureMode === 'brittle' ? 0.002 : 0.16;
+  const defaultEnergy = failureMode === 'brittle' ? 50 : 20_000;
+  const defaultFriction = 0.25;
+
+  const ultimateStrengthPa = Math.max(
+    yieldStrength,
+    finitePositiveOr(
+      info.ultimate_strength_pa,
+      preserveFallbackNonlinear && fallback
+        ? fallback.ultimateStrengthPa
+        : defaultUlt,
+      yieldStrength
+    )
+  );
+  const hardeningModulusPa = finiteNonNegativeOr(
+    info.hardening_modulus_pa,
+    preserveFallbackNonlinear && fallback
+      ? fallback.hardeningModulusPa
+      : defaultHardening
+  );
+  const fractureStrain = finitePositiveOr(
+    info.fracture_strain,
+    preserveFallbackNonlinear && fallback
+      ? fallback.fractureStrain
+      : defaultStrain,
+    1e-6
+  );
+  const fractureEnergyJM2 = finitePositiveOr(
+    info.fracture_energy_j_m2,
+    preserveFallbackNonlinear && fallback
+      ? fallback.fractureEnergyJM2
+      : defaultEnergy,
+    1e-6
+  );
+  const frictionCoeff = finiteNonNegativeOr(
+    info.friction_coeff,
+    preserveFallbackNonlinear && fallback
+      ? fallback.frictionCoeff
+      : defaultFriction
+  );
+
+  return {
+    id,
+    name,
+    category,
+    density,
+    youngsModulus,
+    poissonsRatio,
+    yieldStrength,
+    ultimateStrengthPa,
+    hardeningModulusPa,
+    fractureStrain,
+    fractureEnergyJM2,
+    frictionCoeff,
+    failureMode,
+    colorHex: fallback?.colorHex ?? '#7a8a9e',
+    roughness: fallback?.roughness ?? 0.32,
+    metalness: fallback?.metalness ?? 0.8,
+  };
+}
+
 export function mapRustMaterialToWebStudio(
   info: LiveMaterialInfo | undefined | null,
   existingMaterials: readonly MaterialSpec[] = DEFAULT_MATERIALS
@@ -332,44 +444,14 @@ export function mapRustMaterialToWebStudio(
       materialNumbersMatch(incomingE, existing.youngsModulus) &&
       materialNumbersMatch(incomingYield, existing.yieldStrength);
 
-    const updatedMaterial = normalizeMaterialSpec({
+    const updatedMaterial = buildDirectMaterialSpec({
       id: existing.id,
       name: existing.category === 'Custom' ? info.name : existing.name,
       category: existing.category,
-      density_kg_m3: info.density_kg_m3,
-      youngs_modulus_gpa: info.youngs_modulus_gpa,
-      poissons_ratio: info.poissons_ratio,
-      yield_strength_mpa: info.yield_strength_mpa,
-      ultimate_strength_pa:
-        info.ultimate_strength_pa ??
-        (preserveExistingPhase5Fallbacks
-          ? existing.ultimateStrengthPa
-          : undefined),
-      hardening_modulus_pa:
-        info.hardening_modulus_pa ??
-        (preserveExistingPhase5Fallbacks
-          ? existing.hardeningModulusPa
-          : undefined),
-      fracture_strain:
-        info.fracture_strain ??
-        (preserveExistingPhase5Fallbacks ? existing.fractureStrain : undefined),
-      fracture_energy_j_m2:
-        info.fracture_energy_j_m2 ??
-        (preserveExistingPhase5Fallbacks
-          ? existing.fractureEnergyJM2
-          : undefined),
-      friction_coeff:
-        info.friction_coeff ??
-        (preserveExistingPhase5Fallbacks ? existing.frictionCoeff : undefined),
-      failure_mode: info.failure_mode,
-      colorHex: existing.colorHex,
-      roughness: existing.roughness,
-      metalness: existing.metalness,
+      info,
+      fallback: existing,
+      preserveFallbackNonlinear: preserveExistingPhase5Fallbacks,
     });
-
-    if (!validateMaterialSpec(updatedMaterial).valid) {
-      return { materialId: existing.id };
-    }
 
     return {
       materialId: existing.id,
@@ -377,20 +459,11 @@ export function mapRustMaterialToWebStudio(
     };
   }
 
-  const customMaterial = normalizeMaterialSpec({
+  const customMaterial = buildDirectMaterialSpec({
     id: normalizedId,
     name: info.name,
     category: 'Custom',
-    density_kg_m3: info.density_kg_m3,
-    youngs_modulus_gpa: info.youngs_modulus_gpa,
-    poissons_ratio: info.poissons_ratio,
-    yield_strength_mpa: info.yield_strength_mpa,
-    ultimate_strength_pa: info.ultimate_strength_pa,
-    hardening_modulus_pa: info.hardening_modulus_pa,
-    fracture_strain: info.fracture_strain,
-    fracture_energy_j_m2: info.fracture_energy_j_m2,
-    friction_coeff: info.friction_coeff,
-    failure_mode: info.failure_mode,
+    info,
   });
 
   return {

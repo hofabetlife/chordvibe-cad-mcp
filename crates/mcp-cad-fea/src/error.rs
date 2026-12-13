@@ -42,6 +42,17 @@ pub enum FeaError {
         tolerance: f64,
     },
 
+    /// Raised when the nonlinear Newton-Raphson solver fails to converge.
+    #[error("Nonlinear Newton-Raphson solver failed to converge after {iterations} iterations with residual {residual:e} (tolerance: {tolerance:e})")]
+    NewtonConvergenceFailed {
+        /// Number of iterations executed
+        iterations: usize,
+        /// Final residual norm
+        residual: f64,
+        /// Target convergence tolerance
+        tolerance: f64,
+    },
+
     /// Raised when a referenced node index is out of bounds.
     #[error("Node index {node_id} out of bounds (total nodes: {total_nodes})")]
     NodeOutOfBounds {

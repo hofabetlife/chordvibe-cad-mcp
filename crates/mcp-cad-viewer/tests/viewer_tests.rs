@@ -75,33 +75,33 @@ fn test_camera_preset_matrices() {
         );
     }
 
-    // Specific preset verification: Isometric view eye symmetry
+    // Specific preset verification: Isometric view eye symmetry in Z-up (+X, -Y, +Z)
     camera.apply_preset(CameraPreset::Isometric);
     let iso_eye = camera.eye_position();
     assert!(
-        (iso_eye[0] - iso_eye[1]).abs() < 1e-4,
-        "Isometric X and Y eye coordinates should match: {:?}",
+        (iso_eye[0] + iso_eye[1]).abs() < 1e-4,
+        "Isometric X and -Y eye coordinates should match: {:?}",
         iso_eye
     );
     assert!(
-        (iso_eye[1] - iso_eye[2]).abs() < 1e-4,
-        "Isometric Y and Z eye coordinates should match: {:?}",
+        (iso_eye[0] - iso_eye[2]).abs() < 1e-4,
+        "Isometric X and Z eye coordinates should match: {:?}",
         iso_eye
     );
 
-    // Specific preset verification: Front view eye on +Z
+    // Specific preset verification: Front view eye on -Y (Z-up)
     camera.apply_preset(CameraPreset::Front);
     let front_eye = camera.eye_position();
     assert!(front_eye[0].abs() < 1e-5);
-    assert!(front_eye[1].abs() < 1e-5);
-    assert!((front_eye[2] - 5.0).abs() < 1e-5);
+    assert!((front_eye[1] + 5.0).abs() < 1e-5);
+    assert!(front_eye[2].abs() < 1e-5);
 
-    // Specific preset verification: Top view eye on +Y
+    // Specific preset verification: Top view eye on +Z (Z-up)
     camera.apply_preset(CameraPreset::Top);
     let top_eye = camera.eye_position();
     assert!(top_eye[0].abs() < 1e-5);
-    assert!((top_eye[1] - 5.0).abs() < 1e-4);
-    assert!(top_eye[2].abs() < 1e-4);
+    assert!(top_eye[1].abs() < 1e-4);
+    assert!((top_eye[2] - 5.0).abs() < 1e-4);
 }
 
 #[test]

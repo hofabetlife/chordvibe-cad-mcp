@@ -13,10 +13,41 @@ import {
   evalVonMisesColormap,
   fillVertexFieldColors,
 } from '../field_colormaps';
-import { createBoxMesh } from '../primitives';
+import { computeMeshMetrics } from '../mesh_metrics';
 import { DEFAULT_MATERIALS } from '../materials';
-import { DEFAULT_DESTRUCTION_CONFIG } from '../destruction_engine';
-import type { CadPart, DestructionCacheFrame } from '../../types/cad';
+import { DEFAULT_DESTRUCTION_CONFIG } from '../destruction_ui_config';
+import type { CadPart, DestructionCacheFrame, MeshGeometryData } from '../../types/cad';
+
+function makeTestBoxMesh(w: number, h: number, d: number, density = 7850): MeshGeometryData {
+  const hw = w / 2, hh = h / 2, hd = d / 2;
+  const faces: Array<{ n: [number, number, number]; pts: [number, number, number][] }> = [
+    { n: [0, 0, 1], pts: [[-hw, -hh, hd], [hw, -hh, hd], [hw, hh, hd], [-hw, hh, hd]] },
+    { n: [0, 0, -1], pts: [[hw, -hh, -hd], [-hw, -hh, -hd], [-hw, hh, -hd], [hw, hh, -hd]] },
+    { n: [1, 0, 0], pts: [[hw, -hh, hd], [hw, -hh, -hd], [hw, hh, -hd], [hw, hh, hd]] },
+    { n: [-1, 0, 0], pts: [[-hw, -hh, -hd], [-hw, -hh, hd], [-hw, hh, hd], [-hw, hh, -hd]] },
+    { n: [0, 1, 0], pts: [[-hw, hh, hd], [hw, hh, hd], [hw, hh, -hd], [-hw, hh, -hd]] },
+    { n: [0, -1, 0], pts: [[-hw, -hh, -hd], [hw, -hh, -hd], [hw, -hh, hd], [-hw, -hh, hd]] },
+  ];
+  const vertices = new Float32Array(24 * 3);
+  const normals = new Float32Array(24 * 3);
+  const indices = new Uint32Array(12 * 3);
+  faces.forEach((f, fi) => {
+    for (let vi = 0; vi < 4; vi++) {
+      const base = (fi * 4 + vi) * 3;
+      vertices[base] = f.pts[vi][0];
+      vertices[base + 1] = f.pts[vi][1];
+      vertices[base + 2] = f.pts[vi][2];
+      normals[base] = f.n[0];
+      normals[base + 1] = f.n[1];
+      normals[base + 2] = f.n[2];
+    }
+    const v0 = fi * 4;
+    const ib = fi * 6;
+    indices[ib] = v0; indices[ib + 1] = v0 + 1; indices[ib + 2] = v0 + 2;
+    indices[ib + 3] = v0; indices[ib + 4] = v0 + 2; indices[ib + 5] = v0 + 3;
+  });
+  return computeMeshMetrics(vertices, normals, indices, density);
+}
 
 test('colormaps stay within [0,1] RGB bounds and produce monotonic engineering ramps', () => {
   const lowVm = evalVonMisesColormap(0, 600);
@@ -222,7 +253,7 @@ test('buildEnergyBalanceSeries outputs 4 valid SVG polyline series for multi-fra
 });
 
 test('convertRustCoupledSimToDestructionCache maps native Rust FEM payload into Rust FEM f64 cache', () => {
-  const boxMesh = createBoxMesh(0.04, 0.04, 0.04, 7850);
+  const boxMesh = makeTestBoxMesh(0.04, 0.04, 0.04, 7850);
   const part: CadPart = {
     id: 'gear_1',
     name: 'Gear 1',
@@ -343,7 +374,7 @@ test('convertRustCoupledSimToDestructionCache maps native Rust FEM payload into 
 
 test('P5-T15: maps active FEM surface triangles, erosion cavity topology change, and real detached fragment meshes (no proxy boxes)', () => {
   // CAD part has a 24-vertex box mesh, intentionally DIFFERENT from the FEM active surface mesh vertex count (5 -> 4)
-  const cadBox = createBoxMesh(0.08, 0.02, 0.02, 2230);
+  const cadBox = makeTestBoxMesh(0.08, 0.02, 0.02, 2230);
   const glassBar: CadPart = {
     id: 'glass_bar',
     name: 'Brittle Glass Bar',

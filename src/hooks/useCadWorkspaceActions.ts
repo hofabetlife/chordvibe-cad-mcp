@@ -1,6 +1,8 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
+import * as THREE from 'three';
 import {
   CadPart,
+  DagNode,
   DestructionCache,
   EngineeringWorkbench,
   FeaBoundaryCondition,
@@ -8,6 +10,7 @@ import {
   KinematicJoint,
   MaterialSpec,
   McpToolExecution,
+  MeshGeometryData,
   PhysicsTrajectoryFrame,
   ProjectionMode,
   QualityPreset,
@@ -33,15 +36,25 @@ import {
   type ReferenceViewsState,
   type ReferenceViewSlot,
 } from '../cad/reference_views';
-import { getMaterialById } from '../cad/materials';
-import { evaluateFeatureTree } from '../cad/primitives';
-import { runLinearFeaSolver } from '../cad/fea_solver';
-import { stepKinematicsAssembly } from '../cad/kinematics';
-import { executeMcpToolOnEngineState } from '../cad/mcp_dispatcher';
+import { getMaterialById, mergeRustMaterials } from '../cad/materials';
+import {
+  createEmptyMeshGeometry,
+  rescaleMeshForDensity,
+} from '../cad/mesh_metrics';
+import {
+  mapRustDagNodesToWebStudio,
+  mapRustJointsToWebStudio,
+} from '../cad/live_sync_adapter';
+import { resolveRustMaterialForPart } from '../cad/rust_scene_sync';
 import {
   executeRemoteWindowsMcpTool,
+  fetchRustPartFeaField,
+  fetchRustPartMeshBinary,
+  fetchRustPhysicsTrajectory,
+  fetchRustSceneState,
   NativeBridgeStatus,
   type NativeStlLoadOptions,
+  stepRustPhysics,
 } from '../cad/native_bridge';
 
 export function triggerDownloadBuffer(buffer: ArrayBuffer, filename: string): void {
@@ -63,6 +76,100 @@ export function triggerDownloadDataUrl(dataUrl: string, filename: string): void 
   document.body.appendChild(a);
   a.click();
   document.body.removeChild(a);
+}
+
+function serializeMeshToBinaryStl(mesh: MeshGeometryData, name: string): ArrayBuffer {
+  const triCount = Math.floor(mesh.indices.length / 3);
+  const buffer = new ArrayBuffer(84 + triCount * 50);
+  const view = new DataView(buffer);
+  const header = `MCP-CAD Binary STL: ${name}`.slice(0, 79);
+  for (let i = 0; i < header.length; i++) {
+    view.setUint8(i, header.charCodeAt(i));
+  }
+  view.setUint32(80, triCount, true);
+
+  let offset = 84;
+  for (let t = 0; t < triCount; t++) {
+    const i0 = mesh.indices[t * 3] * 3;
+    const i1 = mesh.indices[t * 3 + 1] * 3;
+    const i2 = mesh.indices[t * 3 + 2] * 3;
+
+    const x0 = mesh.vertices[i0], y0 = mesh.vertices[i0 + 1], z0 = mesh.vertices[i0 + 2];
+    const x1 = mesh.vertices[i1], y1 = mesh.vertices[i1 + 1], z1 = mesh.vertices[i1 + 2];
+    const x2 = mesh.vertices[i2], y2 = mesh.vertices[i2 + 1], z2 = mesh.vertices[i2 + 2];
+
+    const ax = x1 - x0, ay = y1 - y0, az = z1 - z0;
+    const bx = x2 - x0, by = y2 - y0, bz = z2 - z0;
+    let nx = ay * bz - az * by;
+    let ny = az * bx - ax * bz;
+    let nz = ax * by - ay * bx;
+    const nLen = Math.hypot(nx, ny, nz) || 1;
+    nx /= nLen; ny /= nLen; nz /= nLen;
+
+    view.setFloat32(offset, nx, true);
+    view.setFloat32(offset + 4, ny, true);
+    view.setFloat32(offset + 8, nz, true);
+    offset += 12;
+
+    view.setFloat32(offset, x0, true);
+    view.setFloat32(offset + 4, y0, true);
+    view.setFloat32(offset + 8, z0, true);
+    offset += 12;
+
+    view.setFloat32(offset, x1, true);
+    view.setFloat32(offset + 4, y1, true);
+    view.setFloat32(offset + 8, z1, true);
+    offset += 12;
+
+    view.setFloat32(offset, x2, true);
+    view.setFloat32(offset + 4, y2, true);
+    view.setFloat32(offset + 8, z2, true);
+    offset += 12;
+
+    view.setUint16(offset, 0, true);
+    offset += 2;
+  }
+  return buffer;
+}
+
+function mapRustFeatureNodeToDag(n: any, idx: number): DagNode {
+  const op = n?.op && typeof n.op === 'object' ? n.op : {};
+  const entries = Object.entries(op);
+  const [variant, body] = entries[0] ?? ['box', {}];
+  const opTypeMap: Record<string, string> = {
+    AddBox: 'box',
+    AddCylinder: 'cylinder',
+    AddSphere: 'sphere',
+    AddCone: 'cone',
+    AddPolygonPrism: 'polygon_prism',
+    AddSpurGear: 'spur_gear',
+    AddRevolve: 'revolve',
+    AddWheelRim: 'wheel_rim',
+    AddHelix: 'helix',
+    CutHole: 'cut_hole',
+    CutHelicalGroove: 'cut_helical_groove',
+    BooleanUnion: 'boolean_union',
+    BooleanDifference: 'boolean_difference',
+    BooleanIntersection: 'boolean_intersection',
+    Transform: 'transform',
+    ImportedMesh: 'stl_import',
+    AddSculptClaySphere: 'sculpt_clay_sphere',
+    AddSculptBustBlank: 'sculpt_bust_blank',
+    SubdivideMesh: 'subdivide_mesh',
+    SculptStroke: 'sculpt_stroke',
+  };
+  return mapRustDagNodesToWebStudio([
+    {
+      id: String(n?.id || `node_${idx}`),
+      name: String(n?.name || variant),
+      op_type: opTypeMap[variant] ?? 'box',
+      enabled: n?.enabled !== false,
+      params:
+        body && typeof body === 'object' && !Array.isArray(body)
+          ? (body as Record<string, unknown>)
+          : {},
+    },
+  ])[0];
 }
 
 export interface UseCadWorkspaceActionsOptions {
@@ -112,8 +219,7 @@ export interface UseCadWorkspaceActionsOptions {
 }
 
 /**
- * Manages CAD operations (MCP tool execution, DAG edits, FEA runs, 60Hz kinematics stepping,
- * workbench navigation, viewport display state/bundles, and reference views capture/persistence).
+ * Thin-client workspace controller forwarding CAD/FEA/Physics/MCP actions to the Rust server API.
  */
 export function useCadWorkspaceActions({
   parts,
@@ -122,7 +228,7 @@ export function useCadWorkspaceActions({
   joints,
   materials,
   feaResult,
-  physicsFrames,
+  physicsFrames: _physicsFrames,
   quality,
   renderMode,
   activePreset,
@@ -134,8 +240,8 @@ export function useCadWorkspaceActions({
   setJoints,
   setMaterials,
   setFeaResult,
-  setPhysicsFrames,
-  setQuality,
+  setPhysicsFrames: _setPhysicsFrames,
+  setQuality: _setQuality,
   setRenderMode,
   setUiMode,
   setActiveWorkbench,
@@ -176,6 +282,20 @@ export function useCadWorkspaceActions({
     ((options?: CaptureViewportOptions) => CaptureViewportResult | null) | null
   >(null);
 
+  const inFlightPhysicsStepRef = useRef<boolean>(false);
+  const physicsBasePoseRef = useRef<
+    Map<
+      string,
+      { pos: [number, number, number]; rot: [number, number, number] }
+    >
+  >(new Map());
+  const partsRef = useRef<CadPart[]>(parts);
+  partsRef.current = parts;
+
+  useEffect(() => {
+    physicsBasePoseRef.current.clear();
+  }, [activePreset]);
+
   // Persist Reference Views to live-sync backend (.mcp_live/references.json)
   useEffect(() => {
     fetch('/api/live-sync/references', {
@@ -187,261 +307,588 @@ export function useCadWorkspaceActions({
     });
   }, [referenceViewsState]);
 
-  // 60Hz Live Kinematics Loop (automatically paused when destruction cache is active)
+  const applyRustPhysicsStepResponse = useCallback(
+    (bodies: Record<string, { position: [number, number, number]; quaternion: [number, number, number, number] }>) => {
+      setParts((prevParts) =>
+        prevParts.map((part) => {
+          const body = bodies[part.id];
+          if (!body || part.isFixed) return part;
+
+          let base = physicsBasePoseRef.current.get(part.id);
+          if (!base) {
+            base = { pos: [...part.position], rot: [...part.rotation] };
+            physicsBasePoseRef.current.set(part.id, base);
+          }
+
+          const rbPos = new THREE.Vector3(
+            body.position[0],
+            body.position[1],
+            body.position[2]
+          );
+          const rbQuat = new THREE.Quaternion(
+            body.quaternion[0],
+            body.quaternion[1],
+            body.quaternion[2],
+            body.quaternion[3]
+          );
+          const q0 = new THREE.Quaternion().setFromEuler(
+            new THREE.Euler(base.rot[0], base.rot[1], base.rot[2], 'XYZ')
+          );
+          const p0 = new THREE.Vector3(base.pos[0], base.pos[1], base.pos[2]);
+          const worldPos = p0.applyQuaternion(rbQuat).add(rbPos);
+          const worldQuat = rbQuat.clone().multiply(q0);
+          const worldEuler = new THREE.Euler().setFromQuaternion(
+            worldQuat,
+            'XYZ'
+          );
+
+          return {
+            ...part,
+            position: [worldPos.x, worldPos.y, worldPos.z],
+            rotation: [worldEuler.x, worldEuler.y, worldEuler.z],
+          };
+        })
+      );
+    },
+    [setParts]
+  );
+
+  // 60Hz Live Kinematics Loop backed by Rust POST /api/physics/step
   useEffect(() => {
     if (!isSimulatingPhysics || destructionCache) return;
+    for (const p of partsRef.current) {
+      if (!physicsBasePoseRef.current.has(p.id)) {
+        physicsBasePoseRef.current.set(p.id, {
+          pos: [...p.position],
+          rot: [...p.rotation],
+        });
+      }
+    }
     const interval = setInterval(() => {
-      setParts((prevParts) => {
-        const res = stepKinematicsAssembly(prevParts, joints, 1 / 60);
-        setJoints(res.updatedJoints);
-        return res.updatedParts;
-      });
+      if (inFlightPhysicsStepRef.current) return;
+      inFlightPhysicsStepRef.current = true;
+      void stepRustPhysics(16.6667, { endpointUrl: bridgeStatus.endpointUrl })
+        .then((res) => {
+          applyRustPhysicsStepResponse(res.bodies);
+        })
+        .catch(() => {
+          // Ignore transient network failures while stepping
+        })
+        .finally(() => {
+          inFlightPhysicsStepRef.current = false;
+        });
     }, 16);
-    return () => clearInterval(interval);
-  }, [isSimulatingPhysics, joints, destructionCache, setJoints, setParts]);
+    return () => {
+      clearInterval(interval);
+      inFlightPhysicsStepRef.current = false;
+    };
+  }, [
+    applyRustPhysicsStepResponse,
+    bridgeStatus.endpointUrl,
+    destructionCache,
+    isSimulatingPhysics,
+  ]);
+
+  const syncWorkspaceFromRust = useCallback(
+    async (focusPartId?: string) => {
+      const endpoint = bridgeStatus.endpointUrl;
+      const state = await fetchRustSceneState(endpoint);
+      const nextMaterials = mergeRustMaterials(state.materials, materials);
+      setMaterials(nextMaterials);
+      setJoints(mapRustJointsToWebStudio(state.joints));
+
+      const existingById = new Map(partsRef.current.map((p) => [p.id, p]));
+      const nextParts: CadPart[] = await Promise.all(
+        state.parts.map(async (rp) => {
+          const prev = existingById.get(rp.id);
+          const matSpec = getMaterialById(rp.material_id, nextMaterials);
+          let mesh: MeshGeometryData = prev?.mesh ?? createEmptyMeshGeometry();
+          try {
+            mesh = await fetchRustPartMeshBinary(rp.id, {
+              endpointUrl: endpoint,
+              density: matSpec.density,
+            });
+          } catch {
+            // Keep previous mesh if binary fetch fails
+          }
+
+          let dag = prev?.dag ?? [];
+          try {
+            const treeRes = await executeRemoteWindowsMcpTool(
+              endpoint,
+              'get_feature_tree',
+              { part_id: rp.id, length_unit: 'm' }
+            );
+            if (treeRes.ok && Array.isArray(treeRes.payload?.dag)) {
+              dag = treeRes.payload.dag.map(mapRustFeatureNodeToDag);
+            }
+          } catch {
+            // Keep previous DAG if feature tree unavailable
+          }
+
+          return {
+            id: rp.id,
+            name: rp.name || rp.id,
+            materialId: matSpec.id,
+            dag,
+            mesh,
+            visible: prev?.visible ?? true,
+            isFixed: rp.is_fixed,
+            position: [0, 0, 0],
+            rotation: [0, 0, 0],
+            scale: [1, 1, 1],
+          };
+        })
+      );
+
+      physicsBasePoseRef.current.clear();
+      setParts(nextParts);
+
+      const resolvedTargetId =
+        focusPartId && nextParts.some((p) => p.id === focusPartId)
+          ? focusPartId
+          : nextParts.some((p) => p.id === selectedPartId)
+            ? selectedPartId
+            : nextParts[0]?.id || '';
+      setSelectedPartId(resolvedTargetId);
+
+      // Hydrate FEA field if available for the active part
+      if (resolvedTargetId && state.fea[resolvedTargetId]) {
+        const feaSummary = state.fea[resolvedTargetId];
+        try {
+          const field = await fetchRustPartFeaField(resolvedTargetId, endpoint);
+          setParts((prev) =>
+            prev.map((p) =>
+              p.id === resolvedTargetId
+                ? {
+                    ...p,
+                    mesh: {
+                      ...p.mesh,
+                      feaStressMPa: new Float32Array(field.vertex_stress_mpa),
+                      feaDisplacements: new Float32Array(
+                        field.vertex_displacements_m.flat()
+                      ),
+                    },
+                  }
+                : p
+            )
+          );
+          setFeaResult({
+            partId: resolvedTargetId,
+            nodeCount: field.vertex_stress_mpa.length,
+            tetrahedraCount: 0,
+            maxDisplacementMm: feaSummary.max_displacement_m * 1000,
+            maxVonMisesMPa: feaSummary.max_von_mises_mpa,
+            minVonMisesMPa: 0,
+            yieldStrengthMPa: getMaterialById(
+              nextParts.find((p) => p.id === resolvedTargetId)?.materialId ||
+                'steel_1045',
+              nextMaterials
+            ).yieldStrength / 1e6,
+            safetyFactor: feaSummary.min_safety_factor,
+            status:
+              (field.safety_status as FeaSimulationResult['status']) || 'SAFE',
+            solveTimeMs: 0,
+            conditions: [],
+            elementOrder: field.element_order === 2 ? 'TET10' : 'TET4',
+          });
+        } catch {
+          // Ignore if FEA field not available
+        }
+      } else if (nextParts.length === 0) {
+        setFeaResult(null);
+      }
+
+      if (state.physics?.has_simulation) {
+        void fetchRustPhysicsTrajectory(endpoint).catch(() => null);
+      }
+    },
+    [
+      bridgeStatus.endpointUrl,
+      materials,
+      selectedPartId,
+      setFeaResult,
+      setJoints,
+      setMaterials,
+      setParts,
+      setSelectedPartId,
+    ]
+  );
 
   const handleRunFea = useCallback(
     (conditions: FeaBoundaryCondition[]) => {
-      const target = parts.find((p) => p.id === selectedPartId) || parts[0];
+      const target =
+        partsRef.current.find((p) => p.id === selectedPartId) ||
+        partsRef.current[0];
       if (!target) return;
-      const mat = getMaterialById(target.materialId, materials);
-      const { result, stressMPa, displacements } = runLinearFeaSolver(
-        target,
-        mat,
-        conditions
-      );
 
-      setParts((prev) =>
-        prev.map((p) =>
-          p.id === target.id
-            ? {
-                ...p,
-                mesh: {
-                  ...p.mesh,
-                  feaStressMPa: stressMPa,
-                  feaDisplacements: displacements,
-                },
-              }
-            : p
-        )
-      );
-      setFeaResult(result);
-      setRenderMode('fea_heatmap');
-      showToast(
-        `МКЭ: макс. σ = ${result.maxVonMisesMPa.toFixed(1)} МПа, запас FoS = ${result.safetyFactor.toFixed(2)}`
-      );
+      const fixedFaces = conditions
+        .filter((c) => c.type === 'fixed')
+        .map((c) => c.region);
+      const appliedForces = conditions
+        .filter((c) => c.type === 'force')
+        .map((c) => ({
+          face_id: c.region,
+          force_vector: c.forceVector || [0, -1000, 0],
+        }));
+
+      void (async () => {
+        try {
+          const res = await executeRemoteWindowsMcpTool(
+            bridgeStatus.endpointUrl,
+            'run_fea_analysis',
+            {
+              part_id: target.id,
+              fixed_faces: fixedFaces,
+              applied_forces: appliedForces,
+              length_unit: 'm',
+            }
+          );
+          if (!res.ok) {
+            throw new Error(res.errorMessage || 'Rust FEA analysis failed');
+          }
+
+          const field = await fetchRustPartFeaField(
+            target.id,
+            bridgeStatus.endpointUrl
+          );
+          const payload = res.payload || {};
+          const mat = getMaterialById(target.materialId, materials);
+
+          const result: FeaSimulationResult = {
+            partId: target.id,
+            nodeCount: Number(
+              payload.node_count ?? field.vertex_stress_mpa.length
+            ),
+            tetrahedraCount: Number(payload.element_count ?? 0),
+            maxDisplacementMm: Number(
+              payload.max_displacement_mm ?? field.max_displacement_m * 1000
+            ),
+            maxVonMisesMPa: Number(
+              payload.max_von_mises_mpa ?? field.max_von_mises_mpa
+            ),
+            minVonMisesMPa: 0,
+            yieldStrengthMPa: Number(
+              payload.yield_strength_mpa ?? mat.yieldStrength / 1e6
+            ),
+            safetyFactor: Number(
+              payload.safety_factor ?? field.min_safety_factor
+            ),
+            status:
+              (field.safety_status as FeaSimulationResult['status']) ||
+              (field.min_safety_factor < 1.0
+                ? 'FAILURE_YIELD_EXCEEDED'
+                : field.min_safety_factor < 1.5
+                  ? 'WARNING_HIGH_STRESS'
+                  : 'SAFE'),
+            solveTimeMs: Number(payload.computation_time_ms ?? 0),
+            conditions,
+            elementOrder:
+              Number(payload.element_order ?? field.element_order) === 2
+                ? 'TET10'
+                : 'TET4',
+          };
+
+          setParts((prev) =>
+            prev.map((p) =>
+              p.id === target.id
+                ? {
+                    ...p,
+                    mesh: {
+                      ...p.mesh,
+                      feaStressMPa: new Float32Array(field.vertex_stress_mpa),
+                      feaDisplacements: new Float32Array(
+                        field.vertex_displacements_m.flat()
+                      ),
+                    },
+                  }
+                : p
+            )
+          );
+          setFeaResult(result);
+          setRenderMode('fea_heatmap');
+          showToast(
+            `МКЭ (Rust): макс. σ = ${result.maxVonMisesMPa.toFixed(1)} МПа, запас FoS = ${result.safetyFactor.toFixed(2)}`
+          );
+        } catch (err: any) {
+          showToast(err?.message || 'Ошибка расчёта МКЭ на Rust сервере', 'error');
+        }
+      })();
     },
-    [materials, parts, selectedPartId, setFeaResult, setParts, setRenderMode, showToast]
+    [
+      bridgeStatus.endpointUrl,
+      materials,
+      selectedPartId,
+      setFeaResult,
+      setParts,
+      setRenderMode,
+      showToast,
+    ]
   );
 
   const handleExecuteMcpTool = useCallback(
     (toolName: string, params: Record<string, any>) => {
       const t0 = performance.now();
-      try {
-        const snapshot = {
-          parts,
-          selectedPartId,
-          joints,
-          materials,
-          feaResult,
-          physicsFrames,
-          quality,
-          renderMode,
-          referenceViews: referenceViewsState,
-        };
-        const { nextState, response, exportedStlBuffer } =
-          executeMcpToolOnEngineState(
-            snapshot,
-            toolName,
-            params,
-            (opts) => {
-              const rich = captureRichFnRef.current?.(opts);
-              if (rich) {
-                setLastCapturedCadFrame({
-                  dataUrl: rich.dataUrl,
-                  requestedSlot: rich.requestedSlot,
-                  matchedSlot: rich.matchedSlot,
-                  width: rich.width,
-                  height: rich.height,
-                });
-                return rich.dataUrl;
-              }
-              return captureFnRef.current?.(opts) ?? null;
-            }
-          );
 
-        setParts(nextState.parts);
-        setSelectedPartId(nextState.selectedPartId);
-        setJoints(nextState.joints);
-        setMaterials(nextState.materials);
-        setFeaResult(nextState.feaResult);
-        setPhysicsFrames(nextState.physicsFrames);
-        setQuality(nextState.quality);
-        setRenderMode(nextState.renderMode);
-
-        // If connected to local Windows mcp-cad-server.exe daemon, mirror the RPC call in real time
-        if (bridgeStatus.mode === 'windows_exe_connected') {
-          executeRemoteWindowsMcpTool(
-            bridgeStatus.endpointUrl,
-            toolName,
-            params
-          ).catch(() => {
-            // Non-blocking sync with local Windows daemon
+      if (toolName === 'capture_viewport') {
+        const rich = captureRichFnRef.current?.(params);
+        if (rich) {
+          setLastCapturedCadFrame({
+            dataUrl: rich.dataUrl,
+            requestedSlot: rich.requestedSlot,
+            matchedSlot: rich.matchedSlot,
+            width: rich.width,
+            height: rich.height,
           });
         }
-
-        if (exportedStlBuffer) {
-          triggerDownloadBuffer(
-            exportedStlBuffer.buffer,
-            exportedStlBuffer.filename
-          );
-          showToast(
-            `Exported ${exportedStlBuffer.filename} (${exportedStlBuffer.buffer.byteLength} bytes)`
-          );
-        }
-
-        // If import_stl specified a nativeStlUrl, fetch and hydrate the real STL buffer asynchronously
-        // onto the specific imported part without overwriting other scene parts or part metadata.
-        if (toolName === 'import_stl' && response.native_stl_url) {
-          const importedPart = nextState.parts.find(
-            (p) => p.id === response.part_id
-          );
-          void handleLoadNativeStlUrl(
-            response.native_stl_url,
-            importedPart?.name || response.file_path || 'Imported STL',
-            {
-              hydratePartId: String(response.part_id),
-              materialId:
-                importedPart?.materialId ||
-                String(params.material || 'steel_1045'),
-              materials: nextState.materials,
-            }
-          );
-        }
-
-        const durationMs = Number(
-          Math.max(0.8, performance.now() - t0).toFixed(1)
-        );
-        const execRecord: McpToolExecution = {
-          id: `mcp_${Date.now()}`,
-          timestamp: new Date().toTimeString().slice(0, 8),
-          toolName,
-          params,
-          response,
-          durationMs,
-          status: 'success',
-        };
-        setMcpHistory((prev) => [execRecord, ...prev]);
-      } catch (err: any) {
-        const durationMs = Number(
-          Math.max(0.5, performance.now() - t0).toFixed(1)
-        );
-        const errMsg = err.message || 'MCP Tool Execution Failed';
-        const execRecord: McpToolExecution = {
-          id: `mcp_err_${Date.now()}`,
-          timestamp: new Date().toTimeString().slice(0, 8),
-          toolName,
-          params,
-          response: { error: errMsg, rollback: 'transactional_state_preserved' },
-          durationMs,
-          status: 'error',
-        };
-        setMcpHistory((prev) => [execRecord, ...prev]);
-        showToast(`Rollback (${toolName}): ${errMsg}`, 'error');
       }
+
+      const activeId = selectedPartId || partsRef.current[0]?.id || '';
+      const resolvedParams: Record<string, any> = { ...params };
+      if (resolvedParams.part_id === 'active' && activeId) {
+        resolvedParams.part_id = activeId;
+      }
+      if (resolvedParams.part_a === 'active' && activeId) {
+        resolvedParams.part_a = activeId;
+      }
+      if (resolvedParams.part_b === 'active' && activeId) {
+        resolvedParams.part_b = activeId;
+      }
+      if (resolvedParams.length_unit === undefined) {
+        resolvedParams.length_unit = 'm';
+      }
+
+      void (async () => {
+        try {
+          const res = await executeRemoteWindowsMcpTool(
+            bridgeStatus.endpointUrl,
+            toolName,
+            resolvedParams
+          );
+          if (!res.ok) {
+            throw new Error(res.errorMessage || `MCP tool ${toolName} failed`);
+          }
+
+          if (toolName === 'export_stl') {
+            const targetId = String(resolvedParams.part_id || activeId);
+            const targetPart = partsRef.current.find((p) => p.id === targetId);
+            if (targetPart && targetPart.mesh.indices.length > 0) {
+              const stlBuf = serializeMeshToBinaryStl(
+                targetPart.mesh,
+                targetPart.name
+              );
+              const rawName = String(
+                resolvedParams.filepath ||
+                  resolvedParams.file_path ||
+                  `${targetId}.stl`
+              );
+              const filename = rawName.split('/').pop() || `${targetId}.stl`;
+              triggerDownloadBuffer(stlBuf, filename);
+              showToast(
+                `Exported ${filename} (${stlBuf.byteLength} bytes)`
+              );
+            }
+          }
+
+          if (toolName === 'import_stl' && res.payload?.native_stl_url) {
+            void handleLoadNativeStlUrl(
+              res.payload.native_stl_url,
+              String(res.payload.file_path || 'Imported STL'),
+              {
+                hydratePartId: String(res.payload.part_id || ''),
+                materialId: String(resolvedParams.material || 'steel_1045'),
+                materials,
+              }
+            );
+          }
+
+          await syncWorkspaceFromRust(
+            typeof res.payload?.part_id === 'string'
+              ? res.payload.part_id
+              : undefined
+          );
+
+          const durationMs = Number(
+            Math.max(0.8, performance.now() - t0).toFixed(1)
+          );
+          const execRecord: McpToolExecution = {
+            id: `mcp_${Date.now()}`,
+            timestamp: new Date().toTimeString().slice(0, 8),
+            toolName,
+            params: resolvedParams,
+            response: res.payload,
+            durationMs,
+            status: 'success',
+          };
+          setMcpHistory((prev) => [execRecord, ...prev]);
+        } catch (err: any) {
+          const durationMs = Number(
+            Math.max(0.5, performance.now() - t0).toFixed(1)
+          );
+          const errMsg = err?.message || 'MCP Tool Execution Failed';
+          const execRecord: McpToolExecution = {
+            id: `mcp_err_${Date.now()}`,
+            timestamp: new Date().toTimeString().slice(0, 8),
+            toolName,
+            params: resolvedParams,
+            response: { error: errMsg, rollback: 'rust_state_preserved' },
+            durationMs,
+            status: 'error',
+          };
+          setMcpHistory((prev) => [execRecord, ...prev]);
+          showToast(`Rollback (${toolName}): ${errMsg}`, 'error');
+        }
+      })();
     },
     [
       bridgeStatus.endpointUrl,
-      bridgeStatus.mode,
-      feaResult,
       handleLoadNativeStlUrl,
-      joints,
       materials,
-      parts,
-      physicsFrames,
-      quality,
-      referenceViewsState,
-      renderMode,
       selectedPartId,
-      setFeaResult,
-      setJoints,
-      setMaterials,
       setMcpHistory,
-      setParts,
-      setPhysicsFrames,
-      setQuality,
-      setRenderMode,
-      setSelectedPartId,
       showToast,
+      syncWorkspaceFromRust,
     ]
+  );
+
+  const refreshPartFromRust = useCallback(
+    async (partId: string, nextDagOverride?: DagNode[]) => {
+      const part = partsRef.current.find((p) => p.id === partId);
+      if (!part) return;
+      const mat = getMaterialById(part.materialId, materials);
+      const [mesh, treeRes] = await Promise.all([
+        fetchRustPartMeshBinary(partId, {
+          endpointUrl: bridgeStatus.endpointUrl,
+          density: mat.density,
+        }),
+        executeRemoteWindowsMcpTool(
+          bridgeStatus.endpointUrl,
+          'get_feature_tree',
+          { part_id: partId, length_unit: 'm' }
+        ).catch(() => null),
+      ]);
+      const dag = treeRes?.ok && Array.isArray(treeRes.payload?.dag)
+        ? treeRes.payload.dag.map(mapRustFeatureNodeToDag)
+        : nextDagOverride ?? part.dag;
+
+      setParts((prev) =>
+        prev.map((p) => (p.id === partId ? { ...p, dag, mesh } : p))
+      );
+    },
+    [bridgeStatus.endpointUrl, materials, setParts]
   );
 
   const handleUpdateDagNodeParams = useCallback(
     (partId: string, nodeId: string, newParams: Record<string, any>) => {
-      try {
-        setParts((prev) =>
-          prev.map((p) => {
-            if (p.id !== partId) return p;
-            const nextDag = p.dag.map((n) =>
-              n.id === nodeId ? { ...n, params: newParams } : n
-            );
-            const mat = getMaterialById(p.materialId, materials);
-            const nextMesh = evaluateFeatureTree(
-              nextDag,
-              quality,
-              mat.density,
-              p.mesh
-            );
-            return { ...p, dag: nextDag, mesh: nextMesh };
-          })
-        );
-      } catch (err: any) {
-        showToast(`Invalid parameter rollback: ${err.message}`, 'error');
-      }
+      setParts((prev) =>
+        prev.map((p) =>
+          p.id === partId
+            ? {
+                ...p,
+                dag: p.dag.map((n) =>
+                  n.id === nodeId ? { ...n, params: newParams } : n
+                ),
+              }
+            : p
+        )
+      );
+      if (typeof fetch !== 'function') return;
+      void (async () => {
+        try {
+          const res = await executeRemoteWindowsMcpTool(
+            bridgeStatus.endpointUrl,
+            'modify_feature',
+            {
+              part_id: partId,
+              feature_id: nodeId,
+              params: newParams,
+              length_unit: 'm',
+            }
+          );
+          if (!res.ok) {
+            throw new Error(res.errorMessage || 'modify_feature failed');
+          }
+          await refreshPartFromRust(partId);
+        } catch (err: any) {
+          showToast(`Invalid parameter rollback: ${err.message}`, 'error');
+          await refreshPartFromRust(partId).catch(() => null);
+        }
+      })();
     },
-    [materials, quality, setParts, showToast]
+    [bridgeStatus.endpointUrl, refreshPartFromRust, setParts, showToast]
   );
 
   const handleToggleDagNode = useCallback(
     (partId: string, nodeId: string) => {
+      const target = partsRef.current.find((p) => p.id === partId);
+      const node = target?.dag.find((n) => n.id === nodeId);
+      if (!node) return;
+      const action = node.enabled ? 'suppress' : 'unsuppress';
+
       setParts((prev) =>
-        prev.map((p) => {
-          if (p.id !== partId) return p;
-          const nextDag = p.dag.map((n) =>
-            n.id === nodeId ? { ...n, enabled: !n.enabled } : n
-          );
-          const mat = getMaterialById(p.materialId, materials);
-          const nextMesh = evaluateFeatureTree(
-            nextDag,
-            quality,
-            mat.density,
-            p.mesh
-          );
-          return { ...p, dag: nextDag, mesh: nextMesh };
-        })
+        prev.map((p) =>
+          p.id === partId
+            ? {
+                ...p,
+                dag: p.dag.map((n) =>
+                  n.id === nodeId ? { ...n, enabled: !n.enabled } : n
+                ),
+              }
+            : p
+        )
       );
+      if (typeof fetch !== 'function') return;
+      void (async () => {
+        try {
+          const res = await executeRemoteWindowsMcpTool(
+            bridgeStatus.endpointUrl,
+            'manage_feature',
+            { part_id: partId, feature_id: nodeId, action }
+          );
+          if (!res.ok) {
+            throw new Error(res.errorMessage || 'manage_feature failed');
+          }
+          await refreshPartFromRust(partId);
+        } catch (err: any) {
+          showToast(err?.message || 'Не удалось переключить узел DAG', 'error');
+          await refreshPartFromRust(partId).catch(() => null);
+        }
+      })();
     },
-    [materials, quality, setParts]
+    [bridgeStatus.endpointUrl, refreshPartFromRust, setParts, showToast]
   );
 
   const handleDeleteDagNode = useCallback(
     (partId: string, nodeId: string) => {
+      const target = partsRef.current.find((p) => p.id === partId);
+      if (!target || target.dag.length <= 1) return;
+
       setParts((prev) =>
-        prev.map((p) => {
-          if (p.id !== partId || p.dag.length <= 1) return p;
-          const nextDag = p.dag.filter((n) => n.id !== nodeId);
-          const mat = getMaterialById(p.materialId, materials);
-          const nextMesh = evaluateFeatureTree(
-            nextDag,
-            quality,
-            mat.density,
-            p.mesh
-          );
-          return { ...p, dag: nextDag, mesh: nextMesh };
-        })
+        prev.map((p) =>
+          p.id === partId
+            ? { ...p, dag: p.dag.filter((n) => n.id !== nodeId) }
+            : p
+        )
       );
+      if (typeof fetch !== 'function') return;
+      void (async () => {
+        try {
+          const res = await executeRemoteWindowsMcpTool(
+            bridgeStatus.endpointUrl,
+            'manage_feature',
+            { part_id: partId, feature_id: nodeId, action: 'delete' }
+          );
+          if (!res.ok) {
+            throw new Error(res.errorMessage || 'manage_feature delete failed');
+          }
+          await refreshPartFromRust(partId);
+        } catch (err: any) {
+          showToast(err?.message || 'Не удалось удалить узел DAG', 'error');
+          await refreshPartFromRust(partId).catch(() => null);
+        }
+      })();
     },
-    [materials, quality, setParts]
+    [bridgeStatus.endpointUrl, refreshPartFromRust, setParts, showToast]
   );
 
   const handleCutHoleSubmit = useCallback(
@@ -500,6 +947,7 @@ export function useCadWorkspaceActions({
             normal: [0, 0, -1],
             radius: holeR,
             depth: 0.1,
+            length_unit: 'm',
           },
         },
         {
@@ -510,6 +958,7 @@ export function useCadWorkspaceActions({
             normal: [0, 0, -1],
             radius: holeR,
             depth: 0.1,
+            length_unit: 'm',
           },
         },
       ],
@@ -525,12 +974,10 @@ export function useCadWorkspaceActions({
         if (renderMode === 'fea_heatmap') {
           setRenderMode('shaded');
         }
-        // If current scene is a multi-part mechanism or empty, load the high-poly ZBrush clay sphere
         if (parts.length !== 1) {
           loadScenePreset('sculpt_clay_sphere', quality);
         }
       } else if (wb === 'fea') {
-        // If no FEA result is computed yet on the active part, run a default cantilever check so the user immediately sees stress telemetry
         const target = parts.find((p) => p.id === selectedPartId) || parts[0];
         if (target && !feaResult) {
           handleRunFea([
@@ -595,12 +1042,19 @@ export function useCadWorkspaceActions({
   ]);
 
   const handleStepPhysics = useCallback(() => {
-    setParts((prevParts) => {
-      const res = stepKinematicsAssembly(prevParts, joints, 1 / 15);
-      setJoints(res.updatedJoints);
-      return res.updatedParts;
-    });
-  }, [joints, setJoints, setParts]);
+    if (inFlightPhysicsStepRef.current) return;
+    inFlightPhysicsStepRef.current = true;
+    void stepRustPhysics(1000 / 15, { endpointUrl: bridgeStatus.endpointUrl })
+      .then((res) => {
+        applyRustPhysicsStepResponse(res.bodies);
+      })
+      .catch((err: any) => {
+        showToast(err?.message || 'Ошибка шага физики Rust', 'error');
+      })
+      .finally(() => {
+        inFlightPhysicsStepRef.current = false;
+      });
+  }, [applyRustPhysicsStepResponse, bridgeStatus.endpointUrl, showToast]);
 
   const referenceViewsBundle: ViewportReferenceViewsBundle = {
     state: referenceViewsState,
@@ -673,7 +1127,15 @@ export function useCadWorkspaceActions({
   const physicsBundle: PhysicsControlBundle = {
     isSimulating: isSimulatingPhysics,
     onToggle: () => setIsSimulatingPhysics((prev) => !prev),
-    onReset: () => loadScenePreset(activePreset, quality, renderMode),
+    onReset: () => {
+      physicsBasePoseRef.current.clear();
+      void executeRemoteWindowsMcpTool(
+        bridgeStatus.endpointUrl,
+        'reset_physics_state',
+        {}
+      ).catch(() => null);
+      loadScenePreset(activePreset, quality, renderMode);
+    },
     onStep: handleStepPhysics,
   };
 
@@ -714,18 +1176,58 @@ export function useCadWorkspaceActions({
             ? {
                 ...p,
                 materialId: matId,
-                mesh: evaluateFeatureTree(p.dag, quality, mat.density, p.mesh),
+                mesh: rescaleMeshForDensity(p.mesh, mat.density),
               }
             : p
         )
       );
+      if (typeof fetch !== 'function') return;
+      const { rustMaterialId, defineMaterialOp } = resolveRustMaterialForPart(
+        matId,
+        materials
+      );
+      void (async () => {
+        if (defineMaterialOp) {
+          await executeRemoteWindowsMcpTool(
+            bridgeStatus.endpointUrl,
+            defineMaterialOp.tool,
+            defineMaterialOp.args
+          ).catch(() => null);
+        }
+        await executeRemoteWindowsMcpTool(
+          bridgeStatus.endpointUrl,
+          'update_part',
+          { part_id: partId, material: rustMaterialId }
+        ).catch(() => null);
+      })();
     },
-    [materials, quality, setParts]
+    [bridgeStatus.endpointUrl, materials, setParts]
   );
 
   const handleDefineMaterial = useCallback(
-    (mat: MaterialSpec) => setMaterials((prev) => [...prev, mat]),
-    [setMaterials]
+    (mat: MaterialSpec) => {
+      setMaterials((prev) => [...prev, mat]);
+      if (typeof fetch !== 'function') return;
+      void executeRemoteWindowsMcpTool(
+        bridgeStatus.endpointUrl,
+        'define_material',
+        {
+          id: mat.id,
+          name: mat.name,
+          density_kg_m3: mat.density,
+          young_modulus_gpa: mat.youngsModulus / 1e9,
+          poisson_ratio: mat.poissonsRatio,
+          yield_strength_mpa: mat.yieldStrength / 1e6,
+          ultimate_strength_pa: mat.ultimateStrengthPa,
+          hardening_modulus_pa: mat.hardeningModulusPa,
+          fracture_strain: mat.fractureStrain,
+          fracture_energy_j_m2: mat.fractureEnergyJM2,
+          friction_coeff: mat.frictionCoeff,
+          failure_mode: mat.failureMode,
+        }
+      ).catch(() => null);
+    },
+    [bridgeStatus.endpointUrl, setMaterials]
   );
 
   const handleUpdateJointMotor = useCallback(
@@ -742,19 +1244,56 @@ export function useCadWorkspaceActions({
             : j
         )
       );
+      if (typeof fetch !== 'function') return;
+      const targetVel = enabled ? (speedRpm * 2 * Math.PI) / 60 : 0;
+      const maxForce = enabled ? Math.max(0.5, torqueNm) : 0;
+      void executeRemoteWindowsMcpTool(
+        bridgeStatus.endpointUrl,
+        'set_joint_motor',
+        {
+          joint_id: jointId,
+          target_velocity: targetVel,
+          max_force: maxForce,
+        }
+      ).catch(() => null);
     },
-    [setJoints]
+    [bridgeStatus.endpointUrl, setJoints]
   );
 
   const handleAddJoint = useCallback(
-    (j: KinematicJoint) => setJoints((prev) => [...prev, j]),
-    [setJoints]
+    (j: KinematicJoint) => {
+      setJoints((prev) => [...prev, j]);
+      if (typeof fetch !== 'function') return;
+      void executeRemoteWindowsMcpTool(
+        bridgeStatus.endpointUrl,
+        'create_joint',
+        {
+          joint_id: j.id,
+          joint_type: j.type,
+          part_a: !j.partA || j.partA === 'world' ? 'ground' : j.partA,
+          part_b: !j.partB || j.partB === 'world' ? 'ground' : j.partB,
+          anchor_a: j.anchor,
+          anchor_b: j.anchorB ?? j.anchor,
+          axis: j.axis,
+          ratio: j.gearRatio,
+          length_unit: 'm',
+        }
+      ).catch(() => null);
+    },
+    [bridgeStatus.endpointUrl, setJoints]
   );
 
   const handleDeleteJoint = useCallback(
-    (jointId: string) =>
-      setJoints((prev) => prev.filter((j) => j.id !== jointId)),
-    [setJoints]
+    (jointId: string) => {
+      setJoints((prev) => prev.filter((j) => j.id !== jointId));
+      if (typeof fetch !== 'function') return;
+      void executeRemoteWindowsMcpTool(
+        bridgeStatus.endpointUrl,
+        'manage_joint',
+        { joint_id: jointId, action: 'delete' }
+      ).catch(() => null);
+    },
+    [bridgeStatus.endpointUrl, setJoints]
   );
 
   return {

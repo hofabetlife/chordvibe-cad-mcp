@@ -686,4 +686,167 @@ fn p3_t12_flanged_bushing_union_and_difference_watertight() {
     assert!((rep_raw.topology.genus - 1.0).abs() < 1e-12);
 }
 
+#[test]
+fn cut_hole_blind_respects_entry_position_and_inward_or_outward_normal() {
+    use mcp_cad_core::primitives::{
+        create_cylinder_with_settings, create_revolve_with_settings,
+    };
+    use std::f64::consts::PI;
+
+    let settings = TessellationSettings::medium();
+    // 1. Revolved disk Z in [0, 3 mm], R = 52.5 mm (0.0525 m)
+    let disk = create_revolve_with_settings(
+        &[[0.0, 0.0], [0.0525, 0.0], [0.0525, 0.003], [0.0, 0.003]],
+        360.0,
+        &settings,
+    );
+    let full_cap_area = PI * 0.0525_f64.powi(2);
+
+    // Cut blind counterbore from top Z=3 mm down 2 mm -> bottom at Z=1 mm, with inward normal [0, 0, -1]
+    let counterbored = cut_hole_with_settings(
+        &disk,
+        [0.0, 0.0205, 0.003],
+        [0.0, 0.0, -1.0],
+        0.0256,
+        0.002,
+        None,
+        None,
+        &settings,
+    );
+    let rep = validate_mesh(&counterbored, Some(0));
+    assert_eq!(rep.status, "PASS", "Disk blind counterbore failed: {:?}", rep.issues);
+
+    let top_face = counterbored
+        .faces
+        .iter()
+        .find(|f| f.normal_or_axis[2] > 0.99 && (f.centroid[2] - 0.003).abs() < 1e-4)
+        .expect("Top face Z=3mm must exist");
+    let bot_face = counterbored
+        .faces
+        .iter()
+        .find(|f| f.normal_or_axis[2] < -0.99 && f.centroid[2].abs() < 1e-4)
+        .expect("Bottom face Z=0mm must exist");
+    let hole_bottom = counterbored
+        .faces
+        .iter()
+        .find(|f| f.role == "hole_bottom")
+        .expect("hole_bottom must exist");
+
+    // Top face area reduced by pi * 25.6^2, bottom face untouched (~8659 mm^2)
+    assert!(
+        top_face.area < full_cap_area * 0.85,
+        "Top face Z=3mm must be cut, got area={}",
+        top_face.area
+    );
+    assert!(
+        (bot_face.area - full_cap_area).abs() / full_cap_area < 0.02,
+        "Bottom face Z=0mm must stay untouched, got area={} vs full={}",
+        bot_face.area,
+        full_cap_area
+    );
+    assert!(
+        (hole_bottom.centroid[2] - 0.001).abs() < 1e-5,
+        "hole_bottom must lie at Z=1mm (0.001m), got Z={}",
+        hole_bottom.centroid[2]
+    );
+    assert!(
+        hole_bottom.normal_or_axis[2] > 0.99,
+        "hole_bottom normal must point +Z into cavity, got {:?}",
+        hole_bottom.normal_or_axis
+    );
+
+    // 2. Bottom-face blind hole at Z=0 with BOTH inward [0,0,+1] and outward [0,0,-1] normal conventions
+    for norm in [[0.0, 0.0, 1.0], [0.0, 0.0, -1.0]] {
+        let bot_cut = cut_hole_with_settings(
+            &disk,
+            [0.0, 0.0, 0.0],
+            norm,
+            0.015,
+            0.0015,
+            None,
+            None,
+            &settings,
+        );
+        let r_bot = validate_mesh(&bot_cut, Some(0));
+        assert_eq!(r_bot.status, "PASS", "Bottom blind hole ({norm:?}) failed: {:?}", r_bot.issues);
+        let hb = bot_cut
+            .faces
+            .iter()
+            .find(|f| f.role == "hole_bottom")
+            .expect("hole_bottom must exist for bottom blind hole");
+        assert!(
+            (hb.centroid[2] - 0.0015).abs() < 1e-5,
+            "Bottom blind hole ({norm:?}) bottom must be at Z=1.5mm, got {}",
+            hb.centroid[2]
+        );
+        assert!(
+            hb.normal_or_axis[2] < -0.99,
+            "Bottom blind hole ({norm:?}) bottom normal must point -Z, got {:?}",
+            hb.normal_or_axis
+        );
+    }
+
+    // 3. Stepped part: central hub Z in [0, 20 mm], outer flange Z in [0, 3 mm].
+    //    Blind hole on flange at [30 mm, 0, 3 mm] must drill Z=3->1 mm, NOT at hub Z=20 mm.
+    let mut hub = create_cylinder_with_settings(0.015, 0.020, &settings);
+    hub.translate([0.0, 0.0, 0.010]);
+    let stepped = csg_union(&disk, &hub);
+    let flange_hole = cut_hole_with_settings(
+        &stepped,
+        [0.030, 0.0, 0.003],
+        [0.0, 0.0, -1.0],
+        0.005,
+        0.002,
+        None,
+        None,
+        &settings,
+    );
+    let r_stepped = validate_mesh(&flange_hole, Some(0));
+    assert_eq!(r_stepped.status, "PASS", "Stepped flange blind hole failed: {:?}", r_stepped.issues);
+    let hb_flange = flange_hole
+        .faces
+        .iter()
+        .find(|f| f.role == "hole_bottom")
+        .expect("Stepped flange hole_bottom must exist");
+    assert!(
+        (hb_flange.centroid[2] - 0.001).abs() < 1e-5,
+        "Stepped flange hole_bottom must lie at Z=1mm (0.001m), got {}",
+        hb_flange.centroid[2]
+    );
+
+    // 4. Counterbore over an existing central through-hole (center ray misses -> ring rays find Z in [0, 3 mm])
+    let with_bore = cut_hole_with_settings(
+        &disk,
+        [0.0, 0.0, 0.003],
+        [0.0, 0.0, -1.0],
+        0.010,
+        0.010,
+        None,
+        None,
+        &settings,
+    );
+    let counterbore_over_bore = cut_hole_with_settings(
+        &with_bore,
+        [0.0, 0.0, 0.003],
+        [0.0, 0.0, -1.0],
+        0.0256,
+        0.002,
+        None,
+        None,
+        &settings,
+    );
+    let r_cb = validate_mesh(&counterbore_over_bore, Some(1));
+    assert_eq!(r_cb.status, "PASS", "Counterbore over existing bore failed: {:?}", r_cb.issues);
+    let hb_cb = counterbore_over_bore
+        .faces
+        .iter()
+        .find(|f| f.role == "hole_bottom")
+        .expect("Counterbore over bore hole_bottom must exist");
+    assert!(
+        (hb_cb.centroid[2] - 0.001).abs() < 1e-5,
+        "Counterbore over bore hole_bottom must lie at Z=1mm, got {}",
+        hb_cb.centroid[2]
+    );
+}
+
 

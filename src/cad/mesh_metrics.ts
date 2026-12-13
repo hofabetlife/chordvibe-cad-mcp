@@ -665,3 +665,151 @@ export function computeMeshMetrics(
     detectedPlanarFaces,
   };
 }
+
+/**
+ * Re-computes mass and principal inertia tensor on an existing `MeshGeometryData`
+ * when a part's material density changes in the UI.
+ */
+export function rescaleMeshForDensity(
+  mesh: MeshGeometryData,
+  density: number
+): MeshGeometryData {
+  const safeDensity =
+    Number.isFinite(density) && density > 0 ? density : 7850;
+  const mass = mesh.volume * safeDensity;
+  const [minX, minY, minZ] = mesh.boundingBox.min;
+  const [maxX, maxY, maxZ] = mesh.boundingBox.max;
+  const dx = maxX - minX;
+  const dy = maxY - minY;
+  const dz = maxZ - minZ;
+  return {
+    ...mesh,
+    mass,
+    inertiaTensor: [
+      (1 / 12) * mass * (dy * dy + dz * dz),
+      (1 / 12) * mass * (dx * dx + dz * dz),
+      (1 / 12) * mass * (dx * dx + dy * dy),
+    ],
+  };
+}
+
+/**
+ * Decodes a binary or ASCII STL buffer into `MeshGeometryData` for rendering
+ * pre-compiled `/output/*.stl` or `/api/live-sync/stl/*` artifacts.
+ */
+export function parseStlBuffer(
+  buffer: ArrayBuffer,
+  density: number = 7850,
+  unitScale: number = 1.0
+): MeshGeometryData {
+  if (buffer.byteLength < 84) {
+    throw new Error(`Invalid STL buffer (${buffer.byteLength} bytes)`);
+  }
+  const view = new DataView(buffer);
+  const triCount = view.getUint32(80, true);
+  const expectedBinarySize = 84 + triCount * 50;
+
+  if (buffer.byteLength >= expectedBinarySize && triCount > 0 && triCount < 10_000_000) {
+    const vertices = new Float32Array(triCount * 9);
+    const normals = new Float32Array(triCount * 9);
+    const indices = new Uint32Array(triCount * 3);
+
+    let offset = 84;
+    for (let t = 0; t < triCount; t++) {
+      const nx = view.getFloat32(offset, true);
+      const ny = view.getFloat32(offset + 4, true);
+      const nz = view.getFloat32(offset + 8, true);
+      offset += 12;
+
+      for (let v = 0; v < 3; v++) {
+        const vi = (t * 3 + v) * 3;
+        vertices[vi] = view.getFloat32(offset, true) * unitScale;
+        vertices[vi + 1] = view.getFloat32(offset + 4, true) * unitScale;
+        vertices[vi + 2] = view.getFloat32(offset + 8, true) * unitScale;
+        normals[vi] = nx;
+        normals[vi + 1] = ny;
+        normals[vi + 2] = nz;
+        indices[t * 3 + v] = t * 3 + v;
+        offset += 12;
+      }
+      offset += 2;
+    }
+
+    return computeMeshMetrics(vertices, normals, indices, density, undefined, {
+      skipPlanarFaces: triCount > 5000,
+    });
+  }
+
+  const text = new TextDecoder().decode(buffer);
+  const posList: number[] = [];
+  const normList: number[] = [];
+  let curNorm: [number, number, number] = [0, 0, 1];
+
+  for (const rawLine of text.split(/\r?\n/)) {
+    const line = rawLine.trim();
+    if (line.startsWith('facet normal')) {
+      const parts = line.split(/\s+/);
+      curNorm = [
+        Number(parts[2]) || 0,
+        Number(parts[3]) || 0,
+        Number(parts[4]) || 1,
+      ];
+    } else if (line.startsWith('vertex')) {
+      const parts = line.split(/\s+/);
+      posList.push(
+        (Number(parts[1]) || 0) * unitScale,
+        (Number(parts[2]) || 0) * unitScale,
+        (Number(parts[3]) || 0) * unitScale
+      );
+      normList.push(curNorm[0], curNorm[1], curNorm[2]);
+    }
+  }
+
+  const vertCount = Math.floor(posList.length / 3);
+  const vertices = new Float32Array(posList);
+  const normals = new Float32Array(normList);
+  const indices = new Uint32Array(vertCount);
+  for (let i = 0; i < vertCount; i++) indices[i] = i;
+
+  return computeMeshMetrics(vertices, normals, indices, density, undefined, {
+    skipPlanarFaces: vertCount > 15000,
+  });
+}
+
+/**
+ * Returns an empty placeholder `MeshGeometryData` for declarative presets or unhydrated Rust parts.
+ */
+export function createEmptyMeshGeometry(
+  bounds?: { min: [number, number, number]; max: [number, number, number] },
+  volume = 0,
+  mass = 0
+): MeshGeometryData {
+  return {
+    vertices: new Float32Array(0),
+    normals: new Float32Array(0),
+    indices: new Uint32Array(0),
+    triangleCount: 0,
+    vertexCount: 0,
+    weldedVertexCount: 0,
+    uniqueEdgeCount: 0,
+    volume,
+    surfaceArea: 0,
+    mass,
+    boundingBox: bounds
+      ? { min: [...bounds.min], max: [...bounds.max] }
+      : { min: [0, 0, 0], max: [0, 0, 0] },
+    centerOfMass: [0, 0, 0],
+    inertiaTensor: [0, 0, 0],
+    isWatertight: true,
+    isManifold: true,
+    isOutwardOriented: true,
+    eulerCharacteristic: 2,
+    eulerGenus: 0,
+    boundaryEdgesCount: 0,
+    nonManifoldEdgesCount: 0,
+    inconsistentEdgesCount: 0,
+    degenerateTrianglesCount: 0,
+    zeroNormalsCount: 0,
+    detectedPlanarFaces: [],
+  };
+}

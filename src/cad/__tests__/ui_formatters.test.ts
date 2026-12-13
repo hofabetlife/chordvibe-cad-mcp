@@ -15,7 +15,7 @@ import {
   slugifyMaterialName,
   validateNewJointEndpoints,
 } from '../../components/CadLeftSidebar';
-import { createBoxMesh } from '../primitives';
+import { createEmptyMeshGeometry } from '../mesh_metrics';
 import type { CadPart, KinematicJoint } from '../../types/cad';
 import {
   dagDisplayToRawValue,
@@ -33,13 +33,13 @@ import {
   probeWindowsMcpServer,
   resolveInitialPresetId,
 } from '../native_bridge';
-import { optimizeCadFeatureTree } from '../query_optimizer';
+import { mapRustOptimizationReport } from '../optimizer_scenarios';
 import { ENGINEERING_WORKBENCHES, FEA_QUICK_LOAD_PRESETS } from '../workbenches';
 import { buildScenePresetData } from '../scene_presets';
 import { DEFAULT_MATERIALS } from '../materials';
-import { DEFAULT_DESTRUCTION_CONFIG } from '../destruction_engine';
+import { DEFAULT_DESTRUCTION_CONFIG } from '../destruction_ui_config';
 import { createDefaultReferenceViewsState } from '../reference_views';
-import { DEFAULT_SCULPT_BRUSH_CONFIG } from '../sculpt_engine';
+import { DEFAULT_SCULPT_BRUSH_CONFIG } from '../sculpt_ui_catalog';
 import { PreviewWindowView } from '../../components/PreviewWindowView';
 import { StudioIdeView } from '../../components/StudioIdeView';
 import App from '../../App';
@@ -164,58 +164,38 @@ test('P5-T95 & P5-T96: metadata, workbenches, and optimizer messages have clean 
   assert.ok(kirschPreset && kirschPreset.label.includes('Кирша'));
   assert.ok(!kirschPreset.label.includes('Кирсча'));
 
-  const report = optimizeCadFeatureTree(
-    'p1',
-    'Test Box',
-    [
+  const mappedReport = mapRustOptimizationReport({
+    part_id: 'p1',
+    part_name: 'Test Box',
+    logical_nodes_count: 5,
+    physical_nodes_count: 2,
+    logical_cost: 120,
+    physical_cost: 30,
+    cost_reduction_pct: 75,
+    speedup_factor: 4,
+    candidate_plans: [
       {
-        id: 'n1',
-        name: 'Box',
-        type: 'box',
-        params: { width: 0.1, height: 0.1, depth: 0.04 },
-        enabled: true,
-      },
-      {
-        id: 'n2',
-        name: 'Shift +',
-        type: 'transform',
-        params: { translation: [0.02, 0, 0], rotation_deg: [0, 0, 0], scale: [1, 1, 1] },
-        enabled: true,
-      },
-      {
-        id: 'n3',
-        name: 'Shift -',
-        type: 'transform',
-        params: { translation: [-0.02, 0, 0], rotation_deg: [0, 0, 0], scale: [1, 1, 1] },
-        enabled: true,
-      },
-      {
-        id: 'n4',
-        name: 'Hole 1',
-        type: 'cut_hole',
-        params: { position: [0, 0, 0], normal: [0, -1, 0], radius: 0.01, depth: 0.04 },
-        enabled: true,
-      },
-      {
-        id: 'n5',
-        name: 'Hole 1 dup',
-        type: 'cut_hole',
-        params: { position: [0, 0, 0], normal: [0, -1, 0], radius: 0.01, depth: 0.04 },
-        enabled: true,
+        plan_id: 'physical',
+        plan_name: 'Coaxial Revolve',
+        is_selected: true,
+        dag: [],
+        applied_rules: [
+          {
+            rule_id: 'R1_TRANSFORM_FUSION',
+            rule_name: 'Transform Fusion',
+            description: 'Свёрнуты 2 матричные трансформации',
+            nodes_before: 5,
+            nodes_after: 3,
+            cost_delta: 40,
+          },
+        ],
+        cost: { total_cost_score: 30, estimated_time_ms: 4 },
+        explain_tree: ['PlanRoot'],
       },
     ],
-    'standard',
-    7850
-  );
-
-  const descriptions = report.bestPlan.appliedRules.map((r) => r.description).join('\n');
-  assert.ok(descriptions.length > 0);
-  assert.match(descriptions, /Свёрнуты 2 матричные трансформации/);
-  assert.match(descriptions, /1 дублирующее\/промежуточное 3D CSG-вычитание/);
-  assert.match(descriptions, /1 отверстие сгруппировано/);
-  assert.doesNotMatch(descriptions, /Свернуто 2 матричных трансформаций/);
-  assert.doesNotMatch(descriptions, /1 дублирующих/);
-  assert.doesNotMatch(descriptions, /1 отверстий/);
+  });
+  assert.equal(mappedReport.bestPlan.appliedRules.length, 1);
+  assert.match(mappedReport.bestPlan.appliedRules[0].description, /Свёрнуты 2 матричные трансформации/);
 });
 
 test('P5-T66: optimizer workbench subtitle dynamically reflects RUST_MCP_TOOLS_COUNT and TS_MCP_TOOLS_COUNT', () => {
@@ -278,7 +258,7 @@ test('P5-T77: CadLeftSidebar joint creation form blocks self-connection (partA =
     name,
     materialId: 'steel_carbon_aisi1045',
     dag: [],
-    mesh: createBoxMesh(0.05, 0.05, 0.05, 7850),
+    mesh: createEmptyMeshGeometry(),
     visible: true,
     position,
     rotation: [0, 0, 0],
@@ -455,7 +435,12 @@ test('P5-T97: App.tsx is a thin container (<500 lines) and decomposed presets/vi
   const piston = buildScenePresetData('v8_piston', 'draft', DEFAULT_MATERIALS);
   assert.ok(piston && piston.parts.length === 1 && piston.selectedPartId === 'piston_01');
   const feaPreset = buildScenePresetData('bracket_fea', 'draft', DEFAULT_MATERIALS);
-  assert.ok(feaPreset && feaPreset.feaResult && feaPreset.renderModeOverride === 'fea_heatmap');
+  assert.ok(
+    feaPreset &&
+      feaPreset.feaConditions &&
+      feaPreset.feaConditions.length > 0 &&
+      feaPreset.renderModeOverride === 'fea_heatmap'
+  );
   const clashPreset = buildScenePresetData('gears_clash_destruction', 'draft', DEFAULT_MATERIALS);
   assert.ok(
     clashPreset &&

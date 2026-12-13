@@ -330,6 +330,20 @@ pub fn should_publish_for_tool(tool_name: &str) -> bool {
             | "set_units"
             | "load_project"
             | "open_preview_window"
+            | "manage_feature"
+            | "update_part"
+            | "clone_part"
+            | "manage_joint"
+            | "reset_physics_state"
+            | "clear_scene"
+            | "extrude_sketch"
+            | "linear_pattern"
+            | "circular_pattern"
+            | "mirror_part"
+            | "mate_parts"
+            | "fillet_edges"
+            | "chamfer_edges"
+            | "shell_part"
     )
 }
 
@@ -755,6 +769,112 @@ fn serialize_live_dag_node(node: &FeatureNode) -> LiveDagNode {
                 "translation": translation,
                 "rotation_deg": rotation_deg,
                 "scale": scale,
+            }),
+        ),
+        FeatureOp::ExtrudeSketch {
+            profile,
+            holes,
+            depth,
+            plane,
+            corner_fillet_radius,
+            centered,
+            position,
+            rotation_deg,
+        } => (
+            "extrude_sketch",
+            json!({
+                "profile": profile,
+                "holes": holes,
+                "depth": depth,
+                "plane": plane,
+                "corner_fillet_radius": corner_fillet_radius,
+                "centered": centered,
+                "position": position,
+                "rotation_deg": rotation_deg,
+            }),
+        ),
+        FeatureOp::LinearPattern {
+            direction,
+            count,
+            spacing,
+            direction_2,
+            count_2,
+            spacing_2,
+            feature_id,
+        } => (
+            "linear_pattern",
+            json!({
+                "direction": direction,
+                "count": count,
+                "spacing": spacing,
+                "direction_2": direction_2,
+                "count_2": count_2,
+                "spacing_2": spacing_2,
+                "feature_id": feature_id.map(|id| id.to_string()),
+            }),
+        ),
+        FeatureOp::CircularPattern {
+            axis_origin,
+            axis_direction,
+            count,
+            total_angle_deg,
+            feature_id,
+        } => (
+            "circular_pattern",
+            json!({
+                "axis_origin": axis_origin,
+                "axis_direction": axis_direction,
+                "count": count,
+                "total_angle_deg": total_angle_deg,
+                "feature_id": feature_id.map(|id| id.to_string()),
+            }),
+        ),
+        FeatureOp::Mirror {
+            plane_origin,
+            plane_normal,
+            keep_original,
+        } => (
+            "mirror",
+            json!({
+                "plane_origin": plane_origin,
+                "plane_normal": plane_normal,
+                "keep_original": keep_original,
+            }),
+        ),
+        FeatureOp::FilletEdges {
+            face_a,
+            face_b,
+            radius,
+            segments,
+        } => (
+            "fillet_edges",
+            json!({
+                "face_a": face_a,
+                "face_b": face_b,
+                "radius": radius,
+                "segments": segments,
+            }),
+        ),
+        FeatureOp::ChamferEdges {
+            face_a,
+            face_b,
+            distance,
+        } => (
+            "chamfer_edges",
+            json!({
+                "face_a": face_a,
+                "face_b": face_b,
+                "distance": distance,
+            }),
+        ),
+        FeatureOp::ShellPart {
+            open_faces,
+            wall_thickness,
+        } => (
+            "shell_part",
+            json!({
+                "open_faces": open_faces,
+                "wall_thickness": wall_thickness,
             }),
         ),
     };
@@ -1192,6 +1312,19 @@ pub fn publish_live_snapshot(
     duration_ms: f64,
     source: &str,
 ) {
+    let dirs = resolve_live_sync_dirs();
+    publish_live_snapshot_to_dirs(state, tool_name, args, is_error, duration_ms, source, &dirs);
+}
+
+fn publish_live_snapshot_to_dirs(
+    state: &mut EngineState,
+    tool_name: &str,
+    args: &Value,
+    is_error: bool,
+    duration_ms: f64,
+    source: &str,
+    dirs: &[PathBuf],
+) {
     let event = LiveToolEvent {
         tool_name: tool_name.to_string(),
         status: if is_error { "error" } else { "success" }.to_string(),
@@ -1205,7 +1338,6 @@ pub fn publish_live_snapshot(
     let snapshot = build_live_snapshot(state, source);
     let _ = state.live_scene_events_tx.send(snapshot.revision);
 
-    let dirs = resolve_live_sync_dirs();
     if dirs.is_empty() {
         return;
     }
@@ -1266,7 +1398,7 @@ pub fn publish_live_snapshot(
         return;
     };
 
-    for dir in &dirs {
+    for dir in dirs {
         let parts_dir = dir.join("parts");
         for (safe_id, stl_bytes) in &updated_stls {
             let target = parts_dir.join(format!("{safe_id}.stl"));
@@ -1283,6 +1415,22 @@ pub fn publish_live_snapshot(
         let manifest_path = dir.join("scene.json");
         if let Err(e) = atomic_write_bytes(&manifest_path, &scene_bytes) {
             tracing::debug!("Live sync manifest write skipped for {:?}: {e}", manifest_path);
+        }
+    }
+}
+
+/// Removes stale `coupled_sim.json` files from all live-sync directories before a new
+/// coupled bake begins computing frame 0 so Web Studio never flashes frames from a prior run.
+pub fn clear_live_coupled_sim_files() {
+    for dir in resolve_live_sync_dirs() {
+        let coupled_path = dir.join("coupled_sim.json");
+        if let Err(e) = fs::remove_file(&coupled_path) {
+            if e.kind() != std::io::ErrorKind::NotFound {
+                tracing::debug!(
+                    "Live sync coupled_sim remove skipped for {:?}: {e}",
+                    coupled_path
+                );
+            }
         }
     }
 }
@@ -1310,7 +1458,7 @@ pub fn publish_live_coupled_sim_progress(
             serde_json::to_vec(&payload).ok()
         });
 
-    for dir in &dirs {
+    for dir in dirs {
         let progress_path = dir.join("coupled_sim_progress.json");
         if let Err(e) = atomic_write_bytes(&progress_path, &progress_bytes) {
             tracing::debug!(
@@ -1340,7 +1488,6 @@ mod tests {
     fn test_live_sync_publishes_atomic_scene_and_stl() {
         let temp_dir =
             std::env::temp_dir().join(format!("mcp_cad_live_sync_test_{}", uuid::Uuid::new_v4()));
-        std::env::set_var("MCP_CAD_LIVE_DIR", &temp_dir);
 
         let renderer = OffscreenRenderer::shared().expect("renderer");
         let mut state = EngineState::with_renderer(renderer);
@@ -1367,13 +1514,14 @@ mod tests {
         spring.rebuild().expect("rebuild spring");
         state.parts.insert(spring.id.clone(), spring);
 
-        publish_live_snapshot(
+        publish_live_snapshot_to_dirs(
             &mut state,
             "add_feature_primitive",
             &json!({ "part_id": "spring_1", "primitive_type": "helix" }),
             false,
             4.2,
             "stdio",
+            std::slice::from_ref(&temp_dir),
         );
 
         let manifest_path = temp_dir.join("scene.json");
@@ -1393,7 +1541,6 @@ mod tests {
             Some("add_feature_primitive")
         );
 
-        std::env::remove_var("MCP_CAD_LIVE_DIR");
         let _ = fs::remove_dir_all(&temp_dir);
     }
 

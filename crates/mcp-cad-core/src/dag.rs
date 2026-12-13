@@ -1,11 +1,17 @@
 //! Parametric Feature Tree (DAG) for solid modeling history and re-evaluation.
 
 use std::time::{SystemTime, UNIX_EPOCH};
+use nalgebra::{Rotation3, Unit, Vector3};
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
 use crate::csg::{csg_difference, csg_intersection, csg_union};
 use crate::error::CadError;
+use crate::finishing::{chamfer_mesh_edges, fillet_mesh_edges, shell_mesh_part};
+use crate::pattern::{
+    apply_circular_pattern_to_mesh, apply_linear_pattern_to_mesh, combine_meshes_disjoint_or_union,
+    mirror_mesh_across_plane, normalize_dir3, rotate_point_and_dir_around_axis,
+};
 use crate::primitives::{
     create_box, create_cone, create_cylinder, create_helical_cutter_with_settings,
     create_helix_with_settings, create_polygon_prism, create_revolve, create_sphere,
@@ -16,6 +22,7 @@ use crate::sculpt::{
     subdivide_mesh_watertight, SculptBrushConfig, SculptBrushType, SculptDyntopoConfig,
     SculptDyntopoMode, SculptFalloffType, SculptStrokePoint, SculptSymmetryConfig,
 };
+use crate::sketch::{create_extrude_sketch_with_settings, SketchPlane};
 use crate::tessellation::TessellationSettings;
 use crate::topology::TriangleMesh;
 
@@ -272,6 +279,80 @@ pub enum FeatureOp {
         #[serde(default = "default_scale")]
         scale: [f64; 3],
     },
+    /// Extrude a closed 2D sketch profile (with optional inner holes and corner fillets) along a principal plane.
+    ExtrudeSketch {
+        profile: Vec<[f64; 2]>,
+        #[serde(default)]
+        holes: Vec<Vec<[f64; 2]>>,
+        depth: f64,
+        #[serde(default)]
+        plane: SketchPlane,
+        #[serde(default)]
+        corner_fillet_radius: f64,
+        #[serde(default)]
+        centered: bool,
+        #[serde(default)]
+        position: Option<[f64; 3]>,
+        #[serde(default)]
+        rotation_deg: Option<[f64; 3]>,
+    },
+    /// Pattern the current solid (or a specific preceding feature) along 1 or 2 linear directions.
+    LinearPattern {
+        direction: [f64; 3],
+        count: usize,
+        spacing: f64,
+        #[serde(default)]
+        direction_2: Option<[f64; 3]>,
+        #[serde(default)]
+        count_2: Option<usize>,
+        #[serde(default)]
+        spacing_2: Option<f64>,
+        #[serde(default)]
+        feature_id: Option<Uuid>,
+    },
+    /// Pattern the current solid (or a specific preceding feature) circularly around a 3D axis.
+    CircularPattern {
+        #[serde(default)]
+        axis_origin: [f64; 3],
+        axis_direction: [f64; 3],
+        count: usize,
+        #[serde(default = "default_revolve_angle")]
+        total_angle_deg: f64,
+        #[serde(default)]
+        feature_id: Option<Uuid>,
+    },
+    /// Mirror the current solid across a 3D plane (optionally unioning with the original solid).
+    Mirror {
+        #[serde(default)]
+        plane_origin: [f64; 3],
+        plane_normal: [f64; 3],
+        #[serde(default)]
+        keep_original: bool,
+    },
+    /// Round (fillet) edges of the current solid with a constant circular radius.
+    FilletEdges {
+        #[serde(default)]
+        face_a: Option<String>,
+        #[serde(default)]
+        face_b: Option<String>,
+        radius: f64,
+        #[serde(default = "default_fillet_segments")]
+        segments: usize,
+    },
+    /// Bevel (chamfer) edges of the current solid with a symmetric setback distance.
+    ChamferEdges {
+        #[serde(default)]
+        face_a: Option<String>,
+        #[serde(default)]
+        face_b: Option<String>,
+        distance: f64,
+    },
+    /// Hollow out the current solid leaving uniform wall thickness with selected faces opened.
+    ShellPart {
+        #[serde(default)]
+        open_faces: Vec<String>,
+        wall_thickness: f64,
+    },
 }
 
 fn default_sculpt_subdivisions() -> usize {
@@ -364,6 +445,10 @@ fn default_right_hand() -> bool {
 
 fn default_scale() -> [f64; 3] {
     [1.0, 1.0, 1.0]
+}
+
+fn default_fillet_segments() -> usize {
+    8
 }
 
 #[inline]
@@ -548,6 +633,775 @@ fn tag_new_cutter_faces(
     }
 }
 
+/// Evaluates a standalone additive primitive/sketch feature op into a positioned/rotated mesh,
+/// returning `Ok(None)` for non-primitive operations.
+fn build_standalone_additive_mesh(
+    op: &FeatureOp,
+    settings: &TessellationSettings,
+) -> Result<Option<TriangleMesh>, CadError> {
+    match op {
+        FeatureOp::AddBox {
+            width,
+            height,
+            depth,
+            position,
+            rotation_deg,
+        } => {
+            if !width.is_finite()
+                || !height.is_finite()
+                || !depth.is_finite()
+                || *width <= 0.0
+                || *height <= 0.0
+                || *depth <= 0.0
+            {
+                return Err(CadError::InvalidParameter(format!(
+                    "Box dimensions must be positive, got: {}x{}x{}",
+                    width, height, depth
+                )));
+            }
+            let mut mesh = create_box(*width, *height, *depth);
+            apply_pos_rot(&mut mesh, position, rotation_deg);
+            Ok(Some(mesh))
+        }
+        FeatureOp::AddCylinder {
+            radius,
+            height,
+            segments,
+            position,
+            rotation_deg,
+        } => {
+            if !radius.is_finite() || !height.is_finite() || *radius <= 0.0 || *height <= 0.0 {
+                return Err(CadError::InvalidParameter(format!(
+                    "Cylinder radius and height must be positive, got: r={}, h={}",
+                    radius, height
+                )));
+            }
+            let segs = resolve_radial_segments(*segments, *radius, 8, settings);
+            let mut mesh = create_cylinder(*radius, *height, segs);
+            apply_pos_rot(&mut mesh, position, rotation_deg);
+            Ok(Some(mesh))
+        }
+        FeatureOp::AddPolygonPrism {
+            sides,
+            height,
+            width_across_flats,
+            radius,
+            chamfer,
+            position,
+            rotation_deg,
+        } => {
+            if *sides < 3 {
+                return Err(CadError::InvalidParameter(format!(
+                    "Polygon prism sides must be at least 3, got: {}",
+                    sides
+                )));
+            }
+            if !height.is_finite() || *height <= 0.0 {
+                return Err(CadError::InvalidParameter(format!(
+                    "Polygon prism height must be positive, got: {}",
+                    height
+                )));
+            }
+            if let Some(w) = width_across_flats {
+                if !w.is_finite() || *w <= 0.0 {
+                    return Err(CadError::InvalidParameter(format!(
+                        "Polygon prism width_across_flats must be positive, got: {}",
+                        w
+                    )));
+                }
+            }
+            if let Some(r) = radius {
+                if !r.is_finite() || *r <= 0.0 {
+                    return Err(CadError::InvalidParameter(format!(
+                        "Polygon prism radius must be positive, got: {}",
+                        r
+                    )));
+                }
+            }
+            if let Some(c) = chamfer {
+                if !c.is_finite() || *c < 0.0 {
+                    return Err(CadError::InvalidParameter(format!(
+                        "Polygon prism chamfer must be non-negative, got: {}",
+                        c
+                    )));
+                }
+            }
+            let has_waf = width_across_flats.map(|w| w > 0.0).unwrap_or(false);
+            let has_r = radius.map(|r| r > 0.0).unwrap_or(false);
+            if !has_waf && !has_r {
+                return Err(CadError::InvalidParameter(
+                    "Polygon prism requires either positive width_across_flats or radius".into(),
+                ));
+            }
+            let mut mesh =
+                create_polygon_prism(*sides, *height, *width_across_flats, *radius, *chamfer);
+            apply_pos_rot(&mut mesh, position, rotation_deg);
+            Ok(Some(mesh))
+        }
+        FeatureOp::AddSphere {
+            radius,
+            sectors,
+            stacks,
+            position,
+            rotation_deg,
+        } => {
+            if !radius.is_finite() || *radius <= 0.0 {
+                return Err(CadError::InvalidParameter(format!(
+                    "Sphere radius must be positive, got: r={}",
+                    radius
+                )));
+            }
+            let (sec, stk) = resolve_sphere_resolution(*sectors, *stacks, *radius, settings);
+            let mut mesh = create_sphere(*radius, sec, stk);
+            apply_pos_rot(&mut mesh, position, rotation_deg);
+            Ok(Some(mesh))
+        }
+        FeatureOp::AddCone {
+            radius_bottom,
+            radius_top,
+            height,
+            segments,
+            position,
+            rotation_deg,
+        } => {
+            if !height.is_finite()
+                || !radius_bottom.is_finite()
+                || !radius_top.is_finite()
+                || *height <= 0.0
+                || (*radius_bottom <= 0.0 && *radius_top <= 0.0)
+                || *radius_bottom < 0.0
+                || *radius_top < 0.0
+            {
+                return Err(CadError::InvalidParameter(format!(
+                    "Cone dimensions invalid: r_bot={}, r_top={}, h={}",
+                    radius_bottom, radius_top, height
+                )));
+            }
+            let max_r = radius_bottom.max(*radius_top);
+            let segs = resolve_radial_segments(*segments, max_r, 3, settings);
+            let mut mesh = create_cone(*radius_bottom, *radius_top, *height, segs);
+            apply_pos_rot(&mut mesh, position, rotation_deg);
+            Ok(Some(mesh))
+        }
+        FeatureOp::AddSpurGear {
+            module,
+            teeth,
+            pressure_angle_deg,
+            face_width,
+            bore_radius,
+            keyway_width,
+            keyway_depth,
+            hub_diameter,
+            hub_length,
+            position,
+            rotation_deg,
+        } => {
+            if !module.is_finite()
+                || !face_width.is_finite()
+                || !pressure_angle_deg.is_finite()
+                || *module <= 0.0
+                || *teeth < 3
+                || *face_width <= 0.0
+            {
+                return Err(CadError::InvalidParameter(format!(
+                    "Spur gear parameters invalid: module={}, teeth={}, face_width={}",
+                    module, teeth, face_width
+                )));
+            }
+            // P5-T126: same range as the MCP contract in `cad.rs` (no silent 20 deg fallback).
+            if *pressure_angle_deg <= 0.0 || *pressure_angle_deg >= 90.0 {
+                return Err(CadError::InvalidParameter(format!(
+                    "Spur gear parameter 'pressure_angle_deg' must be in range (0.0, 90.0) degrees, got {}",
+                    pressure_angle_deg
+                )));
+            }
+            let mut mesh = create_spur_gear_with_settings(
+                *module,
+                *teeth,
+                *pressure_angle_deg,
+                *face_width,
+                *bore_radius,
+                *keyway_width,
+                *keyway_depth,
+                *hub_diameter,
+                *hub_length,
+                settings,
+            );
+            apply_pos_rot(&mut mesh, position, rotation_deg);
+            Ok(Some(mesh))
+        }
+        FeatureOp::AddRevolve {
+            profile,
+            angle_deg,
+            segments,
+            position,
+            rotation_deg,
+        } => {
+            if profile.len() < 3 {
+                return Err(CadError::InvalidParameter(
+                    "Revolve profile must contain at least 3 points [r, z]".into(),
+                ));
+            }
+            if !angle_deg.is_finite() || *angle_deg <= 0.0 || *angle_deg > 360.0 {
+                return Err(CadError::InvalidParameter(format!(
+                    "Revolve angle_deg must be in (0, 360], got: {}",
+                    angle_deg
+                )));
+            }
+            if *segments != 0 && *segments < 3 {
+                return Err(CadError::InvalidParameter(format!(
+                    "Revolve segments must be >= 3 (or 0 for auto), got: {}",
+                    segments
+                )));
+            }
+            if profile
+                .iter()
+                .any(|p| !p[0].is_finite() || !p[1].is_finite() || p[0] < -1e-9)
+            {
+                return Err(CadError::InvalidParameter(
+                    "Revolve profile radius r must be non-negative (r >= 0)".into(),
+                ));
+            }
+            let n_pts = profile.len();
+            let segments_intersect_2d =
+                |a: [f64; 2], b: [f64; 2], c: [f64; 2], d: [f64; 2]| -> bool {
+                    let ccw = |p1: [f64; 2], p2: [f64; 2], p3: [f64; 2]| -> f64 {
+                        (p2[0] - p1[0]) * (p3[1] - p1[1]) - (p2[1] - p1[1]) * (p3[0] - p1[0])
+                    };
+                    let d1 = ccw(a, b, c);
+                    let d2 = ccw(a, b, d);
+                    let d3 = ccw(c, d, a);
+                    let d4 = ccw(c, d, b);
+                    ((d1 > 1e-12 && d2 < -1e-12) || (d1 < -1e-12 && d2 > 1e-12))
+                        && ((d3 > 1e-12 && d4 < -1e-12) || (d3 < -1e-12 && d4 > 1e-12))
+                };
+            for i in 0..n_pts {
+                let i_next = (i + 1) % n_pts;
+                for j in (i + 2)..n_pts {
+                    let j_next = (j + 1) % n_pts;
+                    if i == 0 && j_next == 0 {
+                        continue;
+                    }
+                    if segments_intersect_2d(
+                        profile[i],
+                        profile[i_next],
+                        profile[j],
+                        profile[j_next],
+                    ) {
+                        return Err(CadError::InvalidParameter(
+                            "Revolve 2D profile is self-intersecting in the (r, z) plane".into(),
+                        ));
+                    }
+                }
+            }
+            let max_r = profile.iter().map(|p| p[0].abs()).fold(0.0, f64::max);
+            let segs = resolve_revolve_segments(*segments, max_r, *angle_deg, settings);
+            let mut mesh = create_revolve(profile, *angle_deg, segs);
+            apply_pos_rot(&mut mesh, position, rotation_deg);
+            Ok(Some(mesh))
+        }
+        FeatureOp::AddWheelRim {
+            rim_diameter,
+            rim_width,
+            flange_diameter,
+            hub_diameter,
+            hub_bore_diameter,
+            pcd_diameter,
+            bolt_holes_count,
+            bolt_hole_diameter,
+            spokes_count,
+            spoke_width,
+            spoke_thickness,
+            offset_et,
+            position,
+            rotation_deg,
+        } => {
+            if !rim_diameter.is_finite()
+                || !rim_width.is_finite()
+                || *rim_diameter <= 0.0
+                || *rim_width <= 0.0
+            {
+                return Err(CadError::InvalidParameter(format!(
+                    "Wheel rim diameter and width must be positive: dia={}, width={}",
+                    rim_diameter, rim_width
+                )));
+            }
+            let mut mesh = create_wheel_rim_with_settings(
+                *rim_diameter,
+                *rim_width,
+                *flange_diameter,
+                *hub_diameter,
+                *hub_bore_diameter,
+                *pcd_diameter,
+                *bolt_holes_count,
+                *bolt_hole_diameter,
+                *spokes_count,
+                *spoke_width,
+                *spoke_thickness,
+                *offset_et,
+                settings,
+            );
+            apply_pos_rot(&mut mesh, position, rotation_deg);
+            Ok(Some(mesh))
+        }
+        FeatureOp::AddHelix {
+            helix_radius,
+            wire_radius,
+            pitch,
+            height,
+            starts,
+            is_right_hand,
+            position,
+            rotation_deg,
+        } => {
+            if !helix_radius.is_finite()
+                || !wire_radius.is_finite()
+                || !pitch.is_finite()
+                || !height.is_finite()
+                || *helix_radius <= 0.0
+                || *wire_radius <= 0.0
+                || *pitch <= 0.0
+                || *height <= 0.0
+            {
+                return Err(CadError::InvalidParameter(format!(
+                    "Helix parameters must be positive and finite: helix_radius={}, wire_radius={}, pitch={}, height={}",
+                    helix_radius, wire_radius, pitch, height
+                )));
+            }
+            let num_starts = (*starts).max(1);
+            if *wire_radius >= *helix_radius - 1e-9 {
+                return Err(CadError::InvalidParameter(format!(
+                    "Helix wire_radius ({}) must be strictly smaller than helix_radius ({}) to avoid inner self-intersection",
+                    wire_radius, helix_radius
+                )));
+            }
+            let pitch_per_start = *pitch / (num_starts as f64);
+            if 2.0 * *wire_radius >= pitch_per_start - 1e-9 {
+                return Err(CadError::InvalidParameter(format!(
+                    "Helix pitch per start ({:.6} m) must be strictly greater than wire diameter 2*wire_radius ({:.6} m) to avoid coil self-intersection",
+                    pitch_per_start,
+                    2.0 * *wire_radius
+                )));
+            }
+            let mut mesh = create_helix_with_settings(
+                *helix_radius,
+                *wire_radius,
+                *pitch,
+                *height,
+                num_starts,
+                *is_right_hand,
+                settings,
+            );
+            if mesh.is_empty() {
+                return Err(CadError::EvaluationError(
+                    "Helix generator produced an empty mesh".into(),
+                ));
+            }
+            apply_pos_rot(&mut mesh, position, rotation_deg);
+            Ok(Some(mesh))
+        }
+        FeatureOp::AddSculptClaySphere {
+            radius,
+            subdivisions,
+            position,
+            rotation_deg,
+        } => {
+            if !radius.is_finite() || *radius <= 0.0 {
+                return Err(CadError::InvalidParameter(format!(
+                    "Sculpt clay sphere radius must be positive, got: {radius}"
+                )));
+            }
+            let mut mesh = create_sculpt_clay_sphere(*radius, *subdivisions);
+            apply_pos_rot(&mut mesh, position, rotation_deg);
+            Ok(Some(mesh))
+        }
+        FeatureOp::AddSculptBustBlank {
+            scale,
+            subdivisions,
+            position,
+            rotation_deg,
+        } => {
+            if !scale.is_finite() || *scale <= 0.0 {
+                return Err(CadError::InvalidParameter(format!(
+                    "Sculpt bust blank scale must be positive, got: {scale}"
+                )));
+            }
+            let mut mesh = create_sculpt_bust_blank(*scale, *subdivisions);
+            apply_pos_rot(&mut mesh, position, rotation_deg);
+            Ok(Some(mesh))
+        }
+        FeatureOp::ExtrudeSketch {
+            profile,
+            holes,
+            depth,
+            plane,
+            corner_fillet_radius,
+            centered,
+            position,
+            rotation_deg,
+        } => {
+            let mut mesh = create_extrude_sketch_with_settings(
+                profile,
+                holes,
+                *depth,
+                *plane,
+                *corner_fillet_radius,
+                *centered,
+                settings,
+            )?;
+            apply_pos_rot(&mut mesh, position, rotation_deg);
+            Ok(Some(mesh))
+        }
+        _ => Ok(None),
+    }
+}
+
+fn resolve_pattern_target_node(
+    nodes: &[FeatureNode],
+    current_idx: usize,
+    target_id: Uuid,
+) -> Result<&FeatureNode, CadError> {
+    if let Some(target) = nodes[..current_idx].iter().find(|n| n.id == target_id) {
+        if !target.enabled {
+            return Err(CadError::InvalidParameter(format!(
+                "Pattern target feature_id '{}' ({}) is disabled",
+                target.name, target_id
+            )));
+        }
+        return Ok(target);
+    }
+    if nodes[current_idx..].iter().any(|n| n.id == target_id) {
+        return Err(CadError::InvalidParameter(format!(
+            "Pattern target feature_id '{target_id}' must precede the pattern feature in the DAG"
+        )));
+    }
+    Err(CadError::FeatureNotFound(target_id))
+}
+
+fn validate_linear_pattern_grid(
+    dir1: [f64; 3],
+    count1: usize,
+    spacing1: f64,
+    dir2: Option<[f64; 3]>,
+    count2: Option<usize>,
+    spacing2: Option<f64>,
+) -> Result<(Vector3<f64>, Vector3<f64>, usize, f64), CadError> {
+    if count1 < 2 {
+        return Err(CadError::InvalidParameter(format!(
+            "Linear pattern count must be >= 2, got {count1}"
+        )));
+    }
+    if !spacing1.is_finite() || spacing1 <= 1e-12 {
+        return Err(CadError::InvalidParameter(format!(
+            "Linear pattern spacing must be finite and > 0, got {spacing1}"
+        )));
+    }
+    let u1 = normalize_dir3(dir1, "Linear pattern direction")?;
+    let (u2, c2, s2) = match (dir2, count2, spacing2) {
+        (None, None, None) => (Vector3::zeros(), 1usize, 0.0),
+        (Some(d2), Some(n2), Some(sp2)) => {
+            if n2 < 2 {
+                return Err(CadError::InvalidParameter(format!(
+                    "Linear pattern count_2 must be >= 2, got {n2}"
+                )));
+            }
+            if !sp2.is_finite() || sp2 <= 1e-12 {
+                return Err(CadError::InvalidParameter(format!(
+                    "Linear pattern spacing_2 must be finite and > 0, got {sp2}"
+                )));
+            }
+            (normalize_dir3(d2, "Linear pattern direction_2")?, n2, sp2)
+        }
+        _ => {
+            return Err(CadError::InvalidParameter(
+                "Linear pattern 2D grid requires all of direction_2, count_2, and spacing_2".into(),
+            ));
+        }
+    };
+    Ok((u1, u2, c2, s2))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn evaluate_targeted_linear_pattern(
+    nodes: &[FeatureNode],
+    current_idx: usize,
+    pattern_node: &FeatureNode,
+    pattern_node_idx: usize,
+    mesh: &TriangleMesh,
+    target_id: Uuid,
+    dir1: [f64; 3],
+    count1: usize,
+    spacing1: f64,
+    dir2: Option<[f64; 3]>,
+    count2: Option<usize>,
+    spacing2: Option<f64>,
+    settings: &TessellationSettings,
+) -> Result<TriangleMesh, CadError> {
+    let target = resolve_pattern_target_node(nodes, current_idx, target_id)?;
+    let (u1, u2, c2, s2) =
+        validate_linear_pattern_grid(dir1, count1, spacing1, dir2, count2, spacing2)?;
+
+    if let FeatureOp::CutHole {
+        center,
+        normal,
+        radius,
+        depth,
+        keyway_width,
+        keyway_depth,
+    } = &target.op
+    {
+        let mut out_mesh = mesh.clone();
+        let prev_max_id = out_mesh.faces.iter().map(|f| f.id).max().unwrap_or(0);
+        for j in 0..c2 {
+            for i in 0..count1 {
+                if i == 0 && j == 0 {
+                    continue;
+                }
+                let offset = u1 * ((i as f64) * spacing1) + u2 * ((j as f64) * s2);
+                let new_center = [
+                    center[0] + offset.x,
+                    center[1] + offset.y,
+                    center[2] + offset.z,
+                ];
+                out_mesh = cut_hole_with_settings(
+                    &out_mesh,
+                    new_center,
+                    *normal,
+                    *radius,
+                    *depth,
+                    *keyway_width,
+                    *keyway_depth,
+                    settings,
+                );
+            }
+        }
+        tag_new_cutter_faces(&mut out_mesh, prev_max_id, pattern_node, pattern_node_idx);
+        return Ok(out_mesh);
+    }
+
+    let collect_translated_copies = |base: &TriangleMesh| -> TriangleMesh {
+        let mut acc = TriangleMesh::empty();
+        for j in 0..c2 {
+            for i in 0..count1 {
+                if i == 0 && j == 0 {
+                    continue;
+                }
+                let offset = u1 * ((i as f64) * spacing1) + u2 * ((j as f64) * s2);
+                let mut copy = base.clone();
+                copy.translate([offset.x, offset.y, offset.z]);
+                acc = combine_meshes_disjoint_or_union(&acc, &copy);
+            }
+        }
+        acc
+    };
+
+    if let Some(base_mesh) = build_standalone_additive_mesh(&target.op, settings)? {
+        let mut copies = collect_translated_copies(&base_mesh);
+        tag_node_faces(&mut copies, pattern_node, pattern_node_idx);
+        return Ok(csg_union(mesh, &copies));
+    }
+
+    match &target.op {
+        FeatureOp::BooleanUnionMesh { tool_mesh } | FeatureOp::ImportedMesh { mesh: tool_mesh } => {
+            let mut copies = collect_translated_copies(tool_mesh);
+            tag_node_faces(&mut copies, pattern_node, pattern_node_idx);
+            Ok(csg_union(mesh, &copies))
+        }
+        FeatureOp::BooleanDifferenceMesh { tool_mesh } => {
+            let prev_max_id = mesh.faces.iter().map(|f| f.id).max().unwrap_or(0);
+            let mut copies = collect_translated_copies(tool_mesh);
+            tag_node_faces(&mut copies, pattern_node, pattern_node_idx);
+            let mut out_mesh = csg_difference(mesh, &copies);
+            tag_new_cutter_faces(&mut out_mesh, prev_max_id, pattern_node, pattern_node_idx);
+            Ok(out_mesh)
+        }
+        FeatureOp::CutHelicalGroove {
+            helix_radius,
+            groove_radius,
+            pitch,
+            height,
+            start_z,
+            starts,
+            is_right_hand,
+            profile_type,
+        } => {
+            let prev_max_id = mesh.faces.iter().map(|f| f.id).max().unwrap_or(0);
+            let turns = *height / *pitch;
+            let tool = create_helical_cutter_with_settings(
+                *helix_radius,
+                *groove_radius,
+                *pitch,
+                *height,
+                *start_z,
+                *starts,
+                *is_right_hand,
+                turns,
+                profile_type,
+                settings,
+            );
+            let mut copies = collect_translated_copies(&tool);
+            tag_node_faces(&mut copies, pattern_node, pattern_node_idx);
+            let mut out_mesh = csg_difference(mesh, &copies);
+            tag_new_cutter_faces(&mut out_mesh, prev_max_id, pattern_node, pattern_node_idx);
+            Ok(out_mesh)
+        }
+        _ => Err(CadError::InvalidParameter(format!(
+            "Feature '{}' ({}) cannot be individually patterned; omit feature_id to pattern the entire solid",
+            target.name, target_id
+        ))),
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn evaluate_targeted_circular_pattern(
+    nodes: &[FeatureNode],
+    current_idx: usize,
+    pattern_node: &FeatureNode,
+    pattern_node_idx: usize,
+    mesh: &TriangleMesh,
+    target_id: Uuid,
+    axis_origin: [f64; 3],
+    axis_direction: [f64; 3],
+    count: usize,
+    total_angle_deg: f64,
+    settings: &TessellationSettings,
+) -> Result<TriangleMesh, CadError> {
+    let target = resolve_pattern_target_node(nodes, current_idx, target_id)?;
+    if count < 2 {
+        return Err(CadError::InvalidParameter(format!(
+            "Circular pattern count must be >= 2, got {count}"
+        )));
+    }
+    if axis_origin.iter().any(|v| !v.is_finite()) {
+        return Err(CadError::InvalidParameter(
+            "Circular pattern axis_origin contains non-finite coordinates".into(),
+        ));
+    }
+    if !total_angle_deg.is_finite()
+        || total_angle_deg.abs() <= 1e-9
+        || total_angle_deg.abs() > 360.0 + 1e-9
+    {
+        return Err(CadError::InvalidParameter(format!(
+            "Circular pattern total_angle_deg must be in (0, 360] degrees (or [-360, 0)), got {total_angle_deg}"
+        )));
+    }
+    let axis_unit = Unit::new_normalize(normalize_dir3(
+        axis_direction,
+        "Circular pattern axis_direction",
+    )?);
+    let origin = Vector3::new(axis_origin[0], axis_origin[1], axis_origin[2]);
+    let full_circle = (total_angle_deg.abs() - 360.0).abs() <= 1e-6;
+    let step_deg = if full_circle {
+        total_angle_deg / (count as f64)
+    } else {
+        total_angle_deg / ((count - 1) as f64)
+    };
+
+    if let FeatureOp::CutHole {
+        center,
+        normal,
+        radius,
+        depth,
+        keyway_width,
+        keyway_depth,
+    } = &target.op
+    {
+        let mut out_mesh = mesh.clone();
+        let prev_max_id = out_mesh.faces.iter().map(|f| f.id).max().unwrap_or(0);
+        for k in 1..count {
+            let angle_rad = ((k as f64) * step_deg).to_radians();
+            let (new_center, new_normal) = rotate_point_and_dir_around_axis(
+                *center,
+                *normal,
+                axis_origin,
+                &axis_unit,
+                angle_rad,
+            );
+            out_mesh = cut_hole_with_settings(
+                &out_mesh,
+                new_center,
+                new_normal,
+                *radius,
+                *depth,
+                *keyway_width,
+                *keyway_depth,
+                settings,
+            );
+        }
+        tag_new_cutter_faces(&mut out_mesh, prev_max_id, pattern_node, pattern_node_idx);
+        return Ok(out_mesh);
+    }
+
+    let collect_rotated_copies = |base: &TriangleMesh| -> TriangleMesh {
+        let mut acc = TriangleMesh::empty();
+        for k in 1..count {
+            let angle_rad = ((k as f64) * step_deg).to_radians();
+            let rot = Rotation3::from_axis_angle(&axis_unit, angle_rad);
+            let shift = origin - rot * origin;
+            let mut copy = base.clone();
+            copy.apply_rot_and_shift(&rot, &shift);
+            acc = combine_meshes_disjoint_or_union(&acc, &copy);
+        }
+        acc
+    };
+
+    if let Some(base_mesh) = build_standalone_additive_mesh(&target.op, settings)? {
+        let mut copies = collect_rotated_copies(&base_mesh);
+        tag_node_faces(&mut copies, pattern_node, pattern_node_idx);
+        return Ok(csg_union(mesh, &copies));
+    }
+
+    match &target.op {
+        FeatureOp::BooleanUnionMesh { tool_mesh } | FeatureOp::ImportedMesh { mesh: tool_mesh } => {
+            let mut copies = collect_rotated_copies(tool_mesh);
+            tag_node_faces(&mut copies, pattern_node, pattern_node_idx);
+            Ok(csg_union(mesh, &copies))
+        }
+        FeatureOp::BooleanDifferenceMesh { tool_mesh } => {
+            let prev_max_id = mesh.faces.iter().map(|f| f.id).max().unwrap_or(0);
+            let mut copies = collect_rotated_copies(tool_mesh);
+            tag_node_faces(&mut copies, pattern_node, pattern_node_idx);
+            let mut out_mesh = csg_difference(mesh, &copies);
+            tag_new_cutter_faces(&mut out_mesh, prev_max_id, pattern_node, pattern_node_idx);
+            Ok(out_mesh)
+        }
+        FeatureOp::CutHelicalGroove {
+            helix_radius,
+            groove_radius,
+            pitch,
+            height,
+            start_z,
+            starts,
+            is_right_hand,
+            profile_type,
+        } => {
+            let prev_max_id = mesh.faces.iter().map(|f| f.id).max().unwrap_or(0);
+            let turns = *height / *pitch;
+            let tool = create_helical_cutter_with_settings(
+                *helix_radius,
+                *groove_radius,
+                *pitch,
+                *height,
+                *start_z,
+                *starts,
+                *is_right_hand,
+                turns,
+                profile_type,
+                settings,
+            );
+            let mut copies = collect_rotated_copies(&tool);
+            tag_node_faces(&mut copies, pattern_node, pattern_node_idx);
+            let mut out_mesh = csg_difference(mesh, &copies);
+            tag_new_cutter_faces(&mut out_mesh, prev_max_id, pattern_node, pattern_node_idx);
+            Ok(out_mesh)
+        }
+        _ => Err(CadError::InvalidParameter(format!(
+            "Feature '{}' ({}) cannot be individually patterned; omit feature_id to pattern the entire solid",
+            target.name, target_id
+        ))),
+    }
+}
+
 /// A node in the parametric history tree.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct FeatureNode {
@@ -617,6 +1471,13 @@ impl FeatureTree {
             FeatureOp::SubdivideMesh { .. } => "Subdivide Mesh".to_string(),
             FeatureOp::SculptStroke { .. } => "Sculpt Stroke".to_string(),
             FeatureOp::Transform { .. } => "Transform".to_string(),
+            FeatureOp::ExtrudeSketch { .. } => "Extrude Sketch".to_string(),
+            FeatureOp::LinearPattern { .. } => "Linear Pattern".to_string(),
+            FeatureOp::CircularPattern { .. } => "Circular Pattern".to_string(),
+            FeatureOp::Mirror { .. } => "Mirror".to_string(),
+            FeatureOp::FilletEdges { .. } => "Fillet Edges".to_string(),
+            FeatureOp::ChamferEdges { .. } => "Chamfer Edges".to_string(),
+            FeatureOp::ShellPart { .. } => "Shell Part".to_string(),
         };
         let node_name = name.unwrap_or(default_name);
         let node = FeatureNode::new(node_name, op);
@@ -675,417 +1536,23 @@ impl FeatureTree {
         let mut current_mesh: Option<TriangleMesh> = None;
         let mut active_node_idx = 0usize;
 
-        for node in &self.nodes {
+        for (enum_idx, node) in self.nodes.iter().enumerate() {
             if !node.enabled {
                 continue;
             }
             let node_idx = active_node_idx;
             active_node_idx += 1;
 
+            if let Some(mut prim_mesh) = build_standalone_additive_mesh(&node.op, settings)? {
+                tag_node_faces(&mut prim_mesh, node, node_idx);
+                current_mesh = match current_mesh {
+                    Some(m) => Some(csg_union(&m, &prim_mesh)),
+                    None => Some(prim_mesh),
+                };
+                continue;
+            }
+
             match &node.op {
-                FeatureOp::AddBox {
-                    width,
-                    height,
-                    depth,
-                    position,
-                    rotation_deg,
-                } => {
-                    if !width.is_finite()
-                        || !height.is_finite()
-                        || !depth.is_finite()
-                        || *width <= 0.0
-                        || *height <= 0.0
-                        || *depth <= 0.0
-                    {
-                        return Err(CadError::InvalidParameter(format!(
-                            "Box dimensions must be positive, got: {}x{}x{}",
-                            width, height, depth
-                        )));
-                    }
-                    let mut box_mesh = create_box(*width, *height, *depth);
-                    apply_pos_rot(&mut box_mesh, position, rotation_deg);
-                    tag_node_faces(&mut box_mesh, node, node_idx);
-                    current_mesh = match current_mesh {
-                        Some(m) => Some(csg_union(&m, &box_mesh)),
-                        None => Some(box_mesh),
-                    };
-                }
-                FeatureOp::AddCylinder {
-                    radius,
-                    height,
-                    segments,
-                    position,
-                    rotation_deg,
-                } => {
-                    if !radius.is_finite() || !height.is_finite() || *radius <= 0.0 || *height <= 0.0 {
-                        return Err(CadError::InvalidParameter(format!(
-                            "Cylinder radius and height must be positive, got: r={}, h={}",
-                            radius, height
-                        )));
-                    }
-                    let segs = resolve_radial_segments(*segments, *radius, 8, settings);
-                    let mut cyl_mesh = create_cylinder(*radius, *height, segs);
-                    apply_pos_rot(&mut cyl_mesh, position, rotation_deg);
-                    tag_node_faces(&mut cyl_mesh, node, node_idx);
-                    current_mesh = match current_mesh {
-                        Some(m) => Some(csg_union(&m, &cyl_mesh)),
-                        None => Some(cyl_mesh),
-                    };
-                }
-                FeatureOp::AddPolygonPrism {
-                    sides,
-                    height,
-                    width_across_flats,
-                    radius,
-                    chamfer,
-                    position,
-                    rotation_deg,
-                } => {
-                    if *sides < 3 {
-                        return Err(CadError::InvalidParameter(format!(
-                            "Polygon prism sides must be at least 3, got: {}",
-                            sides
-                        )));
-                    }
-                    if !height.is_finite() || *height <= 0.0 {
-                        return Err(CadError::InvalidParameter(format!(
-                            "Polygon prism height must be positive, got: {}",
-                            height
-                        )));
-                    }
-                    if let Some(w) = width_across_flats {
-                        if !w.is_finite() || *w <= 0.0 {
-                            return Err(CadError::InvalidParameter(format!(
-                                "Polygon prism width_across_flats must be positive, got: {}",
-                                w
-                            )));
-                        }
-                    }
-                    if let Some(r) = radius {
-                        if !r.is_finite() || *r <= 0.0 {
-                            return Err(CadError::InvalidParameter(format!(
-                                "Polygon prism radius must be positive, got: {}",
-                                r
-                            )));
-                        }
-                    }
-                    if let Some(c) = chamfer {
-                        if !c.is_finite() || *c < 0.0 {
-                            return Err(CadError::InvalidParameter(format!(
-                                "Polygon prism chamfer must be non-negative, got: {}",
-                                c
-                            )));
-                        }
-                    }
-                    let has_waf = width_across_flats.map(|w| w > 0.0).unwrap_or(false);
-                    let has_r = radius.map(|r| r > 0.0).unwrap_or(false);
-                    if !has_waf && !has_r {
-                        return Err(CadError::InvalidParameter(
-                            "Polygon prism requires either positive width_across_flats or radius".into(),
-                        ));
-                    }
-                    let mut prism_mesh = create_polygon_prism(
-                        *sides,
-                        *height,
-                        *width_across_flats,
-                        *radius,
-                        *chamfer,
-                    );
-                    apply_pos_rot(&mut prism_mesh, position, rotation_deg);
-                    tag_node_faces(&mut prism_mesh, node, node_idx);
-                    current_mesh = match current_mesh {
-                        Some(m) => Some(csg_union(&m, &prism_mesh)),
-                        None => Some(prism_mesh),
-                    };
-                }
-                FeatureOp::AddSphere {
-                    radius,
-                    sectors,
-                    stacks,
-                    position,
-                    rotation_deg,
-                } => {
-                    if !radius.is_finite() || *radius <= 0.0 {
-                        return Err(CadError::InvalidParameter(format!(
-                            "Sphere radius must be positive, got: r={}",
-                            radius
-                        )));
-                    }
-                    let (sec, stk) = resolve_sphere_resolution(*sectors, *stacks, *radius, settings);
-                    let mut sph_mesh = create_sphere(*radius, sec, stk);
-                    apply_pos_rot(&mut sph_mesh, position, rotation_deg);
-                    tag_node_faces(&mut sph_mesh, node, node_idx);
-                    current_mesh = match current_mesh {
-                        Some(m) => Some(csg_union(&m, &sph_mesh)),
-                        None => Some(sph_mesh),
-                    };
-                }
-                FeatureOp::AddCone {
-                    radius_bottom,
-                    radius_top,
-                    height,
-                    segments,
-                    position,
-                    rotation_deg,
-                } => {
-                    if !height.is_finite()
-                        || !radius_bottom.is_finite()
-                        || !radius_top.is_finite()
-                        || *height <= 0.0
-                        || (*radius_bottom <= 0.0 && *radius_top <= 0.0)
-                        || *radius_bottom < 0.0
-                        || *radius_top < 0.0
-                    {
-                        return Err(CadError::InvalidParameter(format!(
-                            "Cone dimensions invalid: r_bot={}, r_top={}, h={}",
-                            radius_bottom, radius_top, height
-                        )));
-                    }
-                    let max_r = radius_bottom.max(*radius_top);
-                    let segs = resolve_radial_segments(*segments, max_r, 3, settings);
-                    let mut cone_mesh = create_cone(*radius_bottom, *radius_top, *height, segs);
-                    apply_pos_rot(&mut cone_mesh, position, rotation_deg);
-                    tag_node_faces(&mut cone_mesh, node, node_idx);
-                    current_mesh = match current_mesh {
-                        Some(m) => Some(csg_union(&m, &cone_mesh)),
-                        None => Some(cone_mesh),
-                    };
-                }
-                FeatureOp::AddSpurGear {
-                    module,
-                    teeth,
-                    pressure_angle_deg,
-                    face_width,
-                    bore_radius,
-                    keyway_width,
-                    keyway_depth,
-                    hub_diameter,
-                    hub_length,
-                    position,
-                    rotation_deg,
-                } => {
-                    if !module.is_finite()
-                        || !face_width.is_finite()
-                        || !pressure_angle_deg.is_finite()
-                        || *module <= 0.0
-                        || *teeth < 3
-                        || *face_width <= 0.0
-                    {
-                        return Err(CadError::InvalidParameter(format!(
-                            "Spur gear parameters invalid: module={}, teeth={}, face_width={}",
-                            module, teeth, face_width
-                        )));
-                    }
-                    // P5-T126: same range as the MCP contract in `cad.rs` (no silent 20 deg fallback).
-                    if *pressure_angle_deg <= 0.0 || *pressure_angle_deg >= 90.0 {
-                        return Err(CadError::InvalidParameter(format!(
-                            "Spur gear parameter 'pressure_angle_deg' must be in range (0.0, 90.0) degrees, got {}",
-                            pressure_angle_deg
-                        )));
-                    }
-                    let mut gear_mesh = create_spur_gear_with_settings(
-                        *module,
-                        *teeth,
-                        *pressure_angle_deg,
-                        *face_width,
-                        *bore_radius,
-                        *keyway_width,
-                        *keyway_depth,
-                        *hub_diameter,
-                        *hub_length,
-                        settings,
-                    );
-                    apply_pos_rot(&mut gear_mesh, position, rotation_deg);
-                    tag_node_faces(&mut gear_mesh, node, node_idx);
-                    current_mesh = match current_mesh {
-                        Some(m) => Some(csg_union(&m, &gear_mesh)),
-                        None => Some(gear_mesh),
-                    };
-                }
-                FeatureOp::AddRevolve {
-                    profile,
-                    angle_deg,
-                    segments,
-                    position,
-                    rotation_deg,
-                } => {
-                    if profile.len() < 3 {
-                        return Err(CadError::InvalidParameter(
-                            "Revolve profile must contain at least 3 points [r, z]".into(),
-                        ));
-                    }
-                    if !angle_deg.is_finite() || *angle_deg <= 0.0 || *angle_deg > 360.0 {
-                        return Err(CadError::InvalidParameter(format!(
-                            "Revolve angle_deg must be in (0, 360], got: {}",
-                            angle_deg
-                        )));
-                    }
-                    if *segments != 0 && *segments < 3 {
-                        return Err(CadError::InvalidParameter(format!(
-                            "Revolve segments must be >= 3 (or 0 for auto), got: {}",
-                            segments
-                        )));
-                    }
-                    if profile
-                        .iter()
-                        .any(|p| !p[0].is_finite() || !p[1].is_finite() || p[0] < -1e-9)
-                    {
-                        return Err(CadError::InvalidParameter(
-                            "Revolve profile radius r must be non-negative (r >= 0)".into(),
-                        ));
-                    }
-                    let n_pts = profile.len();
-                    let segments_intersect_2d =
-                        |a: [f64; 2], b: [f64; 2], c: [f64; 2], d: [f64; 2]| -> bool {
-                            let ccw = |p1: [f64; 2], p2: [f64; 2], p3: [f64; 2]| -> f64 {
-                                (p2[0] - p1[0]) * (p3[1] - p1[1])
-                                    - (p2[1] - p1[1]) * (p3[0] - p1[0])
-                            };
-                            let d1 = ccw(a, b, c);
-                            let d2 = ccw(a, b, d);
-                            let d3 = ccw(c, d, a);
-                            let d4 = ccw(c, d, b);
-                            ((d1 > 1e-12 && d2 < -1e-12) || (d1 < -1e-12 && d2 > 1e-12))
-                                && ((d3 > 1e-12 && d4 < -1e-12) || (d3 < -1e-12 && d4 > 1e-12))
-                        };
-                    for i in 0..n_pts {
-                        let i_next = (i + 1) % n_pts;
-                        for j in (i + 2)..n_pts {
-                            let j_next = (j + 1) % n_pts;
-                            if i == 0 && j_next == 0 {
-                                continue;
-                            }
-                            if segments_intersect_2d(
-                                profile[i],
-                                profile[i_next],
-                                profile[j],
-                                profile[j_next],
-                            ) {
-                                return Err(CadError::InvalidParameter(
-                                    "Revolve 2D profile is self-intersecting in the (r, z) plane"
-                                        .into(),
-                                ));
-                            }
-                        }
-                    }
-                    let max_r = profile.iter().map(|p| p[0].abs()).fold(0.0, f64::max);
-                    let segs = resolve_revolve_segments(*segments, max_r, *angle_deg, settings);
-                    let mut mesh = create_revolve(profile, *angle_deg, segs);
-                    apply_pos_rot(&mut mesh, position, rotation_deg);
-                    tag_node_faces(&mut mesh, node, node_idx);
-                    current_mesh = match current_mesh {
-                        Some(m) => Some(csg_union(&m, &mesh)),
-                        None => Some(mesh),
-                    };
-                }
-                FeatureOp::AddWheelRim {
-                    rim_diameter,
-                    rim_width,
-                    flange_diameter,
-                    hub_diameter,
-                    hub_bore_diameter,
-                    pcd_diameter,
-                    bolt_holes_count,
-                    bolt_hole_diameter,
-                    spokes_count,
-                    spoke_width,
-                    spoke_thickness,
-                    offset_et,
-                    position,
-                    rotation_deg,
-                } => {
-                    if !rim_diameter.is_finite()
-                        || !rim_width.is_finite()
-                        || *rim_diameter <= 0.0
-                        || *rim_width <= 0.0
-                    {
-                        return Err(CadError::InvalidParameter(format!(
-                            "Wheel rim diameter and width must be positive: dia={}, width={}",
-                            rim_diameter, rim_width
-                        )));
-                    }
-                    let mut mesh = create_wheel_rim_with_settings(
-                        *rim_diameter,
-                        *rim_width,
-                        *flange_diameter,
-                        *hub_diameter,
-                        *hub_bore_diameter,
-                        *pcd_diameter,
-                        *bolt_holes_count,
-                        *bolt_hole_diameter,
-                        *spokes_count,
-                        *spoke_width,
-                        *spoke_thickness,
-                        *offset_et,
-                        settings,
-                    );
-                    apply_pos_rot(&mut mesh, position, rotation_deg);
-                    tag_node_faces(&mut mesh, node, node_idx);
-                    current_mesh = match current_mesh {
-                        Some(m) => Some(csg_union(&m, &mesh)),
-                        None => Some(mesh),
-                    };
-                }
-                FeatureOp::AddHelix {
-                    helix_radius,
-                    wire_radius,
-                    pitch,
-                    height,
-                    starts,
-                    is_right_hand,
-                    position,
-                    rotation_deg,
-                } => {
-                    if !helix_radius.is_finite()
-                        || !wire_radius.is_finite()
-                        || !pitch.is_finite()
-                        || !height.is_finite()
-                        || *helix_radius <= 0.0
-                        || *wire_radius <= 0.0
-                        || *pitch <= 0.0
-                        || *height <= 0.0
-                    {
-                        return Err(CadError::InvalidParameter(format!(
-                            "Helix parameters must be positive and finite: helix_radius={}, wire_radius={}, pitch={}, height={}",
-                            helix_radius, wire_radius, pitch, height
-                        )));
-                    }
-                    let num_starts = (*starts).max(1);
-                    if *wire_radius >= *helix_radius - 1e-9 {
-                        return Err(CadError::InvalidParameter(format!(
-                            "Helix wire_radius ({}) must be strictly smaller than helix_radius ({}) to avoid inner self-intersection",
-                            wire_radius, helix_radius
-                        )));
-                    }
-                    let pitch_per_start = *pitch / (num_starts as f64);
-                    if 2.0 * *wire_radius >= pitch_per_start - 1e-9 {
-                        return Err(CadError::InvalidParameter(format!(
-                            "Helix pitch per start ({:.6} m) must be strictly greater than wire diameter 2*wire_radius ({:.6} m) to avoid coil self-intersection",
-                            pitch_per_start,
-                            2.0 * *wire_radius
-                        )));
-                    }
-                    let mut mesh = create_helix_with_settings(
-                        *helix_radius,
-                        *wire_radius,
-                        *pitch,
-                        *height,
-                        num_starts,
-                        *is_right_hand,
-                        settings,
-                    );
-                    if mesh.is_empty() {
-                        return Err(CadError::EvaluationError(
-                            "Helix generator produced an empty mesh".into(),
-                        ));
-                    }
-                    apply_pos_rot(&mut mesh, position, rotation_deg);
-                    tag_node_faces(&mut mesh, node, node_idx);
-                    current_mesh = match current_mesh {
-                        Some(m) => Some(csg_union(&m, &mesh)),
-                        None => Some(mesh),
-                    };
-                }
                 FeatureOp::CutHole {
                     center,
                     normal,
@@ -1225,44 +1692,6 @@ impl FeatureTree {
                         None => Some(imported),
                     };
                 }
-                FeatureOp::AddSculptClaySphere {
-                    radius,
-                    subdivisions,
-                    position,
-                    rotation_deg,
-                } => {
-                    if !radius.is_finite() || *radius <= 0.0 {
-                        return Err(CadError::InvalidParameter(format!(
-                            "Sculpt clay sphere radius must be positive, got: {radius}"
-                        )));
-                    }
-                    let mut clay_mesh = create_sculpt_clay_sphere(*radius, *subdivisions);
-                    apply_pos_rot(&mut clay_mesh, position, rotation_deg);
-                    tag_node_faces(&mut clay_mesh, node, node_idx);
-                    current_mesh = match current_mesh {
-                        Some(m) => Some(csg_union(&m, &clay_mesh)),
-                        None => Some(clay_mesh),
-                    };
-                }
-                FeatureOp::AddSculptBustBlank {
-                    scale,
-                    subdivisions,
-                    position,
-                    rotation_deg,
-                } => {
-                    if !scale.is_finite() || *scale <= 0.0 {
-                        return Err(CadError::InvalidParameter(format!(
-                            "Sculpt bust blank scale must be positive, got: {scale}"
-                        )));
-                    }
-                    let mut bust_mesh = create_sculpt_bust_blank(*scale, *subdivisions);
-                    apply_pos_rot(&mut bust_mesh, position, rotation_deg);
-                    tag_node_faces(&mut bust_mesh, node, node_idx);
-                    current_mesh = match current_mesh {
-                        Some(m) => Some(csg_union(&m, &bust_mesh)),
-                        None => Some(bust_mesh),
-                    };
-                }
                 FeatureOp::SubdivideMesh {
                     iterations,
                     smooth_factor,
@@ -1340,6 +1769,163 @@ impl FeatureTree {
                     mesh.translate(*translation);
                     current_mesh = Some(mesh);
                 }
+                FeatureOp::LinearPattern {
+                    direction,
+                    count,
+                    spacing,
+                    direction_2,
+                    count_2,
+                    spacing_2,
+                    feature_id,
+                } => {
+                    let mesh = current_mesh.ok_or_else(|| {
+                        CadError::EvaluationError(
+                            "Cannot apply linear pattern to an empty solid".into(),
+                        )
+                    })?;
+                    let out_mesh = match feature_id {
+                        None => apply_linear_pattern_to_mesh(
+                            &mesh,
+                            *direction,
+                            *count,
+                            *spacing,
+                            *direction_2,
+                            *count_2,
+                            *spacing_2,
+                        )?,
+                        Some(target_id) => evaluate_targeted_linear_pattern(
+                            &self.nodes,
+                            enum_idx,
+                            node,
+                            node_idx,
+                            &mesh,
+                            *target_id,
+                            *direction,
+                            *count,
+                            *spacing,
+                            *direction_2,
+                            *count_2,
+                            *spacing_2,
+                            settings,
+                        )?,
+                    };
+                    current_mesh = Some(out_mesh);
+                }
+                FeatureOp::CircularPattern {
+                    axis_origin,
+                    axis_direction,
+                    count,
+                    total_angle_deg,
+                    feature_id,
+                } => {
+                    let mesh = current_mesh.ok_or_else(|| {
+                        CadError::EvaluationError(
+                            "Cannot apply circular pattern to an empty solid".into(),
+                        )
+                    })?;
+                    let out_mesh = match feature_id {
+                        None => apply_circular_pattern_to_mesh(
+                            &mesh,
+                            *axis_origin,
+                            *axis_direction,
+                            *count,
+                            *total_angle_deg,
+                        )?,
+                        Some(target_id) => evaluate_targeted_circular_pattern(
+                            &self.nodes,
+                            enum_idx,
+                            node,
+                            node_idx,
+                            &mesh,
+                            *target_id,
+                            *axis_origin,
+                            *axis_direction,
+                            *count,
+                            *total_angle_deg,
+                            settings,
+                        )?,
+                    };
+                    current_mesh = Some(out_mesh);
+                }
+                FeatureOp::Mirror {
+                    plane_origin,
+                    plane_normal,
+                    keep_original,
+                } => {
+                    let mesh = current_mesh.ok_or_else(|| {
+                        CadError::EvaluationError("Cannot mirror an empty solid".into())
+                    })?;
+                    let mirrored = mirror_mesh_across_plane(&mesh, *plane_origin, *plane_normal)?;
+                    let out_mesh = if *keep_original {
+                        combine_meshes_disjoint_or_union(&mesh, &mirrored)
+                    } else {
+                        mirrored
+                    };
+                    current_mesh = Some(out_mesh);
+                }
+                FeatureOp::FilletEdges {
+                    face_a,
+                    face_b,
+                    radius,
+                    segments,
+                } => {
+                    let mesh = current_mesh.ok_or_else(|| {
+                        CadError::EvaluationError("Cannot fillet edges of an empty solid".into())
+                    })?;
+                    let prev_max_id = mesh.faces.iter().map(|f| f.id).max().unwrap_or(0);
+                    let mut out_mesh = fillet_mesh_edges(
+                        &mesh,
+                        *radius,
+                        *segments,
+                        face_a.as_deref(),
+                        face_b.as_deref(),
+                    )?;
+                    tag_new_cutter_faces(&mut out_mesh, prev_max_id, node, node_idx);
+                    current_mesh = Some(out_mesh);
+                }
+                FeatureOp::ChamferEdges {
+                    face_a,
+                    face_b,
+                    distance,
+                } => {
+                    let mesh = current_mesh.ok_or_else(|| {
+                        CadError::EvaluationError("Cannot chamfer edges of an empty solid".into())
+                    })?;
+                    let prev_max_id = mesh.faces.iter().map(|f| f.id).max().unwrap_or(0);
+                    let mut out_mesh = chamfer_mesh_edges(
+                        &mesh,
+                        *distance,
+                        face_a.as_deref(),
+                        face_b.as_deref(),
+                    )?;
+                    tag_new_cutter_faces(&mut out_mesh, prev_max_id, node, node_idx);
+                    current_mesh = Some(out_mesh);
+                }
+                FeatureOp::ShellPart {
+                    open_faces,
+                    wall_thickness,
+                } => {
+                    let mesh = current_mesh.ok_or_else(|| {
+                        CadError::EvaluationError("Cannot shell an empty solid".into())
+                    })?;
+                    let prev_max_id = mesh.faces.iter().map(|f| f.id).max().unwrap_or(0);
+                    let mut out_mesh = shell_mesh_part(&mesh, open_faces, *wall_thickness)?;
+                    tag_new_cutter_faces(&mut out_mesh, prev_max_id, node, node_idx);
+                    current_mesh = Some(out_mesh);
+                }
+                // Standalone additive ops are handled before this match.
+                FeatureOp::AddBox { .. }
+                | FeatureOp::AddCylinder { .. }
+                | FeatureOp::AddPolygonPrism { .. }
+                | FeatureOp::AddSphere { .. }
+                | FeatureOp::AddCone { .. }
+                | FeatureOp::AddSpurGear { .. }
+                | FeatureOp::AddRevolve { .. }
+                | FeatureOp::AddWheelRim { .. }
+                | FeatureOp::AddHelix { .. }
+                | FeatureOp::AddSculptClaySphere { .. }
+                | FeatureOp::AddSculptBustBlank { .. }
+                | FeatureOp::ExtrudeSketch { .. } => unreachable!(),
             }
         }
 
@@ -1643,5 +2229,142 @@ mod tests {
         assert!((center[0] - 0.10).abs() < 1e-6);
         assert!((center[1] - (-0.05)).abs() < 1e-6);
         assert!((center[2] - 0.02).abs() < 1e-6);
+    }
+
+    #[test]
+    fn test_dag_extrude_sketch_and_union() {
+        let mut tree = FeatureTree::new();
+        let profile = vec![[0.0, 0.0], [0.04, 0.0], [0.04, 0.02], [0.0, 0.02]];
+        tree.add_feature(
+            FeatureOp::ExtrudeSketch {
+                profile,
+                holes: vec![],
+                depth: 0.01,
+                plane: SketchPlane::Xy,
+                corner_fillet_radius: 0.0,
+                centered: false,
+                position: None,
+                rotation_deg: None,
+            },
+            None,
+        );
+        // Add a second sketch extrusion on top (overlapping z=0.005..0.020 -> union)
+        tree.add_feature(
+            FeatureOp::ExtrudeSketch {
+                profile: vec![[0.0, 0.0], [0.02, 0.0], [0.02, 0.02], [0.0, 0.02]],
+                holes: vec![],
+                depth: 0.01,
+                plane: SketchPlane::Xy,
+                corner_fillet_radius: 0.0,
+                centered: false,
+                position: Some([0.0, 0.0, 0.01]),
+                rotation_deg: None,
+            },
+            None,
+        );
+        let mesh = tree.evaluate().unwrap();
+        let rep = crate::diagnostics::validate_mesh(&mesh, None);
+        assert_eq!(rep.status, "PASS", "issues: {:?}", rep.issues);
+        let expected = 0.04 * 0.02 * 0.01 + 0.02 * 0.02 * 0.01;
+        assert!((mesh.volume() - expected).abs() < 1e-8);
+    }
+
+    #[test]
+    fn test_dag_targeted_hole_patterns_and_mirror() {
+        // Flange plate with a bolt hole patterned circularly around Z, then mirrored with keep_original
+        let mut tree = FeatureTree::new();
+        tree.add_feature(
+            FeatureOp::AddCylinder {
+                radius: 0.05,
+                height: 0.01,
+                segments: 32,
+                position: None,
+                rotation_deg: None,
+            },
+            Some("Flange".into()),
+        );
+        let hole_id = tree.add_feature(
+            FeatureOp::CutHole {
+                center: [0.035, 0.0, 0.0],
+                normal: [0.0, 0.0, 1.0],
+                radius: 0.005,
+                depth: 0.02,
+                keyway_width: None,
+                keyway_depth: None,
+            },
+            Some("BoltHole".into()),
+        );
+        tree.add_feature(
+            FeatureOp::CircularPattern {
+                axis_origin: [0.0, 0.0, 0.0],
+                axis_direction: [0.0, 0.0, 1.0],
+                count: 4,
+                total_angle_deg: 360.0,
+                feature_id: Some(hole_id),
+            },
+            Some("BoltCircle".into()),
+        );
+        let patterned = tree.evaluate().unwrap();
+        let rep = crate::diagnostics::validate_mesh(&patterned, None);
+        assert_eq!(rep.status, "PASS", "issues: {:?}", rep.issues);
+        assert_eq!(rep.topology.genus.round() as i32, 4);
+
+        // Mirror with keep_original across X = 0.10 -> 2 symmetric flanges
+        tree.add_feature(
+            FeatureOp::Mirror {
+                plane_origin: [0.10, 0.0, 0.0],
+                plane_normal: [1.0, 0.0, 0.0],
+                keep_original: true,
+            },
+            Some("MirrorPair".into()),
+        );
+        let mirrored_pair = tree.evaluate().unwrap();
+        let rep_m = crate::diagnostics::validate_mesh(&mirrored_pair, None);
+        assert_eq!(rep_m.status, "PASS", "issues: {:?}", rep_m.issues);
+        assert_eq!(rep_m.topology.connected_components, 2);
+        assert!((mirrored_pair.volume() - 2.0 * patterned.volume()).abs() < 1e-8);
+    }
+
+    #[test]
+    fn test_dag_targeted_linear_pattern_additive_boss() {
+        let mut tree = FeatureTree::new();
+        tree.add_feature(
+            FeatureOp::AddBox {
+                width: 0.10,
+                height: 0.04,
+                depth: 0.01,
+                position: None,
+                rotation_deg: None,
+            },
+            Some("BasePlate".into()),
+        );
+        let boss_id = tree.add_feature(
+            FeatureOp::AddCylinder {
+                radius: 0.008,
+                height: 0.01,
+                segments: 16,
+                position: Some([-0.03, 0.0, 0.01]),
+                rotation_deg: None,
+            },
+            Some("Boss".into()),
+        );
+        tree.add_feature(
+            FeatureOp::LinearPattern {
+                direction: [1.0, 0.0, 0.0],
+                count: 3,
+                spacing: 0.03,
+                direction_2: None,
+                count_2: None,
+                spacing_2: None,
+                feature_id: Some(boss_id),
+            },
+            Some("BossArray".into()),
+        );
+        let mesh = tree.evaluate().unwrap();
+        let rep = crate::diagnostics::validate_mesh(&mesh, None);
+        assert_eq!(rep.status, "PASS", "issues: {:?}", rep.issues);
+        let base_vol = 0.10 * 0.04 * 0.01;
+        let cyl_vol = create_cylinder(0.008, 0.01, 16).volume();
+        assert!((mesh.volume() - (base_vol + 3.0 * cyl_vol)).abs() < 1e-8);
     }
 }

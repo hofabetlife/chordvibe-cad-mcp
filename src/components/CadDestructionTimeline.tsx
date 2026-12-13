@@ -18,7 +18,7 @@ import {
   Square,
 } from 'lucide-react';
 import type { DestructionTimelineEvent } from '../types/cad';
-import { formatCacheBytes } from '../cad/destruction_engine';
+import { formatCacheBytes } from '../cad/destruction_ui_config';
 import { buildEnergyBalanceSeries } from '../cad/field_colormaps';
 import { formatDurationMsRu } from '../cad/coupled_sim_stream';
 

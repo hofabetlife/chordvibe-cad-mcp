@@ -13,4 +13,9 @@ output/
 crates/*/output/
 .mcp_live/
 .mcp-cad-tmp/
+/*.stl
+!examples/
+!examples/**/*.stl
+target/**/*.old.exe
+target/**/*.running.exe
 

@@ -58,11 +58,11 @@ pub enum RenderMode {
 pub enum ViewportId {
     /// Top-Left: General view (Perspective / Isometric 3D shaded).
     Perspective,
-    /// Top-Right: Top view (Orthographic X-Z plane looking down -Y).
+    /// Top-Right: Top view (Orthographic X-Y plane looking down -Z).
     Top,
-    /// Bottom-Left: Right side view (Orthographic Z-Y plane looking towards -X).
+    /// Bottom-Left: Right side view (Orthographic Y-Z plane looking towards -X).
     Right,
-    /// Bottom-Right: Front elevation view (Orthographic X-Y plane looking towards -Z).
+    /// Bottom-Right: Front elevation view (Orthographic X-Z plane looking towards +Y).
     Front,
 }
 
@@ -745,23 +745,26 @@ impl CadWindowApp {
             ui.line(ax_ox, ax_oy, ax_ox + bx_axis, ax_oy + by_axis, [0.30, 0.55, 0.95, 1.0]);
             ui.text("Z", ax_ox + bx_axis + 3.0, ax_oy + by_axis - 4.0, 9.0, [0.30, 0.55, 0.95, 1.0]);
 
+            // Top (Z-up: +X right, +Y up)
             let (tox, toy) = (w_half + 35.0, mid_y - 35.0);
             ui.line(tox, toy, tox + len, toy, [0.95, 0.25, 0.25, 1.0]);
             ui.text("X", tox + len + 3.0, toy - 4.0, 9.0, [0.95, 0.25, 0.25, 1.0]);
-            ui.line(tox, toy, tox, toy + len, [0.30, 0.55, 0.95, 1.0]);
-            ui.text("Z", tox - 4.0, toy + len + 3.0, 9.0, [0.30, 0.55, 0.95, 1.0]);
+            ui.line(tox, toy, tox, toy - len, [0.25, 0.85, 0.35, 1.0]);
+            ui.text("Y", tox - 4.0, toy - len - 10.0, 9.0, [0.25, 0.85, 0.35, 1.0]);
 
+            // Right (Z-up: +Y right, +Z up)
             let (rox, roy) = (35.0, screen_h - bot_h - 35.0);
-            ui.line(rox, roy, rox + len, roy, [0.30, 0.55, 0.95, 1.0]);
-            ui.text("Z", rox + len + 3.0, roy - 4.0, 9.0, [0.30, 0.55, 0.95, 1.0]);
-            ui.line(rox, roy, rox, roy - len, [0.25, 0.85, 0.35, 1.0]);
-            ui.text("Y", rox - 4.0, roy - len - 10.0, 9.0, [0.25, 0.85, 0.35, 1.0]);
+            ui.line(rox, roy, rox + len, roy, [0.25, 0.85, 0.35, 1.0]);
+            ui.text("Y", rox + len + 3.0, roy - 4.0, 9.0, [0.25, 0.85, 0.35, 1.0]);
+            ui.line(rox, roy, rox, roy - len, [0.30, 0.55, 0.95, 1.0]);
+            ui.text("Z", rox - 4.0, roy - len - 10.0, 9.0, [0.30, 0.55, 0.95, 1.0]);
 
+            // Front (Z-up: +X right, +Z up)
             let (fox, foy) = (w_half + 35.0, screen_h - bot_h - 35.0);
             ui.line(fox, foy, fox + len, foy, [0.95, 0.25, 0.25, 1.0]);
             ui.text("X", fox + len + 3.0, foy - 4.0, 9.0, [0.95, 0.25, 0.25, 1.0]);
-            ui.line(fox, foy, fox, foy - len, [0.25, 0.85, 0.35, 1.0]);
-            ui.text("Y", fox - 4.0, foy - len - 10.0, 9.0, [0.25, 0.85, 0.35, 1.0]);
+            ui.line(fox, foy, fox, foy - len, [0.30, 0.55, 0.95, 1.0]);
+            ui.text("Z", fox - 4.0, foy - len - 10.0, 9.0, [0.30, 0.55, 0.95, 1.0]);
         } else if let ViewportLayout::Single(id) = layout {
             let (name, is_ortho) = match id {
                 ViewportId::Perspective => ("PERSPECTIVE 3D", false),

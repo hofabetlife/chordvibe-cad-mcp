@@ -179,10 +179,10 @@ impl ConformingMeshOptions {
     /// Constructs options tuned for the requested `AccuracyMode` and `MeshDensity`.
     pub fn for_accuracy_mode(mode: AccuracyMode, density: MeshDensity) -> Self {
         let max_leaf_cells = match density {
-            MeshDensity::Coarse => 3_600,
-            MeshDensity::Medium => 4_800,
-            MeshDensity::Fine => 9_000,
-            MeshDensity::Custom { .. } => 10_000,
+            MeshDensity::Coarse => 6_000,
+            MeshDensity::Medium => 8_000,
+            MeshDensity::Fine => 11_000,
+            MeshDensity::Custom { .. } => 20_000,
         };
         match mode {
             AccuracyMode::Fast => Self {
@@ -267,6 +267,42 @@ pub struct MeshQualityMetrics {
     pub min_tet10_gauss_det_j: Option<f64>,
     /// True if the mesh was generated with boundary-conforming snapping enabled.
     pub boundary_conforming: bool,
+}
+
+/// Bidirectional geometric fidelity report comparing an extracted FEM exterior surface
+/// (including quadratic `TET10` subdivided faces) against the original CAD `TriangleMesh`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct BidirectionalSurfaceDeviation {
+    /// Mean Euclidean distance (mm) from FEM surface vertices & triangle centroids to CAD surface.
+    pub mesh_to_cad_mean_mm: f64,
+    /// RMS Euclidean distance (mm) from FEM surface vertices & triangle centroids to CAD surface.
+    pub mesh_to_cad_rms_mm: f64,
+    /// 95th-percentile Euclidean distance (mm) from FEM surface samples to CAD surface.
+    pub mesh_to_cad_p95_mm: f64,
+    /// Maximum Euclidean distance (mm) from FEM surface samples to CAD surface.
+    pub mesh_to_cad_max_mm: f64,
+    /// Mean Euclidean distance (mm) from CAD vertices & triangle centroids to FEM exterior surface.
+    pub cad_to_mesh_mean_mm: f64,
+    /// RMS Euclidean distance (mm) from CAD vertices & triangle centroids to FEM exterior surface.
+    pub cad_to_mesh_rms_mm: f64,
+    /// 95th-percentile Euclidean distance (mm) from CAD samples to FEM exterior surface.
+    pub cad_to_mesh_p95_mm: f64,
+    /// Maximum Euclidean distance (mm) from CAD samples to FEM exterior surface.
+    pub cad_to_mesh_max_mm: f64,
+    /// Bidirectional Hausdorff distance (mm): `max(mesh_to_cad_max_mm, cad_to_mesh_max_mm)`.
+    pub hausdorff_mm: f64,
+    /// Signed relative volume deviation `(fem_volume - cad_volume) / cad_volume * 100`.
+    pub volume_error_pct: f64,
+    /// Maximum bounding-box extent deviation (mm) across X/Y/Z min/max faces.
+    pub bbox_max_error_mm: f64,
+    /// Number of open boundary edges on the extracted FEM exterior surface (must be 0 for watertight).
+    pub open_edges: usize,
+    /// Number of non-manifold edges (`incident faces > 2`) on the FEM exterior surface.
+    pub non_manifold_edges: usize,
+    /// Number of non-manifold pinch vertices (`> 1` edge-connected triangle fan) on the FEM exterior surface.
+    pub non_manifold_vertices: usize,
+    /// Number of FEM surface triangles evaluated.
+    pub fem_surface_triangles: usize,
 }
 
 /// Computes the closest point on 3D triangle `(a, b, c)` to point `p`, returning
@@ -600,6 +636,125 @@ impl<'a> SurfaceSpatialIndex<'a> {
         (best_pt, best_dist, best_idx, best_normal)
     }
 
+    /// Projects point `p` onto the closest CAD triangle whose unit normal aligns with
+    /// `mesh_normal` (`n_cad · mesh_normal >= min_normal_dot`), preventing side-wall nodes
+    /// near 90-degree caps or thin-feature flanks from being pulled onto perpendicular/opposite faces.
+    /// Falls back to unconstrained closest-point projection if no compatible triangle lies within
+    /// `max(best_any_dist * max_compat_ratio, max_compat_dist)`.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn project_point_normal_aware_with_scratch(
+        &self,
+        p: [f64; 3],
+        mesh_normal: [f64; 3],
+        min_normal_dot: f64,
+        max_compat_ratio: f64,
+        max_compat_dist: f64,
+        scratch: &mut SpatialQueryScratch,
+    ) -> ([f64; 3], f64, usize, [f64; 3]) {
+        let mn_len_sq = mesh_normal[0] * mesh_normal[0]
+            + mesh_normal[1] * mesh_normal[1]
+            + mesh_normal[2] * mesh_normal[2];
+        if mn_len_sq <= 1e-12 {
+            return self.project_point_with_scratch(p, scratch);
+        }
+        let inv_mn = 1.0 / mn_len_sq.sqrt();
+        let mn = [
+            mesh_normal[0] * inv_mn,
+            mesh_normal[1] * inv_mn,
+            mesh_normal[2] * inv_mn,
+        ];
+
+        let n_tris = self.surface.indices.len();
+        if n_tris == 0 {
+            return (p, 0.0, 0, [0.0, 0.0, 1.0]);
+        }
+
+        let stamp = scratch.next_stamp(n_tris);
+        let ci = ((p[0] - self.min_bound[0]) * self.inv_cell).floor() as i32;
+        let cj = ((p[1] - self.min_bound[1]) * self.inv_cell).floor() as i32;
+        let ck = ((p[2] - self.min_bound[2]) * self.inv_cell).floor() as i32;
+
+        let mut best_any_pt = p;
+        let mut best_any_dist = f64::INFINITY;
+        let mut best_any_idx = 0usize;
+        let mut best_any_normal = [0.0, 0.0, 1.0];
+
+        let mut best_cmp_pt = p;
+        let mut best_cmp_dist = f64::INFINITY;
+        let mut best_cmp_idx = 0usize;
+        let mut best_cmp_normal = [0.0, 0.0, 1.0];
+
+        for r in 0_i32..=5_i32 {
+            for di in -r..=r {
+                for dj in -r..=r {
+                    for dk in -r..=r {
+                        if di.abs() != r && dj.abs() != r && dk.abs() != r {
+                            continue;
+                        }
+                        if let Some(list) = self.grid.get(&(ci + di, cj + dj, ck + dk)) {
+                            for &idx in list {
+                                if scratch.mark(idx, stamp) {
+                                    let tri = &self.surface.indices[idx];
+                                    let a = self.surface.vertices[tri[0] as usize].position;
+                                    let b = self.surface.vertices[tri[1] as usize].position;
+                                    let c = self.surface.vertices[tri[2] as usize].position;
+                                    let (q, d, n) = closest_point_on_triangle_3d(p, a, b, c);
+                                    if d < best_any_dist {
+                                        best_any_dist = d;
+                                        best_any_pt = q;
+                                        best_any_idx = idx;
+                                        best_any_normal = n;
+                                    }
+                                    let dot = n[0] * mn[0] + n[1] * mn[1] + n[2] * mn[2];
+                                    if dot >= min_normal_dot && d < best_cmp_dist {
+                                        best_cmp_dist = d;
+                                        best_cmp_pt = q;
+                                        best_cmp_idx = idx;
+                                        best_cmp_normal = n;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            if r >= 1 && best_cmp_dist < ((r - 1) as f64) * self.cell_size {
+                break;
+            }
+        }
+
+        if !best_cmp_dist.is_finite() || best_cmp_dist >= 4.0 * self.cell_size {
+            for (idx, tri) in self.surface.indices.iter().enumerate() {
+                if scratch.mark(idx, stamp) {
+                    let a = self.surface.vertices[tri[0] as usize].position;
+                    let b = self.surface.vertices[tri[1] as usize].position;
+                    let c = self.surface.vertices[tri[2] as usize].position;
+                    let (q, d, n) = closest_point_on_triangle_3d(p, a, b, c);
+                    if d < best_any_dist {
+                        best_any_dist = d;
+                        best_any_pt = q;
+                        best_any_idx = idx;
+                        best_any_normal = n;
+                    }
+                    let dot = n[0] * mn[0] + n[1] * mn[1] + n[2] * mn[2];
+                    if dot >= min_normal_dot && d < best_cmp_dist {
+                        best_cmp_dist = d;
+                        best_cmp_pt = q;
+                        best_cmp_idx = idx;
+                        best_cmp_normal = n;
+                    }
+                }
+            }
+        }
+
+        let accept_limit = (best_any_dist * max_compat_ratio).max(max_compat_dist);
+        if best_cmp_dist.is_finite() && best_cmp_dist <= accept_limit {
+            (best_cmp_pt, best_cmp_dist, best_cmp_idx, best_cmp_normal)
+        } else {
+            (best_any_pt, best_any_dist, best_any_idx, best_any_normal)
+        }
+    }
+
     /// Computes distance from `p` to the indexed subset of triangles, bounded by `max_search_dist`.
     pub(crate) fn distance_within_with_scratch(
         &self,
@@ -814,22 +969,6 @@ impl SharpFeatureIndex {
             min_bound,
             edge_grid,
         }
-    }
-
-    fn nearest_corner(&self, p: [f64; 3], max_dist: f64) -> Option<([f64; 3], f64)> {
-        let mut best_d_sq = max_dist * max_dist;
-        let mut best_pt = None;
-        for &c in &self.corners {
-            let dx = p[0] - c[0];
-            let dy = p[1] - c[1];
-            let dz = p[2] - c[2];
-            let d_sq = dx * dx + dy * dy + dz * dz;
-            if d_sq <= best_d_sq {
-                best_d_sq = d_sq;
-                best_pt = Some((c, d_sq.sqrt()));
-            }
-        }
-        best_pt
     }
 
     fn project_to_sharp_edge_with_scratch(
@@ -1359,6 +1498,239 @@ pub fn evaluate_mesh_metrics(
     }
 }
 
+/// Evaluates bidirectional geometric fidelity between a `TetrahedralMesh` (using subdivided
+/// quadratic 6-node exterior faces when `tet_mesh.is_tet10()`) and the source CAD `TriangleMesh`.
+pub fn evaluate_bidirectional_surface_deviation(
+    tet_mesh: &TetrahedralMesh,
+    cad_mesh: &TriangleMesh,
+) -> BidirectionalSurfaceDeviation {
+    use mcp_cad_core::{TriangleMesh as CoreTriMesh, Vertex as CoreVertex};
+
+    // 1. Extract exterior FEM surface triangles (subdivided 4-per-face for TET10)
+    let ext_tris: Vec<[usize; 3]> = if tet_mesh.is_tet10() {
+        let faces6 = tet_mesh.extract_surface_tet10_faces();
+        let mut tris = Vec::with_capacity(faces6.len() * 4);
+        for ([v0, v1, v2], [m01, m12, m20]) in faces6 {
+            tris.push([v0, m01, m20]);
+            tris.push([m01, v1, m12]);
+            tris.push([m20, m12, v2]);
+            tris.push([m01, m12, m20]);
+        }
+        tris
+    } else {
+        tet_mesh.extract_surface_triangles()
+    };
+
+    if ext_tris.is_empty() || cad_mesh.indices.is_empty() {
+        return BidirectionalSurfaceDeviation {
+            mesh_to_cad_mean_mm: 0.0,
+            mesh_to_cad_rms_mm: 0.0,
+            mesh_to_cad_p95_mm: 0.0,
+            mesh_to_cad_max_mm: 0.0,
+            cad_to_mesh_mean_mm: 0.0,
+            cad_to_mesh_rms_mm: 0.0,
+            cad_to_mesh_p95_mm: 0.0,
+            cad_to_mesh_max_mm: 0.0,
+            hausdorff_mm: 0.0,
+            volume_error_pct: 0.0,
+            bbox_max_error_mm: 0.0,
+            open_edges: 0,
+            non_manifold_edges: 0,
+            non_manifold_vertices: 0,
+            fem_surface_triangles: 0,
+        };
+    }
+
+    // 2. Build compact FEM exterior TriangleMesh and check 2-manifold topology
+    let mut node_to_local: HashMap<usize, u32> = HashMap::new();
+    let mut fem_verts: Vec<CoreVertex> = Vec::new();
+    let mut fem_indices: Vec<[u32; 3]> = Vec::with_capacity(ext_tris.len());
+    let mut edge_counts: HashMap<(u32, u32), usize> = HashMap::with_capacity(ext_tris.len() * 2);
+    let mut fem_min = [f64::INFINITY; 3];
+    let mut fem_max = [f64::NEG_INFINITY; 3];
+
+    for &[a, b, c] in &ext_tris {
+        let mut loc = [0u32; 3];
+        for (k, &gid) in [a, b, c].iter().enumerate() {
+            let idx = *node_to_local.entry(gid).or_insert_with(|| {
+                let p = tet_mesh.nodes[gid].position;
+                for ax in 0..3 {
+                    fem_min[ax] = fem_min[ax].min(p[ax]);
+                    fem_max[ax] = fem_max[ax].max(p[ax]);
+                }
+                let id = fem_verts.len() as u32;
+                fem_verts.push(CoreVertex::new(p, [0.0, 0.0, 1.0]));
+                id
+            });
+            loc[k] = idx;
+        }
+        fem_indices.push(loc);
+        for (u, v) in [(loc[0], loc[1]), (loc[1], loc[2]), (loc[2], loc[0])] {
+            let key = if u < v { (u, v) } else { (v, u) };
+            *edge_counts.entry(key).or_insert(0) += 1;
+        }
+    }
+
+    let mut open_edges = 0usize;
+    let mut non_manifold_edges = 0usize;
+    for &cnt in edge_counts.values() {
+        if cnt == 1 {
+            open_edges += 1;
+        } else if cnt > 2 {
+            non_manifold_edges += 1;
+        }
+    }
+
+    // Check non-manifold pinch vertices (more than 1 edge-connected triangle fan around a vertex)
+    let mut v_to_tris: Vec<Vec<usize>> = vec![Vec::new(); fem_verts.len()];
+    for (ti, tri) in fem_indices.iter().enumerate() {
+        for &v in tri {
+            v_to_tris[v as usize].push(ti);
+        }
+    }
+    let mut non_manifold_vertices = 0usize;
+    for (vi, inc) in v_to_tris.iter().enumerate() {
+        if inc.len() <= 1 {
+            continue;
+        }
+        let mut visited = vec![false; inc.len()];
+        let mut stack = vec![0usize];
+        visited[0] = true;
+        let mut seen = 1usize;
+        while let Some(cur) = stack.pop() {
+            let ta = fem_indices[inc[cur]];
+            for nxt in 0..inc.len() {
+                if visited[nxt] {
+                    continue;
+                }
+                let tb = fem_indices[inc[nxt]];
+                let mut shared = 0usize;
+                for &x in &ta {
+                    if x as usize != vi && tb.contains(&x) {
+                        shared += 1;
+                    }
+                }
+                if shared >= 1 {
+                    visited[nxt] = true;
+                    seen += 1;
+                    stack.push(nxt);
+                }
+            }
+        }
+        if seen < inc.len() {
+            non_manifold_vertices += 1;
+        }
+    }
+
+    let fem_surf_mesh = CoreTriMesh {
+        vertices: fem_verts,
+        indices: fem_indices,
+        faces: Vec::new(),
+        face_ids: Vec::new(),
+    };
+
+    let summarize = |mut dists: Vec<f64>| -> (f64, f64, f64, f64) {
+        if dists.is_empty() {
+            return (0.0, 0.0, 0.0, 0.0);
+        }
+        dists.sort_by(|a, b| a.total_cmp(b));
+        let n = dists.len() as f64;
+        let mean = dists.iter().sum::<f64>() / n;
+        let rms = (dists.iter().map(|d| d * d).sum::<f64>() / n).sqrt();
+        let p95_idx = (((dists.len() - 1) as f64) * 0.95).round() as usize;
+        let p95 = dists[p95_idx.min(dists.len() - 1)];
+        let max = *dists.last().unwrap_or(&0.0);
+        (mean * 1000.0, rms * 1000.0, p95 * 1000.0, max * 1000.0)
+    };
+
+    // 3. FEM surface (all vertices + all triangle centroids) -> CAD surface
+    let cad_spatial = SurfaceSpatialIndex::build(cad_mesh);
+    let mut cad_scratch = SpatialQueryScratch::new(cad_mesh.indices.len());
+    let mut m2c_dists = Vec::with_capacity(fem_surf_mesh.vertices.len() + fem_surf_mesh.indices.len());
+    for v in &fem_surf_mesh.vertices {
+        let (_, d, _, _) = cad_spatial.project_point_with_scratch(v.position, &mut cad_scratch);
+        m2c_dists.push(d);
+    }
+    for tri in &fem_surf_mesh.indices {
+        let a = fem_surf_mesh.vertices[tri[0] as usize].position;
+        let b = fem_surf_mesh.vertices[tri[1] as usize].position;
+        let c = fem_surf_mesh.vertices[tri[2] as usize].position;
+        let cent = [
+            (a[0] + b[0] + c[0]) / 3.0,
+            (a[1] + b[1] + c[1]) / 3.0,
+            (a[2] + b[2] + c[2]) / 3.0,
+        ];
+        let (_, d, _, _) = cad_spatial.project_point_with_scratch(cent, &mut cad_scratch);
+        m2c_dists.push(d);
+    }
+    let (m2c_mean, m2c_rms, m2c_p95, m2c_max) = summarize(m2c_dists);
+
+    // 4. CAD surface (unique vertices + triangle centroids) -> FEM surface
+    let fem_spatial = SurfaceSpatialIndex::build(&fem_surf_mesh);
+    let mut fem_scratch = SpatialQueryScratch::new(fem_surf_mesh.indices.len());
+    let mut c2m_dists = Vec::with_capacity(cad_mesh.vertices.len() + cad_mesh.indices.len());
+    let v_step = (cad_mesh.vertices.len() / 6000).max(1);
+    for (idx, v) in cad_mesh.vertices.iter().enumerate() {
+        if idx % v_step != 0 {
+            continue;
+        }
+        let (_, d, _, _) = fem_spatial.project_point_with_scratch(v.position, &mut fem_scratch);
+        c2m_dists.push(d);
+    }
+    let t_step = (cad_mesh.indices.len() / 6000).max(1);
+    for (idx, tri) in cad_mesh.indices.iter().enumerate() {
+        if idx % t_step != 0 {
+            continue;
+        }
+        let a = cad_mesh.vertices[tri[0] as usize].position;
+        let b = cad_mesh.vertices[tri[1] as usize].position;
+        let c = cad_mesh.vertices[tri[2] as usize].position;
+        let cent = [
+            (a[0] + b[0] + c[0]) / 3.0,
+            (a[1] + b[1] + c[1]) / 3.0,
+            (a[2] + b[2] + c[2]) / 3.0,
+        ];
+        let (_, d, _, _) = fem_spatial.project_point_with_scratch(cent, &mut fem_scratch);
+        c2m_dists.push(d);
+    }
+    let (c2m_mean, c2m_rms, c2m_p95, c2m_max) = summarize(c2m_dists);
+
+    // 5. Volume & bounding-box fidelity
+    let cad_vol = cad_mesh.volume().abs();
+    let fem_vol = fem_surf_mesh.volume().abs();
+    let volume_error_pct = if cad_vol > 1e-15 {
+        ((fem_vol - cad_vol) / cad_vol) * 100.0
+    } else {
+        0.0
+    };
+
+    let cad_aabb = cad_mesh.bounding_box();
+    let mut bbox_max_err = 0.0_f64;
+    for ax in 0..3 {
+        bbox_max_err = bbox_max_err
+            .max((fem_min[ax] - cad_aabb.min[ax]).abs())
+            .max((fem_max[ax] - cad_aabb.max[ax]).abs());
+    }
+
+    BidirectionalSurfaceDeviation {
+        mesh_to_cad_mean_mm: m2c_mean,
+        mesh_to_cad_rms_mm: m2c_rms,
+        mesh_to_cad_p95_mm: m2c_p95,
+        mesh_to_cad_max_mm: m2c_max,
+        cad_to_mesh_mean_mm: c2m_mean,
+        cad_to_mesh_rms_mm: c2m_rms,
+        cad_to_mesh_p95_mm: c2m_p95,
+        cad_to_mesh_max_mm: c2m_max,
+        hausdorff_mm: m2c_max.max(c2m_max),
+        volume_error_pct,
+        bbox_max_error_mm: bbox_max_err * 1000.0,
+        open_edges,
+        non_manifold_edges,
+        non_manifold_vertices,
+        fem_surface_triangles: fem_surf_mesh.indices.len(),
+    }
+}
+
 /// Identifies CAD triangle indices belonging to high-curvature or stress-concentration zones:
 /// curved faces (cylinders, holes, fillets, cones, tori, gears), concave grooves/roots, etc.
 /// Returns `(high_priority_seed_tris, general_curved_tris)`.
@@ -1631,12 +2003,17 @@ pub(crate) fn build_octree_conforming_tet4(
         .filter(|&&d| (d - min_dim).abs() <= 0.15 * min_dim)
         .count();
     let axis_cells = |d: f64| -> usize {
-        let is_sole_thin_axis =
-            min_count == 1 && (d - min_dim).abs() <= 1e-9 && d < 0.12 * max_dim;
+        let is_sole_min = min_count == 1 && (d - min_dim).abs() <= 1e-9;
         let raw = (d / h0).round() as usize;
-        if is_sole_thin_axis {
+        if is_sole_min && d < 0.15 * max_dim {
             // Thin plate thickness: 1 root cell -> 2 cells at level 1, 4 cells at level 2 right at hole!
             raw.clamp(1, 3)
+        } else if is_sole_min && d < 0.70 * max_dim {
+            // Moderate-thickness disk/gear/flange: keep root cells mildly stretched along the
+            // extrusion axis (<=1.50x) so XY features (teeth, hubs, bores, keyways) get high
+            // resolution without wasting Z layers.
+            let raw_short = (d / (1.50 * h0)).round() as usize;
+            raw_short.clamp(2, max_root_axis)
         } else {
             raw.clamp(4, max_root_axis)
         }
@@ -1776,7 +2153,7 @@ pub(crate) fn build_octree_conforming_tet4(
                 let band_factor = if level == 0 {
                     refinement.refine_band_factor
                 } else {
-                    (0.65 * refinement.refine_band_factor).max(0.75)
+                    (0.65 * refinement.refine_band_factor).max(0.55)
                 };
                 let band = band_factor * diag;
                 let d = idx.distance_within_with_scratch(center, band, &mut hp_scratch);
@@ -1785,13 +2162,21 @@ pub(crate) fn build_octree_conforming_tet4(
                 }
             }
 
-            // Check general curved triangles (refine to level 1; depth 2 is reserved for high-priority concentrators and explicit zones)
-            if level == 0 {
-                if let Some(ref idx) = gc_index {
+            // Check general curved triangles: refine to level 1 broadly, and at level 1 refine
+            // surface-straddling curved features (e.g. convex gear tooth tips & circular hub rims)
+            // to level 2 with lower priority than concentrators and explicit zones.
+            if let Some(ref idx) = gc_index {
+                if level == 0 {
                     let band = refinement.refine_band_factor * diag;
                     let d = idx.distance_within_with_scratch(center, band, &mut gc_scratch);
                     if d <= band {
                         best_priority = best_priority.min(0.5 + d / band.max(1e-9));
+                    }
+                } else if level == 1 && helical_wire_diam.is_none() {
+                    let band = (0.48 * refinement.refine_band_factor).min(0.45) * diag;
+                    let d = idx.distance_within_with_scratch(center, band, &mut gc_scratch);
+                    if d <= band {
+                        best_priority = best_priority.min(1.0 + d / band.max(1e-9));
                     }
                 }
             }
@@ -1831,15 +2216,39 @@ pub(crate) fn build_octree_conforming_tet4(
     enforce_strong_2_to_1_balance(&mut leaves, nx0, ny0, nz0, max_depth);
 
     // Filter leaves to active cells lying inside the closed CAD solid
-    let mut active_leaves: Vec<OctreeCellKey> = leaves
-        .into_iter()
+    let mut active_set: HashSet<OctreeCellKey> = leaves
+        .iter()
+        .copied()
         .filter(|&cell| cell_active_inside(cell))
         .collect();
 
-    if active_leaves.is_empty() {
+    if active_set.is_empty() {
         return TetrahedralMesh::from_mesh(surface, density);
     }
 
+    // Repair non-manifold edge pinches (2D checkerboard) and vertex pinches (3D checkerboard)
+    // so diagonal features (e.g. 45-degree gear teeth, ribs, bosses) never pinch off along
+    // zero-thickness shared edges or corner vertices.
+    repair_non_manifold_octree_leaves(
+        &leaves,
+        &mut active_set,
+        &aabb,
+        dx0,
+        dy0,
+        dz0,
+        nx0,
+        ny0,
+        nz0,
+        max_depth,
+        &ray_caster,
+        helical_wire_diam.is_some(),
+    );
+
+    if active_set.is_empty() {
+        return TetrahedralMesh::from_mesh(surface, density);
+    }
+
+    let mut active_leaves: Vec<OctreeCellKey> = active_set.into_iter().collect();
     active_leaves.sort_unstable_by_key(|c| (c.level, c.ix, c.iy, c.iz));
 
     // Convert active 2:1 balanced octree leaves to a 100% conforming TET4 mesh
@@ -1851,6 +2260,460 @@ pub(crate) fn build_octree_conforming_tet4(
         nz0,
         max_depth,
     ))
+}
+
+/// Looks up the unique leaf cell in a space-filling octree `leaves` that covers the finest-level
+/// voxel `(fx, fy, fz)`.
+#[inline]
+fn find_leaf_at_finest(
+    leaves: &HashSet<OctreeCellKey>,
+    coord: [isize; 3],
+    max_bounds: [isize; 3],
+    max_depth: usize,
+) -> Option<OctreeCellKey> {
+    let [fx, fy, fz] = coord;
+    let [max_fx, max_fy, max_fz] = max_bounds;
+    if fx < 0 || fy < 0 || fz < 0 || fx >= max_fx || fy >= max_fy || fz >= max_fz {
+        return None;
+    }
+    for lvl in (0..=max_depth).rev() {
+        let shift = max_depth - lvl;
+        let key = OctreeCellKey {
+            ix: (fx as usize) >> shift,
+            iy: (fy as usize) >> shift,
+            iz: (fz as usize) >> shift,
+            level: lvl,
+        };
+        if leaves.contains(&key) {
+            return Some(key);
+        }
+    }
+    None
+}
+
+/// Repairs non-manifold edge pinches (diagonal 2D checkerboards around a grid edge, where two
+/// diagonally opposite cells are active and the other two are inactive) and non-manifold vertex
+/// pinches (3D corner-only touches) in `active_set` without disturbing 2:1 balance of `leaves`.
+///
+/// Solid necks (shared edge/vertex inside the CAD solid or inactive neighbor cells overlapping the
+/// solid) are symmetrically bridged; pure air-gap grazes drop the weaker sliver cell.
+#[allow(clippy::too_many_arguments)]
+fn repair_non_manifold_octree_leaves(
+    leaves: &HashSet<OctreeCellKey>,
+    active_set: &mut HashSet<OctreeCellKey>,
+    aabb: &BoundingBox,
+    dx0: f64,
+    dy0: f64,
+    dz0: f64,
+    nx0: usize,
+    ny0: usize,
+    nz0: usize,
+    max_depth: usize,
+    ray_caster: &FastRayCaster<'_>,
+    preserve_thin_wire: bool,
+) {
+    let max_fx = (nx0 << max_depth) as isize;
+    let max_fy = (ny0 << max_depth) as isize;
+    let max_fz = (nz0 << max_depth) as isize;
+    let inv_finest = 1.0 / ((1usize << max_depth) as f64);
+    let finest_dx = dx0 * inv_finest;
+    let finest_dy = dy0 * inv_finest;
+    let finest_dz = dz0 * inv_finest;
+
+    let mut score_cache: HashMap<OctreeCellKey, u8> = HashMap::new();
+    let mut cell_inside_score = |cell: OctreeCellKey| -> u8 {
+        if let Some(&s) = score_cache.get(&cell) {
+            return s;
+        }
+        let inv_scale = 1.0 / ((1usize << cell.level) as f64);
+        let dx = dx0 * inv_scale;
+        let dy = dy0 * inv_scale;
+        let dz = dz0 * inv_scale;
+        let x0 = aabb.min[0] + (cell.ix as f64) * dx;
+        let y0 = aabb.min[1] + (cell.iy as f64) * dy;
+        let z0 = aabb.min[2] + (cell.iz as f64) * dz;
+        let mut hits = 0u8;
+        for &tx in &[0.15_f64, 0.50, 0.85] {
+            let px = x0 + tx * dx;
+            for &ty in &[0.15_f64, 0.50, 0.85] {
+                let py = y0 + ty * dy;
+                for &tz in &[0.15_f64, 0.50, 0.85] {
+                    if ray_caster.is_inside([px, py, z0 + tz * dz]) {
+                        hits += 1;
+                    }
+                }
+            }
+        }
+        score_cache.insert(cell, hits);
+        hits
+    };
+
+    let mut locked_active: HashSet<OctreeCellKey> = HashSet::new();
+    let mut locked_inactive: HashSet<OctreeCellKey> = HashSet::new();
+
+    for _pass in 0..12 {
+        let mut active_sorted: Vec<OctreeCellKey> = active_set.iter().copied().collect();
+        active_sorted.sort_unstable_by_key(|c| (c.level, c.ix, c.iy, c.iz));
+
+        let mut to_activate: HashSet<OctreeCellKey> = HashSet::new();
+        let mut to_deactivate: HashSet<OctreeCellKey> = HashSet::new();
+
+        // 1. Edge-pinch detection & repair (all 3 grid edge orientations)
+        // Deduplicate checked edge-slices per pass: (axis, coord_a, coord_b, slice)
+        let mut checked_edges: HashSet<(u8, isize, isize, isize)> = HashSet::new();
+
+        for &cell in &active_sorted {
+            let span = (1usize << (max_depth - cell.level)) as isize;
+            let fx0 = (cell.ix as isize) * span;
+            let fy0 = (cell.iy as isize) * span;
+            let fz0 = (cell.iz as isize) * span;
+            let step = (span / 2).max(1);
+
+            // Inspect 4 Z-edges, 4 Y-edges, 4 X-edges of `cell`
+            for axis in 0u8..3 {
+                let (c0_a, c0_b, c0_s, max_a, max_b) = match axis {
+                    0 => (fx0, fy0, fz0, max_fx, max_fy), // Z-edge at (ex, ey), slice fz
+                    1 => (fx0, fz0, fy0, max_fx, max_fz), // Y-edge at (ex, ez), slice fy
+                    _ => (fy0, fz0, fx0, max_fy, max_fz), // X-edge at (ey, ez), slice fx
+                };
+
+                for oa in [0, span] {
+                    let ea = c0_a + oa;
+                    if ea <= 0 || ea >= max_a {
+                        continue;
+                    }
+                    for ob in [0, span] {
+                        let eb = c0_b + ob;
+                        if eb <= 0 || eb >= max_b {
+                            continue;
+                        }
+                        let mut s_off = 0isize;
+                        while s_off < span {
+                            let sl = c0_s + s_off;
+                            s_off += step;
+                            if !checked_edges.insert((axis, ea, eb, sl)) {
+                                continue;
+                            }
+                            let (q00, q10, q01, q11, edge_mid) = match axis {
+                                0 => (
+                                    (ea - 1, eb - 1, sl),
+                                    (ea, eb - 1, sl),
+                                    (ea - 1, eb, sl),
+                                    (ea, eb, sl),
+                                    [
+                                        aabb.min[0] + (ea as f64) * finest_dx,
+                                        aabb.min[1] + (eb as f64) * finest_dy,
+                                        aabb.min[2] + (sl as f64 + 0.5) * finest_dz,
+                                    ],
+                                ),
+                                1 => (
+                                    (ea - 1, sl, eb - 1),
+                                    (ea, sl, eb - 1),
+                                    (ea - 1, sl, eb),
+                                    (ea, sl, eb),
+                                    [
+                                        aabb.min[0] + (ea as f64) * finest_dx,
+                                        aabb.min[1] + (sl as f64 + 0.5) * finest_dy,
+                                        aabb.min[2] + (eb as f64) * finest_dz,
+                                    ],
+                                ),
+                                _ => (
+                                    (sl, ea - 1, eb - 1),
+                                    (sl, ea, eb - 1),
+                                    (sl, ea - 1, eb),
+                                    (sl, ea, eb),
+                                    [
+                                        aabb.min[0] + (sl as f64 + 0.5) * finest_dx,
+                                        aabb.min[1] + (ea as f64) * finest_dy,
+                                        aabb.min[2] + (eb as f64) * finest_dz,
+                                    ],
+                                ),
+                            };
+
+                            let max_b = [max_fx, max_fy, max_fz];
+                            let l00 = find_leaf_at_finest(
+                                leaves, [q00.0, q00.1, q00.2], max_b, max_depth,
+                            );
+                            let l10 = find_leaf_at_finest(
+                                leaves, [q10.0, q10.1, q10.2], max_b, max_depth,
+                            );
+                            let l01 = find_leaf_at_finest(
+                                leaves, [q01.0, q01.1, q01.2], max_b, max_depth,
+                            );
+                            let l11 = find_leaf_at_finest(
+                                leaves, [q11.0, q11.1, q11.2], max_b, max_depth,
+                            );
+
+                            let a00 = l00.is_some_and(|k| active_set.contains(&k));
+                            let a10 = l10.is_some_and(|k| active_set.contains(&k));
+                            let a01 = l01.is_some_and(|k| active_set.contains(&k));
+                            let a11 = l11.is_some_and(|k| active_set.contains(&k));
+
+                            let pinch = if a00 && a11 && !a10 && !a01 {
+                                Some((l00.unwrap(), l11.unwrap(), l10, l01))
+                            } else if a10 && a01 && !a00 && !a11 {
+                                Some((l10.unwrap(), l01.unwrap(), l00, l11))
+                            } else {
+                                None
+                            };
+
+                            if let Some((act1, act2, inact1_opt, inact2_opt)) = pinch {
+                                let (Some(i1), Some(i2)) = (inact1_opt, inact2_opt) else {
+                                    continue;
+                                };
+                                let edge_inside = ray_caster.is_inside(edge_mid);
+                                let s_i1 = cell_inside_score(i1);
+                                let s_i2 = cell_inside_score(i2);
+                                let s_a1 = cell_inside_score(act1);
+                                let s_a2 = cell_inside_score(act2);
+                                let max_i = s_i1.max(s_i2);
+
+                                let can_act_i1 = !locked_inactive.contains(&i1);
+                                let can_act_i2 = !locked_inactive.contains(&i2);
+
+                                if (edge_inside || max_i >= 4) && (can_act_i1 || can_act_i2) {
+                                    // True solid neck pinch: bridge symmetrically when both flank
+                                    // cells overlap the solid similarly, otherwise pick the stronger one.
+                                    let diff_i = (s_i1 as i32 - s_i2 as i32).abs();
+                                    let bridge_both = can_act_i1
+                                        && can_act_i2
+                                        && ((s_i1 >= 4 && s_i2 >= 4 && diff_i <= 5)
+                                            || (edge_inside && s_i1 >= 2 && s_i2 >= 2 && diff_i <= 3)
+                                            || (s_i1 == s_i2));
+                                    if bridge_both {
+                                        to_activate.insert(i1);
+                                        to_activate.insert(i2);
+                                    } else if can_act_i1 && (!can_act_i2 || s_i1 >= s_i2) {
+                                        to_activate.insert(i1);
+                                    } else if can_act_i2 {
+                                        to_activate.insert(i2);
+                                    }
+                                } else {
+                                    // Air-gap graze: prefer dropping a weak sliver active cell;
+                                    // never drop strongly solid cells or disconnect thin helical wires.
+                                    let drop_limit = if preserve_thin_wire { 6 } else { 14 };
+                                    let (weaker, weaker_s) = if s_a1 <= s_a2 {
+                                        (act1, s_a1)
+                                    } else {
+                                        (act2, s_a2)
+                                    };
+                                    if weaker_s < drop_limit && !locked_active.contains(&weaker) {
+                                        to_deactivate.insert(weaker);
+                                    } else if can_act_i1 || can_act_i2 {
+                                        if can_act_i1 && (!can_act_i2 || s_i1 >= s_i2) {
+                                            to_activate.insert(i1);
+                                        } else if can_act_i2 {
+                                            to_activate.insert(i2);
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // 2. Vertex-pinch detection & repair (only when no edge pinches remain in this pass,
+        //    so edge-bridging resolves shared-edge cases first cleanly).
+        if to_activate.is_empty() && to_deactivate.is_empty() {
+            let mut checked_verts: HashSet<(isize, isize, isize)> = HashSet::new();
+            for &cell in &active_sorted {
+                let span = (1usize << (max_depth - cell.level)) as isize;
+                let fx0 = (cell.ix as isize) * span;
+                let fy0 = (cell.iy as isize) * span;
+                let fz0 = (cell.iz as isize) * span;
+                for ox in [0, span] {
+                    let vx = fx0 + ox;
+                    if vx <= 0 || vx >= max_fx {
+                        continue;
+                    }
+                    for oy in [0, span] {
+                        let vy = fy0 + oy;
+                        if vy <= 0 || vy >= max_fy {
+                            continue;
+                        }
+                        for oz in [0, span] {
+                            let vz = fz0 + oz;
+                            if vz <= 0 || vz >= max_fz {
+                                continue;
+                            }
+                            if !checked_verts.insert((vx, vy, vz)) {
+                                continue;
+                            }
+                            let mut oct_leaves = [None; 8];
+                            let mut oct_active = [false; 8];
+                            let mut active_cnt = 0usize;
+                            for idx in 0..8usize {
+                                let dx = ((idx >> 2) & 1) as isize;
+                                let dy = ((idx >> 1) & 1) as isize;
+                                let dz = (idx & 1) as isize;
+                                let lf = find_leaf_at_finest(
+                                    leaves,
+                                    [vx - 1 + dx, vy - 1 + dy, vz - 1 + dz],
+                                    [max_fx, max_fy, max_fz],
+                                    max_depth,
+                                );
+                                oct_leaves[idx] = lf;
+                                if lf.is_some_and(|k| active_set.contains(&k)) {
+                                    oct_active[idx] = true;
+                                    active_cnt += 1;
+                                }
+                            }
+                            if !(2..7).contains(&active_cnt) {
+                                continue;
+                            }
+                            // Count face-connected components of active octants in the 2x2x2 cube
+                            let mut comp_id = [u8::MAX; 8];
+                            let mut n_comps = 0u8;
+                            for start in 0..8usize {
+                                if !oct_active[start] || comp_id[start] != u8::MAX {
+                                    continue;
+                                }
+                                let cid = n_comps;
+                                n_comps += 1;
+                                let mut stack = vec![start];
+                                comp_id[start] = cid;
+                                while let Some(u) = stack.pop() {
+                                    for bit in 0..3 {
+                                        let v = u ^ (1 << bit);
+                                        if oct_active[v] && comp_id[v] == u8::MAX {
+                                            comp_id[v] = cid;
+                                            stack.push(v);
+                                        }
+                                    }
+                                    // Same coarser leaf cell across faces
+                                    for v in 0..8usize {
+                                        if oct_active[v]
+                                            && comp_id[v] == u8::MAX
+                                            && oct_leaves[v] == oct_leaves[u]
+                                        {
+                                            comp_id[v] = cid;
+                                            stack.push(v);
+                                        }
+                                    }
+                                }
+                            }
+                            if n_comps <= 1 {
+                                continue;
+                            }
+
+                            let v_pos = [
+                                aabb.min[0] + (vx as f64) * finest_dx,
+                                aabb.min[1] + (vy as f64) * finest_dy,
+                                aabb.min[2] + (vz as f64) * finest_dz,
+                            ];
+                            let v_inside = ray_caster.is_inside(v_pos);
+
+                            let mut best_inact_score = 0u8;
+                            let mut best_inact_cells: Vec<(OctreeCellKey, u8, usize)> = Vec::new();
+                            for idx in 0..8usize {
+                                if oct_active[idx] {
+                                    continue;
+                                }
+                                let Some(lf) = oct_leaves[idx] else {
+                                    continue;
+                                };
+                                if locked_inactive.contains(&lf) {
+                                    continue;
+                                }
+                                let mut adj_comps = 0u8;
+                                for bit in 0..3 {
+                                    let nb = idx ^ (1 << bit);
+                                    if oct_active[nb] {
+                                        adj_comps |= 1u8 << comp_id[nb];
+                                    }
+                                }
+                                let adj_cnt = adj_comps.count_ones() as usize;
+                                if adj_cnt > 0 {
+                                    let sc = cell_inside_score(lf);
+                                    if sc > best_inact_score {
+                                        best_inact_score = sc;
+                                    }
+                                    best_inact_cells.push((lf, sc, adj_cnt));
+                                }
+                            }
+
+                            if (v_inside || best_inact_score >= 4) && !best_inact_cells.is_empty() {
+                                let max_adj = best_inact_cells
+                                    .iter()
+                                    .map(|x| x.2)
+                                    .max()
+                                    .unwrap_or(1);
+                                let best_sc_at_max_adj = best_inact_cells
+                                    .iter()
+                                    .filter(|x| x.2 == max_adj)
+                                    .map(|x| x.1)
+                                    .max()
+                                    .unwrap_or(0);
+                                for &(lf, sc, adj) in &best_inact_cells {
+                                    if adj == max_adj && sc == best_sc_at_max_adj {
+                                        to_activate.insert(lf);
+                                    }
+                                }
+                            } else {
+                                let drop_limit = if preserve_thin_wire { 6 } else { 14 };
+                                let mut weakest: Option<(OctreeCellKey, u8)> = None;
+                                for idx in 0..8usize {
+                                    if !oct_active[idx] {
+                                        continue;
+                                    }
+                                    let Some(lf) = oct_leaves[idx] else {
+                                        continue;
+                                    };
+                                    if locked_active.contains(&lf) {
+                                        continue;
+                                    }
+                                    let sc = cell_inside_score(lf);
+                                    if weakest.is_none_or(|(_, ws)| sc < ws) {
+                                        weakest = Some((lf, sc));
+                                    }
+                                }
+                                if let Some((lf, sc)) = weakest {
+                                    if sc < drop_limit {
+                                        to_deactivate.insert(lf);
+                                    } else if let Some(&(cand, _, _)) = best_inact_cells
+                                        .iter()
+                                        .max_by_key(|x| (x.2, x.1))
+                                    {
+                                        to_activate.insert(cand);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        if to_activate.is_empty() && to_deactivate.is_empty() {
+            break;
+        }
+
+        // Apply mutations monotonically: activation wins over deactivation in the same pass
+        let mut changed = false;
+        for cell in &to_activate {
+            locked_active.insert(*cell);
+            if active_set.insert(*cell) {
+                changed = true;
+            }
+        }
+        for cell in &to_deactivate {
+            if to_activate.contains(cell) || locked_active.contains(cell) {
+                continue;
+            }
+            if active_set.len() <= 1 {
+                break;
+            }
+            locked_inactive.insert(*cell);
+            if active_set.remove(cell) {
+                changed = true;
+            }
+        }
+        if !changed {
+            break;
+        }
+    }
 }
 
 /// Enforces strong 2:1 balance (all 26 face/edge/vertex neighbors differ by at most 1 level).
@@ -2307,14 +3170,37 @@ pub fn snap_mesh_to_surface(
         return mesh;
     }
 
-    // 1. Identify exterior boundary triangles, boundary adjacency, and per-node surface normals
-    let surf_tris = mesh.extract_surface_triangles();
+    // 1. Identify exterior boundary triangles (oriented strictly outward from owning tets),
+    //    boundary adjacency, characteristic edge lengths, and per-node outward surface normals.
+    let mut face_count: HashMap<[usize; 3], (usize, [usize; 3], usize)> =
+        HashMap::with_capacity(mesh.elements.len() * 2);
+    for elem in &mesh.elements {
+        let [n0, n1, n2, n3] = elem.node_indices;
+        let faces = [
+            ([n0, n1, n2], n3),
+            ([n0, n2, n3], n1),
+            ([n0, n3, n1], n2),
+            ([n1, n3, n2], n0),
+        ];
+        for (corners, opp) in faces {
+            let mut sorted = corners;
+            sorted.sort_unstable();
+            let entry = face_count.entry(sorted).or_insert((0, corners, opp));
+            entry.0 += 1;
+        }
+    }
+
     let mut is_boundary = vec![false; num_nodes];
     let mut boundary_adj: HashMap<usize, Vec<usize>> = HashMap::new();
     let mut node_surf_normals: HashMap<usize, Vec<Vector3<f64>>> = HashMap::new();
+    let mut node_normal_accum: Vec<Vector3<f64>> = vec![Vector3::zeros(); num_nodes];
     let mut node_min_edge: Vec<f64> = vec![f64::INFINITY; num_nodes];
+    let mut node_max_edge: Vec<f64> = vec![0.0_f64; num_nodes];
 
-    for &[a, b, c] in &surf_tris {
+    for (cnt, [a, b, c], opp) in face_count.into_values() {
+        if cnt != 1 {
+            continue;
+        }
         is_boundary[a] = true;
         is_boundary[b] = true;
         is_boundary[c] = true;
@@ -2322,12 +3208,19 @@ pub fn snap_mesh_to_surface(
         let va = mesh.nodes[a].pos_vec();
         let vb = mesh.nodes[b].pos_vec();
         let vc = mesh.nodes[c].pos_vec();
-        let cross = (vb - va).cross(&(vc - va));
+        let vo = mesh.nodes[opp].pos_vec();
+        let mut cross = (vb - va).cross(&(vc - va));
+        if cross.dot(&(vo - va)) > 0.0 {
+            cross = -cross;
+        }
         if cross.norm() > 1e-18 {
             let un = cross.normalize();
             node_surf_normals.entry(a).or_default().push(un);
             node_surf_normals.entry(b).or_default().push(un);
             node_surf_normals.entry(c).or_default().push(un);
+            node_normal_accum[a] += cross;
+            node_normal_accum[b] += cross;
+            node_normal_accum[c] += cross;
         }
 
         for (u, v) in [(a, b), (b, c), (c, a)] {
@@ -2343,9 +3236,38 @@ pub fn snap_mesh_to_surface(
             if len > 1e-12 {
                 node_min_edge[u] = node_min_edge[u].min(len);
                 node_min_edge[v] = node_min_edge[v].min(len);
+                node_max_edge[u] = node_max_edge[u].max(len);
+                node_max_edge[v] = node_max_edge[v].max(len);
             }
         }
     }
+
+    let cad_normal_sign = if cad_surface.volume() >= 0.0 { 1.0 } else { -1.0 };
+    let node_avg_normal: Vec<[f64; 3]> = node_normal_accum
+        .iter()
+        .map(|v| {
+            let len = v.norm();
+            if len > 1e-18 {
+                let u = (*v / len) * cad_normal_sign;
+                [u.x, u.y, u.z]
+            } else {
+                [0.0, 0.0, 0.0]
+            }
+        })
+        .collect();
+    let node_char_edge: Vec<f64> = (0..num_nodes)
+        .map(|i| {
+            let mn = node_min_edge[i];
+            let mx = node_max_edge[i];
+            if mn.is_finite() && mx > 0.0 {
+                0.5 * (mn + mx)
+            } else if mn.is_finite() {
+                mn
+            } else {
+                1e-3
+            }
+        })
+        .collect();
 
     // 2. Build node -> incident elements and node -> 1-ring volume neighbors
     let mut node_to_elems: Vec<Vec<usize>> = vec![Vec::new(); num_nodes];
@@ -2406,41 +3328,76 @@ pub fn snap_mesh_to_surface(
     let mut corner_targets: HashMap<usize, [f64; 3]> = HashMap::new();
     let cos_feat = opts.feature_angle_deg.to_radians().cos();
 
-    for &nid in &boundary_indices {
-        let p = mesh.nodes[nid].position;
-        let h_local = if node_min_edge[nid].is_finite() {
-            node_min_edge[nid]
-        } else {
-            1e-3
-        };
-
-        if let Some(ref sidx) = sharp_index {
-            // Check sharp corner first
-            if let Some((c_pt, _)) = sidx.nearest_corner(p, 0.55 * h_local) {
-                // Verify the mesh node itself sits near a multi-normal corner or very close to the CAD corner
-                let d_corner = (Vector3::from(p) - Vector3::from(c_pt)).norm();
-                if d_corner <= 0.35 * h_local {
-                    node_class[nid] = BoundaryNodeClass::SharpCorner;
-                    corner_targets.insert(nid, c_pt);
-                    continue;
+    // First pass: assign each CAD sharp corner to at most one closest eligible mesh node
+    // (prevents collapsing two vertices onto the same corner while capturing keyway/bracket corners).
+    if let Some(ref sidx) = sharp_index {
+        let mut best_for_corner: Vec<Option<(usize, f64)>> = vec![None; sidx.corners.len()];
+        for &nid in &boundary_indices {
+            let p = mesh.nodes[nid].position;
+            let h_local = node_char_edge[nid];
+            let has_multi_normal_corner = node_surf_normals.get(&nid).is_some_and(|normals| {
+                // Count mutually distinct normal clusters (>= 3 non-coplanar directions => topological corner)
+                let mut basis: Vec<Vector3<f64>> = Vec::new();
+                for n in normals {
+                    if !basis.iter().any(|b| b.dot(n) > 0.70) {
+                        basis.push(*n);
+                    }
+                }
+                basis.len() >= 3
+            });
+            let max_r = if has_multi_normal_corner {
+                0.55 * h_local
+            } else {
+                0.35 * h_local
+            };
+            let max_r_sq = max_r * max_r;
+            let mut best_c: Option<(usize, f64)> = None;
+            for (c_idx, &c) in sidx.corners.iter().enumerate() {
+                let dx = p[0] - c[0];
+                let dy = p[1] - c[1];
+                let dz = p[2] - c[2];
+                let d_sq = dx * dx + dy * dy + dz * dz;
+                if d_sq <= max_r_sq && best_c.is_none_or(|(_, bd)| d_sq < bd) {
+                    best_c = Some((c_idx, d_sq));
                 }
             }
+            if let Some((c_idx, d_sq)) = best_c {
+                if best_for_corner[c_idx].is_none_or(|(_, prev_d)| d_sq < prev_d) {
+                    best_for_corner[c_idx] = Some((nid, d_sq));
+                }
+            }
+        }
+        for (c_idx, claimed) in best_for_corner.into_iter().enumerate() {
+            if let Some((nid, _)) = claimed {
+                node_class[nid] = BoundaryNodeClass::SharpCorner;
+                corner_targets.insert(nid, sidx.corners[c_idx]);
+            }
+        }
+    }
 
-            // Check sharp crease: incident mesh boundary normals must align with BOTH CAD face normals
+    for &nid in &boundary_indices {
+        if node_class[nid] == BoundaryNodeClass::SharpCorner {
+            continue;
+        }
+        let p = mesh.nodes[nid].position;
+        let h_local = node_char_edge[nid];
+
+        if let Some(ref sidx) = sharp_index {
+            // Check sharp crease: incident outward mesh boundary normals must align with BOTH CAD face normals
             // meeting at the sharp CAD edge (prevents interior cylinder/hole staircase corners from
-            // being misclassified as cap-rim creases).
+            // being misclassified as cap-rim creases, and prevents snapping to opposite-side edges).
             if let Some(edge_proj) =
-                sidx.project_to_sharp_edge_with_normals_scratch(p, 0.75 * h_local, &mut edge_scratch)
+                sidx.project_to_sharp_edge_with_normals_scratch(p, 0.90 * h_local, &mut edge_scratch)
             {
-                let n_a = edge_proj.normal_a;
-                let n_b = edge_proj.normal_b;
+                let n_a = edge_proj.normal_a * cad_normal_sign;
+                let n_b = edge_proj.normal_b * cad_normal_sign;
                 let matches_both_cad_faces = node_surf_normals.get(&nid).is_some_and(|normals| {
-                    let has_a = normals.iter().any(|n| n.dot(&n_a).abs() > 0.45);
-                    let has_b = normals.iter().any(|n| n.dot(&n_b).abs() > 0.45);
+                    let has_a = normals.iter().any(|n| n.dot(&n_a) > 0.35);
+                    let has_b = normals.iter().any(|n| n.dot(&n_b) > 0.35);
                     let has_angle = normals.iter().enumerate().any(|(i, ni)| {
                         normals[(i + 1)..]
                             .iter()
-                            .any(|nj| ni.dot(nj).abs() < cos_feat)
+                            .any(|nj| ni.dot(nj) < cos_feat)
                     });
                     has_a && has_b && has_angle
                 });
@@ -2459,29 +3416,39 @@ pub fn snap_mesh_to_surface(
                            ts: &mut SpatialQueryScratch,
                            es: &mut SpatialQueryScratch|
      -> ([f64; 3], [f64; 3]) {
+        let h_local = node_char_edge[nid];
         match node_class[nid] {
             BoundaryNodeClass::SharpCorner => {
                 let c = corner_targets.get(&nid).copied().unwrap_or(cur_pos);
                 (c, [0.0, 0.0, 1.0])
             }
             BoundaryNodeClass::SharpCrease => {
-                let h_local = if node_min_edge[nid].is_finite() {
-                    node_min_edge[nid]
-                } else {
-                    1e-3
-                };
                 if let Some(ref sidx) = sharp_index {
                     if let Some((pt, _, tang)) =
-                        sidx.project_to_sharp_edge_with_scratch(cur_pos, 1.50 * h_local, es)
+                        sidx.project_to_sharp_edge_with_scratch(cur_pos, 1.60 * h_local, es)
                     {
                         return (pt, tang);
                     }
                 }
-                let (pt, _, _, n) = spatial.project_point_with_scratch(cur_pos, ts);
+                let (pt, _, _, n) = spatial.project_point_normal_aware_with_scratch(
+                    cur_pos,
+                    node_avg_normal[nid],
+                    0.20,
+                    3.0,
+                    1.5 * h_local,
+                    ts,
+                );
                 (pt, n)
             }
             _ => {
-                let (pt, _, _, n) = spatial.project_point_with_scratch(cur_pos, ts);
+                let (pt, _, _, n) = spatial.project_point_normal_aware_with_scratch(
+                    cur_pos,
+                    node_avg_normal[nid],
+                    0.20,
+                    3.0,
+                    1.5 * h_local,
+                    ts,
+                );
                 (pt, n)
             }
         }
@@ -2580,19 +3547,41 @@ pub fn snap_mesh_to_surface(
                     );
                     proj
                 } else {
-                    let (_, _, _, best_n) =
-                        spatial.project_point_with_scratch(cur_pos, &mut tri_scratch);
+                    let (_, _, _, best_n) = spatial.project_point_normal_aware_with_scratch(
+                        cur_pos,
+                        node_avg_normal[nid],
+                        0.20,
+                        3.0,
+                        1.5 * node_char_edge[nid],
+                        &mut tri_scratch,
+                    );
                     let n1 = Vector3::from(best_n);
+                    let my_n = Vector3::from(node_avg_normal[nid]);
                     let mut avg = Vector3::zeros();
+                    let mut nb_count = 0usize;
                     for &nb in neighbors {
-                        avg += mesh.nodes[nb].pos_vec();
+                        let nb_n = Vector3::from(node_avg_normal[nb]);
+                        if my_n.norm_squared() < 1e-12
+                            || nb_n.norm_squared() < 1e-12
+                            || my_n.dot(&nb_n) > 0.35
+                        {
+                            avg += mesh.nodes[nb].pos_vec();
+                            nb_count += 1;
+                        }
                     }
-                    avg /= neighbors.len() as f64;
+                    if nb_count == 0 {
+                        continue;
+                    }
+                    avg /= nb_count as f64;
                     let delta = avg - cur_v;
                     let tang_delta = delta - n1 * delta.dot(&n1);
                     let cand_raw = cur_v + tang_delta * 0.35;
-                    let (proj, _, _, _) = spatial.project_point_with_scratch(
+                    let (proj, _, _, _) = spatial.project_point_normal_aware_with_scratch(
                         [cand_raw.x, cand_raw.y, cand_raw.z],
+                        node_avg_normal[nid],
+                        0.20,
+                        3.0,
+                        1.5 * node_char_edge[nid],
                         &mut tri_scratch,
                     );
                     proj
@@ -2823,8 +3812,14 @@ pub fn snap_mesh_to_surface(
                     );
                     proj
                 } else {
-                    let (_, _, _, best_n) =
-                        spatial.project_point_with_scratch(cur_pos, &mut tri_scratch);
+                    let (_, _, _, best_n) = spatial.project_point_normal_aware_with_scratch(
+                        cur_pos,
+                        node_avg_normal[nid],
+                        0.20,
+                        3.0,
+                        1.5 * node_char_edge[nid],
+                        &mut tri_scratch,
+                    );
                     let n1 = Vector3::from(best_n);
                     let mut avg = Vector3::zeros();
                     for &nb in neighbors {
@@ -2834,8 +3829,12 @@ pub fn snap_mesh_to_surface(
                     let delta = avg - cur_v;
                     let tang_delta = delta - n1 * delta.dot(&n1);
                     let cand_raw = cur_v + tang_delta * omega;
-                    let (proj, _, _, _) = spatial.project_point_with_scratch(
+                    let (proj, _, _, _) = spatial.project_point_normal_aware_with_scratch(
                         [cand_raw.x, cand_raw.y, cand_raw.z],
+                        node_avg_normal[nid],
+                        0.20,
+                        3.0,
+                        1.5 * node_char_edge[nid],
                         &mut tri_scratch,
                     );
                     proj
@@ -2873,11 +3872,25 @@ pub fn to_tet10_boundary_snapped(
 
     let num_corners = snapped_tet4.nodes.len();
     let faces6 = tet10.extract_surface_tet10_faces();
+    let cad_normal_sign = if cad_surface.volume() >= 0.0 { 1.0 } else { -1.0 };
     let mut exterior_mids = HashSet::new();
-    for (_corners, mids) in &faces6 {
-        for &m in mids {
+    let mut mid_face_normals: HashMap<usize, Vec<Vector3<f64>>> = HashMap::new();
+    for &([v0, v1, v2], [m01, m12, m20]) in &faces6 {
+        let p0 = tet10.nodes[v0].pos_vec();
+        let p1 = tet10.nodes[v1].pos_vec();
+        let p2 = tet10.nodes[v2].pos_vec();
+        let cross = (p1 - p0).cross(&(p2 - p0));
+        let face_n = if cross.norm() > 1e-18 {
+            Some(cross.normalize() * cad_normal_sign)
+        } else {
+            None
+        };
+        for &m in &[m01, m12, m20] {
             if m >= num_corners {
                 exterior_mids.insert(m);
+                if let Some(n) = face_n {
+                    mid_face_normals.entry(m).or_default().push(n);
+                }
             }
         }
     }
@@ -2914,7 +3927,6 @@ pub fn to_tet10_boundary_snapped(
     let mut tri_scratch = SpatialQueryScratch::new(cad_surface.indices.len());
     let mut edge_scratch =
         SpatialQueryScratch::new(sharp_index.as_ref().map_or(0, |s| s.edges.len()));
-    let mut cached_corner_normals: Vec<Option<[f64; 3]>> = vec![None; num_corners];
 
     let min_ratio = opts.min_tet10_gauss_jacobian_ratio.clamp(0.05, 0.85);
     let mut sorted_mids: Vec<usize> = exterior_mids.into_iter().collect();
@@ -2932,24 +3944,43 @@ pub fn to_tet10_boundary_snapped(
             continue;
         }
 
+        // Compute outward normal & dihedral smoothness directly from the exterior TET4 faces sharing edge (u, v)
+        let inc_normals = mid_face_normals.get(&m_id);
+        let mut avg_n = Vector3::zeros();
+        let mut min_face_dot = 1.0_f64;
+        if let Some(ns) = inc_normals {
+            for (i, ni) in ns.iter().enumerate() {
+                avg_n += *ni;
+                for nj in &ns[(i + 1)..] {
+                    min_face_dot = min_face_dot.min(ni.dot(nj));
+                }
+            }
+        }
+        let avg_n_arr = if avg_n.norm() > 1e-12 {
+            let un = avg_n.normalize();
+            [un.x, un.y, un.z]
+        } else {
+            [0.0, 0.0, 0.0]
+        };
+
         let mut target_proj: Option<[f64; 3]> = None;
 
-        // Case 1: Both endpoints lie on a curved sharp CAD feature crease (e.g. circular hole/bore rim)
+        // Case 1: Both endpoints lie on a curved sharp CAD feature crease (e.g. circular hole/bore/gear rim)
         if let Some(ref sidx) = sharp_index {
-            let tol_end = 0.08 * edge_len;
+            let tol_end = 0.10 * edge_len;
             if let (Some((_, du, tu)), Some((_, dv, tv))) = (
                 sidx.project_to_sharp_edge_with_scratch(pu, tol_end, &mut edge_scratch),
                 sidx.project_to_sharp_edge_with_scratch(pv, tol_end, &mut edge_scratch),
             ) {
                 if du <= tol_end && dv <= tol_end {
                     let cos_t = Vector3::from(tu).dot(&Vector3::from(tv)).abs();
-                    if cos_t > 0.70 {
+                    if cos_t > 0.50 {
                         if let Some((proj, dist, _)) = sidx.project_to_sharp_edge_with_scratch(
                             cur_pos,
-                            0.20 * edge_len,
+                            0.28 * edge_len,
                             &mut edge_scratch,
                         ) {
-                            if dist > 1e-9 && dist <= 0.18 * edge_len {
+                            if dist > 1e-9 && dist <= 0.25 * edge_len {
                                 target_proj = Some(proj);
                             }
                         }
@@ -2958,23 +3989,46 @@ pub fn to_tet10_boundary_snapped(
             }
         }
 
-        // Case 2: Both endpoints lie on a smooth curved CAD face
+        // Case 2: Exterior edge on a smooth curved CAD patch (using actual exterior face normals so
+        // edges touching a 90° rim are not skipped due to corner-normal ambiguity).
+        if target_proj.is_none() && min_face_dot > 0.25 {
+            let (proj, dist, _, _) = spatial.project_point_normal_aware_with_scratch(
+                cur_pos,
+                avg_n_arr,
+                0.20,
+                3.0,
+                0.32 * edge_len,
+                &mut tri_scratch,
+            );
+            if dist > 1e-9 && dist <= 0.28 * edge_len {
+                target_proj = Some(proj);
+            }
+        }
+
+        // Case 3: Across-crease or bridging exterior edge whose straight midpoint sits noticeably off CAD
+        // (e.g. spanning a concave fillet or tooth root valley); snap back onto CAD crease or aligned surface.
         if target_proj.is_none() {
-            let nu = *cached_corner_normals[u].get_or_insert_with(|| {
-                spatial
-                    .project_point_with_scratch(pu, &mut tri_scratch)
-                    .3
-            });
-            let nv = *cached_corner_normals[v].get_or_insert_with(|| {
-                spatial
-                    .project_point_with_scratch(pv, &mut tri_scratch)
-                    .3
-            });
-            let cos_n = Vector3::from(nu).dot(&Vector3::from(nv));
-            if cos_n > 0.72 {
-                let (proj, dist, _, _) =
-                    spatial.project_point_with_scratch(cur_pos, &mut tri_scratch);
-                if dist > 1e-9 && dist <= 0.18 * edge_len {
+            let (proj, dist, _, _) = spatial.project_point_normal_aware_with_scratch(
+                cur_pos,
+                avg_n_arr,
+                0.15,
+                2.5,
+                0.32 * edge_len,
+                &mut tri_scratch,
+            );
+            if dist > 0.03 * edge_len && dist <= 0.28 * edge_len {
+                if let Some(ref sidx) = sharp_index {
+                    if let Some((e_proj, e_dist, _)) = sidx.project_to_sharp_edge_with_scratch(
+                        cur_pos,
+                        (dist * 1.15).min(0.28 * edge_len),
+                        &mut edge_scratch,
+                    ) {
+                        if e_dist <= 0.25 * edge_len {
+                            target_proj = Some(e_proj);
+                        }
+                    }
+                }
+                if target_proj.is_none() {
                     target_proj = Some(proj);
                 }
             }
@@ -2985,7 +4039,7 @@ pub fn to_tet10_boundary_snapped(
         };
 
         let mut accepted = false;
-        for alpha in [1.0, 0.75, 0.50, 0.25] {
+        for alpha in [1.0, 0.75, 0.50, 0.25, 0.125] {
             let cand = [
                 cur_pos[0] + alpha * (proj[0] - cur_pos[0]),
                 cur_pos[1] + alpha * (proj[1] - cur_pos[1]),

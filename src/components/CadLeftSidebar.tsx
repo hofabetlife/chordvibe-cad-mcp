@@ -23,7 +23,7 @@ import {
   KinematicJoint,
   MaterialSpec,
 } from '../types/cad';
-import { deriveNonlinearMaterialDefaults, getMaterialById } from '../cad/materials';
+import { getMaterialById } from '../cad/materials';
 import { buildDagInspectorEntries } from '../cad/dag_inspector';
 import {
   dagDisplayToRawValue,
@@ -32,7 +32,7 @@ import {
   formatDagReadonlyValue,
   getDagParamDisplaySpec,
 } from '../cad/ui_formatters';
-import { SCULPT_BRUSH_CATALOG } from '../cad/sculpt_engine';
+import { SCULPT_BRUSH_CATALOG } from '../cad/sculpt_ui_catalog';
 import type { SculptingBundle } from '../types/ui_contracts';
 
 interface CadLeftSidebarProps {
@@ -200,7 +200,6 @@ export function buildCustomMaterialSpec(draft: CustomMaterialDraft): MaterialSpe
   const rawNu = Number(draft.poissonsRatio);
   const youngsModulus = Math.max(0.1, Number.isFinite(rawE) ? rawE : 200) * 1e9;
   const yieldStrength = Math.max(1, Number.isFinite(rawYield) ? rawYield : 250) * 1e6;
-  const nonlinear = deriveNonlinearMaterialDefaults(youngsModulus, yieldStrength, 'ductile');
   return {
     id,
     name: displayName,
@@ -209,7 +208,12 @@ export function buildCustomMaterialSpec(draft: CustomMaterialDraft): MaterialSpe
     youngsModulus,
     poissonsRatio: Math.max(0.05, Math.min(0.49, Number.isFinite(rawNu) ? rawNu : 0.29)),
     yieldStrength,
-    ...nonlinear,
+    ultimateStrengthPa: Math.round(yieldStrength * 1.35),
+    hardeningModulusPa: Math.round(youngsModulus * 0.008),
+    fractureStrain: 0.16,
+    fractureEnergyJM2: 20_000,
+    frictionCoeff: 0.25,
+    failureMode: 'ductile',
     colorHex: draft.colorHex || '#8b95a5',
     roughness: 0.3,
     metalness: 0.85,

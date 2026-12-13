@@ -146,7 +146,7 @@ export const CadTitleBar: React.FC<CadTitleBarProps> = ({
       : 'Ожидание команд от MCP-агента. Модели будут появляться автоматически';
 
   return (
-    <header className="h-12 bg-[#0f1013] border-b border-white/[0.07] px-3.5 flex items-center justify-between gap-4 select-none shrink-0 z-30">
+    <header className="min-h-12 lg:h-12 bg-[#0f1013] border-b border-white/[0.07] px-2.5 sm:px-3.5 py-1.5 lg:py-0 flex flex-wrap lg:flex-nowrap items-center justify-between gap-2 lg:gap-4 select-none shrink-0 z-30">
       {/* Zone 1: Brand + Scene Selector + Compact Live MCP Toggle */}
       <div className="flex items-center gap-2.5 min-w-0 shrink">
         <div className="flex items-center gap-2 shrink-0">
@@ -211,7 +211,7 @@ export const CadTitleBar: React.FC<CadTitleBarProps> = ({
       {/* Zone 2: Unified Neutral Segmented Workbench Switcher */}
       <nav
         aria-label="Инженерные разделы"
-        className="flex items-center gap-0.5 bg-white/[0.03] p-1 rounded-xl border border-white/[0.07] shrink-0"
+        className="order-3 lg:order-2 w-full lg:w-auto flex items-center gap-0.5 bg-white/[0.03] p-1 rounded-xl border border-white/[0.07] overflow-x-auto shrink-0"
       >
         {ENGINEERING_WORKBENCHES.map((wb) => {
           const isActive = activeWorkbench === wb.id;
@@ -237,8 +237,8 @@ export const CadTitleBar: React.FC<CadTitleBarProps> = ({
       </nav>
 
       {/* Zone 3: Panel Toggles, Help & Clean Preview Switch */}
-      <div className="flex items-center gap-2 shrink-0">
-        <div className="hidden lg:flex items-center gap-0.5 bg-white/[0.03] p-0.5 rounded-lg border border-white/[0.07]">
+      <div className="order-2 lg:order-3 flex items-center gap-2 shrink-0">
+        <div className="flex items-center gap-0.5 bg-white/[0.03] p-0.5 rounded-lg border border-white/[0.07]">
           <button
             type="button"
             onClick={onToggleLeftPanel}

@@ -41,8 +41,12 @@ import {
   SCULPT_MATCAP_CATALOG,
   SculptFalloffType,
   SculptMatcapId,
-} from '../cad/sculpt_engine';
-import { MCP_TOOLS_CATALOG } from '../cad/mcp_dispatcher';
+} from '../cad/sculpt_ui_catalog';
+import {
+  DEFAULT_MCP_TOOLS_CATALOG,
+  fetchRustMcpToolsCatalog,
+  type McpToolUiMeta,
+} from '../cad/mcp_catalog_ui';
 import { RUST_MCP_TOOLS_COUNT } from '../cad/native_bridge';
 import { getMaterialById } from '../cad/materials';
 import { formatBoundingBoxMm, formatMassMetric } from '../cad/ui_formatters';
@@ -224,14 +228,30 @@ export const CadRightSidebar: React.FC<CadRightSidebarProps> = ({
   const [forceZ, setForceZ] = useState(0);
 
   // MCP Tool Console State
+  const [toolsCatalog, setToolsCatalog] = useState<McpToolUiMeta[]>(
+    DEFAULT_MCP_TOOLS_CATALOG
+  );
   const [selectedCategory, setSelectedCategory] = useState<string>('All');
   const [selectedToolName, setSelectedToolName] = useState(
-    MCP_TOOLS_CATALOG[0].name
+    DEFAULT_MCP_TOOLS_CATALOG[0].name
   );
   const [toolParamsJson, setToolParamsJson] = useState(
-    JSON.stringify(MCP_TOOLS_CATALOG[0].defaultParams, null, 2)
+    JSON.stringify(DEFAULT_MCP_TOOLS_CATALOG[0].defaultParams, null, 2)
   );
   const [jsonError, setJsonError] = useState<string | null>(null);
+
+  useEffect(() => {
+    if (typeof fetch !== 'function') return;
+    const ac = new AbortController();
+    void fetchRustMcpToolsCatalog(rustBridge?.endpointUrl ?? '', ac.signal)
+      .then((list) => {
+        if (!ac.signal.aborted && list.length > 0) {
+          setToolsCatalog(list);
+        }
+      })
+      .catch(() => null);
+    return () => ac.abort();
+  }, [rustBridge?.connected, rustBridge?.endpointUrl]);
 
   // Windows WGPU Artifact Comparator State
   const [selectedArtifactIdx, setSelectedArtifactIdx] = useState(0);
@@ -242,12 +262,12 @@ export const CadRightSidebar: React.FC<CadRightSidebarProps> = ({
 
   const filteredTools =
     selectedCategory === 'All'
-      ? MCP_TOOLS_CATALOG
-      : MCP_TOOLS_CATALOG.filter((t) => t.category === selectedCategory);
+      ? toolsCatalog
+      : toolsCatalog.filter((t) => t.category === selectedCategory);
 
   const handleSelectTool = (name: string) => {
     setSelectedToolName(name);
-    const def = MCP_TOOLS_CATALOG.find((t) => t.name === name);
+    const def = toolsCatalog.find((t) => t.name === name);
     if (def) {
       setToolParamsJson(JSON.stringify(def.defaultParams, null, 2));
       setJsonError(null);
@@ -1521,6 +1541,7 @@ export const CadRightSidebar: React.FC<CadRightSidebarProps> = ({
                 selectedPart={selectedPart}
                 quality={quality}
                 density={matSpec.density}
+                endpointUrl={rustBridge?.endpointUrl}
                 onApplyOptimizedDag={(partId, optimizedDag) => {
                   if (onApplyOptimizedDag) {
                     onApplyOptimizedDag(partId, optimizedDag);
@@ -1544,7 +1565,7 @@ export const CadRightSidebar: React.FC<CadRightSidebarProps> = ({
                     Консоль MCP (JSON-RPC)
                   </span>
                   <span className="text-[11px] font-mono text-zinc-500">
-                    {MCP_TOOLS_CATALOG.length} инстр.
+                    {toolsCatalog.length} инстр.
                   </span>
                 </div>
 
@@ -1589,7 +1610,7 @@ export const CadRightSidebar: React.FC<CadRightSidebarProps> = ({
 
                   <p className="text-[11px] text-zinc-400 leading-snug">
                     {
-                      MCP_TOOLS_CATALOG.find((t) => t.name === selectedToolName)
+                      toolsCatalog.find((t) => t.name === selectedToolName)
                         ?.description
                     }
                   </p>
@@ -1743,7 +1764,7 @@ export const CadRightSidebar: React.FC<CadRightSidebarProps> = ({
                     </button>
                   </div>
                   <p className="text-[11px] text-zinc-400 leading-relaxed">
-                    Доступно {MCP_TOOLS_CATALOG.length} TS ({RUST_MCP_TOOLS_COUNT} Rust) инструментов в ядре MCP.
+                    Доступно {toolsCatalog.length} UI ({RUST_MCP_TOOLS_COUNT} Rust) инструментов в ядре MCP.
                   </p>
                 </section>
               </div>

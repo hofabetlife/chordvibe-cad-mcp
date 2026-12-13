@@ -1442,6 +1442,362 @@ fn test_p5_t2_high_accuracy_and_convergence_api() {
     assert_eq!(study.steps.len(), 2);
 }
 
+#[test]
+fn test_ultra_spur_gear_teeth_and_hub_conforming_quality() {
+    use mcp_cad_core::primitives::create_spur_gear_with_settings;
+    use mcp_cad_core::tessellation::TessellationSettings;
+    use mcp_cad_fea::conforming_mesh::AccuracyMode;
+    use std::collections::HashMap;
+
+    // Reproduce BOTH gears from gear_clash (Z=18 and Z=22, m=2.2mm, b=16mm, hub + bore + keyway)
+    for (label, teeth, bore_r, hub_d) in [
+        ("Z18", 18usize, 0.006_f64, 0.024_f64),
+        ("Z22", 22usize, 0.007_f64, 0.028_f64),
+    ] {
+    let module = 0.0022_f64;
+    let outer_r = 0.5 * module * (teeth as f64 + 2.0);
+    let hub_r = 0.5 * hub_d;
+    let gear = create_spur_gear_with_settings(
+        module,
+        teeth,
+        20.0,
+        0.016,
+        Some(bore_r),
+        Some(0.004),
+        Some(0.0018),
+        Some(hub_d),
+        Some(0.006),
+        &TessellationSettings::default(),
+    );
+
+    let dims = gear.bounding_box().dimensions();
+    let max_dim = dims[0].max(dims[1]).max(dims[2]);
+    let h_gear = (0.68 * module).min(max_dim / 26.0).max(max_dim / 40.0);
+    let tet10 = TetrahedralMesh::from_mesh_with_accuracy(
+        &gear,
+        MeshDensity::Custom {
+            max_element_size: h_gear,
+        },
+        AccuracyMode::High,
+    )
+    .expect("Ultra TET10 gear meshing must succeed");
+
+    assert!(tet10.is_tet10());
+    assert!(tet10.is_boundary_conforming());
+
+    let metrics = tet10.evaluate_quality(&gear, None, 0.0);
+    assert_eq!(metrics.inverted_elements, 0, "{label}: Zero inverted elements required");
+    assert!(
+        metrics.min_scaled_jacobian >= 0.06 - 1e-6,
+        "{label}: min_scaled_jacobian {:.4} < 0.06",
+        metrics.min_scaled_jacobian
+    );
+    assert!(metrics.all_tet10_gauss_jacobians_positive);
+
+    // Verify zero hanging nodes (closed 2-manifold exterior surface)
+    let surf_tris = tet10.extract_surface_triangles();
+    let mut edge_counts: HashMap<(usize, usize), usize> = HashMap::new();
+    let mut surf_nodes = std::collections::HashSet::new();
+    for &[a, b, c] in &surf_tris {
+        surf_nodes.insert(a);
+        surf_nodes.insert(b);
+        surf_nodes.insert(c);
+        for (u, v) in [(a, b), (b, c), (c, a)] {
+            let key = if u < v { (u, v) } else { (v, u) };
+            *edge_counts.entry(key).or_insert(0) += 1;
+        }
+    }
+    let open_edges = edge_counts.values().filter(|&&c| c == 1).count();
+    let odd_edges = edge_counts.values().filter(|&&c| c % 2 != 0).count();
+    let pinch_edges = edge_counts.values().filter(|&&c| c > 2 && c % 2 == 0).count();
+
+    // Check strict vertex-manifoldness (each surface vertex's opposite-edge link forms 1 cycle)
+    let mut v_link: HashMap<usize, Vec<(usize, usize)>> = HashMap::new();
+    for &[a, b, c] in &surf_tris {
+        v_link.entry(a).or_default().push((b, c));
+        v_link.entry(b).or_default().push((c, a));
+        v_link.entry(c).or_default().push((a, b));
+    }
+    let mut non_manifold_verts = 0usize;
+    for edges in v_link.values() {
+        let mut adj: HashMap<usize, Vec<usize>> = HashMap::new();
+        for &(u, v) in edges {
+            adj.entry(u).or_default().push(v);
+            adj.entry(v).or_default().push(u);
+        }
+        let mut visited = std::collections::HashSet::new();
+        let mut comps = 0usize;
+        for &start in adj.keys() {
+            if visited.insert(start) {
+                comps += 1;
+                let mut stack = vec![start];
+                while let Some(cur) = stack.pop() {
+                    if let Some(nbs) = adj.get(&cur) {
+                        for &nb in nbs {
+                            if visited.insert(nb) {
+                                stack.push(nb);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        if comps > 1 {
+            non_manifold_verts += 1;
+        }
+    }
+
+    println!(
+        "[Ultra {label} topology] open(cnt=1)={open_edges}, odd={odd_edges}, pinch(cnt=4+)={pinch_edges}, non_manifold_verts={non_manifold_verts}"
+    );
+    assert_eq!(
+        odd_edges, 0,
+        "{label}: Ultra gear mesh must have zero hanging nodes / open edges (open={open_edges}, odd={odd_edges}, pinch={pinch_edges})"
+    );
+    assert_eq!(
+        pinch_edges, 0,
+        "{label}: Ultra gear mesh must have zero non-manifold pinch edges (pinch={pinch_edges})"
+    );
+    assert_eq!(
+        non_manifold_verts, 0,
+        "{label}: Ultra gear mesh must have zero non-manifold surface vertices (nmv={non_manifold_verts})"
+    );
+
+    // 1. Check that ALL teeth are cleanly captured (no missing teeth!)
+    let mut sector_max_r = vec![0.0_f64; teeth];
+    let mut hub_wall_max_err_mm = 0.0_f64;
+    let mut hub_wall_bad_count = 0usize;
+    let mut hub_wall_total = 0usize;
+
+    for &nid in &surf_nodes {
+        let p = tet10.nodes[nid].position;
+        let r = (p[0] * p[0] + p[1] * p[1]).sqrt();
+        if p[2].abs() < 0.007 {
+            let ang = (p[1].atan2(p[0]) + std::f64::consts::PI) / (2.0 * std::f64::consts::PI);
+            let s = ((ang * teeth as f64) as usize).min(teeth - 1);
+            if r > sector_max_r[s] {
+                sector_max_r[s] = r;
+            }
+        }
+        // Hub cylindrical outer wall (between web face z=8mm and top cap z=14mm)
+        if p[2] > 0.0085 && p[2] < 0.0135 && r > bore_r + 0.0025 {
+            hub_wall_total += 1;
+            let err_mm = (r - hub_r).abs() * 1000.0;
+            if err_mm > hub_wall_max_err_mm {
+                hub_wall_max_err_mm = err_mm;
+            }
+            if err_mm > 0.5 {
+                hub_wall_bad_count += 1;
+            }
+        }
+    }
+
+    let min_tooth_peak_mm = sector_max_r.iter().copied().fold(f64::INFINITY, f64::min) * 1000.0;
+    let max_tooth_peak_mm = sector_max_r.iter().copied().fold(0.0_f64, f64::max) * 1000.0;
+    println!(
+        "[Ultra {label} gear] nodes={} elems={} min_Js={:.4} rms_dev={:.3}mm max_dev={:.3}mm | tooth_peak_min={:.2}mm/{:.2}mm | hub_wall_max_err={:.3}mm (bad>0.5mm: {}/{})",
+        tet10.node_count(),
+        tet10.element_count(),
+        metrics.min_scaled_jacobian,
+        metrics.rms_boundary_deviation_mm,
+        metrics.max_boundary_deviation_mm,
+        min_tooth_peak_mm,
+        max_tooth_peak_mm,
+        hub_wall_max_err_mm,
+        hub_wall_bad_count,
+        hub_wall_total,
+    );
+
+    assert!(
+        min_tooth_peak_mm >= outer_r * 1000.0 - 0.8,
+        "{label}: Every tooth must reach near outer addendum {:.2}mm, got min={:.2}mm (sectors={:?})",
+        outer_r * 1000.0,
+        min_tooth_peak_mm,
+        sector_max_r
+            .iter()
+            .map(|r| (r * 10000.0).round() / 10.0)
+            .collect::<Vec<_>>()
+    );
+    assert!(
+        hub_wall_total > 0 && hub_wall_max_err_mm < 1.0,
+        "{label}: Hub cylindrical wall must not have large voxel staircase notches (max_err={:.3}mm, bad={}/{})",
+        hub_wall_max_err_mm,
+        hub_wall_bad_count,
+        hub_wall_total
+    );
+    }
+}
+
+/// Comprehensive bidirectional geometric fidelity test verifying that Ultra conforming `TET10`
+/// meshes accurately preserve the original CAD geometry in BOTH directions (`mesh -> CAD` and
+/// `CAD -> mesh`, including subdivided quadratic `TET10` faces, volume, bounding box, and
+/// strict 2-manifold topology).
+#[test]
+fn test_ultra_bidirectional_geometry_deviation() {
+    use mcp_cad_core::primitives::{
+        create_box, create_spur_gear_with_settings, cut_hole,
+    };
+    use mcp_cad_core::tessellation::TessellationSettings;
+    use mcp_cad_fea::conforming_mesh::{
+        evaluate_bidirectional_surface_deviation, AccuracyMode,
+    };
+
+    // Case 1 & 2: Both spur gears (Z=18 and Z=22, m=2.2mm, hub + bore + keyway)
+    for (label, teeth, bore_r, hub_d) in [
+        ("gear_Z18", 18usize, 0.006_f64, 0.024_f64),
+        ("gear_Z22", 22usize, 0.007_f64, 0.028_f64),
+    ] {
+        let module = 0.0022_f64;
+        let cad = create_spur_gear_with_settings(
+            module,
+            teeth,
+            20.0,
+            0.016,
+            Some(bore_r),
+            Some(0.004),
+            Some(0.0018),
+            Some(hub_d),
+            Some(0.006),
+            &TessellationSettings::default(),
+        );
+        let dims = cad.bounding_box().dimensions();
+        let max_dim = dims[0].max(dims[1]).max(dims[2]);
+        let h_gear = (0.68 * module).min(max_dim / 26.0).max(max_dim / 40.0);
+
+        let tet10 = TetrahedralMesh::from_mesh_with_accuracy(
+            &cad,
+            MeshDensity::Custom {
+                max_element_size: h_gear,
+            },
+            AccuracyMode::High,
+        )
+        .expect("Ultra TET10 gear mesh must succeed");
+
+        let dev = evaluate_bidirectional_surface_deviation(&tet10, &cad);
+        println!(
+            "[Bidirectional {label}] nodes={} elems={} surf_tris={} | m2c: mean={:.3} rms={:.3} p95={:.3} max={:.3}mm | c2m: mean={:.3} rms={:.3} p95={:.3} max={:.3}mm | hausdorff={:.3}mm | vol_err={:+.2}% bbox_err={:.3}mm | open={} nm_e={} nm_v={}",
+            tet10.node_count(),
+            tet10.element_count(),
+            dev.fem_surface_triangles,
+            dev.mesh_to_cad_mean_mm,
+            dev.mesh_to_cad_rms_mm,
+            dev.mesh_to_cad_p95_mm,
+            dev.mesh_to_cad_max_mm,
+            dev.cad_to_mesh_mean_mm,
+            dev.cad_to_mesh_rms_mm,
+            dev.cad_to_mesh_p95_mm,
+            dev.cad_to_mesh_max_mm,
+            dev.hausdorff_mm,
+            dev.volume_error_pct,
+            dev.bbox_max_error_mm,
+            dev.open_edges,
+            dev.non_manifold_edges,
+            dev.non_manifold_vertices,
+        );
+
+        assert_eq!(dev.open_edges, 0, "{label}: open edges must be 0");
+        assert_eq!(dev.non_manifold_edges, 0, "{label}: non-manifold edges must be 0");
+        assert_eq!(dev.non_manifold_vertices, 0, "{label}: non-manifold vertices must be 0");
+        assert!(
+            dev.mesh_to_cad_rms_mm <= 0.08,
+            "{label}: mesh->CAD RMS {:.3}mm exceeds 0.08mm",
+            dev.mesh_to_cad_rms_mm
+        );
+        assert!(
+            dev.cad_to_mesh_rms_mm <= 0.12,
+            "{label}: CAD->mesh RMS {:.3}mm exceeds 0.12mm",
+            dev.cad_to_mesh_rms_mm
+        );
+        assert!(
+            dev.mesh_to_cad_p95_mm <= 0.15,
+            "{label}: mesh->CAD p95 {:.3}mm exceeds 0.15mm",
+            dev.mesh_to_cad_p95_mm
+        );
+        assert!(
+            dev.cad_to_mesh_p95_mm <= 0.22,
+            "{label}: CAD->mesh p95 {:.3}mm exceeds 0.22mm",
+            dev.cad_to_mesh_p95_mm
+        );
+        assert!(
+            dev.hausdorff_mm <= 0.80,
+            "{label}: bidirectional Hausdorff {:.3}mm exceeds 0.80mm (m2c_max={:.3}mm, c2m_max={:.3}mm)",
+            dev.hausdorff_mm,
+            dev.mesh_to_cad_max_mm,
+            dev.cad_to_mesh_max_mm
+        );
+        assert!(
+            dev.volume_error_pct.abs() <= 2.0,
+            "{label}: volume error {:+.2}% exceeds +-2%",
+            dev.volume_error_pct
+        );
+        assert!(
+            dev.bbox_max_error_mm <= 0.35,
+            "{label}: bbox error {:.3}mm exceeds 0.35mm",
+            dev.bbox_max_error_mm
+        );
+    }
+
+    // Case 3: Plate with central circular through-hole (sharp outer corners + curved inner bore)
+    let plate = create_box(0.080, 0.050, 0.010);
+    let holed_plate = cut_hole(&plate, [0.0, 0.0, 0.0], [0.0, 0.0, 1.0], 0.010, 0.020, None, None);
+    let tet10_plate = TetrahedralMesh::from_mesh_with_accuracy(
+        &holed_plate,
+        MeshDensity::Coarse,
+        AccuracyMode::High,
+    )
+    .expect("Ultra TET10 holed plate mesh must succeed");
+    let dev_plate = evaluate_bidirectional_surface_deviation(&tet10_plate, &holed_plate);
+    println!(
+        "[Bidirectional holed_plate] nodes={} elems={} surf_tris={} | m2c: mean={:.3} rms={:.3} p95={:.3} max={:.3}mm | c2m: mean={:.3} rms={:.3} p95={:.3} max={:.3}mm | hausdorff={:.3}mm | vol_err={:+.2}% bbox_err={:.3}mm | open={} nm_e={} nm_v={}",
+        tet10_plate.node_count(),
+        tet10_plate.element_count(),
+        dev_plate.fem_surface_triangles,
+        dev_plate.mesh_to_cad_mean_mm,
+        dev_plate.mesh_to_cad_rms_mm,
+        dev_plate.mesh_to_cad_p95_mm,
+        dev_plate.mesh_to_cad_max_mm,
+        dev_plate.cad_to_mesh_mean_mm,
+        dev_plate.cad_to_mesh_rms_mm,
+        dev_plate.cad_to_mesh_p95_mm,
+        dev_plate.cad_to_mesh_max_mm,
+        dev_plate.hausdorff_mm,
+        dev_plate.volume_error_pct,
+        dev_plate.bbox_max_error_mm,
+        dev_plate.open_edges,
+        dev_plate.non_manifold_edges,
+        dev_plate.non_manifold_vertices,
+    );
+    assert_eq!(dev_plate.open_edges, 0);
+    assert_eq!(dev_plate.non_manifold_edges, 0);
+    assert_eq!(dev_plate.non_manifold_vertices, 0);
+    assert!(
+        dev_plate.mesh_to_cad_rms_mm <= 0.08,
+        "holed_plate: mesh->CAD RMS {:.3}mm exceeds 0.08mm",
+        dev_plate.mesh_to_cad_rms_mm
+    );
+    assert!(
+        dev_plate.cad_to_mesh_rms_mm <= 0.08,
+        "holed_plate: CAD->mesh RMS {:.3}mm exceeds 0.08mm",
+        dev_plate.cad_to_mesh_rms_mm
+    );
+    assert!(
+        dev_plate.mesh_to_cad_p95_mm <= 0.15 && dev_plate.cad_to_mesh_p95_mm <= 0.15,
+        "holed_plate: p95 deviation exceeds 0.15mm (m2c={:.3}mm, c2m={:.3}mm)",
+        dev_plate.mesh_to_cad_p95_mm,
+        dev_plate.cad_to_mesh_p95_mm
+    );
+    assert!(
+        dev_plate.hausdorff_mm <= 0.45,
+        "holed_plate: Hausdorff {:.3}mm exceeds 0.45mm",
+        dev_plate.hausdorff_mm
+    );
+    assert!(
+        dev_plate.volume_error_pct.abs() <= 1.0,
+        "holed_plate: volume error {:+.2}% exceeds +-1%",
+        dev_plate.volume_error_pct
+    );
+}
+
 
 
 

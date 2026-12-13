@@ -386,6 +386,16 @@ async function startServer() {
     }
   });
 
+  // 0e2. Clear cached coupled-sim frames/progress from disk bus without removing scene geometry
+  app.post('/api/live-sync/clear-coupled-sim', (_req, res) => {
+    try {
+      liveSyncStore.clearCoupledSimCache();
+      res.json({ ok: true });
+    } catch (err) {
+      res.status(500).json({ error: String(err) });
+    }
+  });
+
   // 0f. Sync Reference Views (single or multi-view reference photos) for side-by-side CAD frame stitching
   const referencesJsonPath = path.join(WORKSPACE_ROOT, '.mcp_live', 'references.json');
   app.get('/api/live-sync/references', (_req, res) => {
@@ -460,8 +470,10 @@ async function startServer() {
   });
 
   // 2b. Coupled Implicit HHT-α Dynamic FEM Simulation Proxy (/api/coupled-sim/*)
-  // All upstream requests strictly target the local hardcoded Rust daemon on 127.0.0.1:8080.
-  const RUST_COUPLED_BASE = `http://127.0.0.1:${RUST_MCP_PORT}/api/coupled-sim`;
+  // & Thin Web Studio HTTP/Binary/SSE API Proxy (/api/state, /api/events, /api/parts/*, /api/physics/*)
+  // All upstream requests strictly target the local hardcoded Rust daemon on 127.0.0.1:RUST_MCP_PORT.
+  const RUST_API_BASE = `http://127.0.0.1:${RUST_MCP_PORT}`;
+  const RUST_COUPLED_BASE = `${RUST_API_BASE}/api/coupled-sim`;
   const SAFE_ID_RE = /^[a-zA-Z0-9][a-zA-Z0-9._-]{0,127}$/;
   const isSafeId = (val: string): boolean => SAFE_ID_RE.test(val) && !val.includes('..');
   const SAFE_FRAME_RE = /^\d{1,6}$/;
@@ -488,11 +500,12 @@ async function startServer() {
     return qs ? `?${qs}` : '';
   };
 
-  const forwardCoupledJson = async (
-    upstreamPath: string,
+  const forwardRustJson = async (
+    upstreamUrl: string,
     method: 'GET' | 'POST',
     body: unknown,
-    res: express.Response
+    res: express.Response,
+    errorPrefix: string = 'Rust API proxy error'
   ) => {
     try {
       const healthy = await ensureRustMcpServer();
@@ -502,7 +515,7 @@ async function startServer() {
         });
         return;
       }
-      const upstream = await fetch(`${RUST_COUPLED_BASE}${upstreamPath}`, {
+      const upstream = await fetch(upstreamUrl, {
         method,
         headers: method === 'POST' ? { 'Content-Type': 'application/json' } : undefined,
         body: method === 'POST' ? JSON.stringify(body ?? {}) : undefined,
@@ -515,11 +528,228 @@ async function startServer() {
       );
       res.send(text);
     } catch (err) {
-      res.status(502).json({ error: `Rust coupled-sim proxy error: ${String(err)}` });
+      res.status(502).json({ error: `${errorPrefix}: ${String(err)}` });
     }
   };
 
+  const forwardCoupledJson = async (
+    upstreamPath: string,
+    method: 'GET' | 'POST',
+    body: unknown,
+    res: express.Response
+  ) => {
+    await forwardRustJson(
+      `${RUST_COUPLED_BASE}${upstreamPath}`,
+      method,
+      body,
+      res,
+      'Rust coupled-sim proxy error'
+    );
+  };
+
+  const proxyRustSse = async (
+    upstreamUrl: string,
+    req: express.Request,
+    res: express.Response
+  ) => {
+    const healthy = await ensureRustMcpServer();
+    if (!healthy) {
+      res.status(503).json({
+        error: `Rust mcp-cad-server is unavailable on port ${RUST_MCP_PORT}`,
+      });
+      return;
+    }
+
+    const abortController = new AbortController();
+    req.on('close', () => {
+      abortController.abort();
+    });
+
+    try {
+      const upstream = await fetch(upstreamUrl, {
+        method: 'GET',
+        headers: { Accept: 'text/event-stream' },
+        signal: abortController.signal,
+      });
+
+      if (!upstream.ok || !upstream.body) {
+        res.status(upstream.status || 502).json({
+          error: `Upstream SSE error: HTTP ${upstream.status}`,
+        });
+        return;
+      }
+
+      res.setHeader('Content-Type', 'text/event-stream');
+      res.setHeader('Cache-Control', 'no-cache, no-transform');
+      res.setHeader('Connection', 'keep-alive');
+      res.flushHeaders?.();
+
+      const reader = upstream.body.getReader();
+      try {
+        while (true) {
+          const { done, value } = await reader.read();
+          if (done) break;
+          if (value && value.byteLength > 0) {
+            res.write(Buffer.from(value));
+          }
+        }
+      } finally {
+        reader.releaseLock();
+        if (!res.writableEnded) {
+          res.end();
+        }
+      }
+    } catch (err) {
+      if (!abortController.signal.aborted && !res.headersSent) {
+        res.status(502).json({ error: `SSE proxy error: ${String(err)}` });
+      } else if (!res.writableEnded) {
+        res.end();
+      }
+    }
+  };
+
+  // 2c. Thin Web Studio Rust API Proxy (/api/state, /api/events, /api/parts/*, /api/physics/*)
+  app.get('/api/state', async (_req, res) => {
+    await forwardRustJson(`${RUST_API_BASE}/api/state`, 'GET', undefined, res);
+  });
+
+  app.get('/api/events', async (req, res) => {
+    await proxyRustSse(`${RUST_API_BASE}/api/events`, req, res);
+  });
+
+  app.get('/api/parts/:partId/mesh', async (req, res) => {
+    const { partId } = req.params;
+    if (!isSafeId(partId)) {
+      res.status(400).json({ error: 'Invalid part_id format' });
+      return;
+    }
+    try {
+      const healthy = await ensureRustMcpServer();
+      if (!healthy) {
+        res.status(503).json({
+          error: `Rust mcp-cad-server is unavailable on port ${RUST_MCP_PORT}`,
+        });
+        return;
+      }
+      const upstream = await fetch(
+        `${RUST_API_BASE}/api/parts/${encodeURIComponent(partId)}/mesh`
+      );
+      if (!upstream.ok) {
+        const text = await upstream.text();
+        res.status(upstream.status);
+        res.setHeader(
+          'Content-Type',
+          upstream.headers.get('content-type') || 'application/json'
+        );
+        res.send(text);
+        return;
+      }
+      const buf = Buffer.from(await upstream.arrayBuffer());
+      res.setHeader('Content-Type', 'application/octet-stream');
+      res.setHeader('Cache-Control', 'no-store');
+      res.send(buf);
+    } catch (err) {
+      res.status(502).json({ error: `Rust mesh proxy error: ${String(err)}` });
+    }
+  });
+
+  app.get('/api/parts/:partId/fea-field', async (req, res) => {
+    const { partId } = req.params;
+    if (!isSafeId(partId)) {
+      res.status(400).json({ error: 'Invalid part_id format' });
+      return;
+    }
+    await forwardRustJson(
+      `${RUST_API_BASE}/api/parts/${encodeURIComponent(partId)}/fea-field`,
+      'GET',
+      undefined,
+      res
+    );
+  });
+
+  app.post('/api/physics/step', async (req, res) => {
+    await forwardRustJson(`${RUST_API_BASE}/api/physics/step`, 'POST', req.body, res);
+  });
+
+  app.get('/api/physics/trajectory', async (_req, res) => {
+    await forwardRustJson(`${RUST_API_BASE}/api/physics/trajectory`, 'GET', undefined, res);
+  });
+
+  app.post(
+    '/api/parts/import-stl-bytes',
+    express.raw({ type: '*/*', limit: '64mb' }),
+    async (req, res) => {
+      try {
+        const sp = new URLSearchParams();
+        const q = req.query as Record<string, unknown>;
+        if (typeof q.part_id === 'string') {
+          if (!isSafeId(q.part_id)) {
+            res.status(400).json({ error: 'Invalid part_id format' });
+            return;
+          }
+          sp.set('part_id', q.part_id);
+        }
+        if (typeof q.name === 'string' && q.name.trim().length > 0 && q.name.length <= 256) {
+          sp.set('name', q.name.trim());
+        }
+        if (
+          typeof q.material === 'string' &&
+          q.material.trim().length > 0 &&
+          q.material.length <= 128
+        ) {
+          sp.set('material', q.material.trim());
+        }
+        if (typeof q.stl_unit === 'string') {
+          if (!ALLOWED_UNITS.has(q.stl_unit)) {
+            res.status(400).json({ error: "Invalid stl_unit (expected 'mm' or 'm')" });
+            return;
+          }
+          sp.set('stl_unit', q.stl_unit);
+        }
+        if (q.is_fixed === 'true' || q.is_fixed === 'false') {
+          sp.set('is_fixed', q.is_fixed);
+        }
+
+        const rawBody = Buffer.isBuffer(req.body) ? req.body : Buffer.alloc(0);
+        if (rawBody.byteLength === 0) {
+          res.status(400).json({ error: 'Empty STL request body' });
+          return;
+        }
+
+        const healthy = await ensureRustMcpServer();
+        if (!healthy) {
+          res.status(503).json({
+            error: `Rust mcp-cad-server is unavailable on port ${RUST_MCP_PORT}`,
+          });
+          return;
+        }
+
+        const qs = sp.toString();
+        const upstream = await fetch(
+          `${RUST_API_BASE}/api/parts/import-stl-bytes${qs ? `?${qs}` : ''}`,
+          {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/octet-stream' },
+            body: rawBody,
+          }
+        );
+        const text = await upstream.text();
+        res.status(upstream.status);
+        res.setHeader(
+          'Content-Type',
+          upstream.headers.get('content-type') || 'application/json'
+        );
+        res.send(text);
+      } catch (err) {
+        res.status(502).json({ error: `Rust STL import proxy error: ${String(err)}` });
+      }
+    }
+  );
+
   app.post('/api/coupled-sim/bake', async (req, res) => {
+    // Immediately clear stale coupled_sim.json from the live-sync bus before starting a new bake
+    // so browsers never flash frames from a previous simulation while frame 0 is being computed.
+    liveSyncStore.clearCoupledSimCache();
     await forwardCoupledJson('/bake', 'POST', req.body, res);
   });
 
@@ -597,60 +827,7 @@ async function startServer() {
   });
 
   app.get('/api/coupled-sim/events', async (req, res) => {
-    const healthy = await ensureRustMcpServer();
-    if (!healthy) {
-      res.status(503).json({
-        error: `Rust mcp-cad-server is unavailable on port ${RUST_MCP_PORT}`,
-      });
-      return;
-    }
-
-    const abortController = new AbortController();
-    req.on('close', () => {
-      abortController.abort();
-    });
-
-    try {
-      const upstream = await fetch(`${RUST_COUPLED_BASE}/events`, {
-        method: 'GET',
-        headers: { Accept: 'text/event-stream' },
-        signal: abortController.signal,
-      });
-
-      if (!upstream.ok || !upstream.body) {
-        res.status(upstream.status || 502).json({
-          error: `Upstream SSE error: HTTP ${upstream.status}`,
-        });
-        return;
-      }
-
-      res.setHeader('Content-Type', 'text/event-stream');
-      res.setHeader('Cache-Control', 'no-cache, no-transform');
-      res.setHeader('Connection', 'keep-alive');
-      res.flushHeaders?.();
-
-      const reader = upstream.body.getReader();
-      try {
-        while (true) {
-          const { done, value } = await reader.read();
-          if (done) break;
-          if (value && value.byteLength > 0) {
-            res.write(Buffer.from(value));
-          }
-        }
-      } finally {
-        reader.releaseLock();
-        if (!res.writableEnded) {
-          res.end();
-        }
-      }
-    } catch (err) {
-      if (!abortController.signal.aborted && !res.headersSent) {
-        res.status(502).json({ error: `SSE proxy error: ${String(err)}` });
-      } else if (!res.writableEnded) {
-        res.end();
-      }
-    }
+    await proxyRustSse(`${RUST_COUPLED_BASE}/events`, req, res);
   });
 
   // 3. Export & stream binary STL buffer for any part directly from Rust engine

@@ -10,25 +10,7 @@ import {
   resolveRustMcpPort,
   resolveServerHost,
 } from '../server_security';
-import {
-  type EngineStateSnapshot,
-  executeMcpToolOnEngineState,
-} from '../../cad/mcp_dispatcher';
-import { DEFAULT_MATERIALS } from '../../cad/materials';
 import { loadCachedRustStlMesh } from '../../cad/native_bridge';
-
-function createEmptyEngineState(): EngineStateSnapshot {
-  return {
-    parts: [],
-    selectedPartId: '',
-    joints: [],
-    materials: DEFAULT_MATERIALS,
-    feaResult: null,
-    physicsFrames: [],
-    quality: 'standard',
-    renderMode: 'shaded',
-  };
-}
 
 describe('Server security, port alignment, and asset confinement (P5-T86..P5-T90)', () => {
   it('P5-T86: resolves default Rust MCP port to 8080 and validates overrides', () => {
@@ -93,39 +75,6 @@ describe('Server security, port alignment, and asset confinement (P5-T86..P5-T90
     } finally {
       globalThis.fetch = originalFetch;
     }
-  });
-
-  it('P5-T89: TS capture_viewport and get_fea_heatmap_image reject dimensions > 4096 or <= 0', () => {
-    const s0 = createEmptyEngineState();
-    const s1 = executeMcpToolOnEngineState(s0, 'create_part', {
-      part_id: 'box_1',
-      name: 'Box',
-    }).nextState;
-    const s2 = executeMcpToolOnEngineState(s1, 'add_feature_primitive', {
-      part_id: 'box_1',
-      primitive_type: 'box',
-      width: 20,
-      height: 20,
-      depth: 20,
-    }).nextState;
-
-    assert.throws(
-      () =>
-        executeMcpToolOnEngineState(s2, 'capture_viewport', {
-          width: 4097,
-          height: 600,
-        }),
-      /between 1 and 4096/
-    );
-    assert.throws(
-      () =>
-        executeMcpToolOnEngineState(s2, 'get_fea_heatmap_image', {
-          part_id: 'box_1',
-          width: 800,
-          height: 10000,
-        }),
-      /between 1 and 4096/
-    );
   });
 
   it('P5-T86..P5-T90: static contract verification on server.ts, App.tsx, and Rust security modules', () => {

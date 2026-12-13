@@ -4,11 +4,14 @@
 
 use std::collections::HashMap;
 use std::convert::Infallible;
+use std::io::Cursor;
 use std::net::SocketAddr;
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::Arc;
 
 use axum::{
-    extract::{Path, Query, State},
+    body::Bytes,
+    extract::{DefaultBodyLimit, Path, Query, State},
     http::{header, HeaderValue, Method, StatusCode},
     response::{
         sse::{Event, KeepAlive, Sse},
@@ -27,16 +30,25 @@ use tokio_stream::StreamExt;
 use tower_http::cors::{AllowOrigin, CorsLayer};
 
 use mcp_cad_core::part::Part;
+use mcp_cad_fea::tetra_mesh::TetrahedralMesh;
+use mcp_cad_physics::joint::CadJointType;
+use mcp_cad_physics::simulator::CadJointRecord;
 use mcp_cad_physics::PhysicsWorld;
 
 use crate::error::ServerError;
+use crate::live_sync::sanitize_part_id;
 use crate::protocol::{handle_request, JsonRpcRequest, JsonRpcResponse};
-use crate::state::{LengthUnit, SharedState};
+use crate::state::{EngineState, LengthUnit, SharedState};
 use crate::tools::coupled_sim::{
     launch_prepared_bake, prepare_coupled_bake_from_parts_with_physics,
     query_cached_fragment_meshes_from_manager, query_cached_frame_from_manager,
     CoupledSimSseEvent, SharedCoupledSimManager,
 };
+
+/// Maximum binary STL upload size accepted by `POST /api/parts/import-stl-bytes` (64 MiB).
+const MAX_STL_UPLOAD_BYTES: usize = 64 * 1024 * 1024;
+/// Magic header `"MCPM"` (`0x4D43504D` LE) for `GET /api/parts/:part_id/mesh`.
+const MCPM_MAGIC: u32 = 0x4D43_504D;
 
 /// Internal state passed to Axum route handlers.
 #[derive(Clone)]
@@ -46,6 +58,8 @@ pub struct AppState {
     pub coupled_sim: SharedCoupledSimManager,
     pub coupled_sim_events_tx: broadcast::Sender<CoupledSimSseEvent>,
     pub live_scene_events_tx: broadcast::Sender<u64>,
+    pub scene_event_seq: Arc<AtomicU64>,
+    pub physics_step_count: Arc<AtomicUsize>,
 }
 
 /// Lightweight Vulkan-independent state for the standalone coupled simulation router
@@ -76,10 +90,102 @@ pub struct FragmentQueryParams {
 
 fn error_response(err: ServerError) -> (StatusCode, Json<Value>) {
     let status = match &err {
-        ServerError::InvalidArgument(_) | ServerError::PartNotFound(_) => StatusCode::BAD_REQUEST,
+        ServerError::InvalidArgument(_) | ServerError::Cad(_) | ServerError::Physics(_) => {
+            StatusCode::BAD_REQUEST
+        }
+        ServerError::PartNotFound(_) => StatusCode::NOT_FOUND,
         _ => StatusCode::INTERNAL_SERVER_ERROR,
     };
     (status, Json(json!({ "error": err.to_string() })))
+}
+
+fn emit_scene_changed(app_state: &AppState) -> u64 {
+    let seq = app_state.scene_event_seq.fetch_add(1, Ordering::Relaxed) + 1;
+    let _ = app_state.live_scene_events_tx.send(seq);
+    seq
+}
+
+fn find_part_by_id_or_sanitized<'a>(guard: &'a EngineState, raw_id: &str) -> Option<&'a Part> {
+    guard.parts.get(raw_id).or_else(|| {
+        guard
+            .parts
+            .values()
+            .find(|p| sanitize_part_id(&p.id) == raw_id)
+    })
+}
+
+fn serialize_joint_record(j: &CadJointRecord) -> Value {
+    match &j.joint_type {
+        CadJointType::Revolute {
+            anchor_a,
+            anchor_b,
+            axis,
+            limits,
+        } => json!({
+            "id": j.id,
+            "part_a": j.part_a,
+            "part_b": j.part_b,
+            "joint_type": "revolute",
+            "anchor_a_m": anchor_a,
+            "anchor_b_m": anchor_b,
+            "axis": axis,
+            "limits": limits,
+            "motor_target_velocity": j.motor.map(|m| m.target_velocity),
+            "motor_max_force": j.motor.map(|m| m.max_force),
+        }),
+        CadJointType::Prismatic {
+            anchor_a,
+            anchor_b,
+            axis,
+            limits,
+        } => json!({
+            "id": j.id,
+            "part_a": j.part_a,
+            "part_b": j.part_b,
+            "joint_type": "prismatic",
+            "anchor_a_m": anchor_a,
+            "anchor_b_m": anchor_b,
+            "axis": axis,
+            "limits": limits,
+            "motor_target_velocity": j.motor.map(|m| m.target_velocity),
+            "motor_max_force": j.motor.map(|m| m.max_force),
+        }),
+        CadJointType::Spherical { anchor_a, anchor_b } => json!({
+            "id": j.id,
+            "part_a": j.part_a,
+            "part_b": j.part_b,
+            "joint_type": "spherical",
+            "anchor_a_m": anchor_a,
+            "anchor_b_m": anchor_b,
+            "motor_target_velocity": j.motor.map(|m| m.target_velocity),
+            "motor_max_force": j.motor.map(|m| m.max_force),
+        }),
+        CadJointType::Fixed { anchor_a, anchor_b } => json!({
+            "id": j.id,
+            "part_a": j.part_a,
+            "part_b": j.part_b,
+            "joint_type": "fixed",
+            "anchor_a_m": anchor_a,
+            "anchor_b_m": anchor_b,
+            "motor_target_velocity": j.motor.map(|m| m.target_velocity),
+            "motor_max_force": j.motor.map(|m| m.max_force),
+        }),
+        CadJointType::Gear {
+            ratio,
+            axis_a,
+            axis_b,
+        } => json!({
+            "id": j.id,
+            "part_a": j.part_a,
+            "part_b": j.part_b,
+            "joint_type": "gear",
+            "ratio": ratio,
+            "axis_a": axis_a,
+            "axis_b": axis_b,
+            "motor_target_velocity": j.motor.map(|m| m.target_velocity),
+            "motor_max_force": j.motor.map(|m| m.max_force),
+        }),
+    }
 }
 
 /// Handler for the `/sse` endpoint.
@@ -127,11 +233,33 @@ async fn message_handler(
     State(app_state): State<AppState>,
     Json(req): Json<JsonRpcRequest>,
 ) -> Json<Option<JsonRpcResponse>> {
+    let is_tools_call = req.method == "tools/call";
+    let tool_name = req
+        .params
+        .as_ref()
+        .and_then(|p| p.get("name"))
+        .and_then(|n| n.as_str())
+        .map(str::to_string);
+
     let resp = handle_request(req, &app_state.engine).await;
 
     if let Some(ref r) = resp {
         if let Ok(serialized) = serde_json::to_string(r) {
             let _ = app_state.tx.send(serialized);
+        }
+        let succeeded = r.error.is_none()
+            && r.result
+                .as_ref()
+                .and_then(|res| res.get("isError"))
+                .and_then(|v| v.as_bool())
+                != Some(true);
+        if is_tools_call && succeeded {
+            let already_published = tool_name
+                .as_deref()
+                .is_some_and(crate::live_sync::should_publish_for_tool);
+            if !already_published {
+                emit_scene_changed(&app_state);
+            }
         }
     }
 
@@ -345,6 +473,652 @@ async fn app_live_part_stl_handler(
         .into_response()
 }
 
+/// `GET /api/state`: Returns a compact JSON scene snapshot for Web Studio (`P6-T1`).
+async fn studio_state_handler(State(app_state): State<AppState>) -> Json<Value> {
+    let guard = app_state.engine.read();
+
+    let mut sorted_parts: Vec<&Part> = guard.parts.values().collect();
+    sorted_parts.sort_by(|a, b| a.id.cmp(&b.id));
+
+    let parts_json: Vec<Value> = sorted_parts
+        .into_iter()
+        .map(|part| {
+            let aabb = part.bounding_box();
+            let has_mesh = !part.mesh.vertices.is_empty() && !part.mesh.indices.is_empty();
+            let is_watertight =
+                has_mesh && mcp_cad_viewer::extract_boundary_indices(&part.mesh).is_empty();
+            let fea_status = match guard.fea.report_with_revision(&part.id) {
+                Some((_, fea_rev)) if fea_rev != part.revision => "stale",
+                Some(_) => "fresh",
+                None => "none",
+            };
+            json!({
+                "id": part.id,
+                "name": part.name,
+                "material_id": part.material.name,
+                "material": part.material,
+                "is_fixed": part.is_fixed,
+                "revision": part.revision,
+                "dag_nodes_count": part.dag.nodes.len(),
+                "triangles_count": part.mesh.indices.len(),
+                "vertices_count": part.mesh.vertices.len(),
+                "bounding_box": {
+                    "min": aabb.min,
+                    "max": aabb.max,
+                    "dimensions": aabb.dimensions(),
+                },
+                "volume_m3": part.volume(),
+                "mass_kg": part.mass(),
+                "is_watertight": is_watertight,
+                "fea_status": fea_status,
+            })
+        })
+        .collect();
+
+    let mut sorted_materials = guard.materials.list();
+    sorted_materials.sort_by(|a, b| a.name.cmp(&b.name));
+
+    let mut sorted_joints: Vec<&CadJointRecord> = guard.physics_world.joints().values().collect();
+    sorted_joints.sort_by(|a, b| a.id.cmp(&b.id));
+    let joints_json: Vec<Value> = sorted_joints
+        .into_iter()
+        .map(serialize_joint_record)
+        .collect();
+
+    let mut fea_map = serde_json::Map::new();
+    let mut fea_ids: Vec<&String> = guard.fea.reports.keys().collect();
+    fea_ids.sort();
+    for part_id in fea_ids {
+        if let Some((rep, rev)) = guard.fea.report_with_revision(part_id) {
+            fea_map.insert(
+                part_id.clone(),
+                json!({
+                    "revision": rev,
+                    "max_von_mises_mpa": rep.max_stress_von_mises_pa / 1.0e6,
+                    "max_displacement_m": rep.max_displacement_m,
+                    "min_safety_factor": rep.factor_of_safety,
+                    "verdict": rep.verdict,
+                    "equilibrium_error_pct": rep.diagnostics.equilibrium_error_pct,
+                }),
+            );
+        }
+    }
+
+    let step_count = app_state
+        .physics_step_count
+        .load(Ordering::Relaxed)
+        .max(guard.last_simulation.as_ref().map(|s| s.step_count).unwrap_or(0));
+
+    Json(json!({
+        "parts": parts_json,
+        "materials": sorted_materials,
+        "joints": joints_json,
+        "fea": Value::Object(fea_map),
+        "physics": {
+            "gravity_m_s2": guard.physics_world.gravity(),
+            "current_time_s": guard.physics_world.current_time(),
+            "step_count": step_count,
+            "has_simulation": guard.last_simulation.is_some(),
+        },
+        "length_unit": guard.length_unit.as_str(),
+    }))
+}
+
+/// `GET /api/events`: Studio SSE endpoint emitting `ready`, `state_changed`, and `coupled_sim` (`P6-T1`).
+async fn studio_events_handler(
+    State(app_state): State<AppState>,
+) -> Sse<impl Stream<Item = Result<Event, Infallible>>> {
+    let rx_live = app_state.live_scene_events_tx.subscribe();
+    let rx_sim = app_state.coupled_sim_events_tx.subscribe();
+
+    let initial = tokio_stream::once(Ok::<_, Infallible>(
+        Event::default()
+            .event("ready")
+            .data(json!({ "channel": "studio" }).to_string()),
+    ));
+
+    let live_stream = BroadcastStream::new(rx_live).filter_map(|res| match res {
+        Ok(rev) => Some(Ok(Event::default()
+            .event("state_changed")
+            .data(json!({ "revision": rev }).to_string()))),
+        Err(_) => None,
+    });
+
+    let sim_stream = BroadcastStream::new(rx_sim).filter_map(|res| match res {
+        Ok(ev) => serde_json::to_string(&ev)
+            .ok()
+            .map(|payload| Ok(Event::default().event("coupled_sim").data(payload))),
+        Err(_) => None,
+    });
+
+    Sse::new(initial.chain(live_stream.merge(sim_stream))).keep_alive(KeepAlive::default())
+}
+
+/// `GET /api/parts/:part_id/mesh`: Packs `TriangleMesh` positions, normals, indices, and boundary edges
+/// into a compact little-endian `MCPM` binary buffer (`P6-T1`).
+async fn studio_part_mesh_handler(
+    State(app_state): State<AppState>,
+    Path(part_id): Path<String>,
+) -> impl IntoResponse {
+    let (mesh, boundary_indices) = {
+        let guard = app_state.engine.read();
+        let Some(part) = find_part_by_id_or_sanitized(&guard, &part_id) else {
+            return error_response(ServerError::PartNotFound(part_id)).into_response();
+        };
+        let boundary = mcp_cad_viewer::extract_boundary_indices(&part.mesh);
+        (part.mesh.clone(), boundary)
+    };
+
+    let vertex_count = mesh.vertices.len();
+    let index_count = mesh.indices.len() * 3;
+    let boundary_vertex_count = boundary_indices.len();
+    let total_bytes =
+        16 + vertex_count * 12 + vertex_count * 12 + index_count * 4 + boundary_vertex_count * 12;
+
+    let mut buf = Vec::with_capacity(total_bytes);
+    buf.extend_from_slice(&MCPM_MAGIC.to_le_bytes());
+    buf.extend_from_slice(&(vertex_count as u32).to_le_bytes());
+    buf.extend_from_slice(&(index_count as u32).to_le_bytes());
+    buf.extend_from_slice(&(boundary_vertex_count as u32).to_le_bytes());
+
+    for v in &mesh.vertices {
+        buf.extend_from_slice(&(v.position[0] as f32).to_le_bytes());
+        buf.extend_from_slice(&(v.position[1] as f32).to_le_bytes());
+        buf.extend_from_slice(&(v.position[2] as f32).to_le_bytes());
+    }
+    for v in &mesh.vertices {
+        buf.extend_from_slice(&(v.normal[0] as f32).to_le_bytes());
+        buf.extend_from_slice(&(v.normal[1] as f32).to_le_bytes());
+        buf.extend_from_slice(&(v.normal[2] as f32).to_le_bytes());
+    }
+    for tri in &mesh.indices {
+        buf.extend_from_slice(&tri[0].to_le_bytes());
+        buf.extend_from_slice(&tri[1].to_le_bytes());
+        buf.extend_from_slice(&tri[2].to_le_bytes());
+    }
+    for &idx in &boundary_indices {
+        let pos = mesh
+            .vertices
+            .get(idx as usize)
+            .map(|v| v.position)
+            .unwrap_or([0.0, 0.0, 0.0]);
+        buf.extend_from_slice(&(pos[0] as f32).to_le_bytes());
+        buf.extend_from_slice(&(pos[1] as f32).to_le_bytes());
+        buf.extend_from_slice(&(pos[2] as f32).to_le_bytes());
+    }
+
+    (
+        StatusCode::OK,
+        [
+            (header::CONTENT_TYPE, "application/octet-stream"),
+            (header::CACHE_CONTROL, "no-store"),
+        ],
+        buf,
+    )
+        .into_response()
+}
+
+/// Projects FEA nodal von Mises stress (`MPa`) and nodal displacements (`m`) onto surface vertices
+/// using a spatial grid + inverse-distance weighting over the 4 nearest tetrahedral nodes.
+fn project_fea_field_to_surface(
+    surface_mesh: &mcp_cad_core::topology::TriangleMesh,
+    tet_mesh: &TetrahedralMesh,
+    nodal_stresses_pa: &[f64],
+    nodal_displacements_m: &[[f64; 3]],
+) -> (Vec<f64>, Vec<[f64; 3]>) {
+    let n_nodes = tet_mesh.nodes.len();
+    if surface_mesh.vertices.is_empty() || n_nodes == 0 {
+        return (Vec::new(), Vec::new());
+    }
+
+    let mut min = [f64::INFINITY; 3];
+    let mut max = [f64::NEG_INFINITY; 3];
+    for node in &tet_mesh.nodes {
+        for k in 0..3 {
+            min[k] = min[k].min(node.position[k]);
+            max[k] = max[k].max(node.position[k]);
+        }
+    }
+    let diag = ((max[0] - min[0]).powi(2) + (max[1] - min[1]).powi(2) + (max[2] - min[2]).powi(2))
+        .sqrt()
+        .max(1e-6);
+    let cell_size = (diag / (n_nodes as f64).cbrt().max(1.0)).max(1e-6);
+    let inv_cell = 1.0 / cell_size;
+
+    let mut grid: HashMap<[i64; 3], Vec<usize>> = HashMap::with_capacity(n_nodes);
+    for (idx, node) in tet_mesh.nodes.iter().enumerate() {
+        let cell = [
+            (node.position[0] * inv_cell).floor() as i64,
+            (node.position[1] * inv_cell).floor() as i64,
+            (node.position[2] * inv_cell).floor() as i64,
+        ];
+        grid.entry(cell).or_default().push(idx);
+    }
+
+    let mut vertex_stress_mpa = Vec::with_capacity(surface_mesh.vertices.len());
+    let mut vertex_displacements_m = Vec::with_capacity(surface_mesh.vertices.len());
+    let mut candidates: Vec<(f64, usize)> = Vec::with_capacity(32);
+
+    for v in &surface_mesh.vertices {
+        let p = v.position;
+        let base = [
+            (p[0] * inv_cell).floor() as i64,
+            (p[1] * inv_cell).floor() as i64,
+            (p[2] * inv_cell).floor() as i64,
+        ];
+        candidates.clear();
+        for dx in -1..=1 {
+            for dy in -1..=1 {
+                for dz in -1..=1 {
+                    if let Some(bucket) = grid.get(&[base[0] + dx, base[1] + dy, base[2] + dz]) {
+                        for &node_idx in bucket {
+                            let np = tet_mesh.nodes[node_idx].position;
+                            let d2 = (np[0] - p[0]).powi(2)
+                                + (np[1] - p[1]).powi(2)
+                                + (np[2] - p[2]).powi(2);
+                            candidates.push((d2, node_idx));
+                        }
+                    }
+                }
+            }
+        }
+
+        if candidates.is_empty() {
+            for (node_idx, node) in tet_mesh.nodes.iter().enumerate() {
+                let np = node.position;
+                let d2 = (np[0] - p[0]).powi(2)
+                    + (np[1] - p[1]).powi(2)
+                    + (np[2] - p[2]).powi(2);
+                candidates.push((d2, node_idx));
+            }
+        }
+
+        candidates.sort_by(|a, b| a.0.partial_cmp(&b.0).unwrap_or(std::cmp::Ordering::Equal));
+        let (nearest_d2, nearest_idx) = candidates[0];
+        if nearest_d2 <= 1e-24 {
+            let stress_mpa = nodal_stresses_pa.get(nearest_idx).copied().unwrap_or(0.0) / 1.0e6;
+            let disp = nodal_displacements_m
+                .get(nearest_idx)
+                .copied()
+                .unwrap_or([0.0; 3]);
+            vertex_stress_mpa.push(stress_mpa);
+            vertex_displacements_m.push(disp);
+            continue;
+        }
+
+        let k_count = candidates.len().min(4);
+        let mut w_sum = 0.0_f64;
+        let mut stress_acc = 0.0_f64;
+        let mut disp_acc = [0.0_f64; 3];
+        for &(d2, idx) in &candidates[..k_count] {
+            let w = 1.0 / d2.max(1e-24);
+            w_sum += w;
+            stress_acc += w * (nodal_stresses_pa.get(idx).copied().unwrap_or(0.0) / 1.0e6);
+            let disp = nodal_displacements_m.get(idx).copied().unwrap_or([0.0; 3]);
+            disp_acc[0] += w * disp[0];
+            disp_acc[1] += w * disp[1];
+            disp_acc[2] += w * disp[2];
+        }
+        let inv_w = if w_sum > 0.0 { 1.0 / w_sum } else { 1.0 };
+        vertex_stress_mpa.push(stress_acc * inv_w);
+        vertex_displacements_m.push([
+            disp_acc[0] * inv_w,
+            disp_acc[1] * inv_w,
+            disp_acc[2] * inv_w,
+        ]);
+    }
+
+    (vertex_stress_mpa, vertex_displacements_m)
+}
+
+/// `GET /api/parts/:part_id/fea-field`: Projects static FEA stress & displacement onto surface mesh (`P6-T1`).
+async fn studio_part_fea_field_handler(
+    State(app_state): State<AppState>,
+    Path(part_id): Path<String>,
+) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    let guard = app_state.engine.read();
+    let part = find_part_by_id_or_sanitized(&guard, &part_id)
+        .ok_or_else(|| error_response(ServerError::PartNotFound(part_id.clone())))?;
+
+    let (report, fea_revision) = guard.fea.report_with_revision(&part.id).ok_or_else(|| {
+        (
+            StatusCode::NOT_FOUND,
+            Json(json!({
+                "error": format!("FEA_NOT_FOUND: No FEA report computed for part '{}'", part.id)
+            })),
+        )
+    })?;
+    let tet_mesh = guard.fea.meshes.get(&part.id).ok_or_else(|| {
+        (
+            StatusCode::NOT_FOUND,
+            Json(json!({
+                "error": format!("FEA_MESH_NOT_FOUND: No tetrahedral FEA mesh cached for part '{}'", part.id)
+            })),
+        )
+    })?;
+
+    if tet_mesh.nodes.is_empty()
+        || report.nodal_von_mises_stresses.len() != tet_mesh.nodes.len()
+        || report.nodal_displacements.len() != tet_mesh.nodes.len()
+    {
+        return Err(error_response(ServerError::InvalidArgument(format!(
+            "FEA nodal arrays are empty or mismatched for part '{}'",
+            part.id
+        ))));
+    }
+
+    let (vertex_stress_mpa, vertex_displacements_m) = project_fea_field_to_surface(
+        &part.mesh,
+        tet_mesh,
+        &report.nodal_von_mises_stresses,
+        &report.nodal_displacements,
+    );
+
+    let safety_status = if report.factor_of_safety >= 1.5 {
+        "SAFE"
+    } else if report.factor_of_safety >= 1.0 {
+        "WARNING_HIGH_STRESS"
+    } else {
+        "FAILURE_YIELD_EXCEEDED"
+    };
+
+    Ok(Json(json!({
+        "part_id": part.id,
+        "fea_revision": fea_revision,
+        "part_revision": part.revision,
+        "is_stale": fea_revision != part.revision,
+        "max_von_mises_mpa": report.max_stress_von_mises_pa / 1.0e6,
+        "max_displacement_m": report.max_displacement_m,
+        "min_safety_factor": report.factor_of_safety,
+        "safety_status": safety_status,
+        "verdict": report.verdict,
+        "element_order": report.element_order,
+        "equilibrium_error_pct": report.diagnostics.equilibrium_error_pct,
+        "vertex_stress_mpa": vertex_stress_mpa,
+        "vertex_displacements_m": vertex_displacements_m,
+    })))
+}
+
+fn parse_positive_opt_f64(args: &Value, field: &str) -> Result<Option<f64>, ServerError> {
+    let Some(v) = args.get(field) else {
+        return Ok(None);
+    };
+    if v.is_null() {
+        return Ok(None);
+    }
+    let val = v.as_f64().ok_or_else(|| {
+        ServerError::InvalidArgument(format!("Invalid '{field}': must be a finite positive number"))
+    })?;
+    if !val.is_finite() || val <= 0.0 {
+        return Err(ServerError::InvalidArgument(format!(
+            "Invalid '{field}': must be finite and > 0.0, got {val}"
+        )));
+    }
+    Ok(Some(val))
+}
+
+/// `POST /api/physics/step`: Advances the rigid-body `f64` `PhysicsWorld` and returns updated transforms (`P6-T1`).
+async fn studio_physics_step_handler(
+    State(app_state): State<AppState>,
+    body: Bytes,
+) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    let args: Value = if body.is_empty() {
+        json!({})
+    } else {
+        serde_json::from_slice(&body).map_err(|e| {
+            error_response(ServerError::InvalidArgument(format!(
+                "Invalid JSON body: {e}"
+            )))
+        })?
+    };
+
+    let dt_s = if let Some(s) = parse_positive_opt_f64(&args, "dt_s").map_err(error_response)? {
+        s
+    } else if let Some(ms) = parse_positive_opt_f64(&args, "dt_ms").map_err(error_response)? {
+        ms / 1000.0
+    } else {
+        1.0 / 60.0
+    };
+    let duration_opt = parse_positive_opt_f64(&args, "duration_s").map_err(error_response)?;
+
+    let (time_s, steps_executed, bodies_map, collisions) = {
+        let mut guard = app_state.engine.write();
+
+        // Sync any missing CAD parts into PhysicsWorld before stepping
+        let missing_parts: Vec<Part> = guard
+            .parts
+            .values()
+            .filter(|p| !p.mesh.vertices.is_empty() && !guard.physics_world.has_part(&p.id))
+            .cloned()
+            .collect();
+        for part in &missing_parts {
+            let _ = guard.physics_world.add_part(part, !part.is_fixed);
+        }
+
+        let (steps, collisions) = if let Some(dur) = duration_opt {
+            let n_steps = ((dur / dt_s).ceil() as usize).clamp(1, 2048);
+            let sub_dt = dur / (n_steps as f64);
+            let mut all_collisions = Vec::new();
+            for _ in 0..n_steps {
+                let mut recs = guard.physics_world.step(sub_dt);
+                all_collisions.append(&mut recs);
+            }
+            (n_steps, all_collisions)
+        } else {
+            (1usize, guard.physics_world.step(dt_s))
+        };
+
+        let mut bodies = serde_json::Map::new();
+        for (_handle, rb) in guard.physics_world.body_registry().iter() {
+            if rb.part_id.eq_ignore_ascii_case("ground") || rb.part_id.eq_ignore_ascii_case("world") {
+                continue;
+            }
+            let q = rb.orientation.quaternion();
+            bodies.insert(
+                rb.part_id.clone(),
+                json!({
+                    "position": [rb.position.x, rb.position.y, rb.position.z],
+                    "quaternion": [q.i, q.j, q.k, q.w],
+                }),
+            );
+        }
+
+        (
+            guard.physics_world.current_time(),
+            steps,
+            Value::Object(bodies),
+            collisions,
+        )
+    };
+
+    let step_count = app_state
+        .physics_step_count
+        .fetch_add(steps_executed, Ordering::Relaxed)
+        + steps_executed;
+
+    Ok(Json(json!({
+        "time_s": time_s,
+        "step_count": step_count,
+        "bodies": bodies_map,
+        "collisions": collisions,
+    })))
+}
+
+/// `GET /api/physics/trajectory`: Returns the latest physics simulation telemetry summary (`P6-T1`).
+async fn studio_physics_trajectory_handler(State(app_state): State<AppState>) -> Json<Value> {
+    let guard = app_state.engine.read();
+    Json(json!({
+        "has_simulation": guard.last_simulation.is_some(),
+        "summary": guard.last_simulation,
+    }))
+}
+
+/// Query parameters for `POST /api/parts/import-stl-bytes`.
+#[derive(Debug, Default, Deserialize)]
+pub struct ImportStlBytesQuery {
+    pub name: Option<String>,
+    pub material: Option<String>,
+    pub part_id: Option<String>,
+    pub stl_unit: Option<String>,
+    pub is_fixed: Option<bool>,
+}
+
+/// `POST /api/parts/import-stl-bytes`: Imports raw binary/ASCII STL bytes directly into `EngineState` (`P6-T1`).
+async fn studio_import_stl_bytes_handler(
+    State(app_state): State<AppState>,
+    Query(q): Query<ImportStlBytesQuery>,
+    body: Bytes,
+) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    if body.is_empty() {
+        return Err(error_response(ServerError::InvalidArgument(
+            "STL request body is empty".to_string(),
+        )));
+    }
+    if body.len() > MAX_STL_UPLOAD_BYTES {
+        return Err(error_response(ServerError::InvalidArgument(format!(
+            "STL upload exceeds {MAX_STL_UPLOAD_BYTES} bytes limit"
+        ))));
+    }
+
+    let stl_unit = match q.stl_unit.as_deref() {
+        Some(raw) if !raw.trim().is_empty() => LengthUnit::parse(raw).map_err(error_response)?,
+        Some(_) => {
+            return Err(error_response(ServerError::InvalidArgument(
+                "Query parameter 'stl_unit' cannot be empty".to_string(),
+            )))
+        }
+        None => LengthUnit::Mm,
+    };
+
+    let part_id = match q.part_id.as_deref() {
+        Some(raw) => {
+            let trimmed = raw.trim();
+            if trimmed.is_empty() {
+                return Err(error_response(ServerError::InvalidArgument(
+                    "Query parameter 'part_id' cannot be empty".to_string(),
+                )));
+            }
+            if trimmed.eq_ignore_ascii_case("ground") || trimmed.eq_ignore_ascii_case("world") {
+                return Err(error_response(ServerError::InvalidArgument(format!(
+                    "Part id '{trimmed}' is reserved ('ground' and 'world' are reserved static physics anchors)"
+                ))));
+            }
+            trimmed.to_string()
+        }
+        None => format!("part-{}", uuid::Uuid::new_v4().simple()),
+    };
+
+    let part_name = match q.name.as_deref() {
+        Some(raw) => {
+            let trimmed = raw.trim();
+            if trimmed.is_empty() {
+                return Err(error_response(ServerError::InvalidArgument(
+                    "Query parameter 'name' cannot be empty".to_string(),
+                )));
+            }
+            trimmed.to_string()
+        }
+        None => part_id.clone(),
+    };
+
+    let material_key = match q.material.as_deref() {
+        Some(raw) => {
+            let trimmed = raw.trim();
+            if trimmed.is_empty() {
+                return Err(error_response(ServerError::InvalidArgument(
+                    "Query parameter 'material' cannot be empty".to_string(),
+                )));
+            }
+            trimmed.to_string()
+        }
+        None => "steel_structural_aisi1020".to_string(),
+    };
+    let is_fixed = q.is_fixed.unwrap_or(false);
+
+    // Parse and scale STL before taking EngineState write lock
+    let mut cursor = Cursor::new(body.as_ref());
+    let mut mesh = mcp_cad_core::import_stl(&mut cursor)
+        .map_err(|e| error_response(ServerError::Cad(e)))?;
+    if mesh.vertices.is_empty() || mesh.indices.is_empty() {
+        return Err(error_response(ServerError::InvalidArgument(
+            "Imported STL contains no triangles".to_string(),
+        )));
+    }
+
+    let scale = stl_unit.to_meters_factor();
+    if (scale - 1.0).abs() > f64::EPSILON {
+        for v in &mut mesh.vertices {
+            v.position[0] *= scale;
+            v.position[1] *= scale;
+            v.position[2] *= scale;
+        }
+    }
+
+    let resp = {
+        let mut guard = app_state.engine.write();
+        if guard.parts.contains_key(&part_id) {
+            return Err(error_response(ServerError::InvalidArgument(format!(
+                "Part with id '{part_id}' already exists"
+            ))));
+        }
+
+        let material = guard.materials.get(&material_key).cloned().ok_or_else(|| {
+            let available: Vec<_> = guard
+                .materials
+                .list()
+                .into_iter()
+                .map(|m| m.name.as_str())
+                .collect();
+            error_response(ServerError::InvalidArgument(format!(
+                "Material '{material_key}' not found in registry. Available presets: {}",
+                available.join(", ")
+            )))
+        })?;
+
+        let material_id = material.name.clone();
+        let mut part = Part::new(&part_id, &part_name, material);
+        part.is_fixed = is_fixed;
+        part.mesh = mesh;
+        part.ensure_imported_mesh_in_dag();
+        part.bump_revision();
+
+        if !part.mesh.vertices.is_empty() {
+            let _ = guard.physics_world.add_part(&part, !part.is_fixed);
+        }
+
+        let bbox = part.bounding_box();
+        let summary = part.summary();
+        let vertices_count = part.mesh.vertices.len();
+        let triangles_count = part.mesh.indices.len();
+        let revision = part.revision;
+
+        guard.send_gui_mesh(&part.mesh);
+        guard.parts.insert(part_id.clone(), part);
+
+        json!({
+            "part_id": part_id,
+            "name": part_name,
+            "material_id": material_id,
+            "is_fixed": is_fixed,
+            "revision": revision,
+            "triangles_count": triangles_count,
+            "vertices_count": vertices_count,
+            "volume_m3": summary.volume,
+            "mass_kg": summary.mass,
+            "bounding_box": {
+                "min": bbox.min,
+                "max": bbox.max,
+                "dimensions": bbox.dimensions(),
+            },
+            "stl_unit": stl_unit.as_str(),
+            "status": "stl_imported",
+        })
+    };
+
+    emit_scene_changed(&app_state);
+    Ok(Json(resp))
+}
+
 /// Creates the Axum router for the MCP HTTP/SSE server including coupled simulation baking,
 /// real-time SSE progress streaming, job cancellation, live scene inspection, and per-frame cache endpoints (`P5-T6`).
 pub fn build_router(engine: SharedState) -> (Router, broadcast::Sender<String>) {
@@ -363,11 +1137,30 @@ pub fn build_router(engine: SharedState) -> (Router, broadcast::Sender<String>) 
         coupled_sim,
         coupled_sim_events_tx,
         live_scene_events_tx,
+        scene_event_seq: Arc::new(AtomicU64::new(0)),
+        physics_step_count: Arc::new(AtomicUsize::new(0)),
     };
 
     let router = Router::new()
         .route("/sse", get(sse_handler))
         .route("/message", post(message_handler))
+        .route("/api/state", get(studio_state_handler))
+        .route("/api/events", get(studio_events_handler))
+        .route("/api/parts/:part_id/mesh", get(studio_part_mesh_handler))
+        .route(
+            "/api/parts/:part_id/fea-field",
+            get(studio_part_fea_field_handler),
+        )
+        .route("/api/physics/step", post(studio_physics_step_handler))
+        .route(
+            "/api/physics/trajectory",
+            get(studio_physics_trajectory_handler),
+        )
+        .route(
+            "/api/parts/import-stl-bytes",
+            post(studio_import_stl_bytes_handler)
+                .layer(DefaultBodyLimit::max(MAX_STL_UPLOAD_BYTES)),
+        )
         .route("/api/live/scene", get(app_live_scene_handler))
         .route("/api/live/part/:part_id", get(app_live_part_stl_handler))
         .route("/api/coupled-sim/events", get(app_coupled_events_handler))
@@ -859,7 +1652,7 @@ mod tests {
     #[test]
     fn test_p5_t6_mcp_tool_registry_contract_45_tools() {
         let tools = crate::tools::list_tools();
-        assert_eq!(tools.len(), 45, "Expected 45 MCP tools after sculpting & P5-T6");
+        assert_eq!(tools.len(), 63, "Expected 63 MCP tools across Waves 1-4");
 
         let unit_keywords = [
             "length_unit",
@@ -1492,5 +2285,267 @@ mod tests {
                 .is_none(),
             "External origin must not be granted CORS access"
         );
+    }
+
+    fn make_engine_with_beam() -> SharedState {
+        let mut engine = EngineState::new().expect("EngineState init");
+        let steel = engine
+            .materials
+            .get("steel_structural_aisi1020")
+            .expect("steel")
+            .clone();
+        let mut beam = Part::new("beam_1", "Cantilever Beam", steel);
+        beam.mesh = create_box(0.10, 0.02, 0.02);
+        beam.ensure_imported_mesh_in_dag();
+        beam.bump_revision();
+        engine
+            .physics_world
+            .add_part(&beam, true)
+            .expect("add beam to physics");
+        engine.parts.insert("beam_1".to_string(), beam);
+        Arc::new(RwLock::new(engine))
+    }
+
+    #[tokio::test]
+    async fn test_p6_t1_studio_state_mesh_binary_and_fea_field() {
+        let engine = make_engine_with_beam();
+        {
+            let mut guard = engine.write();
+            crate::tools::fea::run_fea_analysis(
+                &json!({
+                    "part_id": "beam_1",
+                    "fixed_faces": ["min_x"],
+                    "applied_forces": [{"face_id": "max_x", "force_vector": [0.0, -500.0, 0.0]}],
+                    "mesh_density": "coarse",
+                    "element_order": 1
+                }),
+                &mut guard,
+            )
+            .expect("run_fea_analysis");
+        }
+
+        let (app, _) = build_router(Arc::clone(&engine));
+
+        // 1. GET /api/state
+        let state_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("GET")
+                    .uri("/api/state")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .expect("GET /api/state");
+        assert_eq!(state_resp.status(), StatusCode::OK);
+        let state_json = read_json_body(state_resp).await;
+        assert_eq!(state_json["length_unit"], "mm");
+        assert!(!state_json["materials"].as_array().unwrap().is_empty());
+        let parts = state_json["parts"].as_array().unwrap();
+        assert_eq!(parts.len(), 1);
+        assert_eq!(parts[0]["id"], "beam_1");
+        assert_eq!(parts[0]["is_watertight"], true);
+        assert_eq!(parts[0]["fea_status"], "fresh");
+        assert!(parts[0]["volume_m3"].as_f64().unwrap() > 0.0);
+        assert!(state_json["fea"]["beam_1"]["max_von_mises_mpa"].as_f64().unwrap() > 0.0);
+        assert_eq!(state_json["physics"]["has_simulation"], false);
+
+        // 2. GET /api/parts/beam_1/mesh (MCPM binary)
+        let mesh_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("GET")
+                    .uri("/api/parts/beam_1/mesh")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .expect("GET /api/parts/beam_1/mesh");
+        assert_eq!(mesh_resp.status(), StatusCode::OK);
+        assert_eq!(
+            mesh_resp
+                .headers()
+                .get(header::CONTENT_TYPE)
+                .and_then(|v| v.to_str().ok()),
+            Some("application/octet-stream")
+        );
+        let bytes = axum::body::to_bytes(mesh_resp.into_body(), 4 * 1024 * 1024)
+            .await
+            .expect("mesh bytes");
+        assert!(bytes.len() >= 16);
+        let magic = u32::from_le_bytes(bytes[0..4].try_into().unwrap());
+        let v_count = u32::from_le_bytes(bytes[4..8].try_into().unwrap()) as usize;
+        let i_count = u32::from_le_bytes(bytes[8..12].try_into().unwrap()) as usize;
+        let b_count = u32::from_le_bytes(bytes[12..16].try_into().unwrap()) as usize;
+        assert_eq!(magic, MCPM_MAGIC);
+        assert_eq!(v_count, 24);
+        assert_eq!(i_count, 36);
+        assert_eq!(b_count, 0);
+        assert_eq!(bytes.len(), 16 + v_count * 12 + v_count * 12 + i_count * 4 + b_count * 12);
+
+        // 3. GET /api/parts/beam_1/fea-field
+        let fea_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("GET")
+                    .uri("/api/parts/beam_1/fea-field")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .expect("GET /api/parts/beam_1/fea-field");
+        assert_eq!(fea_resp.status(), StatusCode::OK);
+        let fea_json = read_json_body(fea_resp).await;
+        assert_eq!(fea_json["part_id"], "beam_1");
+        assert_eq!(fea_json["is_stale"], false);
+        assert_eq!(fea_json["element_order"], 1);
+        let stresses = fea_json["vertex_stress_mpa"].as_array().unwrap();
+        let disps = fea_json["vertex_displacements_m"].as_array().unwrap();
+        assert_eq!(stresses.len(), v_count);
+        assert_eq!(disps.len(), v_count);
+        assert!(stresses.iter().any(|v| v.as_f64().unwrap() > 0.0));
+
+        // 4. Missing part returns 404
+        let missing_resp = app
+            .oneshot(
+                Request::builder()
+                    .method("GET")
+                    .uri("/api/parts/nonexistent/fea-field")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .expect("missing part");
+        assert_eq!(missing_resp.status(), StatusCode::NOT_FOUND);
+    }
+
+    #[tokio::test]
+    async fn test_p6_t1_physics_step_trajectory_import_stl_and_events_sse() {
+        let engine = make_engine_with_beam();
+        let mut live_rx = engine.read().live_scene_events_tx.subscribe();
+        let (app, _) = build_router(Arc::clone(&engine));
+
+        // 1. GET /api/events returns text/event-stream and initial ready event
+        let sse_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("GET")
+                    .uri("/api/events")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .expect("GET /api/events");
+        assert_eq!(sse_resp.status(), StatusCode::OK);
+        let ct = sse_resp
+            .headers()
+            .get(header::CONTENT_TYPE)
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or("");
+        assert!(ct.contains("text/event-stream"), "Unexpected content-type: {ct}");
+
+        // 2. POST /api/physics/step advances dynamic body under gravity
+        let step_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/physics/step")
+                    .header("content-type", "application/json")
+                    .body(Body::from(json!({ "dt_ms": 16.0 }).to_string()))
+                    .unwrap(),
+            )
+            .await
+            .expect("POST /api/physics/step");
+        assert_eq!(step_resp.status(), StatusCode::OK);
+        let step_json = read_json_body(step_resp).await;
+        assert!(step_json["time_s"].as_f64().unwrap() > 0.0);
+        assert_eq!(step_json["step_count"], 1);
+        let pos = step_json["bodies"]["beam_1"]["position"]
+            .as_array()
+            .expect("beam_1 position array");
+        let pos_z = pos[2].as_f64().unwrap();
+        assert!(pos_z < 0.0, "Gravity (Z-up: [0,0,-9.81]) must pull dynamic beam_1 downward, got z={pos_z}");
+
+        // 3. GET /api/physics/trajectory (empty before full simulation, populated after)
+        let traj_empty = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("GET")
+                    .uri("/api/physics/trajectory")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .expect("GET /api/physics/trajectory");
+        assert_eq!(traj_empty.status(), StatusCode::OK);
+        let traj_json = read_json_body(traj_empty).await;
+        assert_eq!(traj_json["has_simulation"], false);
+
+        // 4. POST /api/parts/import-stl-bytes (binary STL in mm -> scaled to m)
+        let stl_box = create_box(20.0, 10.0, 10.0);
+        let mut stl_bytes = Vec::new();
+        mcp_cad_core::export_stl::export_stl_binary(&stl_box, &mut stl_bytes)
+            .expect("export binary stl");
+
+        let import_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/parts/import-stl-bytes?part_id=uploaded_box&name=UploadedBox&material=alu_6061&stl_unit=mm")
+                    .header("content-type", "application/octet-stream")
+                    .body(Body::from(stl_bytes))
+                    .unwrap(),
+            )
+            .await
+            .expect("POST /api/parts/import-stl-bytes");
+        assert_eq!(import_resp.status(), StatusCode::OK);
+        let import_json = read_json_body(import_resp).await;
+        assert_eq!(import_json["part_id"], "uploaded_box");
+        assert_eq!(import_json["material_id"], "aluminum_6061_t6");
+        assert_eq!(import_json["triangles_count"], 12);
+        let dims = import_json["bounding_box"]["dimensions"]
+            .as_array()
+            .unwrap();
+        assert!((dims[0].as_f64().unwrap() - 0.02).abs() < 1e-5);
+
+        // Verify live_scene_events_tx received broadcast from import-stl-bytes
+        assert!(live_rx.try_recv().is_ok(), "import-stl-bytes must emit scene event");
+
+        // 5. POST /message tools/call emits on live_scene_events_tx
+        let msg_resp = app
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/message")
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        json!({
+                            "jsonrpc": "2.0",
+                            "id": 99,
+                            "method": "tools/call",
+                            "params": {
+                                "name": "create_part",
+                                "arguments": {
+                                    "part_id": "mcp_box",
+                                    "name": "MCP Box",
+                                    "material": "steel_1020"
+                                }
+                            }
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .expect("POST /message");
+        assert_eq!(msg_resp.status(), StatusCode::OK);
+        assert!(live_rx.try_recv().is_ok(), "POST /message tools/call must emit scene event");
     }
 }

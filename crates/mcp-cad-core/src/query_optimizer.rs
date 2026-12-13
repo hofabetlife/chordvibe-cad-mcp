@@ -392,6 +392,55 @@ fn estimate_primitive_aabb(op: &FeatureOp) -> Option<BoundingBox> {
                 Some(mesh.bounding_box())
             }
         }
+        FeatureOp::ExtrudeSketch {
+            profile,
+            depth,
+            plane,
+            centered,
+            position,
+            rotation_deg,
+            ..
+        } => {
+            if profile.is_empty() || !depth.is_finite() || *depth <= 0.0 {
+                return None;
+            }
+            let (mut min_u, mut max_u) = (f64::INFINITY, f64::NEG_INFINITY);
+            let (mut min_v, mut max_v) = (f64::INFINITY, f64::NEG_INFINITY);
+            for p in profile {
+                min_u = min_u.min(p[0]);
+                max_u = max_u.max(p[0]);
+                min_v = min_v.min(p[1]);
+                max_v = max_v.max(p[1]);
+            }
+            let (w_bot, w_top) = if *centered {
+                (-0.5 * *depth, 0.5 * *depth)
+            } else {
+                (0.0, *depth)
+            };
+            let pos = position.unwrap_or([0.0, 0.0, 0.0]);
+            let rot = rotation_deg.unwrap_or([0.0, 0.0, 0.0]);
+            let rot_mat = nalgebra::Rotation3::from_euler_angles(
+                rot[0].to_radians(),
+                rot[1].to_radians(),
+                rot[2].to_radians(),
+            );
+            let mut min = [f64::INFINITY; 3];
+            let mut max = [f64::NEG_INFINITY; 3];
+            for &u in &[min_u, max_u] {
+                for &v in &[min_v, max_v] {
+                    for &w in &[w_bot, w_top] {
+                        let local = plane.map_point(u, v, w);
+                        let p = rot_mat * nalgebra::Vector3::new(local[0], local[1], local[2]);
+                        let world = [p.x + pos[0], p.y + pos[1], p.z + pos[2]];
+                        for k in 0..3 {
+                            min[k] = min[k].min(world[k]);
+                            max[k] = max[k].max(world[k]);
+                        }
+                    }
+                }
+            }
+            Some(BoundingBox { min, max })
+        }
         _ => None,
     }
 }
@@ -825,6 +874,112 @@ pub fn estimate_dag_cost(
                 node_cost_ms = 0.65 + (current_tris as f64) * 0.0015;
                 op_desc = format!("FullVertexMatrixScan(tris={current_tris})");
             }
+            FeatureOp::ExtrudeSketch {
+                profile,
+                holes,
+                corner_fillet_radius,
+                ..
+            } => {
+                let hole_pts: usize = holes.iter().map(|h| h.len()).sum();
+                let fillet_pts = if *corner_fillet_radius > 1e-9 {
+                    profile.len() * 6
+                } else {
+                    0
+                };
+                let boundary_pts = (profile.len() + fillet_pts + hole_pts).max(3);
+                let prim_tris = boundary_pts * 4;
+                if current_tris == 0 {
+                    current_tris = prim_tris;
+                    node_cost_ms = 0.5 + (prim_tris as f64) * 0.0014;
+                    full_mesh_passes += 1;
+                    op_desc = format!("AnalyticalSketchExtrude(pts={boundary_pts}, tris={prim_tris})");
+                } else {
+                    bsp_depth += 1;
+                    full_mesh_passes += 2;
+                    node_cost_ms = 1.9
+                        + ((current_tris * prim_tris) as f64)
+                            * 0.00018
+                            * (1.0 + bsp_depth as f64 * 0.25);
+                    sliver_risk += 9.0 * (1.0 + bsp_depth as f64 * 0.35);
+                    current_tris = ((current_tris + prim_tris) as f64 * 1.2) as usize;
+                    op_desc = format!("BspUnionJoin(extrude_sketch, depth={bsp_depth})");
+                }
+            }
+            FeatureOp::LinearPattern {
+                count,
+                count_2,
+                feature_id,
+                ..
+            } => {
+                let total_copies = (*count).max(1) * count_2.unwrap_or(1).max(1);
+                full_mesh_passes += total_copies.saturating_sub(1).max(1);
+                if feature_id.is_some() {
+                    bsp_depth += 1;
+                    current_tris = (current_tris + total_copies * 48).min(200_000);
+                    node_cost_ms = 1.6 + (total_copies as f64) * 0.65;
+                    sliver_risk += 8.0 * (1.0 + bsp_depth as f64 * 0.25);
+                    op_desc = format!("TargetedLinearPattern(copies={total_copies})");
+                } else {
+                    current_tris = (current_tris.max(12) * total_copies).min(200_000);
+                    node_cost_ms = 0.8 + (current_tris as f64) * 0.0018;
+                    op_desc = format!("LinearPattern(copies={total_copies}, tris={current_tris})");
+                }
+            }
+            FeatureOp::CircularPattern {
+                count, feature_id, ..
+            } => {
+                let total_copies = (*count).max(1);
+                full_mesh_passes += total_copies.saturating_sub(1).max(1);
+                if feature_id.is_some() {
+                    bsp_depth += 1;
+                    current_tris = (current_tris + total_copies * 48).min(200_000);
+                    node_cost_ms = 1.6 + (total_copies as f64) * 0.65;
+                    sliver_risk += 8.0 * (1.0 + bsp_depth as f64 * 0.25);
+                    op_desc = format!("TargetedCircularPattern(copies={total_copies})");
+                } else {
+                    current_tris = (current_tris.max(12) * total_copies).min(200_000);
+                    node_cost_ms = 0.8 + (current_tris as f64) * 0.0018;
+                    op_desc = format!("CircularPattern(copies={total_copies}, tris={current_tris})");
+                }
+            }
+            FeatureOp::Mirror { keep_original, .. } => {
+                full_mesh_passes += 1;
+                if *keep_original {
+                    bsp_depth += 1;
+                    current_tris = (current_tris.max(12) * 2).min(200_000);
+                    node_cost_ms = 1.2 + (current_tris as f64) * 0.0016;
+                    sliver_risk += 5.0;
+                    op_desc = format!("MirrorKeepOriginal(tris={current_tris})");
+                } else {
+                    node_cost_ms = 0.45 + (current_tris as f64) * 0.0012;
+                    op_desc = format!("MirrorPlaneReflection(tris={current_tris})");
+                }
+            }
+            FeatureOp::FilletEdges { segments, .. } => {
+                bsp_depth += 1;
+                full_mesh_passes += 2;
+                let extra = (*segments).max(2) * 16;
+                current_tris = (current_tris + extra).min(200_000);
+                node_cost_ms = 1.8 + (current_tris as f64) * 0.0018;
+                sliver_risk += 4.0;
+                op_desc = format!("FilletEdges(segs={segments}, tris={current_tris})");
+            }
+            FeatureOp::ChamferEdges { .. } => {
+                bsp_depth += 1;
+                full_mesh_passes += 2;
+                current_tris = (current_tris + 32).min(200_000);
+                node_cost_ms = 1.4 + (current_tris as f64) * 0.0016;
+                sliver_risk += 3.0;
+                op_desc = format!("ChamferEdges(tris={current_tris})");
+            }
+            FeatureOp::ShellPart { open_faces, .. } => {
+                bsp_depth += 1;
+                full_mesh_passes += 2;
+                current_tris = (current_tris.max(12) * 2).min(200_000);
+                node_cost_ms = 2.0 + (current_tris as f64) * 0.0018;
+                sliver_risk += 5.0;
+                op_desc = format!("ShellPart(open={}, tris={current_tris})", open_faces.len());
+            }
         }
 
         total_time_ms += node_cost_ms;
@@ -891,7 +1046,14 @@ fn apply_rule_r2_aabb_dead_op_culling(
                 | FeatureOp::SubdivideMesh { .. }
                 | FeatureOp::SculptStroke { .. }
                 | FeatureOp::BooleanUnionMesh { .. }
-                | FeatureOp::Transform { .. } => {
+                | FeatureOp::Transform { .. }
+                | FeatureOp::ExtrudeSketch { .. }
+                | FeatureOp::LinearPattern { .. }
+                | FeatureOp::CircularPattern { .. }
+                | FeatureOp::Mirror { .. }
+                | FeatureOp::FilletEdges { .. }
+                | FeatureOp::ChamferEdges { .. }
+                | FeatureOp::ShellPart { .. } => {
                     base_aabb = None;
                     seen_holes.clear();
                 }
@@ -1074,7 +1236,8 @@ fn apply_rule_r1_transform_fusion(
                         | FeatureOp::AddWheelRim { position, .. }
                         | FeatureOp::AddHelix { position, .. }
                         | FeatureOp::AddSculptClaySphere { position, .. }
-                        | FeatureOp::AddSculptBustBlank { position, .. } => {
+                        | FeatureOp::AddSculptBustBlank { position, .. }
+                        | FeatureOp::ExtrudeSketch { position, .. } => {
                             let p = position.unwrap_or([0.0, 0.0, 0.0]);
                             *position = Some([p[0] + t2[0], p[1] + t2[1], p[2] + t2[2]]);
                             true
@@ -1153,6 +1316,13 @@ fn apply_rule_r3_demorgan_csg_batch(
                 | FeatureOp::BooleanUnionMesh { .. }
                 | FeatureOp::BooleanIntersectionMesh { .. }
                 | FeatureOp::Transform { .. }
+                | FeatureOp::ExtrudeSketch { .. }
+                | FeatureOp::LinearPattern { .. }
+                | FeatureOp::CircularPattern { .. }
+                | FeatureOp::Mirror { .. }
+                | FeatureOp::FilletEdges { .. }
+                | FeatureOp::ChamferEdges { .. }
+                | FeatureOp::ShellPart { .. }
         );
         if is_barrier {
             if !current_segment.is_empty() {
@@ -1218,6 +1388,13 @@ fn apply_rule_r3_demorgan_csg_batch(
                                 | FeatureOp::BooleanUnionMesh { .. }
                                 | FeatureOp::BooleanIntersectionMesh { .. }
                                 | FeatureOp::Transform { .. }
+                                | FeatureOp::ExtrudeSketch { .. }
+                                | FeatureOp::LinearPattern { .. }
+                                | FeatureOp::CircularPattern { .. }
+                                | FeatureOp::Mirror { .. }
+                                | FeatureOp::FilletEdges { .. }
+                                | FeatureOp::ChamferEdges { .. }
+                                | FeatureOp::ShellPart { .. }
                         )
                 });
                 if has_intervening_barrier {
@@ -1374,6 +1551,13 @@ fn apply_rule_r4_coaxial_revolve_reduction(
                 | FeatureOp::BooleanUnionMesh { .. }
                 | FeatureOp::BooleanIntersectionMesh { .. }
                 | FeatureOp::Transform { .. }
+                | FeatureOp::ExtrudeSketch { .. }
+                | FeatureOp::LinearPattern { .. }
+                | FeatureOp::CircularPattern { .. }
+                | FeatureOp::Mirror { .. }
+                | FeatureOp::FilletEdges { .. }
+                | FeatureOp::ChamferEdges { .. }
+                | FeatureOp::ShellPart { .. }
         ) {
             break;
         }
@@ -1549,6 +1733,13 @@ fn check_rule_r5_prism_thread_fusion(
                 | FeatureOp::BooleanUnionMesh { .. }
                 | FeatureOp::BooleanIntersectionMesh { .. }
                 | FeatureOp::Transform { .. }
+                | FeatureOp::ExtrudeSketch { .. }
+                | FeatureOp::LinearPattern { .. }
+                | FeatureOp::CircularPattern { .. }
+                | FeatureOp::Mirror { .. }
+                | FeatureOp::FilletEdges { .. }
+                | FeatureOp::ChamferEdges { .. }
+                | FeatureOp::ShellPart { .. }
         ) {
             break;
         }

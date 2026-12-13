@@ -75,14 +75,14 @@ fn fs_main(in: VertexOutput, @builtin(front_facing) is_front: bool) -> @location
         }
     }
 
-    // Directional Key Light (upper right front)
-    let light_dir1 = normalize(vec3<f32>(0.5, 0.8, 0.6));
+    // Directional Key Light (upper right front in Z-up: +X, -Y, +Z)
+    let light_dir1 = normalize(vec3<f32>(0.5, -0.6, 0.8));
     let diff1 = max(dot(n, light_dir1), 0.0);
     let half_dir1 = normalize(light_dir1 + view_dir);
     let spec1 = pow(max(dot(n, half_dir1), 0.0), 32.0);
 
     // Directional Fill Light (softer from lower opposite side)
-    let light_dir2 = normalize(vec3<f32>(-0.4, -0.3, -0.5));
+    let light_dir2 = normalize(vec3<f32>(-0.4, 0.5, -0.3));
     let diff2 = max(dot(n, light_dir2), 0.0) * 0.35;
 
     let base_color = material.color.rgb;
@@ -155,7 +155,7 @@ fn fs_main(in: FeaVertexOutput) -> @location(0) vec4<f32> {
         n = -n;
     }
 
-    let light_dir = normalize(vec3<f32>(0.5, 0.8, 0.6));
+    let light_dir = normalize(vec3<f32>(0.5, -0.6, 0.8));
     let diff = max(dot(n, light_dir), 0.0);
 
     let heat_color = colormap_jet(in.scalar);
@@ -533,7 +533,7 @@ fn fs_main(in: FeaVertexOutput) -> @location(0) vec4<f32> {
     if (dot(n, view_dir) < 0.0) {
         n = -n;
     }
-    let light_dir = normalize(vec3<f32>(0.5, 0.8, 0.6));
+    let light_dir = normalize(vec3<f32>(0.5, -0.6, 0.8));
     let diff = max(dot(n, light_dir), 0.0);
 
     var rgb = eval_jet(in.scalar);

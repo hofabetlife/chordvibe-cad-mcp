@@ -7,6 +7,8 @@ pub mod tessellation;
 pub mod topology;
 pub mod primitives;
 pub mod csg;
+#[cfg(feature = "kernel_manifold")]
+pub mod manifold_adapter;
 pub mod dag;
 pub mod part;
 pub mod export_stl;
@@ -16,6 +18,9 @@ pub mod query_optimizer;
 pub mod gear_strength;
 pub mod sculpt;
 pub mod sculpt_dyntopo;
+pub mod sketch;
+pub mod pattern;
+pub mod finishing;
 
 pub use error::CadError;
 pub use material::{FailureMode, Material, MaterialRegistry, MaterialSpec};
@@ -56,3 +61,12 @@ pub use sculpt::{
     SculptStrokeSession, SculptSymmetryConfig,
 };
 pub use sculpt_dyntopo::{DynamicSculptMesh, DyntopoPassStats, DyntopoRemeshParams};
+pub use sketch::{
+    create_extrude_sketch, create_extrude_sketch_with_settings, signed_area_2d, SketchPlane,
+};
+pub use pattern::{
+    apply_circular_pattern_to_mesh, apply_linear_pattern_to_mesh,
+    combine_meshes_disjoint_or_union, mirror_mesh_across_plane, normalize_dir3,
+    rotate_point_and_dir_around_axis,
+};
+pub use finishing::{chamfer_mesh_edges, fillet_mesh_edges, shell_mesh_part};

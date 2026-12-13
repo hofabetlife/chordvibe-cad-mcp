@@ -67,18 +67,18 @@ fn create_test_sphere(id: &str, name: &str, radius: f64) -> Part {
 #[test]
 fn test_free_fall_under_gravity() {
     let mut world = PhysicsWorld::new();
-    // g = -9.81 m/s² along Y
-    assert!((world.gravity()[1] - (-9.81)).abs() < 1e-6);
+    // g = -9.81 m/s² along Z (Z-up)
+    assert!((world.gravity()[2] - (-9.81)).abs() < 1e-6);
 
     let box_part = create_test_box("box_falling", "Falling Weight", 0.2, 0.2, 0.2);
-    let initial_y = 10.0;
+    let initial_z = 10.0;
 
     world
         .add_part_with_options(
             &box_part,
             true,
             ColliderType::ConvexHull,
-            Some([0.0, initial_y, 0.0]),
+            Some([0.0, 0.0, initial_z]),
             None,
         )
         .expect("part should be added");
@@ -98,30 +98,30 @@ fn test_free_fall_under_gravity() {
         .expect("final velocity should exist");
 
     // Analytical free fall equations:
-    // v(t) = g * t = -9.81 * 1.0 = -9.81 m/s
-    // y(t) = y0 + 0.5 * g * t² = 10.0 - 0.5 * 9.81 * 1.0 = 5.095 m
-    let expected_vy = -9.81;
-    let expected_y = initial_y - 0.5 * 9.81 * duration_s * duration_s;
+    // v_z(t) = g * t = -9.81 * 1.0 = -9.81 m/s
+    // z(t) = z0 + 0.5 * g * t² = 10.0 - 0.5 * 9.81 * 1.0 = 5.095 m
+    let expected_vz = -9.81;
+    let expected_z = initial_z - 0.5 * 9.81 * duration_s * duration_s;
 
     // Small integration tolerance for discrete Euler integration
     assert!(
-        (final_vel[1] - expected_vy).abs() < 0.15,
-        "Actual vy = {}, Expected vy = {}",
-        final_vel[1],
-        expected_vy
+        (final_vel[2] - expected_vz).abs() < 0.15,
+        "Actual vz = {}, Expected vz = {}",
+        final_vel[2],
+        expected_vz
     );
     assert!(
-        (final_pos[1] - expected_y).abs() < 0.15,
-        "Actual y = {}, Expected y = {}",
-        final_pos[1],
-        expected_y
+        (final_pos[2] - expected_z).abs() < 0.15,
+        "Actual z = {}, Expected z = {}",
+        final_pos[2],
+        expected_z
     );
 
     // Lateral position and velocities should remain zero
     assert!(final_pos[0].abs() < 1e-3);
-    assert!(final_pos[2].abs() < 1e-3);
+    assert!(final_pos[1].abs() < 1e-3);
     assert!(final_vel[0].abs() < 1e-3);
-    assert!(final_vel[2].abs() < 1e-3);
+    assert!(final_vel[1].abs() < 1e-3);
 }
 
 #[test]
@@ -261,10 +261,10 @@ fn test_prismatic_joint_limits() {
 
 #[test]
 fn test_collision_between_bodies() {
-    let mut world = PhysicsWorld::new(); // gravity = -9.81 along Y
+    let mut world = PhysicsWorld::new(); // gravity = -9.81 along Z (Z-up)
 
     // Fixed floor
-    let floor = create_test_box("floor", "Ground Floor", 10.0, 0.2, 10.0);
+    let floor = create_test_box("floor", "Ground Floor", 10.0, 10.0, 0.2);
     world
         .add_part_with_options(
             &floor,
@@ -275,14 +275,14 @@ fn test_collision_between_bodies() {
         )
         .expect("floor added");
 
-    // Dynamic box dropped from y = 2.0 m
+    // Dynamic box dropped from z = 2.0 m
     let drop_box = create_test_box("drop_box", "Falling Box", 0.4, 0.4, 0.4);
     world
         .add_part_with_options(
             &drop_box,
             true,
             ColliderType::Cube,
-            Some([0.0, 2.0, 0.0]),
+            Some([0.0, 0.0, 2.0]),
             None,
         )
         .expect("falling box added");
@@ -310,13 +310,13 @@ fn test_collision_between_bodies() {
         "Collision record between drop_box and floor must exist"
     );
 
-    // Box should rest on or bounce above floor (floor top surface is at y = 0.1, box half height is 0.2)
-    // Box center should be >= 0.25 m, NOT below floor
+    // Box should rest on or bounce above floor (floor top surface is at z = 0.1, box half height is 0.2)
+    // Box center should be >= 0.20 m, NOT below floor
     let final_pos = world.part_position("drop_box").unwrap();
     assert!(
-        final_pos[1] >= 0.20,
-        "Box penetrated floor: actual y = {}",
-        final_pos[1]
+        final_pos[2] >= 0.20,
+        "Box penetrated floor: actual z = {}",
+        final_pos[2]
     );
 }
 
@@ -847,14 +847,14 @@ fn test_p2_t23_reserved_ground_world_and_normalization() {
 #[test]
 fn test_p2_t36_gravity_f64_exact_precision_and_clone() {
     let mut world = PhysicsWorld::new();
-    assert_eq!(world.gravity(), [0.0, -9.81, 0.0]);
-    assert_eq!(world.gravity()[1] * 1000.0, -9810.0);
+    assert_eq!(world.gravity(), [0.0, 0.0, -9.81]);
+    assert_eq!(world.gravity()[2] * 1000.0, -9810.0);
 
     let cloned = world.clone();
-    assert_eq!(cloned.gravity(), [0.0, -9.81, 0.0]);
+    assert_eq!(cloned.gravity(), [0.0, 0.0, -9.81]);
 
-    world.set_gravity([0.0, 0.0, -9.80665]);
-    assert_eq!(world.gravity(), [0.0, 0.0, -9.80665]);
+    world.set_gravity([0.0, -9.80665, 0.0]);
+    assert_eq!(world.gravity(), [0.0, -9.80665, 0.0]);
 }
 
 #[test]
@@ -2390,7 +2390,7 @@ fn test_p4_t1_dae_f64_candidates_vs_analytical_and_physics_world_baseline() {
     let ff_kkt = run_free_fall_dae(DaeSolverCandidate::DirectKktIndex2Projection);
     let ff_pgs = run_free_fall_dae(DaeSolverCandidate::SemiImplicitEulerPgsBaumgarte);
 
-    let mut world_ff = PhysicsWorld::new();
+    let mut world_ff = PhysicsWorld::with_gravity([0.0, -9.81, 0.0]);
     let box_part = create_test_box("box_falling", "Falling Weight", 0.2, 0.2, 0.2);
     world_ff
         .add_part_with_options(
@@ -2927,7 +2927,7 @@ fn test_p4_t4_sphere_elastic_restitution_and_collision_events() {
     use mcp_cad_physics::CollisionEventType;
 
     // 1. Elastic bounce (e = 1.0): Sphere dropped onto static TriMesh floor
-    let mut world = PhysicsWorld::new(); // g = [0, -9.81, 0]
+    let mut world = PhysicsWorld::with_gravity([0.0, -9.81, 0.0]); // g = [0, -9.81, 0]
     let floor = create_test_box("tri_floor", "TriMesh Floor", 4.0, 0.2, 4.0);
     world
         .add_part_with_options(&floor, false, ColliderType::TriMesh, Some([0.0, 0.0, 0.0]), None)
@@ -2991,7 +2991,7 @@ fn test_p4_t4_sphere_elastic_restitution_and_collision_events() {
     );
 
     // 2. Plastic impact (e = 0.0): Cube dropped onto TriMesh floor settles without bouncing or falling through
-    let mut plastic_world = PhysicsWorld::new();
+    let mut plastic_world = PhysicsWorld::with_gravity([0.0, -9.81, 0.0]);
     plastic_world
         .add_part_with_options(&floor, false, ColliderType::TriMesh, Some([0.0, 0.0, 0.0]), None)
         .unwrap();
@@ -3042,7 +3042,7 @@ fn test_p4_t4_coulomb_friction_static_sticking_and_kinetic_inclined_plane() {
     let block_pos = n_slope * 0.2;
 
     // Case A: Static sticking (mu = 0.8 > tan(30 deg) = 0.57735)
-    let mut static_world = PhysicsWorld::new();
+    let mut static_world = PhysicsWorld::with_gravity([0.0, -9.81, 0.0]);
     static_world
         .add_part_with_options(&ramp, false, ColliderType::Cube, Some([0.0, 0.0, 0.0]), Some(q_arr))
         .unwrap();
@@ -3076,7 +3076,7 @@ fn test_p4_t4_coulomb_friction_static_sticking_and_kinetic_inclined_plane() {
     // Case B: Kinetic sliding (mu = 0.2 < tan(30 deg))
     // Analytical acceleration along downslope: a = g * (sin(theta) - mu * cos(theta))
     let mu = 0.2_f64;
-    let mut slide_world = PhysicsWorld::new();
+    let mut slide_world = PhysicsWorld::with_gravity([0.0, -9.81, 0.0]);
     slide_world
         .add_part_with_options(&ramp, false, ColliderType::Cube, Some([0.0, 0.0, 0.0]), Some(q_arr))
         .unwrap();
@@ -3116,7 +3116,7 @@ fn test_p4_t4_coulomb_friction_static_sticking_and_kinetic_inclined_plane() {
 
     // Case C: Isotropic Coulomb cone invariance at 37 deg diagonal sliding on a flat TriMesh floor
     // Ensures ||gamma_t||_2 = mu * gamma_n rather than pyramid sqrt(2) inflation.
-    let mut iso_world = PhysicsWorld::new();
+    let mut iso_world = PhysicsWorld::with_gravity([0.0, -9.81, 0.0]);
     let flat_floor = create_test_box("iso_floor", "Flat Floor", 8.0, 0.2, 8.0);
     iso_world
         .add_part_with_options(&flat_floor, false, ColliderType::TriMesh, Some([0.0, 0.0, 0.0]), None)
@@ -3184,7 +3184,7 @@ fn test_p4_t4_compound_concavity_cylinder_convexhull_and_joint_contact_filter() 
     );
     l_bracket.rebuild().unwrap();
 
-    let mut world = PhysicsWorld::new();
+    let mut world = PhysicsWorld::with_gravity([0.0, -9.81, 0.0]);
     world
         .add_part_with_options(&l_bracket, false, ColliderType::Compound, None, None)
         .unwrap();
@@ -3205,7 +3205,7 @@ fn test_p4_t4_compound_concavity_cylinder_convexhull_and_joint_contact_filter() 
 
     // 2. Horizontal Cylinder (r=0.15 -> y=0.25), Upright Rotated Cylinder (half_h=0.2 -> y=0.30),
     //    and ConvexHull (half_h=0.15 -> y=0.25) on a TriMesh floor
-    let mut world2 = PhysicsWorld::new();
+    let mut world2 = PhysicsWorld::with_gravity([0.0, -9.81, 0.0]);
     let floor = create_test_box("floor2", "Floor", 4.0, 0.2, 4.0);
     world2
         .add_part_with_options(&floor, false, ColliderType::TriMesh, Some([0.0, 0.0, 0.0]), None)

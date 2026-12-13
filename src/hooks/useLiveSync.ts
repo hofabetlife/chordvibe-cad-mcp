@@ -13,35 +13,30 @@ import {
 } from '../types/cad';
 import type { RustBridgeBundle } from '../types/ui_contracts';
 import {
-  LiveSceneSnapshot,
-  LiveSyncApiResponse,
-  MCP_LIVE_PRESET_ID,
   mapLiveToolsToMcpHistory,
   mapRustDagNodesToWebStudio,
   mapRustFeaSummaryToWebStudio,
   mapRustJointsToWebStudio,
   mapRustMaterialToWebStudio,
   markBakedLiveSyncMesh,
+  MCP_LIVE_PRESET_ID,
   shouldAutoFitCamera,
-  shouldAutoSimulateLiveSnapshot,
   upsertMaterialsList,
+  type LiveSceneSnapshot,
+  type LiveSyncApiResponse,
 } from '../cad/live_sync_adapter';
 import {
   convertRustCoupledSimToDestructionCache,
   type RustCoupledSimBakeSummaryJson,
   type RustCoupledSimFrameJson,
 } from '../cad/field_colormaps';
-import { buildDestructionCacheFromLivePhysics } from '../cad/press_simulation';
 import { getMaterialById } from '../cad/materials';
+import { DEFAULT_DESTRUCTION_CONFIG } from '../cad/destruction_ui_config';
 import {
-  evaluateFeatureTree,
+  createEmptyMeshGeometry,
   parseStlBuffer,
   rescaleMeshForDensity,
-} from '../cad/primitives';
-import {
-  bakeDestructionCacheSync,
-  DEFAULT_DESTRUCTION_CONFIG,
-} from '../cad/destruction_engine';
+} from '../cad/mesh_metrics';
 import {
   liveProgressToSolveStatus,
   type LiveCoupledProgressPayload,
@@ -49,6 +44,7 @@ import {
 } from '../cad/coupled_sim_stream';
 import {
   fetchInitialLiveSyncBootstrap,
+  fetchRustPartMeshBinary,
   NativeBridgeStatus,
   probeWindowsMcpServer,
 } from '../cad/native_bridge';
@@ -103,7 +99,7 @@ export function useLiveSync({
   partsRef,
   selectedPartIdRef,
   materialsRef,
-  qualityRef,
+  qualityRef: _qualityRef,
   followLiveFrameRef,
   liveFemStatusRef,
   rustAccuracyLevel,
@@ -241,50 +237,29 @@ export function useLiveSync({
         }
 
         if (!mesh) {
-          const hasParametricOp = mappedDag.some((n) => n.type !== 'stl_import');
-          if (hasParametricOp) {
-            try {
-              mesh = evaluateFeatureTree(
-                mappedDag,
-                qualityRef.current,
-                matSpec.density
-              );
-            } catch {
-              mesh = null;
-            }
+          try {
+            mesh = markBakedLiveSyncMesh(
+              await fetchRustPartMeshBinary(livePart.id, {
+                endpointUrl: bridgeStatus.endpointUrl,
+                density: matSpec.density,
+              })
+            );
+          } catch {
+            mesh = null;
           }
         }
 
         if (!mesh) {
-          mesh = {
-            vertices: new Float32Array(0),
-            normals: new Float32Array(0),
-            indices: new Uint32Array(0),
-            triangleCount: 0,
-            vertexCount: 0,
-            weldedVertexCount: 0,
-            uniqueEdgeCount: 0,
-            volume: livePart.volume_m3 || 0,
-            surfaceArea: 0,
-            mass: livePart.mass_kg || 0,
-            boundingBox: {
-              min: livePart.bounding_box_m?.[0] ?? [0, 0, 0],
-              max: livePart.bounding_box_m?.[1] ?? [0, 0, 0],
-            },
-            centerOfMass: [0, 0, 0],
-            inertiaTensor: [0, 0, 0],
-            isWatertight: true,
-            isManifold: true,
-            isOutwardOriented: true,
-            eulerCharacteristic: 2,
-            eulerGenus: 0,
-            boundaryEdgesCount: 0,
-            nonManifoldEdgesCount: 0,
-            inconsistentEdgesCount: 0,
-            degenerateTrianglesCount: 0,
-            zeroNormalsCount: 0,
-            detectedPlanarFaces: [],
-          };
+          mesh = createEmptyMeshGeometry(
+            livePart.bounding_box_m
+              ? {
+                  min: livePart.bounding_box_m[0],
+                  max: livePart.bounding_box_m[1],
+                }
+              : undefined,
+            livePart.volume_m3 || 0,
+            livePart.mass_kg || 0
+          );
         }
 
         hydratedParts.push({
@@ -341,9 +316,20 @@ export function useLiveSync({
       };
 
       let autoSimCache: DestructionCache | null = null;
+      const activeLiveFem = liveFemStatusRef.current;
+      const isLocalStudioBakeActive = Boolean(
+        activeLiveFem?.active && activeLiveFem.source !== 'live_sync'
+      );
+      const isLiveSyncWaitingForFrame0 = Boolean(
+        activeLiveFem?.active &&
+          activeLiveFem.source === 'live_sync' &&
+          activeLiveFem.framesCached === 0
+      );
       if (
-        (snapshot.coupled_simulation && snapshot.coupled_simulation.frame_count >= 1) ||
-        liveFemStatusRef.current?.active
+        !isLocalStudioBakeActive &&
+        !isLiveSyncWaitingForFrame0 &&
+        ((snapshot.coupled_simulation && snapshot.coupled_simulation.frame_count >= 1) ||
+          (activeLiveFem?.active && activeLiveFem.framesCached > 0))
       ) {
         try {
           const coupledRes = await fetch(
@@ -355,7 +341,18 @@ export function useLiveSync({
               summary?: RustCoupledSimBakeSummaryJson;
               frames?: RustCoupledSimFrameJson[];
             };
-            if (payload?.summary && Array.isArray(payload.frames) && payload.frames.length >= 1) {
+            const expectedSimId = liveFemStatusRef.current?.active
+              ? liveFemStatusRef.current.simulationId
+              : null;
+            const payloadSimId = payload?.summary?.simulation_id ?? null;
+            const simIdMatches =
+              !expectedSimId || !payloadSimId || expectedSimId === payloadSimId;
+            if (
+              simIdMatches &&
+              payload?.summary &&
+              Array.isArray(payload.frames) &&
+              payload.frames.length >= 1
+            ) {
               autoSimCache = convertRustCoupledSimToDestructionCache(
                 payload.summary,
                 payload.frames,
@@ -373,35 +370,6 @@ export function useLiveSync({
       // Discard stale async hydration if a newer snapshot arrived while fetching coupled sim
       if (seq !== liveApplySeqRef.current) {
         return false;
-      }
-
-      if (
-        !autoSimCache &&
-        !liveFemStatusRef.current?.active &&
-        snapshot.physics_simulation &&
-        snapshot.physics_simulation.trajectories.some((t) => t.samples.length > 1)
-      ) {
-        autoSimCache = buildDestructionCacheFromLivePhysics(
-          hydratedParts,
-          mappedJoints,
-          workingMaterials,
-          snapshot.physics_simulation,
-          simConfigForLive
-        );
-      }
-
-      if (
-        !autoSimCache &&
-        !liveFemStatusRef.current?.active &&
-        hydratedParts.length > 0 &&
-        shouldAutoSimulateLiveSnapshot(snapshot, mappedJoints)
-      ) {
-        autoSimCache = bakeDestructionCacheSync(
-          hydratedParts,
-          mappedJoints,
-          workingMaterials,
-          simConfigForLive
-        );
       }
 
       setActivePreset(MCP_LIVE_PRESET_ID);
@@ -470,11 +438,11 @@ export function useLiveSync({
     },
     [
       activePresetRef,
+      bridgeStatus.endpointUrl,
       followLiveFrameRef,
       liveFemStatusRef,
       materialsRef,
       partsRef,
-      qualityRef,
       selectedPartIdRef,
       setActivePreset,
       setDestructionCache,
@@ -672,15 +640,22 @@ export function useLiveSync({
         if (
           payload.coupledProgress &&
           payload.coupledProgress.state === 'running' &&
-          liveSyncEnabledRef.current
+          liveSyncEnabledRef.current &&
+          !(liveFemStatusRef.current?.active && liveFemStatusRef.current.source !== 'live_sync')
         ) {
           const status = liveProgressToSolveStatus(
             payload.coupledProgress,
             'live_sync'
           );
+          liveFemStatusRef.current = status;
           setLiveFemStatus(status);
           setBakeProgressPct(status.progressPct);
           setBakeStageLabel(status.stageLabel);
+          if (status.framesCached === 0) {
+            setDestructionCache(null);
+            setDestructionFrame(0);
+            setIsPlayingDestruction(false);
+          }
         }
         if (payload.active && payload.snapshot) {
           setLiveSnapshot(payload.snapshot);
@@ -719,6 +694,10 @@ export function useLiveSync({
             };
         setLiveSyncConnected(true);
         if (!liveSyncEnabledRef.current) return;
+        // Never overwrite an active local Web Studio Rust/Web bake with disk-bus live_sync events
+        if (liveFemStatusRef.current?.active && liveFemStatusRef.current.source !== 'live_sync') {
+          return;
+        }
         const prog: LiveCoupledProgressPayload | null | undefined =
           'progress' in raw
             ? raw.active === false
@@ -728,16 +707,28 @@ export function useLiveSync({
               ? (raw as LiveCoupledProgressPayload)
               : null;
         if (!prog) {
+          liveFemStatusRef.current = null;
           setLiveFemStatus(null);
           return;
         }
         const status = liveProgressToSolveStatus(prog, 'live_sync');
         if (status.active) {
+          const prevSimId = liveFemStatusRef.current?.simulationId ?? null;
+          liveFemStatusRef.current = status;
           setLiveFemStatus(status);
           setBakeProgressPct(status.progressPct);
           setBakeStageLabel(status.stageLabel);
           setActivePreset(MCP_LIVE_PRESET_ID);
+          if (
+            status.framesCached === 0 &&
+            (prevSimId !== status.simulationId || !liveFemStatusRef.current?.active)
+          ) {
+            setDestructionCache(null);
+            setDestructionFrame(0);
+            setIsPlayingDestruction(false);
+          }
         } else {
+          liveFemStatusRef.current = null;
           setLiveFemStatus(null);
           setBakeProgressPct(status.state === 'completed' ? 100 : 0);
           setBakeStageLabel(status.stageLabel);
@@ -766,7 +757,18 @@ export function useLiveSync({
           } | null;
         };
         setLiveSyncConnected(true);
-        if (!liveSyncEnabledRef.current || data?.active === false) return;
+        if (!liveSyncEnabledRef.current) return;
+        // Ignore disk-bus coupled_sim_frames while Web Studio itself is running a direct Rust/Web bake
+        if (liveFemStatusRef.current?.active && liveFemStatusRef.current.source !== 'live_sync') {
+          return;
+        }
+        if (data?.active === false) {
+          setDestructionCache(null);
+          setDestructionFrame(0);
+          setIsPlayingDestruction(false);
+          setIsDestructionCacheStale(false);
+          return;
+        }
         const simPayload = data?.payload;
         const currentParts = partsRef.current;
         if (
@@ -776,6 +778,14 @@ export function useLiveSync({
           currentParts.length === 0
         ) {
           return;
+        }
+        // Guard against stale coupled_sim.json arriving while a new live_sync simulation is waiting for frame 0
+        if (liveFemStatusRef.current?.active) {
+          const expectedSimId = liveFemStatusRef.current.simulationId;
+          const incomingSimId = simPayload.summary.simulation_id ?? data?.simulation_id ?? null;
+          if (expectedSimId && incomingSimId && expectedSimId !== incomingSimId) {
+            return;
+          }
         }
         const nextCache = convertRustCoupledSimToDestructionCache(
           simPayload.summary,

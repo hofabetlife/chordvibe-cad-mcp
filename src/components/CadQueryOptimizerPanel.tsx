@@ -1,4 +1,4 @@
-import React, { useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useState } from 'react';
 import {
   Cpu,
   Zap,
@@ -12,43 +12,136 @@ import { CadPart, DagNode, QualityPreset } from '../types/cad';
 import {
   AI_UNOPTIMIZED_SCENARIOS,
   AiUnoptimizedScenario,
-  optimizeCadFeatureTree,
-} from '../cad/query_optimizer';
+  CadQueryOptimizationReport,
+  mapRustOptimizationReport,
+} from '../cad/optimizer_scenarios';
+import { executeRemoteWindowsMcpTool } from '../cad/native_bridge';
 import { pluralizeRu } from '../cad/ui_formatters';
 
 interface CadQueryOptimizerPanelProps {
   selectedPart: CadPart | undefined;
   quality: QualityPreset;
   density: number;
+  endpointUrl?: string;
   onApplyOptimizedDag: (partId: string, optimizedDag: DagNode[]) => void;
   onLoadUnoptimizedScenario: (scenario: AiUnoptimizedScenario) => void;
 }
 
 export const CadQueryOptimizerPanel: React.FC<CadQueryOptimizerPanelProps> = ({
   selectedPart,
-  quality,
-  density,
+  endpointUrl = '',
   onApplyOptimizedDag,
   onLoadUnoptimizedScenario,
 }) => {
   const [inspectedPlanId, setInspectedPlanId] = useState<string>('');
+  const [report, setReport] = useState<CadQueryOptimizationReport | null>(null);
+  const [isLoading, setIsLoading] = useState<boolean>(false);
+  const [errorMsg, setErrorMsg] = useState<string | null>(null);
 
-  const report = useMemo(() => {
-    if (!selectedPart) return null;
-    return optimizeCadFeatureTree(
-      selectedPart.id,
-      selectedPart.name,
-      selectedPart.dag,
-      quality,
-      density
-    );
-  }, [selectedPart, quality, density]);
+  const dagSignature = useMemo(() => {
+    if (!selectedPart) return '';
+    return `${selectedPart.id}:${selectedPart.dag
+      .map((n) => `${n.id}:${n.type}:${n.enabled ? 1 : 0}`)
+      .join(',')}`;
+  }, [selectedPart]);
 
-  if (!selectedPart || !report) {
+  useEffect(() => {
+    if (!selectedPart || typeof fetch !== 'function') {
+      setReport(null);
+      setErrorMsg(null);
+      return;
+    }
+
+    const ac = new AbortController();
+    setIsLoading(true);
+    setErrorMsg(null);
+
+    void (async () => {
+      try {
+        const res = await executeRemoteWindowsMcpTool(
+          endpointUrl,
+          'optimize_feature_tree',
+          {
+            part_id: selectedPart.id,
+            apply_best_plan: false,
+            length_unit: 'm',
+          },
+          ac.signal
+        );
+        if (ac.signal.aborted) return;
+        if (!res.ok) {
+          throw new Error(
+            res.errorMessage || 'Ошибка анализа CBO на Rust сервере'
+          );
+        }
+        setReport(mapRustOptimizationReport(res.payload || {}));
+      } catch (err: any) {
+        if (ac.signal.aborted || err?.name === 'AbortError') return;
+        setReport(null);
+        setErrorMsg(
+          err?.message || 'Не удалось получить план оптимизации от Rust CBO'
+        );
+      } finally {
+        if (!ac.signal.aborted) {
+          setIsLoading(false);
+        }
+      }
+    })();
+
+    return () => {
+      ac.abort();
+    };
+  }, [dagSignature, endpointUrl, selectedPart]);
+
+  if (!selectedPart) {
     return (
       <p className="text-xs text-zinc-500">
         Выберите деталь для анализа плана выполнения дерева операций.
       </p>
+    );
+  }
+
+  const ScenarioSelector = (
+    <section className="pt-3 border-t border-white/[0.06] space-y-2">
+      <span className="text-xs font-medium text-zinc-300 block">
+        Тестовые неоптимальные цепочки
+      </span>
+      <div className="space-y-1.5">
+        {AI_UNOPTIMIZED_SCENARIOS.map((scen) => (
+          <button
+            key={scen.id}
+            type="button"
+            onClick={() => {
+              onLoadUnoptimizedScenario(scen);
+              setInspectedPlanId('');
+            }}
+            className="w-full text-left px-2.5 py-2 rounded-lg bg-white/[0.025] hover:bg-white/[0.06] border border-white/[0.06] transition-colors cursor-pointer flex items-center justify-between gap-2"
+          >
+            <div className="min-w-0">
+              <div className="text-xs font-medium text-zinc-200 truncate">
+                {scen.title.split(' (')[0]}
+              </div>
+              <div className="text-[11px] font-mono text-zinc-500 truncate">
+                {scen.dag.length} опер. · {scen.shortTag}
+              </div>
+            </div>
+            <span className="text-[11px] text-[#38bdf8] shrink-0">Открыть</span>
+          </button>
+        ))}
+      </div>
+    </section>
+  );
+
+  if (!report) {
+    return (
+      <div className="space-y-4 text-xs">
+        <div className="bg-white/[0.025] rounded-lg p-3 text-zinc-400">
+          {isLoading
+            ? 'Анализ дерева операций (Rust CBO)...'
+            : errorMsg || 'Ожидание анализа плана выполнения от Rust сервера...'}
+        </div>
+        {ScenarioSelector}
+      </div>
     );
   }
 
@@ -59,6 +152,9 @@ export const CadQueryOptimizerPanel: React.FC<CadQueryOptimizerPanelProps> = ({
   const isAlreadyOptimal =
     report.costReductionPct < 0.5 &&
     report.originalNodeCount === report.optimalNodeCount;
+
+  const baselineSliver =
+    report.candidatePlans[0]?.costBreakdown.sliverRiskScore ?? 0;
 
   return (
     <div className="space-y-4 text-xs">
@@ -108,9 +204,7 @@ export const CadQueryOptimizerPanel: React.FC<CadQueryOptimizerPanelProps> = ({
               Риск сетки
             </span>
             <div className="text-[11px] font-semibold flex items-center justify-center gap-1 mt-0.5">
-              <span className="text-rose-400">
-                {report.candidatePlans[0].costBreakdown.sliverRiskScore}%
-              </span>
+              <span className="text-rose-400">{baselineSliver}%</span>
               <ArrowRight className="w-2.5 h-2.5 text-[#38bdf8]" />
               <span className="text-emerald-400">
                 {report.bestPlan.costBreakdown.sliverRiskScore}%
@@ -162,37 +256,7 @@ export const CadQueryOptimizerPanel: React.FC<CadQueryOptimizerPanelProps> = ({
         </button>
       </section>
 
-      {/* Preset Unoptimized Scenarios */}
-      <section className="pt-3 border-t border-white/[0.06] space-y-2">
-        <span className="text-xs font-medium text-zinc-300 block">
-          Тестовые неоптимальные цепочки
-        </span>
-        <div className="space-y-1.5">
-          {AI_UNOPTIMIZED_SCENARIOS.map((scen) => (
-            <button
-              key={scen.id}
-              type="button"
-              onClick={() => {
-                onLoadUnoptimizedScenario(scen);
-                setInspectedPlanId('');
-              }}
-              className="w-full text-left px-2.5 py-2 rounded-lg bg-white/[0.025] hover:bg-white/[0.06] border border-white/[0.06] transition-colors cursor-pointer flex items-center justify-between gap-2"
-            >
-              <div className="min-w-0">
-                <div className="text-xs font-medium text-zinc-200 truncate">
-                  {scen.title.split(' (')[0]}
-                </div>
-                <div className="text-[11px] font-mono text-zinc-500 truncate">
-                  {scen.dag.length} опер. · {scen.shortTag}
-                </div>
-              </div>
-              <span className="text-[11px] text-[#38bdf8] shrink-0">
-                Открыть
-              </span>
-            </button>
-          ))}
-        </div>
-      </section>
+      {ScenarioSelector}
 
       {/* Candidate Plans */}
       <section className="pt-3 border-t border-white/[0.06] space-y-2">

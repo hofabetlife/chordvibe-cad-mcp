@@ -1,10 +1,17 @@
 //! Finite Element Analysis (FEA) and stress heatmap visualization tools.
 
+use std::collections::HashMap;
 use serde_json::{json, Value};
 
-use mcp_cad_core::topology::{TriangleMesh, Vertex};
-use mcp_cad_fea::boundary::{AabbFace, BoundaryConditions, DofComponent, NeumannLoad};
+use mcp_cad_core::part::Part;
+use mcp_cad_core::topology::{BoundingBox, TriangleMesh, Vertex};
+use mcp_cad_fea::boundary::{
+    AabbFace, BoundaryConditions, DirichletConstraint, DofComponent, NeumannLoad,
+};
 use mcp_cad_fea::tetra_mesh::{MeshDensity, TetrahedralMesh};
+use mcp_cad_fea::{
+    solve_multi_part_static_fea, AssemblyFeaOptions, AssemblyPartInput, TiedContactSpec,
+};
 use mcp_cad_viewer::camera::CameraPreset;
 
 use crate::error::ServerError;
@@ -12,11 +19,42 @@ use crate::state::EngineState;
 
 /// Helper to parse camera presets from string.
 pub fn parse_camera_preset(s: Option<&str>) -> CameraPreset {
-    match s.map(|v| v.to_lowercase()).as_deref() {
+    match s.map(|v| v.trim().to_ascii_lowercase()).as_deref() {
         Some("front") => CameraPreset::Front,
-        Some("top") => CameraPreset::Top,
+        Some("back") => CameraPreset::Back,
+        Some("left") => CameraPreset::Left,
         Some("right") | Some("side") => CameraPreset::Right,
+        Some("top") => CameraPreset::Top,
+        Some("bottom") => CameraPreset::Bottom,
         _ => CameraPreset::Isometric,
+    }
+}
+
+/// Strictly parses camera presets from JSON (`None` or `Value::Null` => `CameraPreset::Isometric`).
+pub fn parse_camera_preset_strict(val: Option<&Value>) -> Result<CameraPreset, ServerError> {
+    let Some(v) = val else {
+        return Ok(CameraPreset::Isometric);
+    };
+    if v.is_null() {
+        return Ok(CameraPreset::Isometric);
+    }
+    let s = v.as_str().ok_or_else(|| {
+        ServerError::InvalidArgument(
+            "Invalid 'camera_preset': expected a string ('isometric', 'front', 'back', 'left', 'right', 'top', or 'bottom')"
+                .to_string(),
+        )
+    })?;
+    match s.trim().to_ascii_lowercase().as_str() {
+        "isometric" | "iso" => Ok(CameraPreset::Isometric),
+        "front" => Ok(CameraPreset::Front),
+        "back" => Ok(CameraPreset::Back),
+        "left" => Ok(CameraPreset::Left),
+        "right" | "side" => Ok(CameraPreset::Right),
+        "top" => Ok(CameraPreset::Top),
+        "bottom" => Ok(CameraPreset::Bottom),
+        other => Err(ServerError::InvalidArgument(format!(
+            "Invalid 'camera_preset' value '{other}': expected 'isometric', 'front', 'back', 'left', 'right', 'top', or 'bottom'"
+        ))),
     }
 }
 
@@ -191,6 +229,77 @@ fn parse_accuracy_mode(val: Option<&Value>) -> Result<Option<mcp_cad_fea::Accura
     }
 }
 
+const TET4_SHEAR_LOCKING_WARNING: &str = "TET4_SHEAR_LOCKING_RISK: Linear TET4 elements may exhibit shear locking in bending; use element_order: 2 (TET10) or accuracy_mode: 'standard'.";
+
+/// Parses optional `element_order`, defaulting to `Quadratic` (TET10) for `Standard`/`High`
+/// accuracy modes and `Linear` (TET4) for `Fast`.
+fn parse_element_order(
+    val: Option<&Value>,
+    effective_accuracy: mcp_cad_fea::AccuracyMode,
+) -> Result<mcp_cad_fea::ElementOrder, ServerError> {
+    match val {
+        None | Some(Value::Null) => match effective_accuracy {
+            mcp_cad_fea::AccuracyMode::Fast => Ok(mcp_cad_fea::ElementOrder::Linear),
+            mcp_cad_fea::AccuracyMode::Standard | mcp_cad_fea::AccuracyMode::High => {
+                Ok(mcp_cad_fea::ElementOrder::Quadratic)
+            }
+        },
+        Some(v) => {
+            if let Some(n) = v.as_u64() {
+                match n {
+                    1 => Ok(mcp_cad_fea::ElementOrder::Linear),
+                    2 => Ok(mcp_cad_fea::ElementOrder::Quadratic),
+                    other => Err(ServerError::InvalidArgument(format!(
+                        "Invalid 'element_order' value {other}: expected 1 (linear TET4) or 2 (quadratic TET10)"
+                    ))),
+                }
+            } else if let Some(f) = v.as_f64() {
+                if (f - 1.0).abs() < 1e-9 {
+                    Ok(mcp_cad_fea::ElementOrder::Linear)
+                } else if (f - 2.0).abs() < 1e-9 {
+                    Ok(mcp_cad_fea::ElementOrder::Quadratic)
+                } else {
+                    Err(ServerError::InvalidArgument(format!(
+                        "Invalid 'element_order' value {f}: expected 1 (linear TET4) or 2 (quadratic TET10)"
+                    )))
+                }
+            } else if let Some(s) = v.as_str() {
+                match s.trim().to_ascii_lowercase().as_str() {
+                    "1" | "tet4" | "linear" => Ok(mcp_cad_fea::ElementOrder::Linear),
+                    "2" | "tet10" | "quadratic" => Ok(mcp_cad_fea::ElementOrder::Quadratic),
+                    other => Err(ServerError::InvalidArgument(format!(
+                        "Invalid 'element_order' value '{other}': expected 1 (linear TET4) or 2 (quadratic TET10)"
+                    ))),
+                }
+            } else {
+                Err(ServerError::InvalidArgument(
+                    "Invalid 'element_order': expected 1 (linear TET4) or 2 (quadratic TET10)"
+                        .to_string(),
+                ))
+            }
+        }
+    }
+}
+
+/// Appends the TET4 shear-locking risk warning when linear TET4 elements are used.
+fn maybe_append_tet4_warning(
+    report: &mut mcp_cad_fea::FeaReport,
+    element_order: mcp_cad_fea::ElementOrder,
+) {
+    if element_order == mcp_cad_fea::ElementOrder::Linear
+        && !report
+            .diagnostics
+            .notes
+            .iter()
+            .any(|n| n.starts_with("TET4_SHEAR_LOCKING_RISK:"))
+    {
+        report
+            .diagnostics
+            .notes
+            .push(TET4_SHEAR_LOCKING_WARNING.to_string());
+    }
+}
+
 /// Binds any positional point loads `(target_pos_m, force_n)` to the closest node in `tet_mesh`.
 fn bind_positional_loads_to_mesh(
     base_boundary: &BoundaryConditions,
@@ -219,9 +328,19 @@ fn bind_positional_loads_to_mesh(
     bc
 }
 
-/// 11. `run_fea_analysis`: Tetrahedralizes a part, solves 3D linear elasticity, and computes FoS
-///     (and optionally runs a multi-level mesh convergence study when `convergence_study: true`).
+/// 11. `run_fea_analysis`: Tetrahedralizes a part (or tied multi-part assembly via `part_ids`),
+///     solves 3D linear elasticity, and computes FoS (and optionally runs a multi-level mesh
+///     convergence study in single-part mode when `convergence_study: true`).
 pub fn run_fea_analysis(args: &Value, state: &mut EngineState) -> Result<Value, ServerError> {
+    if args.get("part_ids").is_some_and(|v| !v.is_null()) {
+        if args.get("part_id").is_some_and(|v| !v.is_null()) {
+            return Err(ServerError::InvalidArgument(
+                "Provide either 'part_id' or 'part_ids', not both".to_string(),
+            ));
+        }
+        return run_multi_part_fea_analysis(args, state);
+    }
+
     let part_id = args
         .get("part_id")
         .and_then(|v| v.as_str())
@@ -292,57 +411,15 @@ pub fn run_fea_analysis(args: &Value, state: &mut EngineState) -> Result<Value, 
     };
 
     let accuracy_mode_opt = parse_accuracy_mode(args.get("accuracy_mode"))?;
-
-    let element_order = match args.get("element_order") {
-        None | Some(Value::Null) => match accuracy_mode_opt {
-            Some(mcp_cad_fea::AccuracyMode::High) => mcp_cad_fea::ElementOrder::Quadratic,
-            _ => mcp_cad_fea::ElementOrder::Linear,
-        },
-        Some(v) => {
-            if let Some(n) = v.as_u64() {
-                match n {
-                    1 => mcp_cad_fea::ElementOrder::Linear,
-                    2 => mcp_cad_fea::ElementOrder::Quadratic,
-                    other => {
-                        return Err(ServerError::InvalidArgument(format!(
-                            "Invalid 'element_order' value {other}: expected 1 (linear TET4) or 2 (quadratic TET10)"
-                        )))
-                    }
-                }
-            } else if let Some(f) = v.as_f64() {
-                if (f - 1.0).abs() < 1e-9 {
-                    mcp_cad_fea::ElementOrder::Linear
-                } else if (f - 2.0).abs() < 1e-9 {
-                    mcp_cad_fea::ElementOrder::Quadratic
-                } else {
-                    return Err(ServerError::InvalidArgument(format!(
-                        "Invalid 'element_order' value {f}: expected 1 (linear TET4) or 2 (quadratic TET10)"
-                    )));
-                }
-            } else if let Some(s) = v.as_str() {
-                match s.trim().to_ascii_lowercase().as_str() {
-                    "1" | "tet4" | "linear" => mcp_cad_fea::ElementOrder::Linear,
-                    "2" | "tet10" | "quadratic" => mcp_cad_fea::ElementOrder::Quadratic,
-                    other => {
-                        return Err(ServerError::InvalidArgument(format!(
-                            "Invalid 'element_order' value '{other}': expected 1 (linear TET4) or 2 (quadratic TET10)"
-                        )))
-                    }
-                }
-            } else {
-                return Err(ServerError::InvalidArgument(
-                    "Invalid 'element_order': expected 1 (linear TET4) or 2 (quadratic TET10)".to_string(),
-                ));
-            }
-        }
-    };
+    let effective_accuracy = accuracy_mode_opt.unwrap_or(mcp_cad_fea::AccuracyMode::Standard);
+    let element_order = parse_element_order(args.get("element_order"), effective_accuracy)?;
 
     let density = match args.get("mesh_density").and_then(|v| v.as_str()).map(|s| s.to_lowercase()).as_deref() {
         Some("fine") => MeshDensity::Fine,
         Some("medium") => MeshDensity::Medium,
         Some("coarse") => MeshDensity::Coarse,
-        _ => match accuracy_mode_opt {
-            Some(mcp_cad_fea::AccuracyMode::High) => MeshDensity::Medium,
+        _ => match effective_accuracy {
+            mcp_cad_fea::AccuracyMode::High => MeshDensity::Medium,
             _ => MeshDensity::Coarse,
         },
     };
@@ -748,7 +825,6 @@ pub fn run_fea_analysis(args: &Value, state: &mut EngineState) -> Result<Value, 
         .and_then(|v| v.as_str())
         .map(|s| s.to_string());
 
-    let effective_accuracy = accuracy_mode_opt.unwrap_or(mcp_cad_fea::AccuracyMode::Fast);
     let aabb_diag = {
         let d = part.mesh.bounding_box().dimensions();
         (d[0] * d[0] + d[1] * d[1] + d[2] * d[2]).sqrt().max(1e-3)
@@ -758,7 +834,7 @@ pub fn run_fea_analysis(args: &Value, state: &mut EngineState) -> Result<Value, 
         .map(|&(pos, _)| mcp_cad_fea::RefinementZone::new(pos, (aabb_diag * 0.08).max(5e-3), 1))
         .collect();
 
-    let (report, tet_mesh, study_report_opt) = if convergence_study {
+    let (mut report, tet_mesh, study_report_opt) = if convergence_study {
         let surface_mesh = if part.mesh.indices.is_empty() && !part.dag.nodes.is_empty() {
             let settings = mcp_cad_core::tessellation::TessellationSettings::default();
             part.dag
@@ -767,9 +843,7 @@ pub fn run_fea_analysis(args: &Value, state: &mut EngineState) -> Result<Value, 
         } else {
             part.mesh.clone()
         };
-        let (rep, mesh, study_rep) = if accuracy_mode_opt.is_some()
-            && effective_accuracy != mcp_cad_fea::AccuracyMode::Fast
-        {
+        let (rep, mesh, study_rep) = if effective_accuracy != mcp_cad_fea::AccuracyMode::Fast {
             mcp_cad_fea::run_fea_with_convergence_with_accuracy(
                 part_id,
                 &surface_mesh,
@@ -796,8 +870,8 @@ pub fn run_fea_analysis(args: &Value, state: &mut EngineState) -> Result<Value, 
         };
         (rep, mesh, Some(study_rep))
     } else {
-        let initial_tet_mesh = match accuracy_mode_opt {
-            Some(mcp_cad_fea::AccuracyMode::Standard) | Some(mcp_cad_fea::AccuracyMode::High) => {
+        let initial_tet_mesh = match effective_accuracy {
+            mcp_cad_fea::AccuracyMode::Standard | mcp_cad_fea::AccuracyMode::High => {
                 let mut opts = mcp_cad_fea::ConformingMeshOptions::for_accuracy_mode(
                     effective_accuracy,
                     density,
@@ -806,7 +880,7 @@ pub fn run_fea_analysis(args: &Value, state: &mut EngineState) -> Result<Value, 
                 opts.refinement.zones.extend(load_refinement_zones.clone());
                 TetrahedralMesh::from_mesh_conforming(&part.mesh, &opts)?
             }
-            None | Some(mcp_cad_fea::AccuracyMode::Fast) => {
+            mcp_cad_fea::AccuracyMode::Fast => {
                 let base_tet_mesh = TetrahedralMesh::from_mesh(&part.mesh, density)?;
                 if base_tet_mesh.is_empty() {
                     return Err(ServerError::Internal(
@@ -828,6 +902,8 @@ pub fn run_fea_analysis(args: &Value, state: &mut EngineState) -> Result<Value, 
         let rep = mcp_cad_fea::analyze_mesh(part_id, &initial_tet_mesh, &part.material, &boundary, None)?;
         (rep, initial_tet_mesh, None)
     };
+
+    maybe_append_tet4_warning(&mut report, element_order);
 
     let is_boundary_conforming = tet_mesh.is_boundary_conforming();
 
@@ -890,6 +966,1046 @@ pub fn run_fea_analysis(args: &Value, state: &mut EngineState) -> Result<Value, 
     }
 
     Ok(out)
+}
+
+fn parse_opt_str_strict<'a>(args: &'a Value, field: &str) -> Result<Option<&'a str>, ServerError> {
+    let Some(v) = args.get(field) else {
+        return Ok(None);
+    };
+    if v.is_null() {
+        return Ok(None);
+    }
+    v.as_str()
+        .map(Some)
+        .ok_or_else(|| ServerError::InvalidArgument(format!("Invalid '{field}': must be a string")))
+}
+
+fn parse_opt_f64_strict(args: &Value, field: &str) -> Result<Option<f64>, ServerError> {
+    let Some(v) = args.get(field) else {
+        return Ok(None);
+    };
+    if v.is_null() {
+        return Ok(None);
+    }
+    v.as_f64()
+        .filter(|x| x.is_finite())
+        .map(Some)
+        .ok_or_else(|| {
+            ServerError::InvalidArgument(format!("Invalid '{field}': must be a finite number"))
+        })
+}
+
+fn parse_opt_bool_strict(args: &Value, field: &str) -> Result<Option<bool>, ServerError> {
+    let Some(v) = args.get(field) else {
+        return Ok(None);
+    };
+    if v.is_null() {
+        return Ok(None);
+    }
+    v.as_bool()
+        .map(Some)
+        .ok_or_else(|| ServerError::InvalidArgument(format!("Invalid '{field}': must be a boolean")))
+}
+
+/// Extracts CAD surface triangles lying on a specific AABB face of `mesh`.
+fn extract_aabb_face_triangles(mesh: &TriangleMesh, face: AabbFace) -> Vec<[[f64; 3]; 3]> {
+    let aabb = mesh.bounding_box();
+    let tol = 1e-4;
+    let (axis, target) = match face {
+        AabbFace::MinX => (0, aabb.min[0]),
+        AabbFace::MaxX => (0, aabb.max[0]),
+        AabbFace::MinY => (1, aabb.min[1]),
+        AabbFace::MaxY => (1, aabb.max[1]),
+        AabbFace::MinZ => (2, aabb.min[2]),
+        AabbFace::MaxZ => (2, aabb.max[2]),
+    };
+    let mut tris = Vec::new();
+    for &[i0, i1, i2] in &mesh.indices {
+        let p0 = mesh.vertices[i0 as usize].position;
+        let p1 = mesh.vertices[i1 as usize].position;
+        let p2 = mesh.vertices[i2 as usize].position;
+        if (p0[axis] - target).abs() <= tol
+            && (p1[axis] - target).abs() <= tol
+            && (p2[axis] - target).abs() <= tol
+        {
+            tris.push([p0, p1, p2]);
+        }
+    }
+    tris
+}
+
+fn part_touches_global_aabb_face(
+    part_aabb: &BoundingBox,
+    global_aabb: &BoundingBox,
+    face: AabbFace,
+    tol: f64,
+) -> bool {
+    match face {
+        AabbFace::MinX => (part_aabb.min[0] - global_aabb.min[0]).abs() <= tol,
+        AabbFace::MaxX => (part_aabb.max[0] - global_aabb.max[0]).abs() <= tol,
+        AabbFace::MinY => (part_aabb.min[1] - global_aabb.min[1]).abs() <= tol,
+        AabbFace::MaxY => (part_aabb.max[1] - global_aabb.max[1]).abs() <= tol,
+        AabbFace::MinZ => (part_aabb.min[2] - global_aabb.min[2]).abs() <= tol,
+        AabbFace::MaxZ => (part_aabb.max[2] - global_aabb.max[2]).abs() <= tol,
+    }
+}
+
+fn aabb_intersects_plane(aabb: &BoundingBox, origin: [f64; 3], normal: [f64; 3], tol: f64) -> bool {
+    let len = (normal[0] * normal[0] + normal[1] * normal[1] + normal[2] * normal[2]).sqrt();
+    if len <= 1e-18 {
+        return false;
+    }
+    let n = [normal[0] / len, normal[1] / len, normal[2] / len];
+    let c = aabb.center();
+    let half = [
+        (aabb.max[0] - aabb.min[0]) * 0.5,
+        (aabb.max[1] - aabb.min[1]) * 0.5,
+        (aabb.max[2] - aabb.min[2]) * 0.5,
+    ];
+    let dist_center = ((c[0] - origin[0]) * n[0]
+        + (c[1] - origin[1]) * n[1]
+        + (c[2] - origin[2]) * n[2])
+        .abs();
+    let proj_extent = half[0] * n[0].abs() + half[1] * n[1].abs() + half[2] * n[2].abs();
+    dist_center <= proj_extent + tol.max(1e-4)
+}
+
+fn resolve_explicit_part_idx(
+    val: Option<&Value>,
+    part_id_to_idx: &HashMap<String, usize>,
+) -> Result<Option<usize>, ServerError> {
+    let Some(v) = val else {
+        return Ok(None);
+    };
+    if v.is_null() {
+        return Ok(None);
+    }
+    let pid = v
+        .as_str()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| {
+            ServerError::InvalidArgument("Invalid 'part_id': expected a non-empty string".to_string())
+        })?;
+    let &idx = part_id_to_idx.get(pid).ok_or_else(|| {
+        ServerError::InvalidArgument(format!(
+            "Referenced 'part_id' '{pid}' is not present in 'part_ids'"
+        ))
+    })?;
+    Ok(Some(idx))
+}
+
+type MultiPartFaceMatch<'a> = (usize, String, Vec<&'a mcp_cad_core::FaceInfo>, Vec<[[f64; 3]; 3]>);
+
+fn resolve_face_across_assembly<'a>(
+    parts: &[&'a Part],
+    selector: &Value,
+    explicit_idx: Option<usize>,
+    unit: crate::state::LengthUnit,
+) -> Result<MultiPartFaceMatch<'a>, ServerError> {
+    if let Some(idx) = explicit_idx {
+        let (label, faces, tris) = resolve_face_triangles_and_info(&parts[idx].mesh, selector, unit)?;
+        return Ok((idx, label, faces, tris));
+    }
+
+    let mut matches = Vec::new();
+    let mut first_err: Option<ServerError> = None;
+    for (idx, part) in parts.iter().enumerate() {
+        match resolve_face_triangles_and_info(&part.mesh, selector, unit) {
+            Ok((label, faces, tris)) => matches.push((idx, label, faces, tris)),
+            Err(e) => {
+                if first_err.is_none() {
+                    first_err = Some(e);
+                }
+            }
+        }
+    }
+
+    match matches.len() {
+        1 => Ok(matches.into_iter().next().expect("single match")),
+        0 => Err(first_err.unwrap_or_else(|| {
+            ServerError::InvalidArgument(
+                "FACE_NOT_FOUND: Face selector matched no faces on any part in 'part_ids'".to_string(),
+            )
+        })),
+        _ => Err(ServerError::InvalidArgument(
+            "AMBIGUOUS_FACE_SELECTOR: Face selector matched multiple parts in 'part_ids'; specify 'part_id' on the boundary/load entry"
+                .to_string(),
+        )),
+    }
+}
+
+fn find_closest_surface_triangle(
+    parts: &[&Part],
+    explicit_idx: Option<usize>,
+    target_pos: [f64; 3],
+) -> (usize, [[f64; 3]; 3]) {
+    let indices: Vec<usize> = match explicit_idx {
+        Some(idx) => vec![idx],
+        None => (0..parts.len()).collect(),
+    };
+    let mut best_part = indices[0];
+    let mut best_tri = [[0.0; 3]; 3];
+    let mut best_dist = f64::INFINITY;
+
+    for idx in indices {
+        let mesh = &parts[idx].mesh;
+        for &[i0, i1, i2] in &mesh.indices {
+            let a = mesh.vertices[i0 as usize].position;
+            let b = mesh.vertices[i1 as usize].position;
+            let c = mesh.vertices[i2 as usize].position;
+            let d = mcp_cad_fea::point_to_triangle_distance_3d(target_pos, a, b, c);
+            if d < best_dist {
+                best_dist = d;
+                best_part = idx;
+                best_tri = [a, b, c];
+            }
+        }
+    }
+    (best_part, best_tri)
+}
+
+fn distribute_aabb_force_across_parts(
+    parts: &[&Part],
+    part_aabbs: &[BoundingBox],
+    global_aabb: &BoundingBox,
+    face: AabbFace,
+    tol_m: f64,
+    total_force: [f64; 3],
+    per_part_loads: &mut [Vec<NeumannLoad>],
+) -> Result<(), ServerError> {
+    let eff_tol = if tol_m > 0.0 { tol_m } else { 1e-4 };
+    let touching: Vec<usize> = (0..parts.len())
+        .filter(|&i| part_touches_global_aabb_face(&part_aabbs[i], global_aabb, face, eff_tol))
+        .collect();
+    if touching.is_empty() {
+        return Err(ServerError::InvalidArgument(format!(
+            "FACE_NOT_FOUND: No part in 'part_ids' lies on global AABB face '{face:?}'"
+        )));
+    }
+    if touching.len() == 1 {
+        per_part_loads[touching[0]].push(NeumannLoad::AabbFaceForce {
+            face,
+            tolerance: eff_tol,
+            total_force,
+        });
+        return Ok(());
+    }
+
+    let areas: Vec<f64> = touching
+        .iter()
+        .map(|&idx| {
+            extract_aabb_face_triangles(&parts[idx].mesh, face)
+                .into_iter()
+                .map(|[a, b, c]| {
+                    let ab = [b[0] - a[0], b[1] - a[1], b[2] - a[2]];
+                    let ac = [c[0] - a[0], c[1] - a[1], c[2] - a[2]];
+                    let cx = ab[1] * ac[2] - ab[2] * ac[1];
+                    let cy = ab[2] * ac[0] - ab[0] * ac[2];
+                    let cz = ab[0] * ac[1] - ab[1] * ac[0];
+                    0.5 * (cx * cx + cy * cy + cz * cz).sqrt()
+                })
+                .sum()
+        })
+        .collect();
+    let total_area: f64 = areas.iter().sum();
+
+    for (k, &idx) in touching.iter().enumerate() {
+        let frac = if total_area > 1e-18 {
+            areas[k] / total_area
+        } else {
+            1.0 / touching.len() as f64
+        };
+        per_part_loads[idx].push(NeumannLoad::AabbFaceForce {
+            face,
+            tolerance: eff_tol,
+            total_force: [
+                total_force[0] * frac,
+                total_force[1] * frac,
+                total_force[2] * frac,
+            ],
+        });
+    }
+    Ok(())
+}
+
+/// Multi-part coupled static FEA handler (`OPT-14`) invoked when `part_ids` is provided.
+fn run_multi_part_fea_analysis(args: &Value, state: &mut EngineState) -> Result<Value, ServerError> {
+    let arr = args
+        .get("part_ids")
+        .and_then(|v| v.as_array())
+        .ok_or_else(|| {
+            ServerError::InvalidArgument(
+                "Invalid 'part_ids': expected a non-empty array of part ID strings".to_string(),
+            )
+        })?;
+    if arr.is_empty() {
+        return Err(ServerError::InvalidArgument(
+            "Invalid 'part_ids': array cannot be empty".to_string(),
+        ));
+    }
+
+    let mut part_ids = Vec::with_capacity(arr.len());
+    let mut part_id_to_idx: HashMap<String, usize> = HashMap::with_capacity(arr.len());
+    for (i, item) in arr.iter().enumerate() {
+        let pid = item
+            .as_str()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| {
+                ServerError::InvalidArgument(format!(
+                    "Invalid 'part_ids[{i}]': expected a non-empty part ID string"
+                ))
+            })?;
+        if part_id_to_idx.contains_key(pid) {
+            return Err(ServerError::InvalidArgument(format!(
+                "Duplicate part_id '{pid}' in 'part_ids'"
+            )));
+        }
+        part_id_to_idx.insert(pid.to_string(), i);
+        part_ids.push(pid.to_string());
+    }
+
+    let unit = state.resolve_length_unit(args)?;
+    let k_to_m = unit.to_meters_factor();
+
+    if parse_opt_bool_strict(args, "convergence_study")?.unwrap_or(false) {
+        return Err(ServerError::InvalidArgument(
+            "Invalid 'convergence_study': convergence_study is not supported in multi-part 'part_ids' mode"
+                .to_string(),
+        ));
+    }
+
+    let accuracy_mode_opt = parse_accuracy_mode(args.get("accuracy_mode"))?;
+    let effective_accuracy = accuracy_mode_opt.unwrap_or(mcp_cad_fea::AccuracyMode::Standard);
+    let element_order = parse_element_order(args.get("element_order"), effective_accuracy)?;
+    let density = match parse_opt_str_strict(args, "mesh_density")?
+        .map(|s| s.trim().to_ascii_lowercase())
+        .as_deref()
+    {
+        Some("fine") => MeshDensity::Fine,
+        Some("medium") => MeshDensity::Medium,
+        Some("coarse") => MeshDensity::Coarse,
+        Some(other) => {
+            return Err(ServerError::InvalidArgument(format!(
+                "Invalid 'mesh_density' value '{other}': expected 'coarse', 'medium', or 'fine'"
+            )))
+        }
+        None => match effective_accuracy {
+            mcp_cad_fea::AccuracyMode::High => MeshDensity::Medium,
+            _ => MeshDensity::Coarse,
+        },
+    };
+    let fea_case_opt = parse_opt_str_strict(args, "fea_case")?
+        .or(parse_opt_str_strict(args, "case")?)
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+
+    let mut parts: Vec<&Part> = Vec::with_capacity(part_ids.len());
+    for pid in &part_ids {
+        let part = state
+            .parts
+            .get(pid)
+            .ok_or_else(|| ServerError::PartNotFound(pid.clone()))?;
+        if part.mesh.vertices.is_empty() {
+            return Err(ServerError::InvalidArgument(
+                "Cannot run FEA on empty part. Add geometric features first.".to_string(),
+            ));
+        }
+        parts.push(part);
+    }
+
+    let part_aabbs: Vec<BoundingBox> = parts.iter().map(|p| p.mesh.bounding_box()).collect();
+    let mut g_min = [f64::INFINITY; 3];
+    let mut g_max = [f64::NEG_INFINITY; 3];
+    for bb in &part_aabbs {
+        for axis in 0..3 {
+            g_min[axis] = g_min[axis].min(bb.min[axis]);
+            g_max[axis] = g_max[axis].max(bb.max[axis]);
+        }
+    }
+    let global_aabb = BoundingBox::new(g_min, g_max);
+
+    let mut per_part_fixed: Vec<Vec<DirichletConstraint>> = vec![Vec::new(); parts.len()];
+    let mut per_part_loads: Vec<Vec<NeumannLoad>> = vec![Vec::new(); parts.len()];
+    let mut dirichlet_added = false;
+
+    // Parse fixed_plane
+    if let Some(fp_val) = args.get("fixed_plane").filter(|v| !v.is_null()) {
+        let fp = fp_val.as_object().ok_or_else(|| {
+            ServerError::InvalidArgument(
+                "Invalid 'fixed_plane': expected an object with 'origin' and 'normal' arrays".to_string(),
+            )
+        })?;
+        let orig_val = fp.get("origin").and_then(|v| v.as_array()).ok_or_else(|| {
+            ServerError::InvalidArgument(
+                "Invalid 'fixed_plane': missing or non-array 'origin' [x, y, z]".to_string(),
+            )
+        })?;
+        let norm_val = fp.get("normal").and_then(|v| v.as_array()).ok_or_else(|| {
+            ServerError::InvalidArgument(
+                "Invalid 'fixed_plane': missing or non-array 'normal' [nx, ny, nz]".to_string(),
+            )
+        })?;
+        let orig_raw = parse_finite_vec3(orig_val, "fixed_plane.origin")?;
+        let normal = parse_finite_vec3(norm_val, "fixed_plane.normal")?;
+        if normal[0] * normal[0] + normal[1] * normal[1] + normal[2] * normal[2] <= 1e-18 {
+            return Err(ServerError::InvalidArgument(
+                "Invalid 'fixed_plane': 'normal' vector must be non-zero".to_string(),
+            ));
+        }
+        let origin = [orig_raw[0] * k_to_m, orig_raw[1] * k_to_m, orig_raw[2] * k_to_m];
+        let tolerance = match fp.get("tolerance").filter(|v| !v.is_null()) {
+            Some(tol_val) => {
+                let t = tol_val.as_f64().filter(|v| v.is_finite() && *v > 0.0).ok_or_else(|| {
+                    ServerError::InvalidArgument(
+                        "Invalid 'fixed_plane': 'tolerance' must be a positive finite number".to_string(),
+                    )
+                })?;
+                t * k_to_m
+            }
+            None => 1e-3,
+        };
+        let explicit_idx = resolve_explicit_part_idx(fp.get("part_id"), &part_id_to_idx)?;
+        let constraint = DirichletConstraint::FixedPlane {
+            origin,
+            normal,
+            tolerance,
+            components: DofComponent::All,
+        };
+        if let Some(idx) = explicit_idx {
+            per_part_fixed[idx].push(constraint);
+            dirichlet_added = true;
+        } else {
+            let mut any_hit = false;
+            for (idx, bb) in part_aabbs.iter().enumerate() {
+                if aabb_intersects_plane(bb, origin, normal, tolerance) {
+                    per_part_fixed[idx].push(constraint.clone());
+                    any_hit = true;
+                }
+            }
+            if !any_hit {
+                return Err(mcp_cad_fea::FeaError::NoBoundaryNodesMatched { tolerance }.into());
+            }
+            dirichlet_added = true;
+        }
+    }
+
+    // Parse fixed_faces
+    if let Some(ff_val) = args.get("fixed_faces").filter(|v| !v.is_null()) {
+        let faces = ff_val.as_array().ok_or_else(|| {
+            ServerError::InvalidArgument(
+                "Invalid 'fixed_faces': expected a non-empty array of face names or selectors"
+                    .to_string(),
+            )
+        })?;
+        if faces.is_empty() {
+            return Err(ServerError::InvalidArgument(
+                "Unconstrained FEA model: 'fixed_faces' array cannot be empty; specify at least one fixed boundary face"
+                    .to_string(),
+            ));
+        }
+        for f in faces {
+            let explicit_idx = resolve_explicit_part_idx(f.get("part_id"), &part_id_to_idx)?;
+            let aabb_opt = f
+                .as_str()
+                .or_else(|| f.get("face").and_then(|v| v.as_str()))
+                .or_else(|| f.get("face_id").and_then(|v| v.as_str()))
+                .map(|s| {
+                    if s.trim().is_empty() {
+                        Err(ServerError::InvalidArgument(
+                            "Invalid 'fixed_faces': face name cannot be empty".to_string(),
+                        ))
+                    } else {
+                        Ok(s)
+                    }
+                })
+                .transpose()?
+                .and_then(parse_aabb_face);
+
+            if let Some(face) = aabb_opt {
+                if let Some(idx) = explicit_idx {
+                    per_part_fixed[idx].push(DirichletConstraint::FixedAabbFace {
+                        face,
+                        tolerance: 1e-4,
+                        components: DofComponent::All,
+                    });
+                    dirichlet_added = true;
+                } else {
+                    let mut any_hit = false;
+                    for (idx, bb) in part_aabbs.iter().enumerate() {
+                        if part_touches_global_aabb_face(bb, &global_aabb, face, 1e-4) {
+                            per_part_fixed[idx].push(DirichletConstraint::FixedAabbFace {
+                                face,
+                                tolerance: 1e-4,
+                                components: DofComponent::All,
+                            });
+                            any_hit = true;
+                        }
+                    }
+                    if !any_hit {
+                        return Err(ServerError::InvalidArgument(format!(
+                            "FACE_NOT_FOUND: No part in 'part_ids' lies on global AABB face '{face:?}'"
+                        )));
+                    }
+                    dirichlet_added = true;
+                }
+            } else {
+                let (idx, label, _, triangles) =
+                    resolve_face_across_assembly(&parts, f, explicit_idx, unit)?;
+                per_part_fixed[idx].push(DirichletConstraint::FixedSurfaceTriangles {
+                    face_name: Some(label),
+                    triangles,
+                    tolerance: 0.0,
+                    components: DofComponent::All,
+                });
+                dirichlet_added = true;
+            }
+        }
+    }
+
+    // Parse fixed
+    if let Some(fixed_val) = args.get("fixed").filter(|v| !v.is_null()) {
+        let fixed_items: Vec<&Value> = if let Some(arr) = fixed_val.as_array() {
+            if arr.is_empty() {
+                return Err(ServerError::InvalidArgument(
+                    "Unconstrained FEA model: 'fixed' array cannot be empty; specify at least one fixed boundary constraint"
+                        .to_string(),
+                ));
+            }
+            arr.iter().collect()
+        } else {
+            vec![fixed_val]
+        };
+
+        for item in fixed_items {
+            let components = parse_dof_components(item.get("components"))?;
+            let tol_m = parse_opt_f64_strict(item, "tolerance")?
+                .map(|t| t * k_to_m)
+                .unwrap_or(0.0);
+            let explicit_idx = resolve_explicit_part_idx(item.get("part_id"), &part_id_to_idx)?;
+            let aabb_opt = item
+                .as_str()
+                .or_else(|| item.get("face").and_then(|v| v.as_str()))
+                .or_else(|| item.get("face_id").and_then(|v| v.as_str()))
+                .and_then(parse_aabb_face);
+
+            if let Some(face) = aabb_opt {
+                let eff_tol = if tol_m > 0.0 { tol_m } else { 1e-4 };
+                if let Some(idx) = explicit_idx {
+                    per_part_fixed[idx].push(DirichletConstraint::FixedAabbFace {
+                        face,
+                        tolerance: eff_tol,
+                        components,
+                    });
+                    dirichlet_added = true;
+                } else {
+                    let mut any_hit = false;
+                    for (idx, bb) in part_aabbs.iter().enumerate() {
+                        if part_touches_global_aabb_face(bb, &global_aabb, face, eff_tol) {
+                            per_part_fixed[idx].push(DirichletConstraint::FixedAabbFace {
+                                face,
+                                tolerance: eff_tol,
+                                components,
+                            });
+                            any_hit = true;
+                        }
+                    }
+                    if !any_hit {
+                        return Err(ServerError::InvalidArgument(format!(
+                            "FACE_NOT_FOUND: No part in 'part_ids' lies on global AABB face '{face:?}'"
+                        )));
+                    }
+                    dirichlet_added = true;
+                }
+            } else {
+                let (idx, label, _, triangles) =
+                    resolve_face_across_assembly(&parts, item, explicit_idx, unit)?;
+                per_part_fixed[idx].push(DirichletConstraint::FixedSurfaceTriangles {
+                    face_name: Some(label),
+                    triangles,
+                    tolerance: tol_m,
+                    components,
+                });
+                dirichlet_added = true;
+            }
+        }
+    }
+
+    if !dirichlet_added {
+        return Err(ServerError::InvalidArgument(
+            "Unconstrained FEA model: at least one fixed boundary constraint ('fixed', 'fixed_faces', or 'fixed_plane') is required to prevent rigid body motion"
+                .to_string(),
+        ));
+    }
+
+    // Parse loads / applied_forces / applied_force
+    let mut loads_added = false;
+    let explicit_loads_key = args.get("applied_forces").is_some_and(|v| !v.is_null())
+        || args.get("applied_force").is_some_and(|v| !v.is_null())
+        || args.get("loads").is_some_and(|v| !v.is_null());
+
+    let mut process_load_obj = |load_obj: &Value| -> Result<(), ServerError> {
+        if !load_obj.is_object() {
+            return Err(ServerError::InvalidArgument(
+                "Invalid load entry in 'applied_forces' / 'loads': expected a JSON object"
+                    .to_string(),
+            ));
+        }
+
+        let explicit_idx = resolve_explicit_part_idx(load_obj.get("part_id"), &part_id_to_idx)?;
+        let has_face_selector = load_obj.get("face").is_some()
+            || load_obj.get("faces").is_some()
+            || load_obj.get("face_id").is_some()
+            || load_obj.get("where").is_some();
+
+        let tol_m = parse_opt_f64_strict(load_obj, "tolerance")?
+            .map(|t| t * k_to_m)
+            .unwrap_or(0.0);
+
+        let f_raw_opt = load_obj
+            .get("force")
+            .or_else(|| load_obj.get("force_vector"))
+            .or_else(|| load_obj.get("total_force"));
+
+        let pressure_pa_opt = if let Some(p_val) = load_obj
+            .get("pressure")
+            .or_else(|| load_obj.get("pressure_mpa"))
+            .filter(|v| !v.is_null())
+        {
+            let p_mpa = p_val.as_f64().filter(|v| v.is_finite()).ok_or_else(|| {
+                ServerError::InvalidArgument("Load 'pressure' must be a finite number in MPa".to_string())
+            })?;
+            Some(p_mpa * 1.0e6)
+        } else if let Some(p_val) = load_obj.get("pressure_pa").filter(|v| !v.is_null()) {
+            let p_pa = p_val.as_f64().filter(|v| v.is_finite()).ok_or_else(|| {
+                ServerError::InvalidArgument("Load 'pressure_pa' must be a finite number in Pa".to_string())
+            })?;
+            Some(p_pa)
+        } else {
+            None
+        };
+
+        let moment_val_opt = load_obj
+            .get("moment")
+            .or_else(|| load_obj.get("torque"))
+            .or_else(|| load_obj.get("moment_nm"))
+            .filter(|v| !v.is_null());
+
+        if has_face_selector {
+            let aabb_opt = load_obj
+                .get("face")
+                .and_then(|v| v.as_str())
+                .or_else(|| load_obj.get("face_id").and_then(|v| v.as_str()))
+                .and_then(parse_aabb_face);
+
+            if let Some(aabb_face) = aabb_opt {
+                if pressure_pa_opt.is_none() && moment_val_opt.is_none() {
+                    let f_raw = f_raw_opt.ok_or_else(|| {
+                        ServerError::InvalidArgument(
+                            "Each entry in 'loads' / 'applied_forces' must specify 'force' / 'force_vector' ([Fx, Fy, Fz] in N)".to_string(),
+                        )
+                    })?;
+                    let f_vec = f_raw.as_array().ok_or_else(|| {
+                        ServerError::InvalidArgument(
+                            "Load 'force' must be a 3-element array [Fx, Fy, Fz] in Newtons (N)".to_string(),
+                        )
+                    })?;
+                    let force = parse_finite_vec3(f_vec, "force")?;
+                    if let Some(idx) = explicit_idx {
+                        per_part_loads[idx].push(NeumannLoad::AabbFaceForce {
+                            face: aabb_face,
+                            tolerance: if tol_m > 0.0 { tol_m } else { 1e-4 },
+                            total_force: force,
+                        });
+                    } else {
+                        distribute_aabb_force_across_parts(
+                            &parts,
+                            &part_aabbs,
+                            &global_aabb,
+                            aabb_face,
+                            tol_m,
+                            force,
+                            &mut per_part_loads,
+                        )?;
+                    }
+                    loads_added = true;
+                    return Ok(());
+                }
+            }
+
+            let (idx, label, matched_faces, triangles) =
+                resolve_face_across_assembly(&parts, load_obj, explicit_idx, unit)?;
+            let mut applied_any = false;
+
+            if let Some(f_raw) = f_raw_opt.filter(|v| !v.is_null()) {
+                let f_vec = f_raw.as_array().ok_or_else(|| {
+                    ServerError::InvalidArgument(
+                        "Load 'force' must be a 3-element array [Fx, Fy, Fz] in Newtons (N)".to_string(),
+                    )
+                })?;
+                let force = parse_finite_vec3(f_vec, "force")?;
+                per_part_loads[idx].push(NeumannLoad::SurfaceTrianglesForce {
+                    face_name: Some(label.clone()),
+                    triangles: triangles.clone(),
+                    tolerance: tol_m,
+                    total_force: force,
+                });
+                loads_added = true;
+                applied_any = true;
+            }
+            if let Some(pressure_pa) = pressure_pa_opt {
+                per_part_loads[idx].push(NeumannLoad::SurfaceTrianglesPressure {
+                    face_name: Some(label.clone()),
+                    triangles: triangles.clone(),
+                    tolerance: tol_m,
+                    pressure_pa,
+                });
+                loads_added = true;
+                applied_any = true;
+            }
+            if let Some(m_val) = moment_val_opt {
+                let moment_nm = if let Some(m_arr) = m_val.as_array() {
+                    if m_arr.len() != 3 {
+                        return Err(ServerError::InvalidArgument(
+                            "Load 'moment' must be a 3-element array [Mx, My, Mz] in N*m or a scalar".to_string(),
+                        ));
+                    }
+                    parse_finite_vec3(m_arr, "moment")?
+                } else if let Some(m_scalar) = m_val.as_f64().filter(|v| v.is_finite()) {
+                    let axis = matched_faces
+                        .first()
+                        .map(|f| f.normal_or_axis)
+                        .unwrap_or([0.0, 0.0, 1.0]);
+                    [axis[0] * m_scalar, axis[1] * m_scalar, axis[2] * m_scalar]
+                } else {
+                    return Err(ServerError::InvalidArgument(
+                        "Load 'moment' must be a 3-element array [Mx, My, Mz] in N*m or a finite scalar".to_string(),
+                    ));
+                };
+                per_part_loads[idx].push(NeumannLoad::SurfaceTrianglesMoment {
+                    face_name: Some(label),
+                    triangles,
+                    tolerance: tol_m,
+                    moment_nm,
+                });
+                loads_added = true;
+                applied_any = true;
+            }
+            if !applied_any {
+                return Err(ServerError::InvalidArgument(
+                    "Each entry in 'loads' must specify 'force' ([Fx, Fy, Fz] in N), 'pressure' (in MPa), or 'moment' ([Mx, My, Mz] in N*m)".to_string(),
+                ));
+            }
+            return Ok(());
+        }
+
+        if pressure_pa_opt.is_some() || moment_val_opt.is_some() {
+            return Err(ServerError::InvalidArgument(
+                "Applying 'pressure' or 'moment' in 'loads' / 'applied_forces' requires a target face selector ('face', 'faces', 'face_id', or 'where')".to_string(),
+            ));
+        }
+
+        let f_raw = f_raw_opt.filter(|v| !v.is_null()).ok_or_else(|| {
+            ServerError::InvalidArgument(
+                "At least one applied force or pressure must be specified: each entry in 'applied_forces' must include 'force_vector' (or 'force') as [Fx, Fy, Fz] in Newtons (N)".to_string(),
+            )
+        })?;
+        let f_vec = f_raw.as_array().ok_or_else(|| {
+            ServerError::InvalidArgument(
+                "Load 'force_vector' / 'force' in 'applied_forces' must be a 3-element array [Fx, Fy, Fz] in Newtons (N)".to_string(),
+            )
+        })?;
+        let force = parse_finite_vec3(f_vec, "force_vector")?;
+
+        if let Some(pos_raw) = load_obj.get("position").filter(|v| !v.is_null()) {
+            let pos_val = pos_raw.as_array().ok_or_else(|| {
+                ServerError::InvalidArgument(
+                    "Invalid 'position' in 'applied_forces': expected a 3-element coordinate array [x, y, z]".to_string(),
+                )
+            })?;
+            let pos_coords = parse_finite_vec3(pos_val, "position")?;
+            let target_pos = [
+                pos_coords[0] * k_to_m,
+                pos_coords[1] * k_to_m,
+                pos_coords[2] * k_to_m,
+            ];
+            let (idx, tri) = find_closest_surface_triangle(&parts, explicit_idx, target_pos);
+            per_part_loads[idx].push(NeumannLoad::SurfaceTrianglesForce {
+                face_name: Some("point_load".to_string()),
+                triangles: vec![tri],
+                tolerance: if tol_m > 0.0 { tol_m } else { 5e-3 },
+                total_force: force,
+            });
+            loads_added = true;
+        } else if let Some(idx) = explicit_idx {
+            per_part_loads[idx].push(NeumannLoad::AabbFaceForce {
+                face: AabbFace::MaxX,
+                tolerance: 1e-4,
+                total_force: force,
+            });
+            loads_added = true;
+        } else {
+            distribute_aabb_force_across_parts(
+                &parts,
+                &part_aabbs,
+                &global_aabb,
+                AabbFace::MaxX,
+                tol_m,
+                force,
+                &mut per_part_loads,
+            )?;
+            loads_added = true;
+        }
+        Ok(())
+    };
+
+    if let Some(loads_val) = args.get("loads").filter(|v| !v.is_null()) {
+        let loads_list: Vec<&Value> = if let Some(arr) = loads_val.as_array() {
+            arr.iter().collect()
+        } else if loads_val.is_object() {
+            vec![loads_val]
+        } else {
+            return Err(ServerError::InvalidArgument(
+                "Invalid 'loads': expected a non-empty array of load objects or a single load object"
+                    .to_string(),
+            ));
+        };
+        for load_obj in loads_list {
+            process_load_obj(load_obj)?;
+        }
+    }
+    if let Some(af_val) = args.get("applied_forces").filter(|v| !v.is_null()) {
+        let arr = af_val.as_array().ok_or_else(|| {
+            ServerError::InvalidArgument(
+                "Invalid 'applied_forces': expected a non-empty array of load objects".to_string(),
+            )
+        })?;
+        for force_obj in arr {
+            process_load_obj(force_obj)?;
+        }
+    }
+    if let Some(single) = args.get("applied_force").filter(|v| !v.is_null()) {
+        process_load_obj(single)?;
+    }
+
+    if !loads_added {
+        if explicit_loads_key {
+            return Err(ServerError::InvalidArgument(
+                "At least one applied force or pressure must be specified in 'applied_forces' or 'loads'"
+                    .to_string(),
+            ));
+        }
+        distribute_aabb_force_across_parts(
+            &parts,
+            &part_aabbs,
+            &global_aabb,
+            AabbFace::MaxX,
+            1e-4,
+            [0.0, -1000.0, 0.0],
+            &mut per_part_loads,
+        )?;
+    }
+
+    // Parse tied_contacts
+    let mut tied_specs: Vec<TiedContactSpec> = Vec::new();
+    if let Some(tc_val) = args.get("tied_contacts").filter(|v| !v.is_null()) {
+        let tc_arr = tc_val.as_array().ok_or_else(|| {
+            ServerError::InvalidArgument(
+                "Invalid 'tied_contacts': expected an array of { part_a, face_a, part_b, face_b, tolerance? } objects"
+                    .to_string(),
+            )
+        })?;
+
+        for (i, item) in tc_arr.iter().enumerate() {
+            let obj = item.as_object().ok_or_else(|| {
+                ServerError::InvalidArgument(format!(
+                    "Invalid 'tied_contacts[{i}]': expected a JSON object"
+                ))
+            })?;
+
+            let part_a = obj
+                .get("part_a")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| {
+                    ServerError::InvalidArgument(format!(
+                        "Missing or invalid 'part_a' in 'tied_contacts[{i}]'"
+                    ))
+                })?;
+            let part_b = obj
+                .get("part_b")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| {
+                    ServerError::InvalidArgument(format!(
+                        "Missing or invalid 'part_b' in 'tied_contacts[{i}]'"
+                    ))
+                })?;
+
+            let &idx_a = part_id_to_idx.get(part_a).ok_or_else(|| {
+                ServerError::InvalidArgument(format!(
+                    "Invalid 'tied_contacts[{i}].part_a': '{part_a}' is not in 'part_ids'"
+                ))
+            })?;
+            let &idx_b = part_id_to_idx.get(part_b).ok_or_else(|| {
+                ServerError::InvalidArgument(format!(
+                    "Invalid 'tied_contacts[{i}].part_b': '{part_b}' is not in 'part_ids'"
+                ))
+            })?;
+            if idx_a == idx_b {
+                return Err(ServerError::InvalidArgument(format!(
+                    "Invalid 'tied_contacts[{i}]': cannot tie part '{part_a}' to itself"
+                )));
+            }
+
+            let resolve_tied_face =
+                |face_val_opt: Option<&Value>, mesh: &TriangleMesh, side: &str| -> Result<Vec<[[f64; 3]; 3]>, ServerError> {
+                    let Some(fv) = face_val_opt.filter(|v| !v.is_null()) else {
+                        return Ok(Vec::new());
+                    };
+                    if let Some(s) = fv.as_str() {
+                        if s.trim().is_empty() {
+                            return Err(ServerError::InvalidArgument(format!(
+                                "Invalid 'tied_contacts[{i}].{side}': face name cannot be empty"
+                            )));
+                        }
+                        if let Some(aabb_face) = parse_aabb_face(s) {
+                            let tris = extract_aabb_face_triangles(mesh, aabb_face);
+                            if tris.is_empty() {
+                                return Err(ServerError::InvalidArgument(format!(
+                                    "FACE_NOT_FOUND: No triangles on AABB face '{s}' for 'tied_contacts[{i}].{side}'"
+                                )));
+                            }
+                            return Ok(tris);
+                        }
+                    }
+                    let (_, _, tris) = resolve_face_triangles_and_info(mesh, fv, unit)?;
+                    Ok(tris)
+                };
+
+            let face_a_triangles =
+                resolve_tied_face(obj.get("face_a"), &parts[idx_a].mesh, "face_a")?;
+            let face_b_triangles =
+                resolve_tied_face(obj.get("face_b"), &parts[idx_b].mesh, "face_b")?;
+
+            let tolerance_m = match obj.get("tolerance").filter(|v| !v.is_null()) {
+                Some(t_val) => {
+                    let t = t_val.as_f64().filter(|v| v.is_finite() && *v > 0.0).ok_or_else(|| {
+                        ServerError::InvalidArgument(format!(
+                            "Invalid 'tolerance' in 'tied_contacts[{i}]': must be a positive finite number"
+                        ))
+                    })?;
+                    t * k_to_m
+                }
+                None => 0.0,
+            };
+
+            tied_specs.push(TiedContactSpec {
+                part_a: part_a.to_string(),
+                face_a_triangles,
+                part_b: part_b.to_string(),
+                face_b_triangles,
+                tolerance_m,
+            });
+        }
+    }
+
+    let assembly_inputs: Vec<AssemblyPartInput> = parts
+        .iter()
+        .enumerate()
+        .map(|(i, p)| AssemblyPartInput {
+            part_id: p.id.clone(),
+            surface_mesh: p.mesh.clone(),
+            material: p.material.clone(),
+            fixed_conditions: std::mem::take(&mut per_part_fixed[i]),
+            load_conditions: std::mem::take(&mut per_part_loads[i]),
+        })
+        .collect();
+
+    let assembly_opts = AssemblyFeaOptions {
+        density,
+        element_order,
+        accuracy_mode: effective_accuracy,
+        ..AssemblyFeaOptions::default()
+    };
+
+    let mut report = solve_multi_part_static_fea(&assembly_inputs, &tied_specs, Some(assembly_opts))?;
+
+    // Populate FeaCache for each part (so get_fea_heatmap_image works on any part)
+    // and build a combined GUI stress preview mesh.
+    let mut combined_vertices = Vec::new();
+    let mut combined_indices = Vec::new();
+    let mut combined_stresses = Vec::new();
+
+    for pr in &mut report.per_part_results {
+        maybe_append_tet4_warning(&mut pr.report, element_order);
+        let part_rev = state.parts.get(&pr.part_id).map(|p| p.revision).unwrap_or(0);
+        let v_offset = combined_vertices.len() as u32;
+        for node in &pr.tet_mesh.nodes {
+            combined_vertices.push(Vertex::new(node.position, [0.0, 1.0, 0.0]));
+        }
+        for [a, b, c] in pr.tet_mesh.extract_surface_triangles() {
+            combined_indices.push([v_offset + a as u32, v_offset + b as u32, v_offset + c as u32]);
+        }
+        combined_stresses.extend_from_slice(&pr.report.normalized_stresses);
+
+        state.fea.record(
+            &pr.part_id,
+            part_rev,
+            fea_case_opt.as_deref(),
+            pr.report.clone(),
+            pr.tet_mesh.clone(),
+        );
+    }
+
+    let combined_mesh = TriangleMesh::new(combined_vertices, combined_indices);
+    state.send_gui_fea(&combined_mesh, &combined_stresses);
+
+    let per_part_json: Vec<Value> = report
+        .per_part_results
+        .iter()
+        .map(|pr| {
+            json!({
+                "part_id": pr.part_id,
+                "max_von_mises_mpa": pr.max_von_mises_mpa,
+                "max_stress_excluding_constraint_zone_mpa": pr.max_stress_excluding_constraint_zone_mpa,
+                "max_displacement_mm": pr.max_displacement_mm,
+                "yield_strength_mpa": pr.yield_strength_mpa,
+                "safety_factor": pr.safety_factor,
+                "verdict": pr.verdict,
+                "reaction_force": pr.reaction_force,
+                "interface_force_n": pr.interface_force_n,
+                "node_count": pr.node_count,
+                "element_count": pr.element_count,
+                "confidence": pr.report.confidence,
+                "diagnostics": pr.report.diagnostics,
+            })
+        })
+        .collect();
+
+    Ok(json!({
+        "mode": "multi_part",
+        "part_ids": report.part_ids,
+        "per_part_results": per_part_json,
+        "max_von_mises_mpa": report.max_von_mises_mpa,
+        "max_displacement_mm": report.max_displacement_mm,
+        "min_safety_factor": report.min_safety_factor,
+        "safety_factor": report.min_safety_factor,
+        "status": report.verdict,
+        "verdict": report.verdict,
+        "diagnostics": report.diagnostics,
+        "element_order": report.diagnostics.element_order,
+        "accuracy_mode": effective_accuracy,
+        "node_count": report.diagnostics.total_nodes,
+        "element_count": report.diagnostics.total_elements,
+        "computation_time_ms": report.computation_time_ms,
+        "fea_case": fea_case_opt,
+        "length_unit": unit.as_str(),
+        "units": unit.units_metadata(),
+    }))
 }
 
 /// 36. `run_fea_from_simulation` (P3-T7): Automatically extracts connected joint reaction forces,
@@ -1083,50 +2199,8 @@ pub fn run_fea_from_simulation(args: &Value, state: &mut EngineState) -> Result<
     };
 
     let accuracy_mode_opt = parse_accuracy_mode(args.get("accuracy_mode"))?;
-
-    // Default to Quadratic TET10 (element_order = 2) for simulation-driven structural bending/inertial relief
-    // unless explicitly overridden by the caller (e.g. element_order = 1 for fast linear TET4).
-    let element_order = match args.get("element_order") {
-        None | Some(Value::Null) => mcp_cad_fea::ElementOrder::Quadratic,
-        Some(v) => {
-            if let Some(n) = v.as_u64() {
-                match n {
-                    1 => mcp_cad_fea::ElementOrder::Linear,
-                    2 => mcp_cad_fea::ElementOrder::Quadratic,
-                    other => {
-                        return Err(ServerError::InvalidArgument(format!(
-                            "Invalid 'element_order' value {other}: expected 1 (linear TET4) or 2 (quadratic TET10)"
-                        )))
-                    }
-                }
-            } else if let Some(f) = v.as_f64() {
-                if (f - 1.0).abs() < 1e-9 {
-                    mcp_cad_fea::ElementOrder::Linear
-                } else if (f - 2.0).abs() < 1e-9 {
-                    mcp_cad_fea::ElementOrder::Quadratic
-                } else {
-                    return Err(ServerError::InvalidArgument(format!(
-                        "Invalid 'element_order' value {f}: expected 1 (linear TET4) or 2 (quadratic TET10)"
-                    )));
-                }
-            } else if let Some(s) = v.as_str() {
-                match s.trim().to_ascii_lowercase().as_str() {
-                    "1" | "tet4" | "linear" => mcp_cad_fea::ElementOrder::Linear,
-                    "2" | "tet10" | "quadratic" => mcp_cad_fea::ElementOrder::Quadratic,
-                    other => {
-                        return Err(ServerError::InvalidArgument(format!(
-                            "Invalid 'element_order' value '{other}': expected 1 (linear TET4) or 2 (quadratic TET10)"
-                        )))
-                    }
-                }
-            } else {
-                return Err(ServerError::InvalidArgument(
-                    "Invalid 'element_order': expected 1 (linear TET4) or 2 (quadratic TET10)"
-                        .to_string(),
-                ));
-            }
-        }
-    };
+    let effective_accuracy = accuracy_mode_opt.unwrap_or(mcp_cad_fea::AccuracyMode::Standard);
+    let element_order = parse_element_order(args.get("element_order"), effective_accuracy)?;
 
     let density = match args.get("mesh_density") {
         None | Some(Value::Null) => MeshDensity::Medium,
@@ -1178,7 +2252,6 @@ pub fn run_fea_from_simulation(args: &Value, state: &mut EngineState) -> Result<
         .and_then(|v| v.as_str())
         .map(|s| s.to_string());
 
-    let effective_accuracy = accuracy_mode_opt.unwrap_or(mcp_cad_fea::AccuracyMode::Fast);
     let sim_aabb_diag = {
         let d = part.mesh.bounding_box().dimensions();
         (d[0] * d[0] + d[1] * d[1] + d[2] * d[2]).sqrt().max(1e-3)
@@ -1202,9 +2275,7 @@ pub fn run_fea_from_simulation(args: &Value, state: &mut EngineState) -> Result<
         };
         let last_source_cell: std::cell::RefCell<Option<mcp_cad_fea::FeaSimulationSource>> =
             std::cell::RefCell::new(None);
-        let (rep, mesh, study_rep) = if accuracy_mode_opt.is_some()
-            && effective_accuracy != mcp_cad_fea::AccuracyMode::Fast
-        {
+        let (rep, mesh, study_rep) = if effective_accuracy != mcp_cad_fea::AccuracyMode::Fast {
             mcp_cad_fea::run_fea_with_convergence_with_accuracy(
                 part_id,
                 &surface_mesh,
@@ -1260,8 +2331,8 @@ pub fn run_fea_from_simulation(args: &Value, state: &mut EngineState) -> Result<
         })?;
         (rep, mesh, Some(study_rep), src)
     } else {
-        let tet_mesh = match accuracy_mode_opt {
-            Some(mcp_cad_fea::AccuracyMode::Standard) | Some(mcp_cad_fea::AccuracyMode::High) => {
+        let tet_mesh = match effective_accuracy {
+            mcp_cad_fea::AccuracyMode::Standard | mcp_cad_fea::AccuracyMode::High => {
                 let mut opts = mcp_cad_fea::ConformingMeshOptions::for_accuracy_mode(
                     effective_accuracy,
                     density,
@@ -1270,7 +2341,7 @@ pub fn run_fea_from_simulation(args: &Value, state: &mut EngineState) -> Result<
                 opts.refinement.zones.extend(joint_refinement_zones.clone());
                 TetrahedralMesh::from_mesh_conforming(&part.mesh, &opts)?
             }
-            None | Some(mcp_cad_fea::AccuracyMode::Fast) => {
+            mcp_cad_fea::AccuracyMode::Fast => {
                 let base_tet_mesh = TetrahedralMesh::from_mesh(&part.mesh, density)?;
                 if base_tet_mesh.is_empty() {
                     return Err(ServerError::Internal(
@@ -1305,6 +2376,7 @@ pub fn run_fea_from_simulation(args: &Value, state: &mut EngineState) -> Result<
     let is_boundary_conforming = tet_mesh.is_boundary_conforming();
 
     report = report.with_source(sim_source.clone());
+    maybe_append_tet4_warning(&mut report, element_order);
 
     // Send FEA heatmap mesh and normalized stresses to interactive GUI
     let surface_tris = tet_mesh.extract_surface_triangles();
@@ -1389,11 +2461,34 @@ pub fn get_fea_heatmap_image(args: &Value, state: &mut EngineState) -> Result<Va
     let part_id = args
         .get("part_id")
         .and_then(|v| v.as_str())
-        .ok_or_else(|| ServerError::InvalidArgument("Missing required argument 'part_id'".to_string()))?;
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| {
+            ServerError::InvalidArgument("Missing required argument 'part_id'".to_string())
+        })?;
+
+    let unit = state.resolve_length_unit(args)?;
+    let k_to_m = unit.to_meters_factor();
+    let (width, height) = crate::path_safety::validate_render_dimensions(args, 800, 600)?;
+    let (mut options, preset) = crate::tools::render::parse_viewport_render_options(
+        args,
+        mcp_cad_viewer::DebugRenderMode::None,
+        k_to_m,
+    )?;
 
     // Check if report exists; if not, run default FEA analysis first
     if !state.fea.has_heatmap_data(part_id) {
         run_fea_analysis(args, state)?;
+    }
+
+    if options.show_annotations {
+        options.annotations = crate::tools::render::collect_fea_annotations(state, part_id);
+        options
+            .annotations
+            .extend(crate::tools::render::collect_physics_annotations(
+                state,
+                Some(part_id),
+            ));
     }
 
     let report = state
@@ -1407,9 +2502,6 @@ pub fn get_fea_heatmap_image(args: &Value, state: &mut EngineState) -> Result<Va
         .meshes
         .get(part_id)
         .ok_or_else(|| ServerError::PartNotFound(part_id.to_string()))?;
-
-    let preset = parse_camera_preset(args.get("camera_preset").and_then(|v| v.as_str()));
-    let (width, height) = crate::path_safety::validate_render_dimensions(args, 800, 600)?;
 
     // Construct external boundary surface mesh corresponding 1:1 to tet_mesh nodes
     let surface_tris = tet_mesh.extract_surface_triangles();
@@ -1426,10 +2518,10 @@ pub fn get_fea_heatmap_image(args: &Value, state: &mut EngineState) -> Result<Va
 
     let image_base64 = state
         .offscreen_renderer
-        .render_fea_heatmap_base64(
+        .render_fea_heatmap_base64_with_options(
             &tet_surface_mesh,
             &report.normalized_stresses,
-            preset,
+            &options,
             width,
             height,
         )?;
@@ -1449,11 +2541,21 @@ pub fn get_fea_heatmap_image(args: &Value, state: &mut EngineState) -> Result<Va
         ]
     });
 
-    let unit = state.length_unit;
+    let layout_str = match options.layout {
+        mcp_cad_viewer::offscreen::ViewportLayoutMode::Single => "single",
+        mcp_cad_viewer::offscreen::ViewportLayoutMode::Multiview2x2 => "multiview_2x2",
+    };
 
     Ok(json!({
         "image_base64": image_base64,
         "colormap_legend": legend,
+        "camera_preset": format!("{preset:?}"),
+        "layout": layout_str,
+        "clip_plane_applied": options.clip_plane.is_some(),
+        "show_annotations": options.show_annotations,
+        "annotations_count": options.annotations.len(),
+        "width": width,
+        "height": height,
         "length_unit": unit.as_str(),
         "units": unit.units_metadata(),
     }))
@@ -1790,8 +2892,29 @@ mod tests {
         )
         .unwrap();
 
-        // 1. Default element_order = 1 (TET4) on Medium mesh
+        // 1. Explicit element_order = 1 (TET4) on Medium mesh emits TET4_SHEAR_LOCKING_RISK warning
         let res_tet4 = run_fea_analysis(
+            &json!({
+                "part_id": "beam_p3t4",
+                "fixed_faces": ["min_x"],
+                "applied_forces": [{"face_id": "max_x", "force_vector": [0.0, -1000.0, 0.0]}],
+                "mesh_density": "medium",
+                "element_order": 1
+            }),
+            &mut state,
+        )
+        .expect("TET4 run_fea_analysis must succeed");
+        assert_eq!(res_tet4["element_order"], 1);
+        let tet4_warnings = res_tet4["warnings"].as_array().expect("warnings array");
+        assert!(
+            tet4_warnings
+                .iter()
+                .any(|w| w.as_str().unwrap_or("").contains("TET4_SHEAR_LOCKING_RISK")),
+            "Linear TET4 run must include TET4_SHEAR_LOCKING_RISK warning: {tet4_warnings:?}"
+        );
+
+        // 2. Omitted accuracy_mode & element_order defaults to accuracy_mode='standard' + TET10 (element_order=2)
+        let res_tet10 = run_fea_analysis(
             &json!({
                 "part_id": "beam_p3t4",
                 "fixed_faces": ["min_x"],
@@ -1800,22 +2923,16 @@ mod tests {
             }),
             &mut state,
         )
-        .expect("TET4 run_fea_analysis must succeed");
-        assert_eq!(res_tet4["element_order"], 1);
-
-        // 2. Quadratic element_order = 2 (TET10) on Medium mesh
-        let res_tet10 = run_fea_analysis(
-            &json!({
-                "part_id": "beam_p3t4",
-                "fixed_faces": ["min_x"],
-                "applied_forces": [{"face_id": "max_x", "force_vector": [0.0, -1000.0, 0.0]}],
-                "mesh_density": "medium",
-                "element_order": 2
-            }),
-            &mut state,
-        )
-        .expect("TET10 run_fea_analysis must succeed");
+        .expect("Default TET10 run_fea_analysis must succeed");
+        assert_eq!(res_tet10["accuracy_mode"], "standard");
         assert_eq!(res_tet10["element_order"], 2);
+        let tet10_warnings = res_tet10["warnings"].as_array().expect("warnings array");
+        assert!(
+            !tet10_warnings
+                .iter()
+                .any(|w| w.as_str().unwrap_or("").contains("TET4_SHEAR_LOCKING_RISK")),
+            "TET10 default run must not emit TET4_SHEAR_LOCKING_RISK warning: {tet10_warnings:?}"
+        );
         assert!(
             res_tet10["node_count"].as_u64().unwrap() > res_tet4["node_count"].as_u64().unwrap(),
             "TET10 mesh must have mid-edge nodes (> TET4 node_count)"
@@ -2131,6 +3248,330 @@ mod tests {
         );
         assert!(parse_accuracy_mode(Some(&json!("ultra"))).is_err());
         assert!(parse_accuracy_mode(Some(&json!(2))).is_err());
+    }
+
+    #[test]
+    fn test_opt06_fast_mode_defaults_to_tet4_with_warning() {
+        let mut state = EngineState::new().expect("EngineState init");
+        create_part(
+            &json!({
+                "part_id": "beam_opt06",
+                "name": "BeamOpt06",
+                "material": "steel_structural_aisi1020"
+            }),
+            &mut state,
+        )
+        .unwrap();
+        add_feature_primitive(
+            &json!({
+                "part_id": "beam_opt06",
+                "primitive_type": "box",
+                "width": 100.0,
+                "height": 20.0,
+                "depth": 20.0
+            }),
+            &mut state,
+        )
+        .unwrap();
+
+        let res_fast = run_fea_analysis(
+            &json!({
+                "part_id": "beam_opt06",
+                "fixed_faces": ["min_x"],
+                "applied_forces": [{"face_id": "max_x", "force_vector": [0.0, -500.0, 0.0]}],
+                "accuracy_mode": "fast"
+            }),
+            &mut state,
+        )
+        .expect("accuracy_mode='fast' must succeed");
+
+        assert_eq!(res_fast["accuracy_mode"], "fast");
+        assert_eq!(res_fast["element_order"], 1);
+        let warnings = res_fast["warnings"].as_array().expect("warnings array");
+        assert!(
+            warnings
+                .iter()
+                .any(|w| w.as_str().unwrap_or("").contains("TET4_SHEAR_LOCKING_RISK")),
+            "accuracy_mode='fast' must emit TET4_SHEAR_LOCKING_RISK warning: {warnings:?}"
+        );
+    }
+
+    #[test]
+    fn test_p5_t138_parse_camera_preset_strict_and_heatmap_validation() {
+        assert_eq!(parse_camera_preset_strict(None).unwrap(), CameraPreset::Isometric);
+        assert_eq!(parse_camera_preset_strict(Some(&Value::Null)).unwrap(), CameraPreset::Isometric);
+        assert_eq!(parse_camera_preset_strict(Some(&json!("isometric"))).unwrap(), CameraPreset::Isometric);
+        assert_eq!(parse_camera_preset_strict(Some(&json!(" ISO "))).unwrap(), CameraPreset::Isometric);
+        assert_eq!(parse_camera_preset_strict(Some(&json!("front"))).unwrap(), CameraPreset::Front);
+        assert_eq!(parse_camera_preset_strict(Some(&json!("back"))).unwrap(), CameraPreset::Back);
+        assert_eq!(parse_camera_preset_strict(Some(&json!("left"))).unwrap(), CameraPreset::Left);
+        assert_eq!(parse_camera_preset_strict(Some(&json!("top"))).unwrap(), CameraPreset::Top);
+        assert_eq!(parse_camera_preset_strict(Some(&json!("bottom"))).unwrap(), CameraPreset::Bottom);
+        assert_eq!(parse_camera_preset_strict(Some(&json!("right"))).unwrap(), CameraPreset::Right);
+        assert_eq!(parse_camera_preset_strict(Some(&json!("side"))).unwrap(), CameraPreset::Right);
+
+        assert_eq!(parse_camera_preset(Some("back")), CameraPreset::Back);
+        assert_eq!(parse_camera_preset(Some("LEFT")), CameraPreset::Left);
+        assert_eq!(parse_camera_preset(Some("bottom")), CameraPreset::Bottom);
+
+        for bad in [json!(123), json!(true), json!(""), json!("   "), json!("diagonal")] {
+            let err = parse_camera_preset_strict(Some(&bad)).expect_err("Invalid camera_preset must fail");
+            let body = err.to_error_body();
+            assert_eq!(body.code, "INVALID_ARGUMENT");
+            assert_eq!(body.param.as_deref(), Some("camera_preset"));
+        }
+
+        let mut state = EngineState::new().expect("EngineState init");
+        let err = get_fea_heatmap_image(
+            &json!({
+                "part_id": "any_part",
+                "camera_preset": "diagonal"
+            }),
+            &mut state,
+        )
+        .expect_err("get_fea_heatmap_image must reject invalid camera_preset");
+        assert_eq!(err.to_error_body().code, "INVALID_ARGUMENT");
+    }
+
+    #[test]
+    fn test_opt10_get_fea_heatmap_image_multiview_clip_orbit_and_annotations() {
+        use base64::Engine;
+        let mut state = EngineState::new().expect("EngineState init");
+        create_part(
+            &json!({
+                "part_id": "beam_opt10",
+                "name": "BeamOpt10",
+                "material": "steel_structural_aisi1020"
+            }),
+            &mut state,
+        )
+        .unwrap();
+        add_feature_primitive(
+            &json!({
+                "part_id": "beam_opt10",
+                "primitive_type": "box",
+                "width": 100.0,
+                "height": 20.0,
+                "depth": 20.0
+            }),
+            &mut state,
+        )
+        .unwrap();
+
+        run_fea_analysis(
+            &json!({
+                "part_id": "beam_opt10",
+                "fixed_faces": ["min_x"],
+                "applied_forces": [{"face_id": "max_x", "force_vector": [0.0, -500.0, 0.0]}],
+                "accuracy_mode": "fast"
+            }),
+            &mut state,
+        )
+        .unwrap();
+
+        // 1. multiview_2x2 + clip_plane + show_annotations
+        let mv = get_fea_heatmap_image(
+            &json!({
+                "part_id": "beam_opt10",
+                "layout": "multiview_2x2",
+                "clip_plane": "mid_z",
+                "show_annotations": true,
+                "width": 240,
+                "height": 180
+            }),
+            &mut state,
+        )
+        .expect("OPT-10 FEA multiview + clip + annotations must succeed");
+        assert_eq!(mv["layout"], "multiview_2x2");
+        assert_eq!(mv["clip_plane_applied"], true);
+        assert_eq!(mv["show_annotations"], true);
+        assert!(mv["annotations_count"].as_u64().unwrap_or(0) >= 1);
+        let bytes = base64::prelude::BASE64_STANDARD
+            .decode(mv["image_base64"].as_str().unwrap())
+            .unwrap();
+        assert_eq!(&bytes[0..8], &[0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A]);
+        let png_w = u32::from_be_bytes(bytes[16..20].try_into().unwrap());
+        let png_h = u32::from_be_bytes(bytes[20..24].try_into().unwrap());
+        assert_eq!((png_w, png_h), (240, 180));
+
+        // 2. camera_orbit + bottom preset
+        let orbit_ok = get_fea_heatmap_image(
+            &json!({
+                "part_id": "beam_opt10",
+                "camera_orbit": { "azimuth_deg": 45.0, "elevation_deg": -25.0, "zoom": 1.1 },
+                "width": 120,
+                "height": 90
+            }),
+            &mut state,
+        )
+        .expect("OPT-10 FEA camera_orbit must succeed");
+        assert_eq!(orbit_ok["layout"], "single");
+
+        let bottom_ok = get_fea_heatmap_image(
+            &json!({
+                "part_id": "beam_opt10",
+                "camera_preset": "bottom",
+                "width": 120,
+                "height": 90
+            }),
+            &mut state,
+        )
+        .expect("OPT-10 FEA bottom preset must succeed");
+        assert_eq!(bottom_ok["camera_preset"], "Bottom");
+
+        // 3. Invalid OPT-10 args fail with INVALID_ARGUMENT
+        for (bad_args, param) in [
+            (json!({ "part_id": "beam_opt10", "layout": "grid" }), "layout"),
+            (json!({ "part_id": "beam_opt10", "clip_plane": { "origin": [0.0, 0.0, 0.0], "normal": [0.0, 0.0, 0.0] } }), "clip_plane"),
+            (json!({ "part_id": "beam_opt10", "show_annotations": "true" }), "show_annotations"),
+            (json!({ "part_id": "beam_opt10", "camera_target": [0.0, 0.0, 0.0] }), "camera_target"),
+        ] {
+            let err = get_fea_heatmap_image(&bad_args, &mut state)
+                .expect_err("Invalid OPT-10 FEA arg must fail");
+            let body = err.to_error_body();
+            assert_eq!(body.code, "INVALID_ARGUMENT");
+            assert_eq!(body.param.as_deref(), Some(param));
+        }
+    }
+
+    #[test]
+    fn test_opt14_run_fea_analysis_multi_part_tied_contacts_and_heatmap() {
+        use base64::Engine;
+        let mut state = EngineState::new().expect("EngineState init");
+
+        // Two-part tied cantilever: part_a [0..50mm], part_b [50..100mm], cross-section 20x20mm
+        create_part(
+            &json!({
+                "part_id": "support_opt14",
+                "name": "SupportOpt14",
+                "material": "steel_structural_aisi1020"
+            }),
+            &mut state,
+        )
+        .unwrap();
+        add_feature_primitive(
+            &json!({
+                "part_id": "support_opt14",
+                "primitive_type": "box",
+                "params": { "width": 50.0, "height": 20.0, "depth": 20.0, "position": [25.0, 0.0, 0.0] }
+            }),
+            &mut state,
+        )
+        .unwrap();
+
+        create_part(
+            &json!({
+                "part_id": "arm_opt14",
+                "name": "ArmOpt14",
+                "material": "steel_structural_aisi1020"
+            }),
+            &mut state,
+        )
+        .unwrap();
+        add_feature_primitive(
+            &json!({
+                "part_id": "arm_opt14",
+                "primitive_type": "box",
+                "params": { "width": 50.0, "height": 20.0, "depth": 20.0, "position": [75.0, 0.0, 0.0] }
+            }),
+            &mut state,
+        )
+        .unwrap();
+
+        // 1. Explicit tied_contacts with part-qualified fixed/loads
+        let res = run_fea_analysis(
+            &json!({
+                "part_ids": ["support_opt14", "arm_opt14"],
+                "tied_contacts": [
+                    {
+                        "part_a": "support_opt14",
+                        "face_a": "max_x",
+                        "part_b": "arm_opt14",
+                        "face_b": "min_x",
+                        "tolerance": 0.5
+                    }
+                ],
+                "fixed": [{ "part_id": "support_opt14", "face": "min_x" }],
+                "loads": [{ "part_id": "arm_opt14", "face": "max_x", "force": [0.0, -1000.0, 0.0] }],
+                "mesh_density": "coarse",
+                "element_order": 2
+            }),
+            &mut state,
+        )
+        .expect("Multi-part run_fea_analysis with tied_contacts must succeed");
+
+        assert_eq!(res["mode"], "multi_part");
+        assert_eq!(res["part_ids"], json!(["support_opt14", "arm_opt14"]));
+        assert_eq!(res["verdict"], "PASS");
+        let per_part = res["per_part_results"].as_array().unwrap();
+        assert_eq!(per_part.len(), 2);
+
+        let diag = &res["diagnostics"];
+        assert!(diag["tied_node_pairs"].as_u64().unwrap() >= 9);
+        assert!(
+            diag["equilibrium_error_pct"].as_f64().unwrap() < 1e-3,
+            "Global equilibrium error must be < 0.001%, got {}",
+            diag["equilibrium_error_pct"]
+        );
+        assert!(per_part[0]["max_von_mises_mpa"].as_f64().unwrap() > 10.0);
+        assert!((per_part[0]["reaction_force"][1].as_f64().unwrap() - 1000.0).abs() < 1e-2);
+        assert!(res["max_displacement_mm"].as_f64().unwrap() > 0.05);
+
+        // Verify FeaCache was populated for BOTH parts so get_fea_heatmap_image works on either
+        for pid in ["support_opt14", "arm_opt14"] {
+            let hm = get_fea_heatmap_image(
+                &json!({ "part_id": pid, "width": 120, "height": 90 }),
+                &mut state,
+            )
+            .expect("get_fea_heatmap_image must succeed on each part in assembly");
+            let bytes = base64::prelude::BASE64_STANDARD
+                .decode(hm["image_base64"].as_str().unwrap())
+                .unwrap();
+            assert_eq!(&bytes[0..8], &[0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A]);
+        }
+
+        // 2. Omitted tied_contacts triggers auto-detection, and global AABB fixed_faces/loads work
+        let res_auto = run_fea_analysis(
+            &json!({
+                "part_ids": ["support_opt14", "arm_opt14"],
+                "fixed_faces": ["min_x"],
+                "loads": [{ "face": "max_x", "force": [0.0, -500.0, 0.0] }],
+                "accuracy_mode": "fast"
+            }),
+            &mut state,
+        )
+        .expect("Multi-part run_fea_analysis with auto-detected tied contact must succeed");
+        assert_eq!(res_auto["mode"], "multi_part");
+        assert!(res_auto["diagnostics"]["tied_node_pairs"].as_u64().unwrap() > 0);
+        assert_eq!(res_auto["diagnostics"]["interfaces"][0]["auto_detected"], true);
+        assert!(res_auto["diagnostics"]["equilibrium_error_pct"].as_f64().unwrap() < 1e-3);
+
+        // 3. Strict validation error checks
+        for bad_args in [
+            json!({
+                "part_id": "support_opt14",
+                "part_ids": ["support_opt14", "arm_opt14"],
+                "fixed_faces": ["min_x"]
+            }),
+            json!({
+                "part_ids": [],
+                "fixed_faces": ["min_x"]
+            }),
+            json!({
+                "part_ids": ["support_opt14", "arm_opt14"],
+                "tied_contacts": [{ "part_a": "support_opt14", "part_b": "unknown_part" }],
+                "fixed_faces": ["min_x"]
+            }),
+            json!({
+                "part_ids": ["support_opt14", "arm_opt14"],
+                "tied_contacts": [{ "part_a": "support_opt14", "part_b": "arm_opt14", "tolerance": -1.0 }],
+                "fixed_faces": ["min_x"]
+            }),
+        ] {
+            let err = run_fea_analysis(&bad_args, &mut state)
+                .expect_err("Invalid multi-part FEA args must fail");
+            assert_eq!(err.to_error_body().code, "INVALID_ARGUMENT");
+        }
     }
 }
 

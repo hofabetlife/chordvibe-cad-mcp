@@ -17,14 +17,20 @@ pub const OPENGL_TO_WGPU_MATRIX: Matrix4<f32> = Matrix4::new(
 /// Standard camera viewpoint presets used in CAD and engineering systems.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum CameraPreset {
-    /// Axonometric / isometric 3D view (35.26° elevation, 45° azimuth).
+    /// Axonometric / isometric 3D view (35.26° elevation, 45° azimuth in Z-up from +X/-Y/+Z).
     Isometric,
-    /// Front elevation view looking towards -Z.
+    /// Front elevation view from -Y looking towards +Y (+X right, +Z up).
     Front,
-    /// Top plan view looking downwards towards -Y.
-    Top,
-    /// Right side view looking towards -X.
+    /// Back elevation view from +Y looking towards -Y (-X right, +Z up).
+    Back,
+    /// Left side view from -X looking towards +X (-Y right, +Z up).
+    Left,
+    /// Right side view from +X looking towards -X (+Y right, +Z up).
     Right,
+    /// Top plan view from +Z looking downwards towards -Z (+X right, +Y up).
+    Top,
+    /// Bottom view from -Z looking upwards towards +Z (+X right, -Y up).
+    Bottom,
 }
 
 /// Projection mode used by the camera.
@@ -44,9 +50,9 @@ pub struct OrbitCamera {
     pub target: [f32; 3],
     /// Distance from the camera eye to the target.
     pub distance: f32,
-    /// Azimuth angle (yaw) in radians around the Y axis.
+    /// Azimuth angle (yaw) in radians around the Z axis (`0` = Front `-Y`, `+PI/2` = Right `+X`).
     pub yaw: f32,
-    /// Elevation angle (pitch) in radians above/below the horizontal plane.
+    /// Elevation angle (pitch) in radians above/below the XY horizontal plane (`+PI/2` = Top `+Z`).
     pub pitch: f32,
     /// Vertical Field of View (FOV) in radians.
     pub fov_y: f32,
@@ -120,6 +126,60 @@ impl OrbitCamera {
         cam
     }
 
+    /// Creates an orbit camera from spherical azimuth and elevation angles in degrees.
+    pub fn from_azimuth_elevation(
+        target: [f32; 3],
+        distance: f32,
+        aspect: f32,
+        azimuth_deg: f32,
+        elevation_deg: f32,
+    ) -> Self {
+        let dist = distance.max(0.001);
+        let yaw = azimuth_deg.to_radians();
+        let pitch = elevation_deg.clamp(-90.0, 90.0).to_radians();
+        let z_near = (dist * 0.005).clamp(0.0001, 0.5);
+        let z_far = (dist * 100.0).max(10000.0);
+        Self::new(
+            target,
+            dist,
+            yaw,
+            pitch,
+            45.0f32.to_radians(),
+            aspect,
+            z_near,
+            z_far,
+        )
+    }
+
+    /// Creates an orbit camera positioned at `eye` looking towards `target`.
+    pub fn from_eye_target(eye: [f32; 3], target: [f32; 3], aspect: f32) -> Self {
+        let dx = eye[0] - target[0];
+        let dy = eye[1] - target[1];
+        let dz = eye[2] - target[2];
+        let raw_dist = (dx * dx + dy * dy + dz * dz).sqrt();
+        if !raw_dist.is_finite() || raw_dist < 1e-6 {
+            return Self::from_preset(CameraPreset::Front, target, 0.001, aspect);
+        }
+        let pitch = (dz / raw_dist).clamp(-1.0, 1.0).asin();
+        let yaw = if dx.hypot(dy) < 1e-6 {
+            0.0
+        } else {
+            dx.atan2(-dy)
+        };
+        let z_near = (raw_dist * 0.005).clamp(0.0001, 0.5);
+        let z_far = (raw_dist * 100.0).max(10000.0);
+        Self::new(
+            target,
+            raw_dist,
+            yaw,
+            pitch,
+            45.0f32.to_radians(),
+            aspect,
+            z_near,
+            z_far,
+        )
+    }
+
     /// Sets the camera yaw and pitch angles to match the specified CAD preset.
     pub fn apply_preset(&mut self, preset: CameraPreset) {
         match preset {
@@ -131,18 +191,30 @@ impl OrbitCamera {
                 self.yaw = 0.0;
                 self.pitch = 0.0;
             }
-            CameraPreset::Top => {
-                self.yaw = 0.0;
-                self.pitch = PI / 2.0;
+            CameraPreset::Back => {
+                self.yaw = PI;
+                self.pitch = 0.0;
+            }
+            CameraPreset::Left => {
+                self.yaw = -PI / 2.0;
+                self.pitch = 0.0;
             }
             CameraPreset::Right => {
                 self.yaw = PI / 2.0;
                 self.pitch = 0.0;
             }
+            CameraPreset::Top => {
+                self.yaw = 0.0;
+                self.pitch = PI / 2.0;
+            }
+            CameraPreset::Bottom => {
+                self.yaw = 0.0;
+                self.pitch = -PI / 2.0;
+            }
         }
     }
 
-    /// Computes the camera eye position in 3D world space.
+    /// Computes the camera eye position in 3D world space (Z-up: +X right, -Y front, +Z up).
     pub fn eye_position(&self) -> [f32; 3] {
         let cos_p = self.pitch.cos();
         let sin_p = self.pitch.sin();
@@ -151,20 +223,20 @@ impl OrbitCamera {
 
         [
             self.target[0] + self.distance * cos_p * sin_y,
-            self.target[1] + self.distance * sin_p,
-            self.target[2] + self.distance * cos_p * cos_y,
+            self.target[1] - self.distance * cos_p * cos_y,
+            self.target[2] + self.distance * sin_p,
         ]
     }
 
-    /// Computes the camera Up vector in 3D world space.
+    /// Computes the camera Up vector in 3D Z-up world space.
     pub fn up_vector(&self) -> Vector3<f32> {
-        // If looking almost straight down or up along the Y axis, flip Up to Z
+        // If looking almost straight down or up along the Z axis, orient Up in the XY plane
         if self.pitch >= (PI / 2.0 - 1e-4) {
-            Vector3::new(0.0, 0.0, -1.0)
+            Vector3::new(-self.yaw.sin(), self.yaw.cos(), 0.0)
         } else if self.pitch <= (-PI / 2.0 + 1e-4) {
-            Vector3::new(0.0, 0.0, 1.0)
+            Vector3::new(self.yaw.sin(), -self.yaw.cos(), 0.0)
         } else {
-            Vector3::new(0.0, 1.0, 0.0)
+            Vector3::new(0.0, 0.0, 1.0)
         }
     }
 
@@ -282,5 +354,86 @@ impl CameraUniform {
             view_proj: vp,
             camera_pos: [eye[0], eye[1], eye[2], 1.0],
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_opt10_camera_presets_opposite_directions_and_distinct() {
+        let target = [1.0, 2.0, -0.5];
+        let d = 10.0;
+        let aspect = 4.0 / 3.0;
+
+        let front = OrbitCamera::from_preset(CameraPreset::Front, target, d, aspect);
+        let back = OrbitCamera::from_preset(CameraPreset::Back, target, d, aspect);
+        let left = OrbitCamera::from_preset(CameraPreset::Left, target, d, aspect);
+        let right = OrbitCamera::from_preset(CameraPreset::Right, target, d, aspect);
+        let top = OrbitCamera::from_preset(CameraPreset::Top, target, d, aspect);
+        let bottom = OrbitCamera::from_preset(CameraPreset::Bottom, target, d, aspect);
+        let iso = OrbitCamera::from_preset(CameraPreset::Isometric, target, d, aspect);
+
+        let eye_front = front.eye_position();
+        let eye_back = back.eye_position();
+        let eye_left = left.eye_position();
+        let eye_right = right.eye_position();
+        let eye_top = top.eye_position();
+        let eye_bottom = bottom.eye_position();
+
+        // Front (-Y) vs Back (+Y)
+        assert!((eye_front[1] - (target[1] - d)).abs() < 1e-4);
+        assert!((eye_back[1] - (target[1] + d)).abs() < 1e-4);
+        assert!((eye_front[0] - eye_back[0]).abs() < 1e-4);
+        assert!((eye_front[2] - eye_back[2]).abs() < 1e-4);
+
+        // Right (+X) vs Left (-X)
+        assert!((eye_right[0] - (target[0] + d)).abs() < 1e-4);
+        assert!((eye_left[0] - (target[0] - d)).abs() < 1e-4);
+        assert!((eye_right[1] - eye_left[1]).abs() < 1e-4);
+
+        // Top (+Z) vs Bottom (-Z)
+        assert!((eye_top[2] - (target[2] + d)).abs() < 1e-4);
+        assert!((eye_bottom[2] - (target[2] - d)).abs() < 1e-4);
+
+        // All 7 view matrices must be distinct and finite
+        let all_cams = [&iso, &front, &back, &left, &right, &top, &bottom];
+        for (i, a) in all_cams.iter().enumerate() {
+            let va = a.view_proj_matrix();
+            assert!(va.iter().all(|v| v.is_finite()));
+            for (j, b) in all_cams.iter().enumerate() {
+                if i != j {
+                    assert_ne!(va, b.view_proj_matrix(), "presets {i} and {j} must differ");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn test_opt10_from_azimuth_elevation_and_eye_target_roundtrip() {
+        let target = [0.5, -0.25, 1.0];
+        let c_back = OrbitCamera::from_azimuth_elevation(target, 8.0, 1.5, 180.0, 0.0);
+        let p_back = OrbitCamera::from_preset(CameraPreset::Back, target, 8.0, 1.5);
+        for k in 0..3 {
+            assert!((c_back.eye_position()[k] - p_back.eye_position()[k]).abs() < 1e-4);
+        }
+
+        let c_bottom = OrbitCamera::from_azimuth_elevation(target, 8.0, 1.5, 0.0, -90.0);
+        let p_bottom = OrbitCamera::from_preset(CameraPreset::Bottom, target, 8.0, 1.5);
+        for k in 0..3 {
+            assert!((c_bottom.eye_position()[k] - p_bottom.eye_position()[k]).abs() < 1e-4);
+        }
+
+        let eye = [3.2, -1.7, 4.5];
+        let from_et = OrbitCamera::from_eye_target(eye, target, 16.0 / 9.0);
+        let recovered_eye = from_et.eye_position();
+        for k in 0..3 {
+            assert!((recovered_eye[k] - eye[k]).abs() < 1e-4);
+        }
+
+        // Degenerate eye == target must remain finite and safe
+        let deg = OrbitCamera::from_eye_target(target, target, 1.0);
+        assert!(deg.view_proj_matrix().iter().all(|v| v.is_finite()));
     }
 }

@@ -281,3 +281,70 @@ test('LiveSyncStore streams coupled_progress and coupled_frames independently of
   }
 });
 
+test('LiveSyncStore.clearCoupledSimCache removes stale simulation files while preserving scene geometry', () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'mcp-live-clear-coupled-test-'));
+  const tempLive = path.join(root, 'os_temp_live');
+  const legacyStl = path.join(root, 'output', '_mcp_preview_live.stl');
+
+  try {
+    const store = new LiveSyncStore({
+      workspaceRoot: root,
+      tempLiveDir: tempLive,
+      legacyStlPath: legacyStl,
+    });
+
+    const stl = makeMinimalBinaryStl(3);
+    store.pushSnapshot({
+      parts: [
+        {
+          id: 'gear_left',
+          name: 'Gear Left',
+          triangle_count: 3,
+          stl_base64: stl.toString('base64'),
+        },
+      ],
+      coupled_simulation: {
+        simulation_id: 'sim_old',
+        accuracy_level: 'ultra',
+        duration_s: 0.1,
+        frame_count: 2,
+        peak_von_mises_mpa: 120,
+        peak_damage: 0,
+        detached_fragments_count: 0,
+        events_count: 0,
+        data_file: 'coupled_sim.json',
+      },
+      coupled_sim_payload: {
+        summary: { simulation_id: 'sim_old', duration_s: 0.1, frame_count: 2 },
+        frames: [{ simulation_id: 'sim_old', frame_index: 0, total_frames: 2, time_s: 0, parts: [] }],
+      },
+    });
+
+    assert.ok(store.readCoupledSimJson());
+    assert.equal(store.readCurrentScene().snapshot?.coupled_simulation?.simulation_id, 'sim_old');
+
+    const clearedFramesEvents: Array<{ active?: boolean; frame_count?: number }> = [];
+    store.on('coupled_frames', (evt: { active?: boolean; frame_count?: number }) => {
+      clearedFramesEvents.push(evt);
+    });
+
+    store.clearCoupledSimCache();
+
+    // Coupled simulation payload is cleared, emitted as inactive, and stripped from scene metadata
+    assert.equal(store.readCoupledSimJson(), null);
+    assert.equal(store.readCoupledSimProgress(), null);
+    assert.equal(clearedFramesEvents.length, 1);
+    assert.equal(clearedFramesEvents[0]?.active, false);
+    assert.equal(clearedFramesEvents[0]?.frame_count, 0);
+
+    // Scene geometry and STL remain intact
+    const sceneAfter = store.readCurrentScene();
+    assert.equal(sceneAfter.active, true);
+    assert.equal(sceneAfter.snapshot?.parts.length, 1);
+    assert.equal(sceneAfter.snapshot?.coupled_simulation, null);
+    assert.ok(store.readPartStlBuffer('gear_left'));
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
