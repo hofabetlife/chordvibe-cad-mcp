@@ -48,13 +48,13 @@ fn parse_debug_mode_strict(val: Option<&Value>) -> Result<mcp_cad_viewer::DebugR
     })?;
     match s.trim().to_ascii_lowercase().as_str() {
         "none" | "solid" | "shaded" => Ok(mcp_cad_viewer::DebugRenderMode::None),
-        "wireframe" => Ok(mcp_cad_viewer::DebugRenderMode::Wireframe),
+        "wireframe" | "shaded_wireframe" => Ok(mcp_cad_viewer::DebugRenderMode::Wireframe),
         "normals" => Ok(mcp_cad_viewer::DebugRenderMode::Normals),
         "backfaces" => Ok(mcp_cad_viewer::DebugRenderMode::Backfaces),
         "boundary_edges" | "boundary" => Ok(mcp_cad_viewer::DebugRenderMode::BoundaryEdges),
         "flat_shading" | "flat" => Ok(mcp_cad_viewer::DebugRenderMode::FlatShading),
         other => Err(ServerError::InvalidArgument(format!(
-            "Invalid 'debug_mode' value '{other}': expected 'none', 'solid', 'shaded', 'wireframe', 'normals', 'backfaces', 'boundary_edges', or 'flat_shading'"
+            "Invalid 'debug_mode' value '{other}': expected 'none', 'solid', 'shaded', 'wireframe', 'shaded_wireframe', 'normals', 'backfaces', 'boundary_edges', or 'flat_shading'"
         ))),
     }
 }
@@ -275,6 +275,7 @@ pub(crate) fn parse_viewport_render_options(
     let layout = parse_layout_strict(args.get("layout"))?;
     let clip_plane = parse_clip_plane_strict(args.get("clip_plane"), k_to_m)?;
     let show_annotations = parse_opt_bool_strict(args, "show_annotations")?.unwrap_or(false);
+    let _ = parse_opt_bool_strict(args, "include_base64")?;
 
     Ok((
         ViewportRenderOptions {
@@ -422,14 +423,42 @@ pub(crate) fn collect_fea_annotations(state: &EngineState, part_id: &str) -> Vec
     anns
 }
 
-/// 13. `capture_viewport`: Renders the CAD scene to PNG and returns it as a Base64 string.
+/// 13. `capture_viewport`: Renders the CAD scene to PNG and returns Base64 and/or saves to `output_path`.
 pub fn capture_viewport(args: &Value, state: &EngineState) -> Result<Value, ServerError> {
+    use base64::Engine as _;
+
     let unit = state.resolve_length_unit(args)?;
     let k_to_m = unit.to_meters_factor();
     let (width, height) = crate::path_safety::validate_render_dimensions(args, 800, 600)?;
     let debug_mode = parse_debug_mode_strict(args.get("debug_mode"))?;
     let (mut options, preset) = parse_viewport_render_options(args, debug_mode, k_to_m)?;
     let part_id_opt = parse_optional_part_id_strict(args)?;
+
+    let mut output_path_raw: Option<(&str, &str)> = None;
+    for field in ["output_path", "filepath", "file_path"] {
+        if let Some(val) = args.get(field) {
+            if !val.is_null() {
+                let s = val.as_str().ok_or_else(|| {
+                    ServerError::InvalidArgument(format!("Invalid '{field}': must be a non-empty string"))
+                })?;
+                let trimmed = s.trim();
+                if trimmed.is_empty() {
+                    return Err(ServerError::InvalidArgument(format!(
+                        "Invalid '{field}': cannot be empty"
+                    )));
+                }
+                if output_path_raw.is_none() {
+                    output_path_raw = Some((field, trimmed));
+                }
+            }
+        }
+    }
+    let resolved_output_path = match output_path_raw {
+        Some((param, raw)) => Some(crate::path_safety::resolve_workspace_path(raw, param)?),
+        None => None,
+    };
+    let include_base64 = parse_opt_bool_strict(args, "include_base64")?
+        .unwrap_or(resolved_output_path.is_none());
 
     let target_mesh = if let Some(part_id) = part_id_opt {
         let part = state
@@ -476,17 +505,25 @@ pub fn capture_viewport(args: &Value, state: &EngineState) -> Result<Value, Serv
         }
     }
 
-    let image_base64 = state
+    let png_bytes = state
         .offscreen_renderer
-        .render_mesh_base64_with_options(&target_mesh, &options, width, height)?;
+        .render_mesh_png_with_options(&target_mesh, &options, width, height)?;
+
+    if let Some(ref out_path) = resolved_output_path {
+        if let Some(parent) = out_path.parent() {
+            if !parent.as_os_str().is_empty() {
+                std::fs::create_dir_all(parent)?;
+            }
+        }
+        std::fs::write(out_path, &png_bytes)?;
+    }
 
     let layout_str = match options.layout {
         ViewportLayoutMode::Single => "single",
         ViewportLayoutMode::Multiview2x2 => "multiview_2x2",
     };
 
-    Ok(json!({
-        "image_base64": image_base64,
+    let mut resp = json!({
         "format": "image/png",
         "camera_preset": format!("{preset:?}"),
         "debug_mode": format!("{debug_mode:?}"),
@@ -496,7 +533,15 @@ pub fn capture_viewport(args: &Value, state: &EngineState) -> Result<Value, Serv
         "annotations_count": options.annotations.len(),
         "width": width,
         "height": height
-    }))
+    });
+    if include_base64 {
+        let image_base64 = base64::engine::general_purpose::STANDARD.encode(&png_bytes);
+        resp["image_base64"] = json!(image_base64);
+    }
+    if let Some(ref out_path) = resolved_output_path {
+        resp["file_path"] = json!(crate::path_safety::format_display_path(out_path));
+    }
+    Ok(resp)
 }
 
 /// 16. `open_preview_window`: Opens or focuses the interactive native 3D CAD preview window on Windows.
@@ -807,6 +852,7 @@ mod tests {
             (Some(json!("solid")), mcp_cad_viewer::DebugRenderMode::None),
             (Some(json!("SHADED")), mcp_cad_viewer::DebugRenderMode::None),
             (Some(json!("wireframe")), mcp_cad_viewer::DebugRenderMode::Wireframe),
+            (Some(json!("shaded_wireframe")), mcp_cad_viewer::DebugRenderMode::Wireframe),
             (Some(json!("normals")), mcp_cad_viewer::DebugRenderMode::Normals),
             (Some(json!("backfaces")), mcp_cad_viewer::DebugRenderMode::Backfaces),
             (Some(json!("boundary_edges")), mcp_cad_viewer::DebugRenderMode::BoundaryEdges),
@@ -831,6 +877,26 @@ mod tests {
         .expect("Valid capture_viewport call must succeed");
         assert_eq!(ok["camera_preset"], "Isometric");
         assert_eq!(ok["debug_mode"], "None");
+
+        let out_png = std::env::temp_dir().join(format!(
+            "mcp_cad_capture_test_{}.png",
+            uuid::Uuid::new_v4()
+        ));
+        let out_res = capture_viewport(
+            &json!({
+                "camera_preset": "front",
+                "debug_mode": "shaded_wireframe",
+                "width": 120,
+                "height": 90,
+                "output_path": out_png.to_string_lossy()
+            }),
+            &state,
+        )
+        .expect("capture_viewport with output_path must succeed");
+        assert_eq!(out_res["debug_mode"], "Wireframe");
+        assert!(out_res.get("image_base64").is_none(), "base64 must be omitted by default when output_path is set");
+        assert!(out_png.exists(), "PNG output file must exist on disk");
+        let _ = std::fs::remove_file(&out_png);
     }
 
     #[test]

@@ -7,8 +7,10 @@ use mcp_cad_core::dag::{FeatureNode, FeatureOp};
 use mcp_cad_core::export_stl::{write_stl_ascii_file, write_stl_binary_file};
 use mcp_cad_core::material::Material;
 use mcp_cad_core::part::Part;
+use mcp_cad_core::remesh::MeshBvh;
 use mcp_cad_core::sculpt::{
-    SculptBrushType, SculptDyntopoMode, SculptFalloffType, SculptStrokePoint,
+    project_sculpt_points_to_surface, SculptBrushType, SculptDyntopoMode, SculptFalloffType,
+    SculptMaskShape, SculptStrokePoint,
 };
 use mcp_cad_core::tessellation::TessellationSettings;
 
@@ -583,11 +585,32 @@ fn scale_feature_op_from_meters(op: &FeatureOp, k_from_m: f64) -> FeatureOp {
         FeatureOp::AddSculptBustBlank {
             scale,
             subdivisions,
+            include_shoulders,
             position,
             rotation_deg,
         } => FeatureOp::AddSculptBustBlank {
             scale: scale * k_from_m,
             subdivisions: *subdivisions,
+            include_shoulders: *include_shoulders,
+            position: position.map(|p| scale_vec3(p, k_from_m)),
+            rotation_deg: *rotation_deg,
+        },
+        FeatureOp::AddCurveTube {
+            points,
+            radii,
+            radius,
+            radius_end,
+            profile_flatten,
+            segments,
+            position,
+            rotation_deg,
+        } => FeatureOp::AddCurveTube {
+            points: points.iter().map(|p| scale_vec3(*p, k_from_m)).collect(),
+            radii: radii.iter().map(|r| r * k_from_m).collect(),
+            radius: radius * k_from_m,
+            radius_end: radius_end.map(|r| r * k_from_m),
+            profile_flatten: *profile_flatten,
+            segments: *segments,
             position: position.map(|p| scale_vec3(p, k_from_m)),
             rotation_deg: *rotation_deg,
         },
@@ -597,6 +620,15 @@ fn scale_feature_op_from_meters(op: &FeatureOp, k_from_m: f64) -> FeatureOp {
         } => FeatureOp::SubdivideMesh {
             iterations: *iterations,
             smooth_factor: *smooth_factor,
+        },
+        FeatureOp::RemeshMesh {
+            voxel_size,
+            smooth_iterations,
+            reproject_strength,
+        } => FeatureOp::RemeshMesh {
+            voxel_size: voxel_size * k_from_m,
+            smooth_iterations: *smooth_iterations,
+            reproject_strength: *reproject_strength,
         },
         FeatureOp::SculptStroke {
             brush,
@@ -616,6 +648,7 @@ fn scale_feature_op_from_meters(op: &FeatureOp, k_from_m: f64) -> FeatureOp {
             dyntopo_split_factor,
             dyntopo_collapse_factor,
             points,
+            masks,
         } => FeatureOp::SculptStroke {
             brush: *brush,
             radius: radius * k_from_m,
@@ -639,6 +672,33 @@ fn scale_feature_op_from_meters(op: &FeatureOp, k_from_m: f64) -> FeatureOp {
                     position: scale_vec3(pt.position, k_from_m),
                     normal: pt.normal,
                     delta: pt.delta.map(|d| scale_vec3(d, k_from_m)),
+                })
+                .collect(),
+            masks: masks
+                .iter()
+                .map(|m| match m {
+                    SculptMaskShape::Sphere {
+                        center,
+                        radius,
+                        feather,
+                        invert,
+                    } => SculptMaskShape::Sphere {
+                        center: scale_vec3(*center, k_from_m),
+                        radius: radius * k_from_m,
+                        feather: feather * k_from_m,
+                        invert: *invert,
+                    },
+                    SculptMaskShape::Box {
+                        min,
+                        max,
+                        feather,
+                        invert,
+                    } => SculptMaskShape::Box {
+                        min: scale_vec3(*min, k_from_m),
+                        max: scale_vec3(*max, k_from_m),
+                        feather: feather * k_from_m,
+                        invert: *invert,
+                    },
                 })
                 .collect(),
         },
@@ -1779,17 +1839,138 @@ pub fn add_feature_primitive(args: &Value, state: &mut EngineState) -> Result<Va
                 .and_then(|v| v.as_u64())
                 .map(|s| (s as usize).clamp(1, 6))
                 .unwrap_or(4);
+            let include_shoulders = match params.get("include_shoulders") {
+                None | Some(Value::Null) => true,
+                Some(v) => v.as_bool().ok_or_else(|| {
+                    ServerError::InvalidArgument(
+                        "sculpt_bust_blank 'include_shoulders' must be a boolean".to_string(),
+                    )
+                })?,
+            };
             extra_dims_m.push(scale * 2.0);
             FeatureOp::AddSculptBustBlank {
                 scale,
                 subdivisions,
+                include_shoulders,
+                position,
+                rotation_deg,
+            }
+        }
+        "curve_tube" | "hair_strand" => {
+            let pts_arr = params
+                .get("points")
+                .and_then(|v| v.as_array())
+                .ok_or_else(|| {
+                    ServerError::InvalidArgument(
+                        "curve_tube requires 'points' as an array of at least 2 [x, y, z] coordinates"
+                            .to_string(),
+                    )
+                })?;
+            if pts_arr.len() < 2 {
+                return Err(ServerError::InvalidArgument(
+                    "curve_tube 'points' must contain at least 2 control points".to_string(),
+                ));
+            }
+            let mut ctrl_pts = Vec::with_capacity(pts_arr.len());
+            for (idx, item) in pts_arr.iter().enumerate() {
+                let arr = item.as_array().filter(|a| a.len() == 3).ok_or_else(|| {
+                    ServerError::InvalidArgument(format!(
+                        "curve_tube points[{idx}] must be a 3-element array [x, y, z]"
+                    ))
+                })?;
+                let mut p = [0.0_f64; 3];
+                for (ax, comp) in arr.iter().enumerate() {
+                    p[ax] = comp
+                        .as_f64()
+                        .filter(|x| x.is_finite())
+                        .ok_or_else(|| {
+                            ServerError::InvalidArgument(format!(
+                                "curve_tube points[{idx}][{ax}] must be a finite number"
+                            ))
+                        })?
+                        * k_to_m;
+                }
+                ctrl_pts.push(p);
+            }
+            let radii: Vec<f64> = match params.get("radii") {
+                None | Some(Value::Null) => Vec::new(),
+                Some(v) => {
+                    let arr = v.as_array().ok_or_else(|| {
+                        ServerError::InvalidArgument(
+                            "curve_tube 'radii' must be an array of positive numbers".to_string(),
+                        )
+                    })?;
+                    if arr.len() != ctrl_pts.len() {
+                        return Err(ServerError::InvalidArgument(
+                            "curve_tube 'radii' length must match 'points' length".to_string(),
+                        ));
+                    }
+                    let mut rs = Vec::with_capacity(arr.len());
+                    for (idx, item) in arr.iter().enumerate() {
+                        let r = item
+                            .as_f64()
+                            .filter(|x| x.is_finite() && *x > 0.0)
+                            .ok_or_else(|| {
+                                ServerError::InvalidArgument(format!(
+                                    "curve_tube radii[{idx}] must be finite and > 0"
+                                ))
+                            })?;
+                        rs.push(r * k_to_m);
+                    }
+                    rs
+                }
+            };
+            let radius = match parse_opt_f64_strict(params, "radius")? {
+                Some(r) if r > 0.0 => r * k_to_m,
+                Some(_) => {
+                    return Err(ServerError::InvalidArgument(
+                        "curve_tube 'radius' must be finite and > 0".to_string(),
+                    ));
+                }
+                None => radii.first().copied().unwrap_or(0.008),
+            };
+            let radius_end = match parse_opt_f64_strict(params, "radius_end")? {
+                Some(r) if r > 0.0 => Some(r * k_to_m),
+                Some(_) => {
+                    return Err(ServerError::InvalidArgument(
+                        "curve_tube 'radius_end' must be finite and > 0".to_string(),
+                    ));
+                }
+                None => None,
+            };
+            let profile_flatten = match parse_opt_f64_strict(params, "profile_flatten")? {
+                Some(f) if (0.15..=2.0).contains(&f) => f,
+                Some(_) => {
+                    return Err(ServerError::InvalidArgument(
+                        "curve_tube 'profile_flatten' must be in [0.15, 2.0]".to_string(),
+                    ));
+                }
+                None => 1.0,
+            };
+            let segments = match parse_opt_u64_strict(params, "segments")? {
+                Some(s) if (6..=48).contains(&s) => s as usize,
+                Some(_) => {
+                    return Err(ServerError::InvalidArgument(
+                        "curve_tube 'segments' must be an integer in 6..=48".to_string(),
+                    ));
+                }
+                None => 14,
+            };
+            extra_dims_m.push(radius * 2.0);
+            FeatureOp::AddCurveTube {
+                points: ctrl_pts,
+                radii,
+                radius,
+                radius_end,
+                profile_flatten,
+                segments,
                 position,
                 rotation_deg,
             }
         }
         other => {
             return Err(ServerError::InvalidArgument(format!(
-                "Unknown primitive_type '{}'. Supported: box, cylinder, sphere, cone, polygon_prism, spur_gear, revolve, wheel_rim, helix (alias: coil_spring), sculpt_clay_sphere, sculpt_bust_blank",
+                "Unknown primitive_type '{}'. Supported: box, cylinder, sphere, cone, polygon_prism, spur_gear, revolve, wheel_rim, helix (alias: coil_spring), sculpt_clay_sphere, sculpt_bust_blank, curve_tube (alias: hair_strand)",
                 other
             )));
         }
@@ -2675,6 +2856,7 @@ pub fn modify_feature(args: &Value, state: &mut EngineState) -> Result<Value, Se
             FeatureOp::AddSculptBustBlank {
                 scale,
                 subdivisions,
+                include_shoulders,
                 position,
                 rotation_deg,
             } => {
@@ -2692,6 +2874,14 @@ pub fn modify_feature(args: &Value, state: &mut EngineState) -> Result<Value, Se
                     .and_then(|v| v.as_u64())
                     .map(|s| (s as usize).clamp(1, 6))
                     .unwrap_or(*subdivisions);
+                let new_shoulders = match params.get("include_shoulders") {
+                    None | Some(Value::Null) => *include_shoulders,
+                    Some(v) => v.as_bool().ok_or_else(|| {
+                        ServerError::InvalidArgument(
+                            "sculpt_bust_blank 'include_shoulders' must be a boolean".to_string(),
+                        )
+                    })?,
+                };
                 let new_pos = parse_vec3(params, "position")
                     .map(|v| scale_vec3(v, k_to_m))
                     .or(*position);
@@ -2700,6 +2890,39 @@ pub fn modify_feature(args: &Value, state: &mut EngineState) -> Result<Value, Se
                 FeatureOp::AddSculptBustBlank {
                     scale: new_s,
                     subdivisions: new_sub,
+                    include_shoulders: new_shoulders,
+                    position: new_pos,
+                    rotation_deg: new_rot,
+                }
+            }
+            FeatureOp::AddCurveTube {
+                points,
+                radii,
+                radius,
+                radius_end,
+                profile_flatten,
+                segments,
+                position,
+                rotation_deg,
+            } => {
+                let new_r = parse_opt_f64_strict(params, "radius")?
+                    .map(|r| r * k_to_m)
+                    .unwrap_or(*radius);
+                if !new_r.is_finite() || new_r <= 0.0 {
+                    return Err(ServerError::InvalidArgument("curve_tube radius must be > 0".to_string()));
+                }
+                let new_pos = parse_vec3(params, "position")
+                    .map(|v| scale_vec3(v, k_to_m))
+                    .or(*position);
+                let new_rot = parse_vec3(params, "rotation_deg").or(*rotation_deg);
+                extra_dims_m.push(new_r * 2.0);
+                FeatureOp::AddCurveTube {
+                    points: points.clone(),
+                    radii: radii.clone(),
+                    radius: new_r,
+                    radius_end: *radius_end,
+                    profile_flatten: *profile_flatten,
+                    segments: *segments,
                     position: new_pos,
                     rotation_deg: new_rot,
                 }
@@ -2731,6 +2954,44 @@ pub fn modify_feature(args: &Value, state: &mut EngineState) -> Result<Value, Se
                     smooth_factor: new_smooth,
                 }
             }
+            FeatureOp::RemeshMesh {
+                voxel_size,
+                smooth_iterations,
+                reproject_strength,
+            } => {
+                let new_v = match parse_opt_f64_strict(params, "voxel_size")? {
+                    None => *voxel_size,
+                    Some(v) if v > 0.0 => v * k_to_m,
+                    Some(_) => {
+                        return Err(ServerError::InvalidArgument(
+                            "'voxel_size' must be finite and > 0".to_string(),
+                        ));
+                    }
+                };
+                let new_s = match parse_opt_u64_strict(params, "smooth_iterations")? {
+                    None => *smooth_iterations,
+                    Some(i) if i <= 20 => i as usize,
+                    Some(_) => {
+                        return Err(ServerError::InvalidArgument(
+                            "'smooth_iterations' must be an integer in 0..=20".to_string(),
+                        ));
+                    }
+                };
+                let new_rep = match parse_opt_f64_strict(params, "reproject_strength")? {
+                    None => *reproject_strength,
+                    Some(r) if (0.0..=1.0).contains(&r) => r,
+                    Some(_) => {
+                        return Err(ServerError::InvalidArgument(
+                            "'reproject_strength' must be in [0.0, 1.0]".to_string(),
+                        ));
+                    }
+                };
+                FeatureOp::RemeshMesh {
+                    voxel_size: new_v,
+                    smooth_iterations: new_s,
+                    reproject_strength: new_rep,
+                }
+            }
             FeatureOp::SculptStroke {
                 brush,
                 radius,
@@ -2749,6 +3010,7 @@ pub fn modify_feature(args: &Value, state: &mut EngineState) -> Result<Value, Se
                 dyntopo_split_factor,
                 dyntopo_collapse_factor,
                 points,
+                masks,
             } => {
                 let new_brush = parse_opt_str_strict(params, "brush")?
                     .map(parse_sculpt_brush_type)
@@ -2869,6 +3131,11 @@ pub fn modify_feature(args: &Value, state: &mut EngineState) -> Result<Value, Se
                 } else {
                     points.clone()
                 };
+                let new_masks = if params.get("masks").is_some() || params.get("mask").is_some() {
+                    parse_sculpt_masks(params, k_to_m)?
+                } else {
+                    masks.clone()
+                };
                 FeatureOp::SculptStroke {
                     brush: new_brush,
                     radius: new_radius,
@@ -2887,6 +3154,7 @@ pub fn modify_feature(args: &Value, state: &mut EngineState) -> Result<Value, Se
                     dyntopo_split_factor: new_split_f,
                     dyntopo_collapse_factor: new_col_f,
                     points: new_points,
+                    masks: new_masks,
                 }
             }
             FeatureOp::ExtrudeSketch {
@@ -4221,6 +4489,7 @@ pub fn export_stl(args: &Value, state: &mut EngineState) -> Result<Value, Server
         "revision": part_revision,
         "filepath": filepath,
         "file_path": filepath,
+        "resolved_path": crate::path_safety::format_display_path(&resolved_path),
         "triangles_count": triangles_count,
         "triangle_count": triangles_count,
         "quality": quality_applied,
@@ -5637,11 +5906,12 @@ fn parse_sculpt_brush_type(raw: &str) -> Result<SculptBrushType, ServerError> {
         "inflate" => Ok(SculptBrushType::Inflate),
         "smooth" => Ok(SculptBrushType::Smooth),
         "flatten" => Ok(SculptBrushType::Flatten),
-        "crease" | "pinch" => Ok(SculptBrushType::Crease),
+        "crease" | "dam_standard" => Ok(SculptBrushType::Crease),
+        "pinch" => Ok(SculptBrushType::Pinch),
         "move" | "grab" => Ok(SculptBrushType::Move),
         "snake_hook" | "snakehook" => Ok(SculptBrushType::SnakeHook),
         other => Err(ServerError::InvalidArgument(format!(
-            "Invalid 'brush': unknown sculpt brush '{}'. Supported: standard, clay_buildup, inflate, smooth, flatten, crease, move, snake_hook",
+            "Invalid 'brush': unknown sculpt brush '{}'. Supported: standard, clay_buildup, inflate, smooth, flatten, crease, pinch, move, grab, snake_hook",
             other
         ))),
     }
@@ -5719,10 +5989,18 @@ fn parse_sculpt_point_vec3(
 }
 
 fn parse_sculpt_points(args: &Value, k_to_m: f64) -> Result<Vec<SculptStrokePoint>, ServerError> {
+    Ok(parse_sculpt_points_with_flags(args, k_to_m)?.0)
+}
+
+fn parse_sculpt_points_with_flags(
+    args: &Value,
+    k_to_m: f64,
+) -> Result<(Vec<SculptStrokePoint>, Vec<bool>), ServerError> {
     let mut out = Vec::new();
+    let mut auto_normals = Vec::new();
     let arr = match args.get("points") {
-        None => return Ok(out),
-        Some(v) if v.is_null() => return Ok(out),
+        None => return Ok((out, auto_normals)),
+        Some(v) if v.is_null() => return Ok((out, auto_normals)),
         Some(v) => v.as_array().ok_or_else(|| {
             ServerError::InvalidArgument(
                 "Invalid 'points': must be an array of stroke samples [{position, normal, delta}]"
@@ -5742,17 +6020,22 @@ fn parse_sculpt_points(args: &Value, k_to_m: f64) -> Result<Vec<SculptStrokePoin
             ))
         })?;
 
-        // A degenerate (zero-length) but well-typed normal falls back to +Z.
+        let mut is_auto_normal = false;
+        // A degenerate (zero-length) but well-typed normal falls back to +Z (or surface normal when projected).
         let normal = match parse_sculpt_point_vec3(pt, idx, "normal")? {
             Some([nx, ny, nz]) => {
                 let len = (nx * nx + ny * ny + nz * nz).sqrt();
                 if len > 1e-12 && len.is_finite() {
                     [nx / len, ny / len, nz / len]
                 } else {
+                    is_auto_normal = true;
                     [0.0, 0.0, 1.0]
                 }
             }
-            None => [0.0, 0.0, 1.0],
+            None => {
+                is_auto_normal = true;
+                [0.0, 0.0, 1.0]
+            }
         };
 
         let delta = parse_sculpt_point_vec3(pt, idx, "delta")?
@@ -5763,6 +6046,127 @@ fn parse_sculpt_points(args: &Value, k_to_m: f64) -> Result<Vec<SculptStrokePoin
             normal,
             delta,
         });
+        auto_normals.push(is_auto_normal);
+    }
+    Ok((out, auto_normals))
+}
+
+fn parse_single_mask_shape(val: &Value, param: &str, k_to_m: f64) -> Result<SculptMaskShape, ServerError> {
+    let obj = val.as_object().ok_or_else(|| {
+        ServerError::InvalidArgument(format!("Invalid '{param}': mask entry must be an object"))
+    })?;
+    let feather = match obj.get("feather") {
+        None | Some(Value::Null) => 0.0,
+        Some(v) => v
+            .as_f64()
+            .filter(|x| x.is_finite() && *x >= 0.0)
+            .ok_or_else(|| {
+                ServerError::InvalidArgument(format!(
+                    "Invalid '{param}': 'feather' must be a finite number >= 0"
+                ))
+            })?
+            * k_to_m,
+    };
+    let invert = match obj.get("invert") {
+        None | Some(Value::Null) => false,
+        Some(v) => v.as_bool().ok_or_else(|| {
+            ServerError::InvalidArgument(format!("Invalid '{param}': 'invert' must be a boolean"))
+        })?,
+    };
+    let explicit_type = obj
+        .get("type")
+        .filter(|v| !v.is_null())
+        .map(|v| {
+            v.as_str().ok_or_else(|| {
+                ServerError::InvalidArgument(format!("Invalid '{param}': 'type' must be a string"))
+            })
+        })
+        .transpose()?;
+
+    let is_box = match explicit_type.map(|s| s.trim().to_ascii_lowercase()).as_deref() {
+        Some("sphere") => false,
+        Some("box") => true,
+        Some(other) => {
+            return Err(ServerError::InvalidArgument(format!(
+                "Invalid '{param}': unknown mask type '{other}' (expected 'sphere' or 'box')"
+            )));
+        }
+        None => obj.contains_key("min") || obj.contains_key("max"),
+    };
+
+    let parse_vec3_req = |key: &str| -> Result<[f64; 3], ServerError> {
+        let arr = obj
+            .get(key)
+            .and_then(|v| v.as_array())
+            .filter(|a| a.len() == 3)
+            .ok_or_else(|| {
+                ServerError::InvalidArgument(format!(
+                    "Invalid '{param}': '{key}' must be a 3-element array [x, y, z]"
+                ))
+            })?;
+        let mut out = [0.0; 3];
+        for (i, c) in arr.iter().enumerate() {
+            out[i] = c
+                .as_f64()
+                .filter(|x| x.is_finite())
+                .ok_or_else(|| {
+                    ServerError::InvalidArgument(format!(
+                        "Invalid '{param}': '{key}[{i}]' must be a finite number"
+                    ))
+                })?
+                * k_to_m;
+        }
+        Ok(out)
+    };
+
+    if is_box {
+        Ok(SculptMaskShape::Box {
+            min: parse_vec3_req("min")?,
+            max: parse_vec3_req("max")?,
+            feather,
+            invert,
+        })
+    } else {
+        let center = parse_vec3_req("center")?;
+        let radius = obj
+            .get("radius")
+            .and_then(|v| v.as_f64())
+            .filter(|r| r.is_finite() && *r > 0.0)
+            .ok_or_else(|| {
+                ServerError::InvalidArgument(format!(
+                    "Invalid '{param}': sphere mask requires positive 'radius'"
+                ))
+            })?
+            * k_to_m;
+        Ok(SculptMaskShape::Sphere {
+            center,
+            radius,
+            feather,
+            invert,
+        })
+    }
+}
+
+fn parse_sculpt_masks(args: &Value, k_to_m: f64) -> Result<Vec<SculptMaskShape>, ServerError> {
+    let mut out = Vec::new();
+    if let Some(m) = args.get("mask") {
+        if !m.is_null() {
+            out.push(parse_single_mask_shape(m, "mask", k_to_m)?);
+        }
+    }
+    if let Some(ms) = args.get("masks") {
+        if !ms.is_null() {
+            let arr = ms.as_array().ok_or_else(|| {
+                ServerError::InvalidArgument("Invalid 'masks': must be an array".to_string())
+            })?;
+            for (idx, item) in arr.iter().enumerate() {
+                out.push(parse_single_mask_shape(
+                    item,
+                    &format!("masks[{idx}]"),
+                    k_to_m,
+                )?);
+            }
+        }
     }
     Ok(out)
 }
@@ -5871,7 +6275,36 @@ pub fn sculpt_stroke(args: &Value, state: &mut EngineState) -> Result<Value, Ser
         ));
     }
 
-    let mut points = parse_sculpt_points(args, k_to_m)?;
+    let (mut points, auto_normals) = parse_sculpt_points_with_flags(args, k_to_m)?;
+    let masks = parse_sculpt_masks(args, k_to_m)?;
+    let project_to_surface = parse_opt_bool_strict(args, "project_to_surface")?.unwrap_or(false);
+    let ray_direction = match args.get("ray_direction") {
+        None | Some(Value::Null) => None,
+        Some(v) => {
+            let arr = v.as_array().filter(|a| a.len() == 3).ok_or_else(|| {
+                ServerError::InvalidArgument(
+                    "Invalid 'ray_direction': must be a 3-element array [dx, dy, dz]".to_string(),
+                )
+            })?;
+            let mut d = [0.0; 3];
+            for (i, c) in arr.iter().enumerate() {
+                d[i] = c.as_f64().filter(|x| x.is_finite()).ok_or_else(|| {
+                    ServerError::InvalidArgument(format!(
+                        "Invalid 'ray_direction': element {i} must be a finite number"
+                    ))
+                })?;
+            }
+            if (d[0] * d[0] + d[1] * d[1] + d[2] * d[2]).sqrt() <= 1e-12 {
+                return Err(ServerError::InvalidArgument(
+                    "Invalid 'ray_direction': vector length must be > 0".to_string(),
+                ));
+            }
+            Some(d)
+        }
+    };
+
+    let mut snapped_points_count = 0usize;
+    let mut projected_points_snapshot: Option<Vec<SculptStrokePoint>> = None;
 
     let (feature_id, aabb, volume_m3, mesh_clone, part_rev, tris_count, verts_count) = {
         let part = state
@@ -5890,6 +6323,15 @@ pub fn sculpt_stroke(args: &Value, state: &mut EngineState) -> Result<Value, Ser
                 normal: [0.0, 0.0, 1.0],
                 delta: None,
             });
+        } else if project_to_surface || ray_direction.is_some() {
+            snapped_points_count = project_sculpt_points_to_surface(
+                &part.mesh,
+                &mut points,
+                Some(&auto_normals),
+                ray_direction,
+                project_to_surface,
+            );
+            projected_points_snapshot = Some(points.clone());
         }
 
         let op = FeatureOp::SculptStroke {
@@ -5910,6 +6352,7 @@ pub fn sculpt_stroke(args: &Value, state: &mut EngineState) -> Result<Value, Ser
             dyntopo_split_factor,
             dyntopo_collapse_factor,
             points,
+            masks,
         };
 
         let prev_dag = part.dag.clone();
@@ -5966,6 +6409,16 @@ pub fn sculpt_stroke(args: &Value, state: &mut EngineState) -> Result<Value, Ser
         "length_unit": unit.as_str(),
         "units": unit.units_metadata(),
     });
+    if let Some(snapped) = projected_points_snapshot {
+        resp["snapped_points_count"] = json!(snapped_points_count);
+        resp["projected_points"] = json!(snapped
+            .into_iter()
+            .map(|p| json!({
+                "position": scale_vec3(p.position, k_from_m),
+                "normal": p.normal,
+            }))
+            .collect::<Vec<_>>());
+    }
     super::requirements::attach_auto_check_if_enabled(state, Some(part_id), &mut resp);
     Ok(resp)
 }
@@ -6045,6 +6498,370 @@ pub fn subdivide_mesh(args: &Value, state: &mut EngineState) -> Result<Value, Se
         "revision": part_rev,
         "iterations": iterations,
         "smooth_factor": smooth_factor,
+        "triangles_count": tris_count,
+        "vertices_count": verts_count,
+        "bounding_box": {
+            "min": scale_vec3(aabb.min, k_from_m),
+            "max": scale_vec3(aabb.max, k_from_m),
+            "dimensions": scale_vec3(aabb.dimensions(), k_from_m),
+        },
+        "volume": volume_m3 * k_from_m.powi(3),
+        "volume_m3": volume_m3,
+        "length_unit": unit.as_str(),
+        "units": unit.units_metadata(),
+    });
+    super::requirements::attach_auto_check_if_enabled(state, Some(part_id), &mut resp);
+    Ok(resp)
+}
+
+/// Tool 64 (`raycast_surface`): Queries exact 3D surface positions and normals via rays, closest points,
+/// or camera viewport screen coordinates (`screen_points` / `pixels`).
+pub fn raycast_surface(args: &Value, state: &EngineState) -> Result<Value, ServerError> {
+    let part_id = require_nonempty_part_id(args)?;
+    let part = state
+        .parts
+        .get(part_id)
+        .ok_or_else(|| ServerError::PartNotFound(part_id.to_string()))?;
+
+    if part.mesh.vertices.is_empty() || part.mesh.indices.is_empty() {
+        return Err(ServerError::InvalidArgument(format!(
+            "Part '{part_id}' has an empty mesh"
+        )));
+    }
+
+    let unit = state.resolve_length_unit(args)?;
+    let k_to_m = unit.to_meters_factor();
+    let k_from_m = unit.from_meters_factor();
+
+    let all_hits = parse_opt_bool_strict(args, "all_hits")?.unwrap_or(false);
+    let max_distance = match parse_opt_f64_strict(args, "max_distance")? {
+        None => None,
+        Some(d) if d > 0.0 => Some(d * k_to_m),
+        Some(_) => {
+            return Err(ServerError::InvalidArgument(
+                "Invalid 'max_distance': must be finite and > 0".to_string(),
+            ));
+        }
+    };
+
+    let parse_vec3_field = |obj: &Value, key: &str, ctx: &str| -> Result<[f64; 3], ServerError> {
+        let arr = obj
+            .get(key)
+            .and_then(|v| v.as_array())
+            .filter(|a| a.len() == 3)
+            .ok_or_else(|| {
+                ServerError::InvalidArgument(format!(
+                    "Invalid '{ctx}': '{key}' must be a 3-element array [x, y, z]"
+                ))
+            })?;
+        let mut out = [0.0; 3];
+        for (i, c) in arr.iter().enumerate() {
+            out[i] = c.as_f64().filter(|x| x.is_finite()).ok_or_else(|| {
+                ServerError::InvalidArgument(format!(
+                    "Invalid '{ctx}': '{key}[{i}]' must be a finite number"
+                ))
+            })?;
+        }
+        Ok(out)
+    };
+
+    let bvh = MeshBvh::build(&part.mesh);
+
+    let hit_to_json = |h: mcp_cad_core::remesh::SurfaceHit| -> Value {
+        json!({
+            "hit": true,
+            "position": scale_vec3(h.position, k_from_m),
+            "normal": h.normal,
+            "distance": h.distance * k_from_m,
+            "triangle_index": h.triangle_index,
+            "face_id": h.face_id,
+        })
+    };
+
+    // 1. World-space rays (`rays` array or single `origin` + `direction`)
+    let mut ray_specs: Vec<([f64; 3], [f64; 3])> = Vec::new();
+    if args.get("origin").is_some() || args.get("direction").is_some() {
+        let orig = scale_vec3(parse_vec3_field(args, "origin", "origin")?, k_to_m);
+        let dir = parse_vec3_field(args, "direction", "direction")?;
+        if (dir[0] * dir[0] + dir[1] * dir[1] + dir[2] * dir[2]).sqrt() <= 1e-12 {
+            return Err(ServerError::InvalidArgument(
+                "Invalid 'direction': vector length must be > 0".to_string(),
+            ));
+        }
+        ray_specs.push((orig, dir));
+    }
+    if let Some(rays_val) = args.get("rays") {
+        if !rays_val.is_null() {
+            let arr = rays_val.as_array().ok_or_else(|| {
+                ServerError::InvalidArgument("Invalid 'rays': must be an array".to_string())
+            })?;
+            for (idx, item) in arr.iter().enumerate() {
+                if !item.is_object() {
+                    return Err(ServerError::InvalidArgument(format!(
+                        "Invalid 'rays[{idx}]': must be an object {{origin, direction}}"
+                    )));
+                }
+                let orig = scale_vec3(
+                    parse_vec3_field(item, "origin", &format!("rays[{idx}]"))?,
+                    k_to_m,
+                );
+                let dir = parse_vec3_field(item, "direction", &format!("rays[{idx}]"))?;
+                if (dir[0] * dir[0] + dir[1] * dir[1] + dir[2] * dir[2]).sqrt() <= 1e-12 {
+                    return Err(ServerError::InvalidArgument(format!(
+                        "Invalid 'rays[{idx}].direction': vector length must be > 0"
+                    )));
+                }
+                ray_specs.push((orig, dir));
+            }
+        }
+    }
+
+    let mut ray_results = Vec::with_capacity(ray_specs.len());
+    for (orig, dir) in ray_specs {
+        if all_hits {
+            let hits = bvh.raycast_all(orig, dir, max_distance);
+            ray_results.push(json!({
+                "hit": !hits.is_empty(),
+                "hits": hits.into_iter().map(hit_to_json).collect::<Vec<_>>(),
+            }));
+        } else if let Some(h) = bvh.raycast_nearest(orig, dir, max_distance) {
+            ray_results.push(hit_to_json(h));
+        } else {
+            ray_results.push(json!({ "hit": false }));
+        }
+    }
+
+    // 2. Closest surface points (`point` or `closest_points`)
+    let mut query_pts: Vec<[f64; 3]> = Vec::new();
+    if let Some(pv) = args.get("point") {
+        if !pv.is_null() {
+            query_pts.push(scale_vec3(parse_vec3_field(args, "point", "point")?, k_to_m));
+        }
+    }
+    if let Some(pts_val) = args.get("closest_points") {
+        if !pts_val.is_null() {
+            let arr = pts_val.as_array().ok_or_else(|| {
+                ServerError::InvalidArgument(
+                    "Invalid 'closest_points': must be an array of [x, y, z]".to_string(),
+                )
+            })?;
+            for (idx, item) in arr.iter().enumerate() {
+                let p_arr = item.as_array().filter(|a| a.len() == 3).ok_or_else(|| {
+                    ServerError::InvalidArgument(format!(
+                        "Invalid 'closest_points[{idx}]': must be [x, y, z]"
+                    ))
+                })?;
+                let mut p = [0.0; 3];
+                for (ax, c) in p_arr.iter().enumerate() {
+                    p[ax] = c.as_f64().filter(|x| x.is_finite()).ok_or_else(|| {
+                        ServerError::InvalidArgument(format!(
+                            "Invalid 'closest_points[{idx}][{ax}]': must be finite"
+                        ))
+                    })? * k_to_m;
+                }
+                query_pts.push(p);
+            }
+        }
+    }
+
+    let closest_results: Vec<Value> = query_pts
+        .into_iter()
+        .map(|p| match bvh.closest_point(p) {
+            Some(h) => hit_to_json(h),
+            None => json!({ "hit": false }),
+        })
+        .collect();
+
+    // 3. Screen-space viewport projection (`screen_points`: [[u, v]] in [0..1] or `pixels`: [[px, py]])
+    let mut screen_uvs: Vec<(f32, f32)> = Vec::new();
+    let (width, height) = crate::path_safety::validate_render_dimensions(args, 800, 600)?;
+
+    if let Some(sp_val) = args.get("screen_points") {
+        if !sp_val.is_null() {
+            let arr = sp_val.as_array().ok_or_else(|| {
+                ServerError::InvalidArgument("Invalid 'screen_points': must be an array of [u, v]".to_string())
+            })?;
+            for (idx, item) in arr.iter().enumerate() {
+                let uv = item.as_array().filter(|a| a.len() == 2).ok_or_else(|| {
+                    ServerError::InvalidArgument(format!(
+                        "Invalid 'screen_points[{idx}]': must be [u, v]"
+                    ))
+                })?;
+                let u = uv[0].as_f64().filter(|x| x.is_finite()).ok_or_else(|| {
+                    ServerError::InvalidArgument(format!("Invalid 'screen_points[{idx}][0]'"))
+                })? as f32;
+                let v = uv[1].as_f64().filter(|x| x.is_finite()).ok_or_else(|| {
+                    ServerError::InvalidArgument(format!("Invalid 'screen_points[{idx}][1]'"))
+                })? as f32;
+                screen_uvs.push((u, v));
+            }
+        }
+    }
+    if let Some(px_val) = args.get("pixels") {
+        if !px_val.is_null() {
+            let arr = px_val.as_array().ok_or_else(|| {
+                ServerError::InvalidArgument("Invalid 'pixels': must be an array of [px, py]".to_string())
+            })?;
+            for (idx, item) in arr.iter().enumerate() {
+                let xy = item.as_array().filter(|a| a.len() == 2).ok_or_else(|| {
+                    ServerError::InvalidArgument(format!(
+                        "Invalid 'pixels[{idx}]': must be [px, py]"
+                    ))
+                })?;
+                let px = xy[0].as_f64().filter(|x| x.is_finite()).ok_or_else(|| {
+                    ServerError::InvalidArgument(format!("Invalid 'pixels[{idx}][0]'"))
+                })? as f32;
+                let py = xy[1].as_f64().filter(|x| x.is_finite()).ok_or_else(|| {
+                    ServerError::InvalidArgument(format!("Invalid 'pixels[{idx}][1]'"))
+                })? as f32;
+                screen_uvs.push((px / (width as f32), py / (height as f32)));
+            }
+        }
+    }
+
+    let mut screen_results = Vec::with_capacity(screen_uvs.len());
+    if !screen_uvs.is_empty() {
+        let (options, _preset) = super::render::parse_viewport_render_options(
+            args,
+            mcp_cad_viewer::DebugRenderMode::None,
+            k_to_m,
+        )?;
+        let cam = mcp_cad_viewer::OffscreenRenderer::resolve_camera_for_mesh(
+            &options.camera,
+            &part.mesh,
+            width,
+            height,
+        );
+        for (u, v) in screen_uvs {
+            if let Some((orig, dir)) = cam.screen_uv_to_ray(u, v) {
+                if let Some(h) = bvh.raycast_nearest(orig, dir, max_distance) {
+                    let mut obj = hit_to_json(h);
+                    obj["ray_origin"] = json!(scale_vec3(orig, k_from_m));
+                    obj["ray_direction"] = json!(dir);
+                    screen_results.push(obj);
+                } else {
+                    screen_results.push(json!({
+                        "hit": false,
+                        "ray_origin": scale_vec3(orig, k_from_m),
+                        "ray_direction": dir,
+                    }));
+                }
+            } else {
+                screen_results.push(json!({ "hit": false }));
+            }
+        }
+    }
+
+    Ok(json!({
+        "part_id": part_id,
+        "ray_hits": ray_results,
+        "closest_hits": closest_results,
+        "screen_hits": screen_results,
+        "length_unit": unit.as_str(),
+        "units": unit.units_metadata(),
+    }))
+}
+
+/// Tool 65 (`remesh_mesh`): Watertight Surface-Nets Voxel Remesher that merges overlapping geometry,
+/// eliminates CSG/snake_hook slivers, and generates an isotropic manifold mesh.
+pub fn remesh_mesh(args: &Value, state: &mut EngineState) -> Result<Value, ServerError> {
+    let part_id = require_nonempty_part_id(args)?;
+
+    let unit = state.resolve_length_unit(args)?;
+    let k_to_m = unit.to_meters_factor();
+    let k_from_m = unit.from_meters_factor();
+
+    let voxel_size_opt = match parse_opt_f64_strict(args, "voxel_size")? {
+        None => None,
+        Some(v) if v > 0.0 => Some(v * k_to_m),
+        Some(_) => {
+            return Err(ServerError::InvalidArgument(
+                "Parameter 'voxel_size' must be finite and > 0".to_string(),
+            ));
+        }
+    };
+    let smooth_iterations = match parse_opt_u64_strict(args, "smooth_iterations")? {
+        None => 3usize,
+        Some(i) if i <= 20 => i as usize,
+        Some(_) => {
+            return Err(ServerError::InvalidArgument(
+                "Parameter 'smooth_iterations' must be an integer in 0..=20".to_string(),
+            ));
+        }
+    };
+    let reproject_strength = match parse_opt_f64_strict(args, "reproject_strength")? {
+        None => 0.25,
+        Some(r) if (0.0..=1.0).contains(&r) => r,
+        Some(_) => {
+            return Err(ServerError::InvalidArgument(
+                "Parameter 'reproject_strength' must be in [0.0, 1.0]".to_string(),
+            ));
+        }
+    };
+
+    let (feature_id, voxel_size_m, aabb, volume_m3, mesh_clone, part_rev, tris_count, verts_count) = {
+        let part = state
+            .parts
+            .get_mut(part_id)
+            .ok_or_else(|| ServerError::PartNotFound(part_id.to_string()))?;
+
+        let voxel_size_m = voxel_size_opt.unwrap_or_else(|| {
+            let dims = part.bounding_box().dimensions();
+            let max_d = dims[0].max(dims[1]).max(dims[2]).max(0.02);
+            (max_d / 64.0).max(0.0008)
+        });
+
+        let prev_dag = part.dag.clone();
+        let prev_mesh = part.mesh.clone();
+        let prev_cached_mesh = part.cached_mesh.clone();
+        let prev_cached_settings = part.cached_settings.clone();
+        let prev_revision = part.revision;
+        part.ensure_imported_mesh_in_dag();
+        let feature_id = part.dag.add_feature(
+            FeatureOp::RemeshMesh {
+                voxel_size: voxel_size_m,
+                smooth_iterations,
+                reproject_strength,
+            },
+            Some(format!("Voxel Remesh ({:.2}mm)", voxel_size_m * 1000.0)),
+        );
+        if let Err(e) = part.rebuild() {
+            part.dag = prev_dag;
+            part.mesh = prev_mesh;
+            part.cached_mesh = prev_cached_mesh;
+            part.cached_settings = prev_cached_settings;
+            part.revision = prev_revision;
+            return Err(ServerError::Cad(e));
+        }
+
+        (
+            feature_id,
+            voxel_size_m,
+            part.bounding_box(),
+            part.volume(),
+            part.mesh.clone(),
+            part.revision,
+            part.mesh.indices.len(),
+            part.mesh.vertices.len(),
+        )
+    };
+
+    state.send_gui_mesh(&mesh_clone);
+    if state.physics_world.has_part(part_id) {
+        if let Some(part) = state.parts.get(part_id) {
+            if !part.mesh().vertices.is_empty() {
+                let _ = state.physics_world.update_part_collider(part);
+            }
+        }
+    }
+
+    let mut resp = json!({
+        "part_id": part_id,
+        "feature_id": feature_id.to_string(),
+        "revision": part_rev,
+        "voxel_size": voxel_size_m * k_from_m,
+        "smooth_iterations": smooth_iterations,
+        "reproject_strength": reproject_strength,
         "triangles_count": tris_count,
         "vertices_count": verts_count,
         "bounding_box": {
@@ -10532,5 +11349,105 @@ mod tests {
             assert_eq!(err.to_error_body().code, "INVALID_ARGUMENT");
             assert_eq!(state.parts["sculpt_133"].revision, rev_before);
         }
+    }
+
+    #[test]
+    fn test_organic_sculpting_bust_raycast_projection_remesh_and_hair_strand() {
+        let mut state = EngineState::new().expect("EngineState init");
+
+        create_part(
+            &json!({ "part_id": "bust_e2e", "name": "Portrait Bust", "material": "pla_filament_3dprint" }),
+            &mut state,
+        )
+        .unwrap();
+
+        let bust_res = add_feature_primitive(
+            &json!({
+                "part_id": "bust_e2e",
+                "primitive_type": "sculpt_bust_blank",
+                "params": { "scale": 100.0, "subdivisions": 2, "include_shoulders": true }
+            }),
+            &mut state,
+        )
+        .unwrap();
+        let dims = bust_res["bounding_box"]["dimensions"].as_array().unwrap();
+        let dx = dims[0].as_f64().unwrap();
+        let dy = dims[1].as_f64().unwrap();
+        let dz = dims[2].as_f64().unwrap();
+        assert!(dx > 250.0, "shoulders should give broad X width: {dx}");
+        assert!(dz > 240.0 && dz > dy, "Z-up bust height must exceed depth: {dz} vs {dy}");
+
+        // Raycast via world ray and front-camera screen_points
+        let rc = raycast_surface(
+            &json!({
+                "part_id": "bust_e2e",
+                "origin": [0.0, -300.0, 40.0],
+                "direction": [0.0, 1.0, 0.0],
+                "screen_points": [[0.5, 0.35]],
+                "camera_preset": "front",
+                "width": 800,
+                "height": 600
+            }),
+            &state,
+        )
+        .unwrap();
+        let ray_hit = &rc["ray_hits"][0];
+        assert_eq!(ray_hit["hit"], true);
+        assert!(ray_hit["position"][1].as_f64().unwrap() < 0.0, "front hit must have Y < 0");
+        assert!(ray_hit["normal"][1].as_f64().unwrap() < -0.4, "front normal must face -Y");
+        assert_eq!(rc["screen_hits"][0]["hit"], true);
+
+        // Blind sculpt point with ray_direction projection + pinch + mask
+        let stroke = sculpt_stroke(
+            &json!({
+                "part_id": "bust_e2e",
+                "brush": "pinch",
+                "radius": 18.0,
+                "strength": 0.65,
+                "symmetry_x": true,
+                "ray_direction": [0.0, 1.0, 0.0],
+                "points": [{ "position": [0.0, -250.0, 20.0] }],
+                "masks": [{ "type": "sphere", "center": [0.0, 0.0, -120.0], "radius": 40.0 }]
+            }),
+            &mut state,
+        )
+        .unwrap();
+        assert_eq!(stroke["snapped_points_count"], 1);
+        assert!(stroke["projected_points"][0]["position"][1].as_f64().unwrap() > -180.0);
+
+        // Add a ribbon hair strand and voxel-remesh cleanly
+        add_feature_primitive(
+            &json!({
+                "part_id": "bust_e2e",
+                "primitive_type": "hair_strand",
+                "params": {
+                    "points": [[0.0, -20.0, 155.0], [55.0, -45.0, 120.0], [75.0, -35.0, 40.0]],
+                    "radius": 16.0,
+                    "radius_end": 5.0,
+                    "profile_flatten": 0.45,
+                    "segments": 10
+                }
+            }),
+            &mut state,
+        )
+        .unwrap();
+
+        let remeshed = remesh_mesh(
+            &json!({
+                "part_id": "bust_e2e",
+                "voxel_size": 9.0,
+                "smooth_iterations": 3,
+                "reproject_strength": 0.25
+            }),
+            &mut state,
+        )
+        .unwrap();
+        assert!(remeshed["triangles_count"].as_u64().unwrap() > 200);
+
+        let val = validate_mesh_tool(&json!({ "part_id": "bust_e2e" }), &mut state).unwrap();
+        assert_eq!(val["topology"]["is_watertight"], true);
+        assert_eq!(val["topology"]["non_manifold_edges_count"], 0);
+        assert_eq!(val["geometry"]["lt_1_deg_count"], 0);
+        assert_eq!(val["geometry"]["normals_vs_winding_mismatches"], 0);
     }
 }

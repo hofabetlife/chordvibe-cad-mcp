@@ -64,9 +64,9 @@ impl Default for DyntopoRemeshParams {
             symmetry_x: false,
             symmetry_y: false,
             symmetry_z: false,
-            max_triangles: 80_000,
-            max_splits_per_pass: 800,
-            max_collapses_per_pass: 500,
+            max_triangles: 100_000,
+            max_splits_per_pass: 2500,
+            max_collapses_per_pass: 1500,
             relax_strength: 0.22,
         }
     }
@@ -946,8 +946,10 @@ impl DynamicSculptMesh {
             return false;
         }
 
+        let min_old = q_old1.min_angle_rad.min(q_old2.min_angle_rad);
         let old_dihedral = q_old1.nx * q_old2.nx + q_old1.ny * q_old2.ny + q_old1.nz * q_old2.nz;
-        if old_dihedral < 0.4 {
+        let dihedral_floor = if min_old < 0.087 { 0.15 } else { 0.35 };
+        if old_dihedral < dihedral_floor {
             return false;
         }
 
@@ -960,15 +962,14 @@ impl DynamicSculptMesh {
         let avg_old_nx = q_old1.nx + q_old2.nx;
         let avg_old_ny = q_old1.ny + q_old2.ny;
         let avg_old_nz = q_old1.nz + q_old2.nz;
-        if q_new1.nx * avg_old_nx + q_new1.ny * avg_old_ny + q_new1.nz * avg_old_nz < 0.35
-            || q_new2.nx * avg_old_nx + q_new2.ny * avg_old_ny + q_new2.nz * avg_old_nz < 0.35
+        if q_new1.nx * avg_old_nx + q_new1.ny * avg_old_ny + q_new1.nz * avg_old_nz < dihedral_floor
+            || q_new2.nx * avg_old_nx + q_new2.ny * avg_old_ny + q_new2.nz * avg_old_nz < dihedral_floor
         {
             return false;
         }
 
-        let min_old = q_old1.min_angle_rad.min(q_old2.min_angle_rad);
         let min_new = q_new1.min_angle_rad.min(q_new2.min_angle_rad);
-        if min_new <= min_old + 0.035 {
+        if min_new <= min_old + 0.025 {
             return false;
         }
 
@@ -1039,9 +1040,9 @@ impl DynamicSculptMesh {
             }
         }
 
-        // 1. Longest-edge-first splitting (up to 3 rounds)
+        // 1. Longest-edge-first splitting (up to 5 rounds)
         let mut total_splits = 0usize;
-        for _round in 0..3 {
+        for _round in 0..5 {
             if self.active_tri_count >= params.max_triangles
                 || total_splits >= params.max_splits_per_pass
             {
@@ -1120,7 +1121,7 @@ impl DynamicSculptMesh {
         // 3. Delaunay / min-angle edge flipping
         let mut total_flips = 0usize;
         let max_diag_sq = l_max_sq * 1.25;
-        for _pass in 0..2 {
+        for _pass in 0..4 {
             let edges = self.collect_local_edges(&active_region);
             let mut pass_flips = 0usize;
             for (u, v) in edges {

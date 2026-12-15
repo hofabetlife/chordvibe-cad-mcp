@@ -251,16 +251,44 @@ fn estimate_primitive_aabb(op: &FeatureOp) -> Option<BoundingBox> {
             })
         }
         FeatureOp::AddSculptBustBlank {
-            scale, position, ..
+            scale,
+            include_shoulders,
+            position,
+            ..
         } => {
             let pos = position.unwrap_or([0.0, 0.0, 0.0]);
-            let rx = *scale * 0.92;
-            let ry = *scale * 1.18;
-            let rz = *scale * 1.08;
-            Some(BoundingBox {
-                min: [pos[0] - rx, pos[1] - ry, pos[2] - rz],
-                max: [pos[0] + rx, pos[1] + ry, pos[2] + rz],
-            })
+            if *include_shoulders {
+                Some(BoundingBox {
+                    min: [pos[0] - *scale * 2.0, pos[1] - *scale * 1.1, pos[2] - *scale * 1.6],
+                    max: [pos[0] + *scale * 2.0, pos[1] + *scale * 1.1, pos[2] + *scale * 1.6],
+                })
+            } else {
+                Some(BoundingBox {
+                    min: [pos[0] - *scale * 0.92, pos[1] - *scale * 1.10, pos[2] - *scale * 1.18],
+                    max: [pos[0] + *scale * 0.92, pos[1] + *scale * 1.08, pos[2] + *scale * 1.18],
+                })
+            }
+        }
+        FeatureOp::AddCurveTube {
+            points,
+            radius,
+            position,
+            ..
+        } => {
+            if points.is_empty() {
+                None
+            } else {
+                let offset = position.unwrap_or([0.0, 0.0, 0.0]);
+                let mut min = [f64::INFINITY; 3];
+                let mut max = [f64::NEG_INFINITY; 3];
+                for p in points {
+                    for k in 0..3 {
+                        min[k] = min[k].min(p[k] + offset[k] - *radius);
+                        max[k] = max[k].max(p[k] + offset[k] + *radius);
+                    }
+                }
+                Some(BoundingBox { min, max })
+            }
         }
         FeatureOp::AddCone {
             radius_bottom,
@@ -851,6 +879,22 @@ pub fn estimate_dag_cost(
                     op_desc = format!("BspUnionJoin(sculpt_blank, depth={bsp_depth})");
                 }
             }
+            FeatureOp::AddCurveTube { points, segments, .. } => {
+                let prim_tris = points.len().saturating_sub(1).max(1) * 8 * (*segments).clamp(6, 48) * 2;
+                if current_tris == 0 {
+                    current_tris = prim_tris;
+                    node_cost_ms = 0.5 + (prim_tris as f64) * 0.0012;
+                    full_mesh_passes += 1;
+                    op_desc = format!("CurveTube(pts={}, tris={prim_tris})", points.len());
+                } else {
+                    bsp_depth += 1;
+                    full_mesh_passes += 2;
+                    node_cost_ms = 2.0 + ((current_tris * prim_tris) as f64) * 0.00018;
+                    sliver_risk += 8.0;
+                    current_tris = ((current_tris + prim_tris) as f64 * 1.2) as usize;
+                    op_desc = format!("BspUnionJoin(curve_tube, depth={bsp_depth})");
+                }
+            }
             FeatureOp::SubdivideMesh { iterations, .. } => {
                 let iters = (*iterations).clamp(1, 3) as u32;
                 let mult = 4usize.pow(iters);
@@ -858,6 +902,13 @@ pub fn estimate_dag_cost(
                 full_mesh_passes += 1;
                 node_cost_ms = 0.8 + (current_tris as f64) * 0.0018;
                 op_desc = format!("WatertightSubdivide(x{mult}, tris={current_tris})");
+            }
+            FeatureOp::RemeshMesh { .. } => {
+                full_mesh_passes += 1;
+                current_tris = current_tris.clamp(1000, 60_000);
+                node_cost_ms = 15.0 + (current_tris as f64) * 0.002;
+                sliver_risk = 0.0;
+                op_desc = format!("VoxelRemesh(tris={current_tris})");
             }
             FeatureOp::SculptStroke { points, dyntopo_enabled, .. } => {
                 full_mesh_passes += 1;
@@ -1043,7 +1094,9 @@ fn apply_rule_r2_aabb_dead_op_culling(
                 | FeatureOp::ImportedMesh { .. }
                 | FeatureOp::AddSculptClaySphere { .. }
                 | FeatureOp::AddSculptBustBlank { .. }
+                | FeatureOp::AddCurveTube { .. }
                 | FeatureOp::SubdivideMesh { .. }
+                | FeatureOp::RemeshMesh { .. }
                 | FeatureOp::SculptStroke { .. }
                 | FeatureOp::BooleanUnionMesh { .. }
                 | FeatureOp::Transform { .. }
@@ -1237,6 +1290,7 @@ fn apply_rule_r1_transform_fusion(
                         | FeatureOp::AddHelix { position, .. }
                         | FeatureOp::AddSculptClaySphere { position, .. }
                         | FeatureOp::AddSculptBustBlank { position, .. }
+                        | FeatureOp::AddCurveTube { position, .. }
                         | FeatureOp::ExtrudeSketch { position, .. } => {
                             let p = position.unwrap_or([0.0, 0.0, 0.0]);
                             *position = Some([p[0] + t2[0], p[1] + t2[1], p[2] + t2[2]]);
@@ -1311,7 +1365,9 @@ fn apply_rule_r3_demorgan_csg_batch(
                 | FeatureOp::ImportedMesh { .. }
                 | FeatureOp::AddSculptClaySphere { .. }
                 | FeatureOp::AddSculptBustBlank { .. }
+                | FeatureOp::AddCurveTube { .. }
                 | FeatureOp::SubdivideMesh { .. }
+                | FeatureOp::RemeshMesh { .. }
                 | FeatureOp::SculptStroke { .. }
                 | FeatureOp::BooleanUnionMesh { .. }
                 | FeatureOp::BooleanIntersectionMesh { .. }
@@ -1383,7 +1439,9 @@ fn apply_rule_r3_demorgan_csg_batch(
                                 | FeatureOp::ImportedMesh { .. }
                                 | FeatureOp::AddSculptClaySphere { .. }
                                 | FeatureOp::AddSculptBustBlank { .. }
+                                | FeatureOp::AddCurveTube { .. }
                                 | FeatureOp::SubdivideMesh { .. }
+                                | FeatureOp::RemeshMesh { .. }
                                 | FeatureOp::SculptStroke { .. }
                                 | FeatureOp::BooleanUnionMesh { .. }
                                 | FeatureOp::BooleanIntersectionMesh { .. }
@@ -1546,7 +1604,9 @@ fn apply_rule_r4_coaxial_revolve_reduction(
                 | FeatureOp::ImportedMesh { .. }
                 | FeatureOp::AddSculptClaySphere { .. }
                 | FeatureOp::AddSculptBustBlank { .. }
+                | FeatureOp::AddCurveTube { .. }
                 | FeatureOp::SubdivideMesh { .. }
+                | FeatureOp::RemeshMesh { .. }
                 | FeatureOp::SculptStroke { .. }
                 | FeatureOp::BooleanUnionMesh { .. }
                 | FeatureOp::BooleanIntersectionMesh { .. }
@@ -1728,7 +1788,9 @@ fn check_rule_r5_prism_thread_fusion(
                 | FeatureOp::ImportedMesh { .. }
                 | FeatureOp::AddSculptClaySphere { .. }
                 | FeatureOp::AddSculptBustBlank { .. }
+                | FeatureOp::AddCurveTube { .. }
                 | FeatureOp::SubdivideMesh { .. }
+                | FeatureOp::RemeshMesh { .. }
                 | FeatureOp::SculptStroke { .. }
                 | FeatureOp::BooleanUnionMesh { .. }
                 | FeatureOp::BooleanIntersectionMesh { .. }

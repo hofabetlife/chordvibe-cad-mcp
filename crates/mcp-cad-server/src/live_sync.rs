@@ -702,6 +702,7 @@ fn serialize_live_dag_node(node: &FeatureNode) -> LiveDagNode {
         FeatureOp::AddSculptBustBlank {
             scale,
             subdivisions,
+            include_shoulders,
             position,
             rotation_deg,
         } => (
@@ -709,6 +710,28 @@ fn serialize_live_dag_node(node: &FeatureNode) -> LiveDagNode {
             json!({
                 "scale": scale,
                 "subdivisions": subdivisions,
+                "include_shoulders": include_shoulders,
+                "position": position,
+                "rotation_deg": rotation_deg,
+            }),
+        ),
+        FeatureOp::AddCurveTube {
+            points,
+            radius,
+            radius_end,
+            profile_flatten,
+            segments,
+            position,
+            rotation_deg,
+            ..
+        } => (
+            "curve_tube",
+            json!({
+                "points_count": points.len(),
+                "radius": radius,
+                "radius_end": radius_end,
+                "profile_flatten": profile_flatten,
+                "segments": segments,
                 "position": position,
                 "rotation_deg": rotation_deg,
             }),
@@ -721,6 +744,19 @@ fn serialize_live_dag_node(node: &FeatureNode) -> LiveDagNode {
             json!({
                 "iterations": iterations,
                 "smooth_factor": smooth_factor,
+            }),
+        ),
+        FeatureOp::RemeshMesh {
+            voxel_size,
+            smooth_iterations,
+            reproject_strength,
+        } => (
+            "remesh_mesh",
+            json!({
+                "voxel_size": voxel_size,
+                "voxel_size_mm": voxel_size * 1000.0,
+                "smooth_iterations": smooth_iterations,
+                "reproject_strength": reproject_strength,
             }),
         ),
         FeatureOp::SculptStroke {
@@ -741,6 +777,7 @@ fn serialize_live_dag_node(node: &FeatureNode) -> LiveDagNode {
             dyntopo_split_factor,
             dyntopo_collapse_factor,
             points,
+            masks,
         } => (
             "sculpt_stroke",
             json!({
@@ -762,6 +799,7 @@ fn serialize_live_dag_node(node: &FeatureNode) -> LiveDagNode {
                 "dyntopo_split_factor": dyntopo_split_factor,
                 "dyntopo_collapse_factor": dyntopo_collapse_factor,
                 "points_count": points.len(),
+                "masks_count": masks.len(),
             }),
         ),
         FeatureOp::Transform {
@@ -1958,6 +1996,7 @@ mod tests {
                     normal: [0.0, 1.0, 0.0],
                     delta: Some([0.0, 0.003, 0.0]),
                 }],
+                masks: Vec::new(),
             },
             Some("Clay Stroke".to_string()),
         );

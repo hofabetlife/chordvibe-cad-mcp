@@ -1,12 +1,12 @@
 # Руководство для ИИ-агента по работе с MCP-CAD (`AGENT_GUIDE`)
 
-Руководство определяет правила параметрического 3D-моделирования, скульптинга, топологической верификации, сборки и расчётов (МКЭ и динамики) для **63 инструментов** MCP-CAD Engine. Схемы: [`docs/MCP_API_REFERENCE.md`](MCP_API_REFERENCE.md) (`--dump-api-docs`), единицы: [`docs/UNITS.md`](UNITS.md).
+Руководство определяет правила параметрического 3D-моделирования, скульптинга, топологической верификации, сборки и расчётов (МКЭ и динамики) для **65 инструментов** MCP-CAD Engine. Схемы: [`docs/MCP_API_REFERENCE.md`](MCP_API_REFERENCE.md) (`--dump-api-docs`), единицы: [`docs/UNITS.md`](UNITS.md).
 
 > **ДИРЕКТИВА АГЕНТУ**: **НЕ ЧИТАЙТЕ `crates/**/*.rs`!** Все системы координат, привязки примитивов, семантика DAG и контракты инструментов зафиксированы здесь и в [`SKILL.md`](../SKILL.md).
 
 ## 1. Координаты, примитивы, эскизы, DAG и вьюпорт
 
-### 1.1. Все 12 примитивов (`add_feature_primitive`, Z-up, центр `[0,0,0]`)
+### 1.1. Все 14 примитивов (`add_feature_primitive`, Z-up, центр `[0,0,0]`)
 При `"position": [x,y,z]` (`mm`) и `"rotation_deg": [rx,ry,rz]` (`deg`) деталь сначала поворачивается, затем переносится:
 - `box`: `width` по **X** (`[-w/2,+w/2]`), `height` по **Y** (`[-h/2,+h/2]`), `depth` по **Z** (`[-d/2,+d/2]`).
 - `cylinder`: $Z \in [-h/2, +h/2]$, `cap_bottom` ($-h/2$), `cap_top` ($+h/2$); `cone`: `radius_bottom` ($-h/2$) .. `radius_top` ($+h/2$; `0.0` для острого).
@@ -14,7 +14,7 @@
 - `spur_gear`: DIN 867 / ISO 53 (`module`, `teeth`, `face_width` по $Z \in [-b/2,+b/2]$, `pressure_angle_deg`, `bore_radius`, `hub_diameter`/`hub_length`, `keyway_width`/`keyway_depth`).
 - `revolve`: профиль `[[r,z], ...]` вокруг $Z$ (`r >= 0`, `angle_deg`, `segments`, `inner_radius`); `wheel_rim`: диск (`rim_diameter >= 150 mm`, `rim_width`, PCD, ET).
 - `helix` / `coil_spring`: витая круглая пружина (`helix_radius`/`mean_diameter`, `wire_radius`/`wire_diameter`, 2 из `pitch`/`height`/`turns`, `starts`).
-- `sculpt_clay_sphere` (`radius: 36 mm`, `subdivisions: 1..=6`), `sculpt_bust_blank` (`scale: 36 mm`, `subdivisions: 1..=6`).
+- `sculpt_clay_sphere` (`radius: 36 mm`, `subdivisions: 1..=6`), `sculpt_bust_blank` (`scale: 36 mm`, `subdivisions: 1..=6`, `include_shoulders: true`), `curve_tube` / `hair_strand` (`points`, `radius`/`radii`, `radius_end`, `profile_flatten`).
 
 ### 1.2. Эскизы, массивы, чистовые операции, сборка и CRUD
 - `extrude_sketch`: замкнутый 2D `profile`, `holes`, 2D-скругление `corner_fillet_radius`, `plane: "xy"|"xz"|"yz"`, `centered`; грани `cap_top`, `cap_bottom`, `side_*`, `inner_wall_*`.
@@ -35,7 +35,7 @@
 3. **Контекст и ТЗ**: начинайте с `get_scene_summary`; задавайте ограничения (`set_requirements` с `auto_check: true`), используйте `batch_cad_operations` и `apply_recipe` (`flanged_bushing|stepped_shaft|gear_transmission|coil_spring`).
 4. **МКЭ (`run_fea_analysis`) и `STALE`**: после `boolean_*`/`cut_*`/`fillet_edges`/`sculpt_stroke` вызывайте `validate_mesh` (`status == "PASS"`). По умолчанию `run_fea_analysis` использует **`accuracy_mode: "standard"`** и **`element_order: 2` (`TET10`)** (`order=1` даёт предупреждение `TET4_SHEAR_LOCKING_RISK`). Поддерживаются сборки `part_ids` + `tied_contacts` и грани из `query_part_geometry`. Изменение модели/материала ставит `STALE`; `tessellate_part` сохраняет актуальность МКЭ.
 5. **Симуляции**: никогда не шагайте в цикле по 1 шагу — задавайте полную длительность (`duration_seconds` / `duration_s`). В `bake_coupled_simulation` используйте `"accuracy_level": "standard"`, `"wait_timeout_ms": 30000` (не отменяйте при `frames_cached: 1, step_count: 0`).
-6. **Профили и ошибки**: `--tool-profile <full|engineering|cad_basic>` (`63` / `61` / `36` инструментов). Ошибка (`isError: true`) возвращает JSON `{code, param, hint, retryable, details}`.
+6. **Профили и ошибки**: `--tool-profile <full|engineering|cad_basic>` (`65` / `62` / `36` инструментов). Ошибка (`isError: true`) возвращает JSON `{code, param, hint, retryable, details}`.
 
 ## 3. Типовой цикл: «Построить → Проверить → Посчитать → Итерация»
 1. `get_scene_summary` → `create_part` → `set_requirements(auto_check:true)`.
@@ -45,7 +45,7 @@
 5. `capture_viewport` / `get_fea_heatmap_image` (`multiview_2x2`, `clip_plane`) → `check_requirements` → `export_step` / `export_3mf` / `export_stl` / `save_project`.
 
 ## 4. Органический скульптинг (`Z-Sculpt & Dyntopo`)
-`create_part` → `add_feature_primitive` (`sculpt_clay_sphere` | `sculpt_bust_blank`) → `subdivide_mesh` (`iterations: 1..=3`, `smooth_factor`) → `sculpt_stroke` (`brush`: `standard|clay_buildup|inflate|smooth|flatten|crease|move|snake_hook`, `invert`, `falloff`: `smooth|linear|sharp|plateau`, `symmetry_x|y|z`, `radial_count: 1..=32`, `dyntopo_enabled`, `dyntopo_mode`: `relative|constant`) → `validate_mesh` → `export_stl` / `export_3mf` / `export_glb` (не `export_step`).
+`create_part` → `add_feature_primitive` (`sculpt_clay_sphere` | `sculpt_bust_blank` | `curve_tube` / `hair_strand`) → `subdivide_mesh` / `remesh_mesh` → `raycast_surface` → `sculpt_stroke` (`brush`: `standard|clay_buildup|inflate|smooth|flatten|crease|pinch|move|grab|snake_hook`, `project_to_surface`, `ray_direction`, `masks`, `invert`, `falloff`: `smooth|linear|sharp|plateau`, `symmetry_x|y|z`, `radial_count: 1..=32`, `dyntopo_enabled`, `dyntopo_mode`: `relative|constant`) → `validate_mesh` → `export_stl` / `export_3mf` / `export_glb` (не `export_step`).
 
 ```json
 { "name": "sculpt_stroke", "arguments": { "part_id": "clay_1", "brush": "clay_buildup", "radius": 12.0, "strength": 0.6, "symmetry_x": true, "dyntopo_enabled": true, "points": [{ "position": [16.0, 0.0, 31.0], "normal": [0.46, 0.0, 0.88], "delta": [1.5, 0.0, 3.0] }] } }

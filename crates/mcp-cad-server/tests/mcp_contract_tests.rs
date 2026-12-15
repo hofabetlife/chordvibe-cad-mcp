@@ -142,7 +142,7 @@ async fn test_mcp_tools_list() {
         .expect("tools must be an array");
 
     // Must declare all 63 tools
-    assert_eq!(tools.len(), 63, "Server must expose exactly 63 MCP tools");
+    assert_eq!(tools.len(), 65, "Server must expose exactly 65 MCP tools");
 
     let expected_tools = [
         "create_part",
@@ -2769,7 +2769,7 @@ async fn test_bug015_create_joint_and_create_part_schema_contract() {
     })).await;
 
     let tools = list_resp["result"]["tools"].as_array().unwrap();
-    assert_eq!(tools.len(), 63, "tools/list must expose all 63 MCP tools");
+    assert_eq!(tools.len(), 65, "tools/list must expose all 65 MCP tools");
 
     let create_part_tool = tools.iter().find(|t| t["name"] == "create_part").unwrap();
     assert!(
@@ -4930,7 +4930,7 @@ async fn test_mcp_p2_t10_initialize_instructions_and_tool_descriptions_contract(
     let tools = list_resp["result"]["tools"]
         .as_array()
         .expect("tools must be an array");
-    assert_eq!(tools.len(), 63);
+    assert_eq!(tools.len(), 65);
 
     for tool in tools {
         let name = tool["name"].as_str().unwrap();
@@ -15445,7 +15445,7 @@ async fn test_opt01_skill_and_docs_match_tools_list() {
     let tools = list_resp["result"]["tools"]
         .as_array()
         .expect("tools/list must return an array");
-    assert_eq!(tools.len(), 63, "Server must expose 63 tools");
+    assert_eq!(tools.len(), 65, "Server must expose 65 tools");
 
     let repo_root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
         .parent()
@@ -15460,8 +15460,8 @@ async fn test_opt01_skill_and_docs_match_tools_list() {
         .expect("README.md must exist at repo root");
 
     assert!(
-        skill_md.contains("63 tools"),
-        "SKILL.md must declare 63 tools"
+        skill_md.contains("65 tools"),
+        "SKILL.md must declare 65 tools"
     );
 
     for tool in tools {
@@ -15483,7 +15483,7 @@ async fn test_opt01_skill_and_docs_match_tools_list() {
     let prim_enum = add_prim["inputSchema"]["properties"]["primitive_type"]["enum"]
         .as_array()
         .expect("primitive_type must be an enum array");
-    assert_eq!(prim_enum.len(), 12, "Expected 12 primitives in schema");
+    assert_eq!(prim_enum.len(), 14, "Expected 14 primitives in schema");
     for prim in prim_enum {
         let p = prim.as_str().unwrap();
         assert!(

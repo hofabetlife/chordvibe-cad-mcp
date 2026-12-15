@@ -206,7 +206,7 @@ pub enum DebugRenderMode {
 impl DebugRenderMode {
     pub fn parse(s: Option<&str>) -> Self {
         match s.map(|v| v.to_lowercase()).as_deref() {
-            Some("wireframe") => Self::Wireframe,
+            Some("wireframe") | Some("shaded_wireframe") => Self::Wireframe,
             Some("normals") => Self::Normals,
             Some("backfaces") => Self::Backfaces,
             Some("boundary_edges") | Some("boundary") => Self::BoundaryEdges,
@@ -950,7 +950,7 @@ impl OffscreenRenderer {
     }
 
     /// Resolves a [`ViewportCameraSpec`] against a mesh's bounding box and viewport dimensions.
-    fn resolve_camera_for_mesh(
+    pub fn resolve_camera_for_mesh(
         spec: &ViewportCameraSpec,
         mesh: &TriangleMesh,
         width: u32,

@@ -1770,7 +1770,7 @@ mod tests {
     #[test]
     fn test_p5_t6_mcp_tool_registry_contract_45_tools() {
         let tools = crate::tools::list_tools();
-        assert_eq!(tools.len(), 63, "Expected 63 MCP tools across Waves 1-4");
+        assert_eq!(tools.len(), 65, "Expected 65 MCP tools across Waves 1-5");
 
         let unit_keywords = [
             "length_unit",

@@ -326,6 +326,37 @@ impl OrbitCamera {
         self.z_near = (dist * 0.005).clamp(0.0001, 0.5);
         self.z_far = (dist * 100.0).max(10000.0);
     }
+
+    /// Unprojects a normalized viewport coordinate `(u, v)` in `[0..1, 0..1]` (top-left origin)
+    /// into a world-space ray `(origin, unit_direction)`.
+    pub fn screen_uv_to_ray(&self, u: f32, v: f32) -> Option<([f64; 3], [f64; 3])> {
+        let vp = self.view_proj_matrix();
+        let inv_vp = vp.try_inverse()?;
+        let ndc_x = u * 2.0 - 1.0;
+        let ndc_y = 1.0 - v * 2.0;
+
+        let p_near = inv_vp * nalgebra::Vector4::new(ndc_x, ndc_y, 0.0, 1.0);
+        let p_far = inv_vp * nalgebra::Vector4::new(ndc_x, ndc_y, 1.0, 1.0);
+        if p_near.w.abs() < 1e-12 || p_far.w.abs() < 1e-12 {
+            return None;
+        }
+        let near = [
+            (p_near.x / p_near.w) as f64,
+            (p_near.y / p_near.w) as f64,
+            (p_near.z / p_near.w) as f64,
+        ];
+        let far = [
+            (p_far.x / p_far.w) as f64,
+            (p_far.y / p_far.w) as f64,
+            (p_far.z / p_far.w) as f64,
+        ];
+        let dir = [far[0] - near[0], far[1] - near[1], far[2] - near[2]];
+        let len = (dir[0] * dir[0] + dir[1] * dir[1] + dir[2] * dir[2]).sqrt();
+        if !len.is_finite() || len < 1e-12 {
+            return None;
+        }
+        Some((near, [dir[0] / len, dir[1] / len, dir[2] / len]))
+    }
 }
 
 /// Uniform structure sent to WGPU vertex shader containing View-Projection matrix

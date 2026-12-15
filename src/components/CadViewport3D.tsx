@@ -550,6 +550,7 @@ export const CadViewport3D: React.FC<CadViewport3DProps> = ({
 
   const layoutRef = useRef<ViewportLayout>(viewportLayout);
   const projRef = useRef<ProjectionMode>(projectionMode);
+  const renderModeRef = useRef<RenderMode>(renderMode);
   const [activeView, setActiveView] = useState<CadViewportId>('perspective');
   const activeViewRef = useRef<CadViewportId>('perspective');
   const referenceStateRef = useRef<ReferenceViewsState | null>(
@@ -562,60 +563,102 @@ export const CadViewport3D: React.FC<CadViewport3DProps> = ({
 
   useEffect(() => {
     layoutRef.current = viewportLayout;
+    renderOnceRef.current?.();
   }, [viewportLayout]);
   useEffect(() => {
     projRef.current = projectionMode;
+    syncCamerasFromOrbit();
+    renderOnceRef.current?.();
   }, [projectionMode]);
   useEffect(() => {
+    renderModeRef.current = renderMode;
+    renderOnceRef.current?.();
+  }, [renderMode]);
+  useEffect(() => {
     activeViewRef.current = activeView;
+    renderOnceRef.current?.();
   }, [activeView]);
+
+  const applyPerspectiveCameras = (
+    target: THREE.Vector3,
+    radius: number,
+    theta: number,
+    phi: number,
+    aspect: number
+  ) => {
+    const safeRadius = Number.isFinite(radius) ? Math.max(1e-4, radius) : 0.12;
+    const safeTheta = Number.isFinite(theta) ? theta : WGPU_ISO_THETA;
+    const safePhi = Number.isFinite(phi) ? phi : WGPU_ISO_PHI;
+    const tx = Number.isFinite(target.x) ? target.x : 0;
+    const ty = Number.isFinite(target.y) ? target.y : 0;
+    const tz = Number.isFinite(target.z) ? target.z : 0;
+    const safeAspect = Number.isFinite(aspect) && aspect > 0 ? aspect : 1;
+
+    const dirX = Math.sin(safePhi) * Math.cos(safeTheta);
+    const dirY = Math.cos(safePhi);
+    const dirZ = Math.sin(safePhi) * Math.sin(safeTheta);
+
+    const px = tx + safeRadius * dirX;
+    const py = ty + safeRadius * dirY;
+    const pz = tz + safeRadius * dirZ;
+
+    if (perspCameraRef.current) {
+      perspCameraRef.current.position.set(px, py, pz);
+      perspCameraRef.current.lookAt(tx, ty, tz);
+      perspCameraRef.current.aspect = safeAspect;
+      perspCameraRef.current.updateProjectionMatrix();
+      perspCameraRef.current.updateMatrixWorld(true);
+    }
+
+    if (orthoCameraRef.current) {
+      const frustumHalfH = safeRadius * 0.55;
+      // Keep orthographic standoff outside the model so zooming in never clips the front surface
+      const orthoDist = Math.max(safeRadius * 2, 10);
+      orthoCameraRef.current.left = -frustumHalfH * safeAspect;
+      orthoCameraRef.current.right = frustumHalfH * safeAspect;
+      orthoCameraRef.current.top = frustumHalfH;
+      orthoCameraRef.current.bottom = -frustumHalfH;
+      orthoCameraRef.current.near = 0.001;
+      orthoCameraRef.current.far = orthoDist * 2 + 50;
+      orthoCameraRef.current.position.set(
+        tx + dirX * orthoDist,
+        ty + dirY * orthoDist,
+        tz + dirZ * orthoDist
+      );
+      orthoCameraRef.current.lookAt(tx, ty, tz);
+      orthoCameraRef.current.updateProjectionMatrix();
+      orthoCameraRef.current.updateMatrixWorld(true);
+    }
+
+    return { px, py, pz, safeRadius, safeTheta, safePhi, tx, ty, tz };
+  };
 
   const syncCamerasFromOrbit = () => {
     const v = viewsCameraRef.current.perspective;
     const theta = v.theta ?? orbitRef.current.theta;
     const phi = v.phi ?? orbitRef.current.phi;
-    const radius = v.radius;
-    const target = v.target;
+    const aspect = containerRef.current
+      ? Math.max(1, containerRef.current.clientWidth) /
+        Math.max(1, containerRef.current.clientHeight)
+      : 1;
 
-    const x = target.x + radius * Math.sin(phi) * Math.cos(theta);
-    const y = target.y + radius * Math.cos(phi);
-    const z = target.z + radius * Math.sin(phi) * Math.sin(theta);
+    const { px, py, pz, safeRadius, safeTheta, safePhi, tx, ty, tz } =
+      applyPerspectiveCameras(v.target, v.radius, theta, phi, aspect);
 
-    if (perspCameraRef.current) {
-      perspCameraRef.current.position.set(x, y, z);
-      perspCameraRef.current.lookAt(target);
-      perspCameraRef.current.updateMatrixWorld(true);
-    }
-
-    if (orthoCameraRef.current && containerRef.current) {
-      const aspect =
-        Math.max(1, containerRef.current.clientWidth) /
-        Math.max(1, containerRef.current.clientHeight);
-      const frustumHalfH = radius * 0.55;
-      orthoCameraRef.current.left = -frustumHalfH * aspect;
-      orthoCameraRef.current.right = frustumHalfH * aspect;
-      orthoCameraRef.current.top = frustumHalfH;
-      orthoCameraRef.current.bottom = -frustumHalfH;
-      orthoCameraRef.current.position.set(x, y, z);
-      orthoCameraRef.current.lookAt(target);
-      orthoCameraRef.current.updateProjectionMatrix();
-      orthoCameraRef.current.updateMatrixWorld(true);
-    }
-
-    const [px, py, pz] = orbitRef.current.pivot;
+    const [opx, opy, opz] = orbitRef.current.pivot;
     setCameraHud({
-      azDeg: Math.round(((theta * 180) / Math.PI) % 360),
-      elDeg: Math.round(90 - (phi * 180) / Math.PI),
-      distMm: Math.round(radius * 1000),
-      targetX: Number(target.x.toFixed(6)),
-      targetY: Number(target.y.toFixed(6)),
-      targetZ: Number(target.z.toFixed(6)),
-      eyeX: Number(x.toFixed(6)),
-      eyeY: Number(y.toFixed(6)),
-      eyeZ: Number(z.toFixed(6)),
-      pivotX: Number(px.toFixed(6)),
-      pivotY: Number(py.toFixed(6)),
-      pivotZ: Number(pz.toFixed(6)),
+      azDeg: Math.round(((safeTheta * 180) / Math.PI) % 360),
+      elDeg: Math.round(90 - (safePhi * 180) / Math.PI),
+      distMm: Math.round(safeRadius * 1000),
+      targetX: Number(tx.toFixed(6)),
+      targetY: Number(ty.toFixed(6)),
+      targetZ: Number(tz.toFixed(6)),
+      eyeX: Number(px.toFixed(6)),
+      eyeY: Number(py.toFixed(6)),
+      eyeZ: Number(pz.toFixed(6)),
+      pivotX: Number(opx.toFixed(6)),
+      pivotY: Number(opy.toFixed(6)),
+      pivotZ: Number(opz.toFixed(6)),
       pivotSource: orbitRef.current.pivotSource,
     });
   };
@@ -682,9 +725,9 @@ export const CadViewport3D: React.FC<CadViewport3DProps> = ({
     return null;
   };
 
-  const fitCameraToParts = (targetParts: CadPart[]) => {
+  const computePartsFitBounds = (targetParts: CadPart[]) => {
     const visible = targetParts.filter((p) => p.visible);
-    if (visible.length === 0) return;
+    if (visible.length === 0) return null;
 
     let minX = Infinity,
       minY = Infinity,
@@ -710,6 +753,17 @@ export const CadViewport3D: React.FC<CadViewport3DProps> = ({
       maxZ = Math.max(maxZ, pz + b.max[2] * sz);
     }
 
+    if (
+      !Number.isFinite(minX) ||
+      !Number.isFinite(minY) ||
+      !Number.isFinite(minZ) ||
+      !Number.isFinite(maxX) ||
+      !Number.isFinite(maxY) ||
+      !Number.isFinite(maxZ)
+    ) {
+      return null;
+    }
+
     const cx = 0.5 * (minX + maxX);
     const cy = 0.5 * (minY + maxY);
     const cz = 0.5 * (minZ + maxZ);
@@ -718,6 +772,13 @@ export const CadViewport3D: React.FC<CadViewport3DProps> = ({
     const dz = maxZ - minZ;
     const diag = Math.sqrt(dx * dx + dy * dy + dz * dz);
     const r = Math.max(0.035, Math.min(4.0, diag * 1.18));
+    return { cx, cy, cz, diag, r };
+  };
+
+  const fitCameraToParts = (targetParts: CadPart[]) => {
+    const bounds = computePartsFitBounds(targetParts);
+    if (!bounds) return;
+    const { cx, cy, cz, r } = bounds;
 
     // Reset / fit all 4 independent cameras to object center and fitting radius
     viewsCameraRef.current.perspective.target.set(cx, cy, cz);
@@ -1148,6 +1209,8 @@ export const CadViewport3D: React.FC<CadViewport3DProps> = ({
       const activeCam =
         projRef.current === 'orthographic' ? orthoCam : perspCam;
 
+      const isWireframeMode = renderModeRef.current === 'wireframe';
+
       const setC4dWireframeOnly = (wireframeOnly: boolean) => {
         if (!partGroupRef.current) return;
         partGroupRef.current.traverse((child) => {
@@ -1155,7 +1218,7 @@ export const CadViewport3D: React.FC<CadViewport3DProps> = ({
             child.material.visible = !wireframeOnly;
           }
           if (child.userData?.isC4dLines) {
-            child.visible = wireframeOnly || (renderMode === 'wireframe');
+            child.visible = wireframeOnly || isWireframeMode;
           }
           if (
             child.userData?.isWfOverlay ||
@@ -1177,15 +1240,9 @@ export const CadViewport3D: React.FC<CadViewport3DProps> = ({
           const v = viewsCameraRef.current.perspective;
           const theta = v.theta ?? WGPU_ISO_THETA;
           const phi = v.phi ?? WGPU_ISO_PHI;
-          const px = v.target.x + v.radius * Math.sin(phi) * Math.cos(theta);
-          const py = v.target.y + v.radius * Math.cos(phi);
-          const pz = v.target.z + v.radius * Math.sin(phi) * Math.sin(theta);
-          perspCam.position.set(px, py, pz);
-          perspCam.lookAt(v.target);
-          perspCam.aspect = aspect;
-          perspCam.updateProjectionMatrix();
+          applyPerspectiveCameras(v.target, v.radius, theta, phi, aspect);
 
-          setC4dWireframeOnly(renderMode === 'wireframe');
+          setC4dWireframeOnly(isWireframeMode);
           renderer.render(scene, activeCam);
         } else {
           setC4dWireframeOnly(true);
@@ -1193,7 +1250,7 @@ export const CadViewport3D: React.FC<CadViewport3DProps> = ({
           const v = viewsCameraRef.current[orthoViewId];
           applyOrthoPose(orthoViewId, v.target, v.radius, aspect);
           renderer.render(scene, quadCam);
-          setC4dWireframeOnly(renderMode === 'wireframe');
+          setC4dWireframeOnly(isWireframeMode);
         }
       } else {
         renderer.setScissorTest(true);
@@ -1206,14 +1263,8 @@ export const CadViewport3D: React.FC<CadViewport3DProps> = ({
         const vPersp = viewsCameraRef.current.perspective;
         const theta = vPersp.theta ?? WGPU_ISO_THETA;
         const phi = vPersp.phi ?? WGPU_ISO_PHI;
-        const px = vPersp.target.x + vPersp.radius * Math.sin(phi) * Math.cos(theta);
-        const py = vPersp.target.y + vPersp.radius * Math.cos(phi);
-        const pz = vPersp.target.z + vPersp.radius * Math.sin(phi) * Math.sin(theta);
-        perspCam.position.set(px, py, pz);
-        perspCam.lookAt(vPersp.target);
-        perspCam.aspect = aspect;
-        perspCam.updateProjectionMatrix();
-        setC4dWireframeOnly(renderMode === 'wireframe');
+        applyPerspectiveCameras(vPersp.target, vPersp.radius, theta, phi, aspect);
+        setC4dWireframeOnly(isWireframeMode);
         renderer.render(scene, perspCam);
 
         const orthoQuads: { x: number; y: number; id: OrthoViewId }[] = [
@@ -1230,7 +1281,7 @@ export const CadViewport3D: React.FC<CadViewport3DProps> = ({
           applyOrthoPose(q.id, v.target, v.radius, aspect);
           renderer.render(scene, quadCam);
         }
-        setC4dWireframeOnly(renderMode === 'wireframe');
+        setC4dWireframeOnly(isWireframeMode);
       }
     };
 
@@ -3025,10 +3076,45 @@ export const CadViewport3D: React.FC<CadViewport3DProps> = ({
   };
 
   const snapCameraView = (theta: number, phi: number) => {
-    viewsCameraRef.current.perspective.theta = theta;
-    viewsCameraRef.current.perspective.phi = phi;
+    const persp = viewsCameraRef.current.perspective;
+    persp.theta = theta;
+    persp.phi = phi;
     orbitRef.current.theta = theta;
     orbitRef.current.phi = phi;
+    orbitRef.current.dragAnchor = null;
+
+    // If perspective target/radius drifted off-model or became non-finite (e.g. accidental Shift-pan while sculpting),
+    // re-center onto the visible parts so clicking "Изо" reliably recovers the isometric view.
+    const bounds = computePartsFitBounds(parts);
+    const hasFinitePose =
+      Number.isFinite(persp.target.x) &&
+      Number.isFinite(persp.target.y) &&
+      Number.isFinite(persp.target.z) &&
+      Number.isFinite(persp.radius);
+    if (bounds) {
+      const targetOffset = Math.hypot(
+        persp.target.x - bounds.cx,
+        persp.target.y - bounds.cy,
+        persp.target.z - bounds.cz
+      );
+      const outOfFrame =
+        !hasFinitePose ||
+        targetOffset > Math.max(bounds.diag * 0.75, 0.05) ||
+        persp.radius < Math.max(0.015, bounds.diag * 0.15) ||
+        persp.radius > Math.max(0.5, bounds.diag * 6);
+      if (outOfFrame) {
+        persp.target.set(bounds.cx, bounds.cy, bounds.cz);
+        persp.radius = bounds.r;
+        orbitRef.current.target.set(bounds.cx, bounds.cy, bounds.cz);
+        orbitRef.current.radius = bounds.r;
+      }
+    } else if (!hasFinitePose) {
+      persp.target.set(0, 0, 0);
+      persp.radius = 0.12;
+      orbitRef.current.target.set(0, 0, 0);
+      orbitRef.current.radius = 0.12;
+    }
+
     syncCamerasFromOrbit();
   };
 

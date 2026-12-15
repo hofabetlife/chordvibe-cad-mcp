@@ -18,6 +18,7 @@ pub mod query_optimizer;
 pub mod gear_strength;
 pub mod sculpt;
 pub mod sculpt_dyntopo;
+pub mod remesh;
 pub mod sketch;
 pub mod pattern;
 pub mod finishing;
@@ -55,12 +56,17 @@ pub use gear_strength::{
 };
 pub use sculpt::{
     apply_sculpt_stroke_to_mesh, compute_dyntopo_edge_thresholds, create_sculpt_bust_blank,
-    create_sculpt_clay_sphere, evaluate_sculpt_falloff, expand_symmetry_stroke_points,
-    resolve_sculpt_dyntopo_config, subdivide_mesh_watertight, SculptBrushConfig, SculptBrushType,
-    SculptDyntopoConfig, SculptDyntopoMode, SculptFalloffType, SculptStrokePoint,
-    SculptStrokeSession, SculptSymmetryConfig,
+    create_sculpt_bust_blank_with_options, create_sculpt_clay_sphere, evaluate_sculpt_falloff,
+    expand_symmetry_stroke_points, resolve_sculpt_dyntopo_config, subdivide_mesh_watertight,
+    SculptBrushConfig, SculptBrushType, SculptDyntopoConfig, SculptDyntopoMode,
+    SculptFalloffType, SculptMaskShape, SculptStrokePoint, SculptStrokeSession,
+    SculptSymmetryConfig,
 };
 pub use sculpt_dyntopo::{DynamicSculptMesh, DyntopoPassStats, DyntopoRemeshParams};
+pub use remesh::{
+    closest_point_on_mesh, create_curve_tube, raycast_mesh, surface_nets_from_sdf,
+    voxel_remesh_mesh, MeshBvh, SurfaceHit,
+};
 pub use sketch::{
     create_extrude_sketch, create_extrude_sketch_with_settings, signed_area_2d, SketchPlane,
 };

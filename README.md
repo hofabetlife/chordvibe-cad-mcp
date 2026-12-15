@@ -6,7 +6,7 @@
 [![Platform](https://img.shields.io/badge/platform-Windows%20x64%20%7C%20Linux-blue.svg?logo=windows&logoColor=white)](https://www.microsoft.com/windows)
 [![Dependencies](https://img.shields.io/badge/dependencies-Zero%20C%2B%2B%20%2F%20Pure%20Rust-brightgreen.svg)](Cargo.toml)
 [![Protocol](https://img.shields.io/badge/MCP-2024--11--05-blueviolet.svg)](https://modelcontextprotocol.io)
-[![Tools](https://img.shields.io/badge/MCP%20Tools-63%20(full%20%7C%20engineering%20%7C%20cad__basic)-blueviolet.svg)](docs/MCP_API_REFERENCE.md)
+[![Tools](https://img.shields.io/badge/MCP%20Tools-65%20(full%20%7C%20engineering%20%7C%20cad__basic)-blueviolet.svg)](docs/MCP_API_REFERENCE.md)
 [![Tests](https://img.shields.io/badge/tests-cargo%20test%20--workspace%20%7C%20npm%20test-brightgreen.svg)](TASKS.md)
 [![License](https://img.shields.io/badge/license-MIT%20%2F%20Apache--2.0-blue.svg)](LICENSE)
 
@@ -14,7 +14,7 @@
 
 [Быстрый старт](#-быстрый-старт-quick-start) •
 [Подключение к ИИ](#-подключение-к-популярным-ии-клиентам) •
-[Инструменты MCP (63)](#-сводная-таблица-инструментов-mcp-63-tools) •
+[Инструменты MCP (65)](#-сводная-таблица-инструментов-mcp-65-tools) •
 [AI-Native Возможности](#-ai-native-cad-experience-новые-горизонты-для-ии-агентов) •
 [Архитектура](#-архитектура-системы) •
 [Примеры промптов](#-готовые-промпты-для-ии-агентов)
@@ -80,7 +80,7 @@ flowchart LR
    - **`export_3mf`**: 3MF-контейнер для 3D-печати и сборок (в `mm`) с именами деталей и цветами материалов.
    - **`export_glb`**: бинарный glTF 2.0 с PBR-материалами (`glb_unit: "m" | "mm"`).
    - **`export_stl` / `import_stl`**: бинарный и ASCII STL с **`stl_unit` по умолчанию `"mm"`** (`"mm" | "m"` на экспорт; `"mm" | "m" | "auto"` на импорт).
-   - **Профили и автогенерация доков**: флаг `--tool-profile <full|engineering|cad_basic>` (`63` / `61` / `36` инструментов) для экономии контекста LLM и `--dump-api-docs` для генерации справочника схем из кода.
+   - **Профили и автогенерация доков**: флаг `--tool-profile <full|engineering|cad_basic>` (`65` / `62` / `36` инструментов) для экономии контекста LLM и `--dump-api-docs` для генерации справочника схем из кода.
 
 ---
 
@@ -107,7 +107,7 @@ cargo run --release -p mcp-cad-server -- --mode stdio
 cargo run --release -p mcp-cad-server -- --mode stdio --tool-profile engineering
 cargo run --release -p mcp-cad-server -- --dump-api-docs > docs/MCP_API_REFERENCE.md
 ```
-*Поддерживаемые профили `--tool-profile`: `full` (все 63 инструмента, по умолчанию), `engineering` (61 инструмент без `sculpt_stroke`/`subdivide_mesh`) и `cad_basic` (36 базовых инструментов моделирования, сборки, валидации, экспорта и проектов).*
+*Поддерживаемые профили `--tool-profile`: `full` (все 65 инструментов, по умолчанию), `engineering` (62 инструмента без `sculpt_stroke`/`subdivide_mesh`) и `cad_basic` (36 базовых инструментов моделирования, сборки, валидации, экспорта и проектов).*
 
 ### 3. Запуск в режиме HTTP / Server-Sent Events (SSE) и Web Studio
 ```powershell
@@ -174,7 +174,7 @@ docker run --rm -p 8080:8080 mcp-cad-server
    - **Name**: `cad-engine`
    - **Type**: `command`
    - **Command**: `C:\Users\<username>\Documents\chordvibe-cad-mcp\target\release\mcp-cad-server.exe --mode stdio`
-4. Нажмите **Save**. Зелёный индикатор подтвердит доступность всех 63 инструментов (полный Pure-Rust MCP; при необходимости добавьте `--tool-profile engineering` или `cad_basic`).
+4. Нажмите **Save**. Зелёный индикатор подтвердит доступность всех 65 инструментов (полный Pure-Rust MCP; при необходимости добавьте `--tool-profile engineering` или `cad_basic`).
 
 ---
 
@@ -204,7 +204,7 @@ MCP-CAD Engine спроектирован специально для преод
 
 ---
 
-## 🛠️ Сводная таблица инструментов MCP (63 Tools)
+## 🛠️ Сводная таблица инструментов MCP (65 Tools)
 
 | № | Имя инструмента | Входные параметры | Выходные данные | Назначение |
 |:---:|---|---|---|---|
@@ -271,9 +271,11 @@ MCP-CAD Engine спроектирован специально для преод
 | **61** | `export_step` | `part_id: str`, `filepath: str` | `{ file_path: str, format: "STEP_AP214" }` | Экспортировать аналитический B-Rep в промышленный формат ISO 10303-21 STEP (`mm`, `monstertruck`) |
 | **62** | `export_3mf` | `filepath: str`, `part_id?: str`, `part_ids?: [str]` | `{ file_path: str, format: "3MF" }` | Экспортировать деталь или сборку в 3MF (`mm`) с именами деталей и цветами материалов |
 | **63** | `export_glb` | `filepath: str`, `part_id?: str`, `part_ids?: [str]`, `glb_unit?: "m"\|"mm"` | `{ file_path: str, format: "GLB" }` | Экспортировать деталь или сборку в бинарный glTF 2.0 (GLB) с PBR-материалами |
+| **64** | `raycast_surface` | `part_id: str`, `origin`/`direction` \| `rays` \| `closest_points` \| `screen_points`/`pixels` | `{ ray_hits: [...], closest_hits: [...], screen_hits: [...] }` | Запросить точные координаты и нормали поверхности по лучам, точкам или пикселям вьюпорта |
+| **65** | `remesh_mesh` | `part_id: str`, `voxel_size?: num`, `smooth_iterations?: int`, `reproject_strength?: num` | `{ feature_id: str, triangles_count: int, vertices_count: int }` | Водонепроницаемый воксельный Surface-Nets ремешинг для слияния деталей и устранения sliver-ов |
 
 > [!TIP]
-> Полная документация для всех 63 инструментов представлена в [`docs/MCP_API_REFERENCE.md`](docs/MCP_API_REFERENCE.md) и может быть перегенерирована напрямую из схем сервера командой `cargo run --release -p mcp-cad-server -- --dump-api-docs`.
+> Полная документация для всех 65 инструментов представлена в [`docs/MCP_API_REFERENCE.md`](docs/MCP_API_REFERENCE.md) и может быть перегенерирована напрямую из схем сервера командой `cargo run --release -p mcp-cad-server -- --dump-api-docs`.
 
 ---
 
@@ -301,7 +303,7 @@ graph TD
     subgraph Transport & Server Layer
         STDIO[Stdio Server: stdin/stdout JSON-RPC, stderr logs]
         SSE[Axum HTTP/SSE & Binary REST API :8080]
-        DISPATCH[MCP Dispatcher, 63 Tools & Tool Profiles]
+        DISPATCH[MCP Dispatcher, 65 Tools & Tool Profiles]
     end
 
     subgraph State & Concurrency
@@ -337,7 +339,7 @@ graph TD
 - **Инварианты примитивов, эскизов, массивов, скруглений и CSG (`mcp-cad-core`)**: проверка водонепроницаемости (`validate_mesh`), внешней ориентации нормалей, характеристики Эйлера ($\chi = 2 - 2g$), отсутствия вырожденных углов (`Sliver Gate`), паритета `manifold-rust` (`ADR-0001`), скульптинга и экспорта `STEP`/`3MF`/`GLB`/`STL`.
 - **Аналитическая верификация МКЭ (`mcp-cad-fea`)**: линейная упругость `TET10`/`TET4`, многотельный сборочный МКЭ (`tied_contacts`), а также нелинейный конвейер (`Co-Rotated J2`, контакт Герца, изгиб зуба шестерни vs ISO 6336-3, локальное разрушение и динамика `HHT-α`, [`docs/PHYSICS_FEA_ACCURACY.md`](docs/PHYSICS_FEA_ACCURACY.md)).
 - **Верификация кинематики и динамики (`mcp-cad-physics`)**: `f64` DAE/KKT решатель в системе Z-up, волчок Эйлера, зубчатые передачи, замкнутые механизмы, коллизии с трением Кулона, `mate_parts` / `measure_distance` и передача реакций в МКЭ.
-- **Контрактное и E2E тестирование MCP (`mcp-cad-server`)**: проверка всех **63 инструментов**, профилей `--tool-profile`, паритета `SKILL.md` / `AGENT_GUIDE.md` / `tools/list`, REST/SSE API для Web Studio и соответствия схеме MCP `2024-11-05`.
+- **Контрактное и E2E тестирование MCP (`mcp-cad-server`)**: проверка всех **65 инструментов**, профилей `--tool-profile`, паритета `SKILL.md` / `AGENT_GUIDE.md` / `tools/list`, REST/SSE API для Web Studio и соответствия схеме MCP `2024-11-05`.
 - **Тонкий веб-клиент (`Web Studio`, TypeScript)**: проверка типов (`tsc --noEmit`), сборки (`vite build`) и 12 клиентских/серверных сьютов в `npm test`.
 
 > [!IMPORTANT]
@@ -373,7 +375,7 @@ chordvibe-cad-mcp/
 ├── PRD.md                        # Документ требований к продукту
 ├── PROJECT_CONTEXT.md            # Единый источник правды по архитектуре и контрактам
 ├── TASKS.md                      # Актуальный бэклог и реестр задач
-├── SKILL.md                      # Операционный скилл агента (63 инструмента)
+├── SKILL.md                      # Операционный скилл агента (65 инструмента)
 ├── README.md                     # Главная страница (данный файл)
 ├── server.ts                     # Express/Vite сервер-прокси Web Studio (:3000)
 ├── docs/
@@ -397,7 +399,7 @@ chordvibe-cad-mcp/
     ├── mcp-cad-physics/          # Собственный f64 Index-2 DAE/KKT-решатель (Z-up), коллизии, шарниры и сборка
     ├── mcp-cad-fea/              # Линейный/сборочный и нелинейный МКЭ-солвер (TET10+fe_snap, TET4, J2, контакт, разрушение, HHT-α)
     ├── mcp-cad-viewer/           # WGPU/WGSL оффскрин-рендерер, CPU-растеризатор fallback, multiview_2x2, clip_plane
-    └── mcp-cad-server/           # MCP JSON-RPC (63 инструмента, --tool-profile, --dump-api-docs), REST/SSE и Live Sync
+    └── mcp-cad-server/           # MCP JSON-RPC (65 инструмента, --tool-profile, --dump-api-docs), REST/SSE и Live Sync
 ```
 
 ---

@@ -16,7 +16,7 @@ $$\text{Requirements} \longrightarrow \text{Solid DAG} \longrightarrow \text{Mes
 
 | Крейт | Назначение | Ключевые зависимости |
 |---|---|---|
-| `crates/mcp-cad-core` | Примитивы, 2D-эскиз (`sketch.rs`), массивы (`pattern.rs`), CSG (`csg.rs`), `FeatureTree` DAG (`dag.rs`), CBO-оптимизатор, скульптинг, топология, STL I/O | `nalgebra ^0.33`, `serde`, `serde_json`, `uuid`, `thiserror` |
+| `crates/mcp-cad-core` | Примитивы, 2D-эскиз (`sketch.rs`), массивы (`pattern.rs`), CSG (`csg.rs`), `FeatureTree` DAG (`dag.rs`), CBO-оптимизатор, скульптинг (`sculpt.rs`, `sculpt_dyntopo.rs`), ремешинг/raycast/кривые (`remesh.rs`), топология, STL I/O | `nalgebra ^0.33`, `serde`, `serde_json`, `uuid`, `thiserror` |
 | `crates/mcp-cad-physics` | Собственный `f64` Index-2 DAE / KKT Box-LCP решатель (`MultiBodySolver`), `TriMeshBvh`, коллизии с трением Кулона, кинематика и интерференция | `mcp-cad-core`, `nalgebra ^0.33`, `serde`, `thiserror` |
 | `crates/mcp-cad-fea` | Сетка `TET10 + fe_snap` и `TET4`, статика и Co-Rotated $J_2$, контакт AL/Mortar, разрушение Бажанта, динамика `HHT-α` | `mcp-cad-core`, `nalgebra ^0.33`, `rayon ^1.10`, `serde`, `thiserror` |
 | `crates/mcp-cad-viewer` | WGPU + Winit 3D-вьюпорт, оффскрин-рендер PNG/Base64 и Pure-Rust CPU-растеризатор (`software.rs`) | `mcp-cad-core`, `wgpu ^22.0`, `winit ^0.30`, `image ^0.25`, `bytemuck`, `base64`, `pollster` |
@@ -68,7 +68,7 @@ $$\text{Requirements} \longrightarrow \text{Solid DAG} \longrightarrow \text{Mes
 | `revolve` | `profile: [[r,z],...]`, `inner_radius?`, `angle_deg?`, `segments?` | Вращение $(r,z)$ вокруг $Z$ (от $+X$ к $+Y$) | Поверхность вращения + торцы при `<360°` |
 | `wheel_rim` | `rim_diameter`, `rim_width`, `pcd_diameter?`, `bolt_*?`, `spokes_count?`, `offset_et?` | Ось $Z$, центр в $[0,0,0]$ | Обод ISO/ETRTO, ЦО, разболтовка, спицы |
 | `helix` / `coil_spring` | `helix_radius`, `wire_radius`, `pitch`, `height`, `starts?`, `is_right_hand?` | Винтовой стержень вдоль $Z$ | Водонепроницаемая 3D-спираль |
-| `sculpt_clay_sphere` / `sculpt_bust_blank` | `radius` / `scale`, `subdivisions?` | Центр $[0,0,0]$ | Изотропная заготовка для скульптинга |
+| `sculpt_clay_sphere` / `sculpt_bust_blank` / `curve_tube` (`hair_strand`) | `radius` / `scale`, `include_shoulders?` / `points` | Z-up (`+Z` макушка, `-Y` лицо) | Изотропная заготовка/прядь для скульптинга |
 
 Инструмент `extrude_sketch` строит 2D-профиль `profile` с отверстиями `holes` и `corner_fillet_radius` на `"xy"|"xz"|"yz"` (грани `cap_top`, `cap_bottom`, `side_*`, `inner_wall_*`).
 
@@ -109,13 +109,13 @@ $$\text{Requirements} \longrightarrow \text{Solid DAG} \longrightarrow \text{Mes
 
 ---
 
-## 5. Контракт MCP API и ошибок (`57` инструментов)
+## 5. Контракт MCP API и ошибок (`65` инструментов)
 
 Полные схемы приведены в [`docs/MCP_API_REFERENCE.md`](docs/MCP_API_REFERENCE.md). Зарегистрированные инструменты (`crates/mcp-cad-server/src/tools/mod.rs`):
 
 - **Детали и сцена**: `create_part`, `list_parts`, `update_part`, `clone_part`, `delete_part`, `clear_scene`, `set_units`, `save_project`, `load_project`, `get_scene_summary`, `get_simulation_metrics_json`, `batch_cad_operations`, `apply_recipe`.
-- **DAG, эскиз, массивы, скульптинг**: `add_feature_primitive`, `extrude_sketch`, `cut_hole`, `cut_helical_groove`, `modify_feature`, `manage_feature`, `get_feature_tree`, `linear_pattern`, `circular_pattern`, `mirror_part`, `transform_part`, `optimize_feature_tree`, `sculpt_stroke`, `subdivide_mesh`.
-- **CSG, топология и сборка**: `boolean_union`, `boolean_difference`, `boolean_intersection`, `tessellate_part`, `query_part_geometry`, `validate_mesh`, `mate_parts`, `measure_distance`, `import_stl`, `export_stl`.
+- **DAG, эскиз, массивы, отделка, скульптинг**: `add_feature_primitive`, `extrude_sketch`, `cut_hole`, `cut_helical_groove`, `modify_feature`, `manage_feature`, `get_feature_tree`, `linear_pattern`, `circular_pattern`, `mirror_part`, `fillet_edges`, `chamfer_edges`, `shell_part`, `transform_part`, `optimize_feature_tree`, `sculpt_stroke`, `subdivide_mesh`, `remesh_mesh`, `raycast_surface`.
+- **CSG, топология, сборка и экспорт**: `boolean_union`, `boolean_difference`, `boolean_intersection`, `tessellate_part`, `query_part_geometry`, `validate_mesh`, `mate_parts`, `measure_distance`, `import_stl`, `export_stl`, `export_step`, `export_3mf`, `export_glb`.
 - **Материалы и требования**: `define_material`, `set_requirements`, `check_requirements`, `check_gear_strength`.
 - **Физика и МКЭ**: `create_joint`, `manage_joint`, `set_joint_motor`, `run_physics_simulation`, `reset_physics_state`, `get_part_load_cases`, `analyze_mechanism`, `check_interference`, `sweep_joint`, `run_fea_analysis`, `run_fea_from_simulation`, `get_fea_heatmap_image`, `bake_coupled_simulation`, `query_simulation_frame`.
 - **Рендеринг**: `capture_viewport`, `open_preview_window`.

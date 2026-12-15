@@ -17,10 +17,12 @@ use crate::primitives::{
     create_helix_with_settings, create_polygon_prism, create_revolve, create_sphere,
     create_spur_gear_with_settings, create_wheel_rim_with_settings, cut_hole_with_settings,
 };
+use crate::remesh::{create_curve_tube, voxel_remesh_mesh};
 use crate::sculpt::{
-    apply_sculpt_stroke_to_mesh, create_sculpt_bust_blank, create_sculpt_clay_sphere,
-    subdivide_mesh_watertight, SculptBrushConfig, SculptBrushType, SculptDyntopoConfig,
-    SculptDyntopoMode, SculptFalloffType, SculptStrokePoint, SculptSymmetryConfig,
+    apply_sculpt_stroke_to_mesh, create_sculpt_bust_blank_with_options,
+    create_sculpt_clay_sphere, subdivide_mesh_watertight, SculptBrushConfig, SculptBrushType,
+    SculptDyntopoConfig, SculptDyntopoMode, SculptFalloffType, SculptMaskShape, SculptStrokePoint,
+    SculptSymmetryConfig,
 };
 use crate::sketch::{create_extrude_sketch_with_settings, SketchPlane};
 use crate::tessellation::TessellationSettings;
@@ -225,6 +227,25 @@ pub enum FeatureOp {
         #[serde(default = "default_sculpt_subdivisions")]
         subdivisions: usize,
         #[serde(default)]
+        include_shoulders: bool,
+        #[serde(default)]
+        position: Option<[f64; 3]>,
+        #[serde(default)]
+        rotation_deg: Option<[f64; 3]>,
+    },
+    /// Add a watertight swept Catmull-Rom curve tube / hair strand primitive.
+    AddCurveTube {
+        points: Vec<[f64; 3]>,
+        #[serde(default)]
+        radii: Vec<f64>,
+        radius: f64,
+        #[serde(default)]
+        radius_end: Option<f64>,
+        #[serde(default = "default_one")]
+        profile_flatten: f64,
+        #[serde(default = "default_curve_segments")]
+        segments: usize,
+        #[serde(default)]
         position: Option<[f64; 3]>,
         #[serde(default)]
         rotation_deg: Option<[f64; 3]>,
@@ -235,6 +256,14 @@ pub enum FeatureOp {
         iterations: usize,
         #[serde(default)]
         smooth_factor: f64,
+    },
+    /// Watertight Surface-Nets Voxel Remesh (uniform triangles, merges overlapping geometry).
+    RemeshMesh {
+        voxel_size: f64,
+        #[serde(default = "default_remesh_smooth")]
+        smooth_iterations: usize,
+        #[serde(default = "default_remesh_reproject")]
+        reproject_strength: f64,
     },
     /// Apply a parametric organic sculpting brush stroke with optional Dyntopo remeshing.
     SculptStroke {
@@ -269,6 +298,8 @@ pub enum FeatureOp {
         #[serde(default = "default_dyntopo_collapse_factor")]
         dyntopo_collapse_factor: f64,
         points: Vec<SculptStrokePoint>,
+        #[serde(default)]
+        masks: Vec<SculptMaskShape>,
     },
     /// Apply spatial translation, rotation (RPY degrees), and scale factors.
     Transform {
@@ -449,6 +480,22 @@ fn default_scale() -> [f64; 3] {
 
 fn default_fillet_segments() -> usize {
     8
+}
+
+fn default_one() -> f64 {
+    1.0
+}
+
+fn default_curve_segments() -> usize {
+    14
+}
+
+fn default_remesh_smooth() -> usize {
+    3
+}
+
+fn default_remesh_reproject() -> f64 {
+    0.25
 }
 
 #[inline]
@@ -1018,6 +1065,7 @@ fn build_standalone_additive_mesh(
         FeatureOp::AddSculptBustBlank {
             scale,
             subdivisions,
+            include_shoulders,
             position,
             rotation_deg,
         } => {
@@ -1026,7 +1074,30 @@ fn build_standalone_additive_mesh(
                     "Sculpt bust blank scale must be positive, got: {scale}"
                 )));
             }
-            let mut mesh = create_sculpt_bust_blank(*scale, *subdivisions);
+            let mut mesh =
+                create_sculpt_bust_blank_with_options(*scale, *subdivisions, *include_shoulders);
+            apply_pos_rot(&mut mesh, position, rotation_deg);
+            Ok(Some(mesh))
+        }
+        FeatureOp::AddCurveTube {
+            points,
+            radii,
+            radius,
+            radius_end,
+            profile_flatten,
+            segments,
+            position,
+            rotation_deg,
+        } => {
+            let mut mesh = create_curve_tube(
+                points,
+                radii,
+                *radius,
+                *radius_end,
+                *profile_flatten,
+                *segments,
+                8,
+            )?;
             apply_pos_rot(&mut mesh, position, rotation_deg);
             Ok(Some(mesh))
         }
@@ -1468,7 +1539,9 @@ impl FeatureTree {
             FeatureOp::ImportedMesh { .. } => "Imported Mesh".to_string(),
             FeatureOp::AddSculptClaySphere { .. } => "Sculpt Clay Sphere".to_string(),
             FeatureOp::AddSculptBustBlank { .. } => "Sculpt Bust Blank".to_string(),
+            FeatureOp::AddCurveTube { .. } => "Curve Tube".to_string(),
             FeatureOp::SubdivideMesh { .. } => "Subdivide Mesh".to_string(),
+            FeatureOp::RemeshMesh { .. } => "Voxel Remesh".to_string(),
             FeatureOp::SculptStroke { .. } => "Sculpt Stroke".to_string(),
             FeatureOp::Transform { .. } => "Transform".to_string(),
             FeatureOp::ExtrudeSketch { .. } => "Extrude Sketch".to_string(),
@@ -1703,6 +1776,23 @@ impl FeatureTree {
                     tag_node_faces(&mut out_mesh, node, node_idx);
                     current_mesh = Some(out_mesh);
                 }
+                FeatureOp::RemeshMesh {
+                    voxel_size,
+                    smooth_iterations,
+                    reproject_strength,
+                } => {
+                    let mesh = current_mesh.ok_or_else(|| {
+                        CadError::EvaluationError("Cannot remesh an empty solid".into())
+                    })?;
+                    let mut out_mesh = voxel_remesh_mesh(
+                        &mesh,
+                        *voxel_size,
+                        *smooth_iterations,
+                        *reproject_strength,
+                    )?;
+                    tag_node_faces(&mut out_mesh, node, node_idx);
+                    current_mesh = Some(out_mesh);
+                }
                 FeatureOp::SculptStroke {
                     brush,
                     radius,
@@ -1721,6 +1811,7 @@ impl FeatureTree {
                     dyntopo_split_factor,
                     dyntopo_collapse_factor,
                     points,
+                    masks,
                 } => {
                     let mesh = current_mesh.ok_or_else(|| {
                         CadError::EvaluationError("Cannot sculpt an empty solid".into())
@@ -1746,6 +1837,7 @@ impl FeatureTree {
                             split_factor: *dyntopo_split_factor,
                             collapse_factor: *dyntopo_collapse_factor,
                         },
+                        masks: masks.clone(),
                     };
                     let (mut out_mesh, _) = apply_sculpt_stroke_to_mesh(&mesh, points, &cfg)?;
                     tag_node_faces(&mut out_mesh, node, node_idx);
@@ -1925,6 +2017,7 @@ impl FeatureTree {
                 | FeatureOp::AddHelix { .. }
                 | FeatureOp::AddSculptClaySphere { .. }
                 | FeatureOp::AddSculptBustBlank { .. }
+                | FeatureOp::AddCurveTube { .. }
                 | FeatureOp::ExtrudeSketch { .. } => unreachable!(),
             }
         }

@@ -6,10 +6,11 @@ use std::collections::{HashMap, HashSet};
 use serde::{Deserialize, Serialize};
 
 use crate::error::CadError;
+use crate::remesh::{eval_bust_with_shoulders_sdf, surface_nets_from_sdf, MeshBvh};
 use crate::sculpt_dyntopo::{
     pack_edge_key, DynamicSculptMesh, DyntopoPassStats, DyntopoRemeshParams,
 };
-use crate::topology::{FaceInfo, FaceKind, TriangleMesh, Vertex};
+use crate::topology::{BoundingBox, FaceInfo, FaceKind, TriangleMesh, Vertex};
 
 /// Supported sculpting brushes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
@@ -22,6 +23,7 @@ pub enum SculptBrushType {
     Smooth,
     Flatten,
     Crease,
+    Pinch,
     Move,
     SnakeHook,
 }
@@ -35,6 +37,7 @@ impl SculptBrushType {
             Self::Smooth => "smooth",
             Self::Flatten => "flatten",
             Self::Crease => "crease",
+            Self::Pinch => "pinch",
             Self::Move => "move",
             Self::SnakeHook => "snake_hook",
         }
@@ -47,11 +50,12 @@ impl SculptBrushType {
             "inflate" | "blob" => Ok(Self::Inflate),
             "smooth" => Ok(Self::Smooth),
             "flatten" | "trim" | "trim_dynamic" => Ok(Self::Flatten),
-            "crease" | "dam_standard" | "pinch" => Ok(Self::Crease),
+            "crease" | "dam_standard" => Ok(Self::Crease),
+            "pinch" => Ok(Self::Pinch),
             "move" | "grab" => Ok(Self::Move),
             "snake_hook" | "snakehook" => Ok(Self::SnakeHook),
             other => Err(CadError::InvalidParameter(format!(
-                "Unknown sculpt brush '{other}'. Supported: standard, clay_buildup, inflate, smooth, flatten, crease, move, snake_hook"
+                "Unknown sculpt brush '{other}'. Supported: standard, clay_buildup, inflate, smooth, flatten, crease, pinch, move, grab, snake_hook"
             ))),
         }
     }
@@ -165,6 +169,107 @@ impl Default for SculptDyntopoConfig {
     }
 }
 
+/// Spatial sculpting mask shape in SI meters.
+///
+/// By default (`invert: false`), vertices inside the shape are **masked/frozen** (`weight = 0.0`).
+/// When `invert: true`, the shape acts as an active **selection mask** (only vertices inside can move).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum SculptMaskShape {
+    Sphere {
+        center: [f64; 3],
+        radius: f64,
+        #[serde(default)]
+        feather: f64,
+        #[serde(default)]
+        invert: bool,
+    },
+    Box {
+        min: [f64; 3],
+        max: [f64; 3],
+        #[serde(default)]
+        feather: f64,
+        #[serde(default)]
+        invert: bool,
+    },
+}
+
+/// Evaluates combined unmasked sculpting weight in `[0.0, 1.0]` for vertex position `p`.
+#[inline]
+pub fn evaluate_mask_unmasked_weight(p: [f64; 3], masks: &[SculptMaskShape]) -> f64 {
+    if masks.is_empty() {
+        return 1.0;
+    }
+    let mut weight = 1.0_f64;
+    for mask in masks {
+        let m = match *mask {
+            SculptMaskShape::Sphere {
+                center,
+                radius,
+                feather,
+                invert,
+            } => {
+                let r = radius.max(1e-6);
+                let f = feather.max(0.0);
+                let dx = p[0] - center[0];
+                let dy = p[1] - center[1];
+                let dz = p[2] - center[2];
+                let d = (dx * dx + dy * dy + dz * dz).sqrt();
+                let inside_factor = if f > 1e-7 {
+                    let t = ((d - r) / f).clamp(0.0, 1.0);
+                    1.0 - t * t * (3.0 - 2.0 * t)
+                } else if d <= r {
+                    1.0
+                } else {
+                    0.0
+                };
+                if invert {
+                    inside_factor
+                } else {
+                    1.0 - inside_factor
+                }
+            }
+            SculptMaskShape::Box {
+                min,
+                max,
+                feather,
+                invert,
+            } => {
+                let f = feather.max(0.0);
+                let mut out_d_sq = 0.0;
+                for k in 0..3 {
+                    let lo = min[k].min(max[k]);
+                    let hi = min[k].max(max[k]);
+                    if p[k] < lo {
+                        out_d_sq += (lo - p[k]).powi(2);
+                    } else if p[k] > hi {
+                        out_d_sq += (p[k] - hi).powi(2);
+                    }
+                }
+                let out_d = out_d_sq.sqrt();
+                let inside_factor = if f > 1e-7 {
+                    let t = (out_d / f).clamp(0.0, 1.0);
+                    1.0 - t * t * (3.0 - 2.0 * t)
+                } else if out_d <= 0.0 {
+                    1.0
+                } else {
+                    0.0
+                };
+                if invert {
+                    inside_factor
+                } else {
+                    1.0 - inside_factor
+                }
+            }
+        };
+        weight = weight.min(m);
+        if weight <= 1e-6 {
+            return 0.0;
+        }
+    }
+    weight
+}
+
 /// Complete brush configuration in SI meters.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct SculptBrushConfig {
@@ -180,6 +285,9 @@ pub struct SculptBrushConfig {
     /// Legacy auto-subdivide pre-pass when Dyntopo is disabled on coarse meshes.
     pub auto_subdivide: bool,
     pub dyntopo: SculptDyntopoConfig,
+    /// Optional spatial protection/selection masks.
+    #[serde(default)]
+    pub masks: Vec<SculptMaskShape>,
 }
 
 impl Default for SculptBrushConfig {
@@ -193,8 +301,79 @@ impl Default for SculptBrushConfig {
             symmetry: SculptSymmetryConfig::default(),
             auto_subdivide: true,
             dyntopo: SculptDyntopoConfig::default(),
+            masks: Vec::new(),
         }
     }
+}
+
+/// Projects stroke points onto `mesh` using either a ray direction (`ray_direction`)
+/// or closest surface point (`project_to_surface`), automatically filling normals
+/// for any point where `auto_normals[i]` is `true` (or for all points when `auto_normals` is `None`).
+pub fn project_sculpt_points_to_surface(
+    mesh: &TriangleMesh,
+    points: &mut [SculptStrokePoint],
+    auto_normals: Option<&[bool]>,
+    ray_direction: Option<[f64; 3]>,
+    project_to_surface: bool,
+) -> usize {
+    if mesh.vertices.is_empty() || mesh.indices.is_empty() || points.is_empty() {
+        return 0;
+    }
+    let need_proj = project_to_surface || ray_direction.is_some();
+    let need_auto_norm = auto_normals.is_some_and(|flags| flags.iter().any(|&f| f));
+    if !need_proj && !need_auto_norm {
+        return 0;
+    }
+
+    let bvh = MeshBvh::build(mesh);
+    let bbox = mesh.bounding_box();
+    let dims = bbox.dimensions();
+    let diag = (dims[0] * dims[0] + dims[1] * dims[1] + dims[2] * dims[2])
+        .sqrt()
+        .max(0.1);
+    let ray_dir_norm = ray_direction.and_then(|d| {
+        let l = (d[0] * d[0] + d[1] * d[1] + d[2] * d[2]).sqrt();
+        if l > 1e-12 && l.is_finite() {
+            Some([d[0] / l, d[1] / l, d[2] / l])
+        } else {
+            None
+        }
+    });
+
+    let mut snapped_count = 0usize;
+    for (idx, pt) in points.iter_mut().enumerate() {
+        let should_fill_normal = auto_normals.is_none_or(|f| f.get(idx).copied().unwrap_or(false));
+        let hit_opt = if let Some(dir) = ray_dir_norm {
+            let backoff = diag * 2.5 + 0.5;
+            let origin = [
+                pt.position[0] - dir[0] * backoff,
+                pt.position[1] - dir[1] * backoff,
+                pt.position[2] - dir[2] * backoff,
+            ];
+            bvh.raycast_nearest(origin, dir, None).or_else(|| {
+                if project_to_surface {
+                    bvh.closest_point(pt.position)
+                } else {
+                    None
+                }
+            })
+        } else if project_to_surface || should_fill_normal {
+            bvh.closest_point(pt.position)
+        } else {
+            None
+        };
+
+        if let Some(hit) = hit_opt {
+            if need_proj {
+                pt.position = hit.position;
+                snapped_count += 1;
+            }
+            if should_fill_normal {
+                pt.normal = hit.normal;
+            }
+        }
+    }
+    snapped_count
 }
 
 /// Single sculpting stroke sample point in part-local SI meters.
@@ -546,12 +725,12 @@ impl SculptStrokeSession {
             symmetry_x: self.config.symmetry.x,
             symmetry_y: self.config.symmetry.y,
             symmetry_z: self.config.symmetry.z,
-            max_triangles: 80_000,
-            max_splits_per_pass: 800,
-            max_collapses_per_pass: 500,
+            max_triangles: 100_000,
+            max_splits_per_pass: 2500,
+            max_collapses_per_pass: 1500,
             relax_strength: match self.config.brush {
-                SculptBrushType::Crease => 0.08,
-                SculptBrushType::SnakeHook | SculptBrushType::Move => 0.14,
+                SculptBrushType::Crease | SculptBrushType::Pinch => 0.08,
+                SculptBrushType::SnakeHook | SculptBrushType::Move => 0.16,
                 _ => 0.22,
             },
         };
@@ -602,10 +781,11 @@ impl SculptStrokeSession {
                         if d_sq >= radius_sq {
                             continue;
                         }
-                        let wgt = evaluate_sculpt_falloff(
+                        let falloff_wgt = evaluate_sculpt_falloff(
                             d_sq.sqrt() / radius_m,
                             self.config.falloff,
                         );
+                        let wgt = falloff_wgt * evaluate_mask_unmasked_weight(vp, &self.config.masks);
                         if wgt <= 1e-5 {
                             continue;
                         }
@@ -693,7 +873,7 @@ impl SculptStrokeSession {
 
                 let effective_falloff = match self.config.brush {
                     SculptBrushType::ClayBuildup => SculptFalloffType::Plateau,
-                    SculptBrushType::Crease => SculptFalloffType::Sharp,
+                    SculptBrushType::Crease | SculptBrushType::Pinch => SculptFalloffType::Sharp,
                     _ => self.config.falloff,
                 };
 
@@ -709,7 +889,8 @@ impl SculptStrokeSession {
                     if dist_sq >= radius_sq {
                         continue;
                     }
-                    let wgt = evaluate_sculpt_falloff(dist_sq.sqrt() / radius_m, effective_falloff);
+                    let falloff_wgt = evaluate_sculpt_falloff(dist_sq.sqrt() / radius_m, effective_falloff);
+                    let wgt = falloff_wgt * evaluate_mask_unmasked_weight(vp, &self.config.masks);
                     if wgt <= 1e-6 {
                         continue;
                     }
@@ -831,6 +1012,30 @@ impl SculptStrokeSession {
                             self.dyn_mesh.pos[v][2] += avg_n[2] * groove_depth * wgt + tang[2] * pinch_strength * wgt;
                         }
                     }
+                    SculptBrushType::Pinch => {
+                        // Tangential contraction (or expansion when inverted) without carving a groove,
+                        // creating crisp ridges on lips, eyelids, and hair strand edges.
+                        let pinch_factor = sign * (0.42 * strength).clamp(-0.65, 0.65);
+                        for (&v, &wgt) in affected_indices.iter().zip(affected_weights.iter()) {
+                            let vp = self.dyn_mesh.pos[v];
+                            let to_c = [cx - vp[0], cy - vp[1], cz - vp[2]];
+                            let dot_n = to_c[0] * avg_n[0] + to_c[1] * avg_n[1] + to_c[2] * avg_n[2];
+                            let tang = [
+                                to_c[0] - dot_n * avg_n[0],
+                                to_c[1] - dot_n * avg_n[1],
+                                to_c[2] - dot_n * avg_n[2],
+                            ];
+                            let mut dx = tang[0] * pinch_factor * wgt;
+                            let dy = tang[1] * pinch_factor * wgt;
+                            let dz = tang[2] * pinch_factor * wgt;
+                            if self.config.symmetry.x && vp[0].abs() < 1e-5 {
+                                dx = 0.0;
+                            }
+                            self.dyn_mesh.pos[v][0] += dx;
+                            self.dyn_mesh.pos[v][1] += dy;
+                            self.dyn_mesh.pos[v][2] += dz;
+                        }
+                    }
                     SculptBrushType::SnakeHook => {
                         let delta = stamp.delta.unwrap_or([0.0, 0.0, 0.0]);
                         let delta_mag = (delta[0] * delta[0] + delta[1] * delta[1] + delta[2] * delta[2]).sqrt();
@@ -868,44 +1073,61 @@ impl SculptStrokeSession {
                         }
                     }
                     SculptBrushType::Smooth => {
-                        let lambdas = [0.48 * strength, -0.5 * strength];
+                        let s_clamped = strength.clamp(0.01, 1.0);
+                        let iters = (2.0 + 6.0 * s_clamped).round() as usize;
+                        let lambdas = [0.55 * s_clamped, -0.32 * s_clamped];
                         let mut temp_coords = vec![[0.0; 3]; affected_indices.len()];
-                        for factor in lambdas {
-                            for (k, (&v, &wgt)) in
-                                affected_indices.iter().zip(affected_weights.iter()).enumerate()
-                            {
-                                let vp = self.dyn_mesh.pos[v];
-                                let nbrs = self.dyn_mesh.get_neighbors(v);
-                                if nbrs.is_empty() {
-                                    temp_coords[k] = vp;
-                                    continue;
-                                }
-                                let mut sum = [0.0, 0.0, 0.0];
-                                for &nb in &nbrs {
-                                    let np = self.dyn_mesh.pos[nb];
-                                    sum[0] += np[0];
-                                    sum[1] += np[1];
-                                    sum[2] += np[2];
-                                }
-                                let inv_n = 1.0 / (nbrs.len() as f64);
-                                let step = factor * wgt;
-                                let mut nx = vp[0] + (sum[0] * inv_n - vp[0]) * step;
-                                let mut ny = vp[1] + (sum[1] * inv_n - vp[1]) * step;
-                                let mut nz = vp[2] + (sum[2] * inv_n - vp[2]) * step;
+                        for _ in 0..iters {
+                            for factor in lambdas {
+                                for (k, (&v, &wgt)) in
+                                    affected_indices.iter().zip(affected_weights.iter()).enumerate()
+                                {
+                                    let vp = self.dyn_mesh.pos[v];
+                                    let nbrs = self.dyn_mesh.get_neighbors(v);
+                                    if nbrs.is_empty() {
+                                        temp_coords[k] = vp;
+                                        continue;
+                                    }
+                                    // Inverse-distance weighted Laplacian handles irregular CSG seams cleanly
+                                    let mut sum = [0.0, 0.0, 0.0];
+                                    let mut w_total = 0.0;
+                                    for &nb in &nbrs {
+                                        let np = self.dyn_mesh.pos[nb];
+                                        let d = ((np[0] - vp[0]).powi(2)
+                                            + (np[1] - vp[1]).powi(2)
+                                            + (np[2] - vp[2]).powi(2))
+                                        .sqrt()
+                                        .max(1e-6);
+                                        let w_e = 1.0 / d;
+                                        sum[0] += np[0] * w_e;
+                                        sum[1] += np[1] * w_e;
+                                        sum[2] += np[2] * w_e;
+                                        w_total += w_e;
+                                    }
+                                    let inv_w = if w_total > 1e-12 {
+                                        1.0 / w_total
+                                    } else {
+                                        1.0 / (nbrs.len() as f64)
+                                    };
+                                    let step = factor * wgt;
+                                    let mut nx = vp[0] + (sum[0] * inv_w - vp[0]) * step;
+                                    let mut ny = vp[1] + (sum[1] * inv_w - vp[1]) * step;
+                                    let mut nz = vp[2] + (sum[2] * inv_w - vp[2]) * step;
 
-                                if self.config.symmetry.x && vp[0].abs() < 1e-5 {
-                                    nx = 0.0;
+                                    if self.config.symmetry.x && vp[0].abs() < 1e-5 {
+                                        nx = 0.0;
+                                    }
+                                    if self.config.symmetry.y && vp[1].abs() < 1e-5 {
+                                        ny = 0.0;
+                                    }
+                                    if self.config.symmetry.z && vp[2].abs() < 1e-5 {
+                                        nz = 0.0;
+                                    }
+                                    temp_coords[k] = [nx, ny, nz];
                                 }
-                                if self.config.symmetry.y && vp[1].abs() < 1e-5 {
-                                    ny = 0.0;
+                                for (k, &v) in affected_indices.iter().enumerate() {
+                                    self.dyn_mesh.pos[v] = temp_coords[k];
                                 }
-                                if self.config.symmetry.z && vp[2].abs() < 1e-5 {
-                                    nz = 0.0;
-                                }
-                                temp_coords[k] = [nx, ny, nz];
-                            }
-                            for (k, &v) in affected_indices.iter().enumerate() {
-                                self.dyn_mesh.pos[v] = temp_coords[k];
                             }
                         }
                     }
@@ -922,9 +1144,9 @@ impl SculptStrokeSession {
             };
             if self.config.brush == SculptBrushType::Smooth {
                 let smooth_params = DyntopoRemeshParams {
-                    split_factor: 99.0,
-                    collapse_factor: dyntopo.collapse_factor.min(0.4),
-                    relax_strength: 0.28 * strength,
+                    split_factor: (dyntopo.split_factor * 1.5).max(2.1),
+                    collapse_factor: dyntopo.collapse_factor.min(0.45),
+                    relax_strength: (0.30 * strength).min(0.45),
                     ..remesh_params
                 };
                 self.last_dyntopo_stats = self.dyn_mesh.remesh_local_region(
@@ -1085,6 +1307,12 @@ impl SculptStrokeSession {
         }
         let pu = self.dyn_mesh.pos[u];
         let pv = self.dyn_mesh.pos[v];
+        if !self.config.masks.is_empty()
+            && evaluate_mask_unmasked_weight(pu, &self.config.masks) <= 1e-6
+            && evaluate_mask_unmasked_weight(pv, &self.config.masks) <= 1e-6
+        {
+            return;
+        }
         for stamp in stamps {
             if point_to_segment_dist_sq(stamp.position, pu, pv) <= radius_sq {
                 candidate_edges.insert(key, (u, v, len_sq));
@@ -1140,11 +1368,42 @@ pub fn apply_sculpt_stroke_to_mesh(
     }
     let working_mesh = working_owned.as_ref().unwrap_or(mesh);
 
+    let (target_edge_m, _, _, _) = compute_dyntopo_edge_thresholds(config);
     let mut session = SculptStrokeSession::from_mesh(working_mesh, config.clone());
-    for pt in stroke_points {
-        session.step(pt);
+    if config.brush == SculptBrushType::SnakeHook {
+        let max_sub_step = (target_edge_m * 0.75).max(config.radius_m * 0.18).max(1e-4);
+        for pt in stroke_points {
+            if let Some(d) = pt.delta {
+                let d_mag = (d[0] * d[0] + d[1] * d[1] + d[2] * d[2]).sqrt();
+                if d_mag > max_sub_step {
+                    let n_sub = ((d_mag / max_sub_step).ceil() as usize).clamp(2, 8);
+                    let inv = 1.0 / (n_sub as f64);
+                    let sub_delta = [d[0] * inv, d[1] * inv, d[2] * inv];
+                    for k in 0..n_sub {
+                        let t = k as f64 * inv;
+                        let sub_pt = SculptStrokePoint {
+                            position: [
+                                pt.position[0] + d[0] * t,
+                                pt.position[1] + d[1] * t,
+                                pt.position[2] + d[2] * t,
+                            ],
+                            normal: pt.normal,
+                            delta: Some(sub_delta),
+                        };
+                        session.step(&sub_pt);
+                    }
+                    continue;
+                }
+            }
+            session.step(pt);
+        }
+    } else {
+        for pt in stroke_points {
+            session.step(pt);
+        }
     }
 
+    session.dyn_mesh.recompute_normals(None);
     Ok((session.finish(), session.last_dyntopo_stats))
 }
 
@@ -1392,8 +1651,19 @@ pub fn create_sculpt_clay_sphere(radius_m: f64, subdivisions: usize) -> Triangle
     TriangleMesh::with_faces(vertices, indices, face_ids, faces)
 }
 
-/// Generates an organic Z-Bust clay blank from an isotropic subdivided icosphere with
-/// cranial width, jaw taper, and subtle chin protrusion (`scale_m` in SI meters).
+#[inline]
+fn smoothstep(edge0: f64, edge1: f64, x: f64) -> f64 {
+    let denom = edge1 - edge0;
+    if denom.abs() < 1e-12 {
+        return 0.0;
+    }
+    let t = ((x - edge0) / denom).clamp(0.0, 1.0);
+    t * t * (3.0 - 2.0 * t)
+}
+
+/// Generates a vertical Z-up organic head clay blank (`+Z` crown, `-Y` face front, `+X` right)
+/// from an isotropic subdivided icosphere using C^2 smooth cranial, jaw, and chin shaping
+/// with zero equatorial discontinuity (`scale_m` in SI meters).
 pub fn create_sculpt_bust_blank(scale_m: f64, subdivisions: usize) -> TriangleMesh {
     let s = scale_m.max(1e-6);
     let mut mesh = create_sculpt_clay_sphere(s, subdivisions);
@@ -1403,25 +1673,26 @@ pub fn create_sculpt_bust_blank(scale_m: f64, subdivisions: usize) -> TriangleMe
         let ny = y / s;
         let nz = z / s;
 
-        let mut sx = 0.86;
-        let sy = 1.18;
-        let mut sz = 0.96;
+        // C^2 smooth jaw taper (nz < 0) and cranial temple fullness (nz > 0)
+        let jaw_t = smoothstep(0.15, -0.92, nz);
+        let crown_t = smoothstep(-0.15, 0.85, nz);
 
-        if ny < -0.2 {
-            let t = ((-0.2 - ny) / 0.8).min(1.0);
-            sx *= 1.0 - 0.25 * t;
-            sz *= 1.0 - 0.18 * t;
-        } else {
-            sx *= 1.0 + 0.06 * ny;
-        }
+        let sx = 0.86 * (1.0 - 0.24 * jaw_t + 0.04 * crown_t);
+        let sy = 0.98 * (1.0 - 0.20 * jaw_t);
+        let sz = 1.18;
 
-        let chin_boost = if ny < 0.0 && ny > -0.65 && nz > 0.2 {
-            (0.12 * s * nz * (1.0 - (ny + 0.32).abs() / 0.35)).max(0.0)
-        } else {
-            0.0
-        };
+        // Subtle chin protrusion toward -Y (front) with smooth Gaussian envelope
+        let front_mask = smoothstep(0.15, -0.55, ny);
+        let chin_z = (nz + 0.44) / 0.28;
+        let chin_env = front_mask * (-chin_z * chin_z).exp();
+        let chin_boost_y = -0.10 * s * chin_env;
 
-        v.position = [x * sx, y * sy, z * sz + chin_boost];
+        // Subtle occipital rounding toward +Y in the upper skull
+        let back_mask = smoothstep(-0.10, 0.65, ny);
+        let occiput_env = back_mask * smoothstep(-0.25, 0.50, nz);
+        let occiput_boost_y = 0.07 * s * occiput_env;
+
+        v.position = [x * sx, y * sy + chin_boost_y + occiput_boost_y, z * sz];
     }
 
     let topo = build_welded_sculpt_topology(&mesh);
@@ -1449,6 +1720,36 @@ pub fn create_sculpt_bust_blank(scale_m: f64, subdivisions: usize) -> TriangleMe
     TriangleMesh::with_faces(vertices, indices, face_ids, faces)
 }
 
+/// Generates an organic Z-up bust clay blank (`+Z` crown, `-Y` face front, `+X` right).
+///
+/// When `include_shoulders` is `true`, builds a complete watertight bust (head, jaw/chin,
+/// tapered neck, trapezius, and shoulder/chest plinth) via Surface Nets over a C^2 smooth SDF.
+/// When `include_shoulders` is `false`, returns the head-only icosphere blank.
+pub fn create_sculpt_bust_blank_with_options(
+    scale_m: f64,
+    subdivisions: usize,
+    include_shoulders: bool,
+) -> TriangleMesh {
+    if !include_shoulders {
+        return create_sculpt_bust_blank(scale_m, subdivisions);
+    }
+    let s = scale_m.max(1e-6);
+    let safe_subdiv = subdivisions.clamp(1, 6);
+    let voxel_ratio = match safe_subdiv {
+        1 => 0.16,
+        2 => 0.11,
+        3 => 0.078,
+        4 => 0.056,
+        _ => 0.044,
+    };
+    let bounds = BoundingBox::new(
+        [-2.1 * s, -1.2 * s, -1.7 * s],
+        [2.1 * s, 1.2 * s, 1.7 * s],
+    );
+    surface_nets_from_sdf(bounds, s * voxel_ratio, 4, |p| eval_bust_with_shoulders_sdf(p, s))
+        .unwrap_or_else(|_| create_sculpt_bust_blank(s, safe_subdiv))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1469,6 +1770,21 @@ mod tests {
         assert!(r2.topology.is_watertight);
         assert_eq!(r2.topology.non_manifold_edges_count, 0);
         assert!(r2.topology.orientation_consistent);
+        // Verify Z-up orientation (+Z height > X width, face chin bias toward -Y)
+        let b2 = bust.bounding_box();
+        let d2 = b2.dimensions();
+        assert!(d2[2] > d2[0], "Z-up bust height must exceed X width: {d2:?}");
+        assert!(d2[2] > d2[1], "Z-up bust height must exceed Y depth: {d2:?}");
+
+        let full_bust = create_sculpt_bust_blank_with_options(0.08, 3, true);
+        let r3 = validate_mesh(&full_bust, Some(0));
+        assert!(r3.topology.is_watertight);
+        assert_eq!(r3.topology.non_manifold_edges_count, 0);
+        assert!(r3.topology.orientation_consistent);
+        let b3 = full_bust.bounding_box();
+        let d3 = b3.dimensions();
+        assert!(d3[0] > 0.22, "Full bust with shoulders must include broad shoulders: {d3:?}");
+        assert!(d3[2] > 0.20, "Full bust height must span head+neck+shoulders: {d3:?}");
     }
 
     #[test]
@@ -1492,6 +1808,7 @@ mod tests {
             SculptBrushType::Smooth,
             SculptBrushType::Flatten,
             SculptBrushType::Crease,
+            SculptBrushType::Pinch,
             SculptBrushType::Move,
             SculptBrushType::SnakeHook,
         ];
@@ -1518,6 +1835,7 @@ mod tests {
                     split_factor: 1.48,
                     collapse_factor: 0.48,
                 },
+                masks: Vec::new(),
             };
             let pts = vec![
                 SculptStrokePoint {
@@ -1604,6 +1922,7 @@ mod tests {
                     normal: [0.42, 0.0, 0.90],
                     delta: Some([0.001, 0.0, 0.003]),
                 }],
+                masks: Vec::new(),
             },
             Some("stroke".to_string()),
         );
@@ -1614,5 +1933,87 @@ mod tests {
         assert!(rep.topology.is_watertight);
         assert_eq!(rep.topology.non_manifold_edges_count, 0);
         assert!(rep.topology.orientation_consistent);
+    }
+
+    #[test]
+    fn test_sculpt_mask_protects_masked_region_and_smooth_rounds_csg_seam() {
+        use crate::csg::csg_union;
+        use crate::primitives::{create_cylinder, create_sphere};
+
+        // 1. Masking test
+        let sphere = create_sculpt_clay_sphere(0.04, 3);
+        let cfg = SculptBrushConfig {
+            brush: SculptBrushType::Inflate,
+            radius_m: 0.02,
+            strength: 0.9,
+            masks: vec![SculptMaskShape::Sphere {
+                center: [0.0, -0.04, 0.0],
+                radius: 0.03,
+                feather: 0.0,
+                invert: false,
+            }],
+            ..Default::default()
+        };
+        let pts = vec![SculptStrokePoint {
+            position: [0.0, -0.04, 0.0],
+            normal: [0.0, -1.0, 0.0],
+            delta: None,
+        }];
+        let (masked_out, _) = apply_sculpt_stroke_to_mesh(&sphere, &pts, &cfg).unwrap();
+        assert!(
+            (masked_out.volume() - sphere.volume()).abs() < 1e-10,
+            "Protected masked region must not change volume"
+        );
+
+        // 2. CSG head + cylinder neck -> Smooth brush should visibly round the sharp seam
+        let head = create_sphere(0.05, 24, 16);
+        let mut neck = create_cylinder(0.025, 0.06, 24);
+        neck.translate([0.0, 0.0, -0.055]);
+        let joined = csg_union(&head, &neck);
+        let vol_before = joined.volume();
+
+        let smooth_cfg = SculptBrushConfig {
+            brush: SculptBrushType::Smooth,
+            radius_m: 0.025,
+            strength: 0.85,
+            symmetry: SculptSymmetryConfig {
+                x: true,
+                y: false,
+                z: false,
+                radial_count: 1,
+            },
+            dyntopo: SculptDyntopoConfig {
+                enabled: true,
+                mode: SculptDyntopoMode::Constant,
+                constant_detail_m: 0.003,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let seam_pts = vec![
+            SculptStrokePoint {
+                position: [0.0, -0.025, -0.042],
+                normal: [0.0, -1.0, 0.0],
+                delta: None,
+            },
+            SculptStrokePoint {
+                position: [0.022, -0.012, -0.042],
+                normal: [0.85, -0.5, 0.0],
+                delta: None,
+            },
+            SculptStrokePoint {
+                position: [0.025, 0.0, -0.042],
+                normal: [1.0, 0.0, 0.0],
+                delta: None,
+            },
+        ];
+        let (smoothed, _) = apply_sculpt_stroke_to_mesh(&joined, &seam_pts, &smooth_cfg).unwrap();
+        let rep = validate_mesh(&smoothed, Some(0));
+        assert!(rep.topology.is_watertight);
+        assert_eq!(rep.topology.non_manifold_edges_count, 0);
+        assert!(
+            (smoothed.volume() - vol_before).abs() > 1e-8,
+            "Smooth brush on CSG seam should visibly relax geometry"
+        );
     }
 }
