@@ -1395,11 +1395,13 @@ fn gjk_intersects(va: ConvexView<'_>, vb: ConvexView<'_>) -> Option<Vec<SupportP
     dir = -first.p;
 
     for _ in 0..64 {
-        if dir.norm_squared() < 1e-24 {
-            return Some(simplex);
+        let dir_norm = dir.norm();
+        if !dir_norm.is_finite() || dir_norm < 1e-14 {
+            return None;
         }
-        let next = minkowski_support(va, vb, dir);
-        if next.p.dot(&dir) < -1e-12 {
+        let dir_unit = dir / dir_norm;
+        let next = minkowski_support(va, vb, dir_unit);
+        if next.p.dot(&dir_unit) < -1e-12 {
             return None;
         }
         // Check duplicate support point (stagnation on boundary)
@@ -1421,10 +1423,24 @@ fn update_simplex(simplex: &mut Vec<SupportPt>, dir: &mut Vector3<f64>) -> bool 
             let a = simplex[1];
             let ab = b.p - a.p;
             let ao = -a.p;
+            let ab_len2 = ab.norm_squared();
+            if ab_len2 <= 1e-24 {
+                *simplex = vec![a];
+                *dir = ao;
+                return false;
+            }
             if ab.dot(&ao) > 0.0 {
                 let d = ab.cross(&ao).cross(&ab);
-                if d.norm_squared() < 1e-24 {
-                    return true;
+                let tol2 = 1e-24 * ab_len2 * ao.norm_squared().max(1e-24);
+                if d.norm_squared() <= tol2 {
+                    // Collinear with segment [a, b]: origin is contained only if it does not lie past b
+                    let ab_len = ab_len2.sqrt();
+                    if b.p.dot(&ab) >= -1e-12 * ab_len {
+                        return true;
+                    }
+                    *simplex = vec![b];
+                    *dir = -b.p;
+                    return false;
                 }
                 *dir = d;
             } else {
@@ -1441,15 +1457,23 @@ fn update_simplex(simplex: &mut Vec<SupportPt>, dir: &mut Vector3<f64>) -> bool 
             let ac = c.p - a.p;
             let ao = -a.p;
             let abc = ab.cross(&ac);
+            let abc_len2 = abc.norm_squared();
+            let area_scale2 = ab.norm_squared() * ac.norm_squared();
+
+            // Collinear triangle simplex: reduce to the longer edge and run 2-simplex logic
+            if area_scale2 <= 1e-28 || abc_len2 <= 1e-24 * area_scale2 {
+                if ac.norm_squared() >= ab.norm_squared() {
+                    *simplex = vec![c, a];
+                } else {
+                    *simplex = vec![b, a];
+                }
+                return update_simplex(simplex, dir);
+            }
 
             if abc.cross(&ac).dot(&ao) > 0.0 {
                 if ac.dot(&ao) > 0.0 {
                     *simplex = vec![c, a];
-                    let d = ac.cross(&ao).cross(&ac);
-                    if d.norm_squared() < 1e-24 {
-                        return true;
-                    }
-                    *dir = d;
+                    return update_simplex(simplex, dir);
                 } else {
                     *simplex = vec![b, a];
                     return update_simplex(simplex, dir);
@@ -1457,13 +1481,23 @@ fn update_simplex(simplex: &mut Vec<SupportPt>, dir: &mut Vector3<f64>) -> bool 
             } else if ab.cross(&abc).dot(&ao) > 0.0 {
                 *simplex = vec![b, a];
                 return update_simplex(simplex, dir);
-            } else if abc.dot(&ao) > 0.0 {
-                *dir = abc;
-            } else if abc.dot(&ao) < 0.0 {
-                *simplex = vec![b, c, a];
-                *dir = -abc;
             } else {
-                return true;
+                // Verify edge bc as well (can be violated after a 4->3 reduction)
+                let bc = c.p - b.p;
+                if bc.cross(&abc).dot(&(-b.p)) > 0.0 {
+                    *simplex = vec![c, b];
+                    return update_simplex(simplex, dir);
+                }
+                let plane_dot = abc.dot(&ao);
+                let plane_tol = 1e-14 * abc_len2.sqrt() * ao.norm().max(1e-14);
+                if plane_dot > plane_tol {
+                    *dir = abc;
+                } else if plane_dot < -plane_tol {
+                    *simplex = vec![b, c, a];
+                    *dir = -abc;
+                } else {
+                    return true;
+                }
             }
             false
         }
@@ -1481,6 +1515,24 @@ fn update_simplex(simplex: &mut Vec<SupportPt>, dir: &mut Vector3<f64>) -> bool 
             let abc = ab.cross(&ac);
             let acd = ac.cross(&ad);
             let adb = ad.cross(&ab);
+
+            let abc_n = abc.norm();
+            let acd_n = acd.norm();
+            let adb_n = adb.norm();
+            let vol6 = abc.dot(&ad).abs();
+            let vol_scale = abc_n * ad.norm().max(1e-14);
+
+            // Coplanar / degenerate 4-simplex: cannot enclose 3D origin; reduce to best face
+            if vol_scale <= 1e-28 || vol6 <= 1e-13 * vol_scale {
+                if acd_n >= abc_n && acd_n >= adb_n {
+                    *simplex = vec![d_pt, c, a];
+                } else if adb_n >= abc_n {
+                    *simplex = vec![b, d_pt, a];
+                } else {
+                    *simplex = vec![c, b, a];
+                }
+                return update_simplex(simplex, dir);
+            }
 
             // Ensure normals point outward relative to the 4th vertex
             let abc_out = if abc.dot(&ad) > 0.0 { -abc } else { abc };
@@ -2063,7 +2115,7 @@ fn collide_trimesh_with_convex(
         return Vec::new();
     }
 
-    let mut contacts = Vec::new();
+    let mut contacts: Vec<(RawContact, f64)> = Vec::new();
     for &t_idx in &candidates {
         let Some((tv0, tv1, tv2, n_tri)) = triangle_world(vertices, indices[t_idx], mesh_pos, mesh_rot)
         else {
@@ -2077,7 +2129,8 @@ fn collide_trimesh_with_convex(
         match other {
             ConvexView::Sphere { center, radius } => {
                 if let Some(c) = collide_sphere_triangle(center, radius, tv0, tv1, tv2, n_tri) {
-                    contacts.push(c);
+                    let plane_h = tv0.dot(&c.normal);
+                    contacts.push((c, plane_h));
                 }
             }
             _ => {
@@ -2094,6 +2147,9 @@ fn collide_trimesh_with_convex(
                 let p_max_b = other.support(n_tri);
                 let pen_face = (tv0 - p_min_b).dot(&n_tri);
                 let front_ext = (p_max_b - tv0).dot(&n_tri);
+                if front_ext < -1e-7 {
+                    continue;
+                }
                 let b_thickness = (p_max_b - p_min_b).dot(&n_tri).max(1e-6);
 
                 let tri_perim = (tv1 - tv0).norm() + (tv2 - tv1).norm() + (tv0 - tv2).norm();
@@ -2110,6 +2166,9 @@ fn collide_trimesh_with_convex(
                 };
 
                 if let Some(mut epa) = gjk_epa_convex(prism, other) {
+                    if !epa.depth.is_finite() || !epa.normal.iter().all(|v| v.is_finite()) {
+                        continue;
+                    }
                     if front_ext >= -1e-6
                         && pen_face > 0.0
                         && pen_face <= b_thickness * 0.65
@@ -2119,8 +2178,9 @@ fn collide_trimesh_with_convex(
                         epa.depth = pen_face;
                         epa.point = p_min_b + n_tri * (0.5 * pen_face);
                     }
-                    if epa.normal.dot(&n_tri) >= -0.25 {
-                        contacts.push(epa);
+                    if epa.normal.dot(&n_tri) >= -1e-4 {
+                        let plane_h = tv0.dot(&epa.normal);
+                        contacts.push((epa, plane_h));
                     }
                 }
             }
@@ -2128,28 +2188,31 @@ fn collide_trimesh_with_convex(
     }
 
     if contacts.is_empty() {
-        return contacts;
+        return Vec::new();
     }
 
     // Group by dominant normal to filter out opposite-side thin-wall hits, then check planar manifold
     let best_idx = contacts
         .iter()
         .enumerate()
-        .min_by(|(_, a), (_, b)| {
+        .min_by(|(_, (a, _)), (_, (b, _))| {
             a.depth
                 .partial_cmp(&b.depth)
                 .unwrap_or(std::cmp::Ordering::Equal)
         })
         .map(|(i, _)| i)
         .unwrap_or(0);
-    let dominant_n = contacts[best_idx].normal;
-    let dominant_depth = contacts[best_idx].depth;
+    let dominant_n = contacts[best_idx].0.normal;
+    let dominant_depth = contacts[best_idx].0.depth;
+    let dominant_plane_h = contacts[best_idx].1;
 
-    // For planar contacts on a tessellated TriMesh floor, enhance with full face-polygon clipping
+    // For planar contacts on a tessellated TriMesh floor, enhance with coplanar face-polygon clipping
     let mut mesh_face_pts = Vec::new();
     for &t_idx in &candidates {
         if let Some((tv0, tv1, tv2, n_tri)) = triangle_world(vertices, indices[t_idx], mesh_pos, mesh_rot) {
-            if n_tri.dot(&dominant_n) > 0.995 {
+            if n_tri.dot(&dominant_n) > 0.995
+                && (tv0.dot(&dominant_n) - dominant_plane_h).abs() <= 1e-4
+            {
                 mesh_face_pts.push(tv0);
                 mesh_face_pts.push(tv1);
                 mesh_face_pts.push(tv2);
@@ -2159,14 +2222,20 @@ fn collide_trimesh_with_convex(
     if mesh_face_pts.len() >= 3 {
         if let Some((_, poly_b)) = other.planar_face_polygon(-dominant_n) {
             let manifold = build_planar_manifold(&mesh_face_pts, &poly_b, dominant_n, dominant_depth);
-            if !manifold.is_empty() {
+            if !manifold.is_empty()
+                && manifold.iter().all(|c| c.depth <= dominant_depth * 2.0 + 1e-4)
+            {
                 return manifold;
             }
         }
     }
 
-    contacts.retain(|c| c.normal.dot(&dominant_n) > 0.5 || c.depth <= dominant_depth * 2.0);
-    reduce_contact_manifold(contacts, 4)
+    let mut raw_contacts: Vec<RawContact> = contacts
+        .into_iter()
+        .map(|(c, _)| c)
+        .filter(|c| c.normal.dot(&dominant_n) > 0.5 || c.depth <= dominant_depth * 2.0)
+        .collect();
+    reduce_contact_manifold(std::mem::take(&mut raw_contacts), 4)
 }
 
 fn collide_sphere_triangle(
@@ -2916,5 +2985,249 @@ mod tests {
             .closest_point_signed(Vector3::new(0.0, 0.0, 0.023), 0.01)
             .expect("point now inside shifted +Z face");
         assert!((now_inside.signed_gap_m - (-0.001)).abs() < 1e-12);
+    }
+
+    #[test]
+    fn test_gjk_degenerate_simplex_no_false_positives() {
+        let sp = |x: f64, y: f64, z: f64| SupportPt {
+            p: Vector3::new(x, y, z),
+            a: Vector3::new(x, y, z),
+            b: Vector3::zeros(),
+        };
+
+        // Coplanar 4-simplex separated from origin at x = +0.001 must NOT report intersection
+        let mut s4 = vec![
+            sp(0.001, -1.0, -1.0),
+            sp(0.001, 0.0, 1.0),
+            sp(0.001, 1.0, 0.0),
+            sp(0.001, 0.0, 0.0),
+        ];
+        let mut dir = Vector3::x();
+        assert!(
+            !update_simplex(&mut s4, &mut dir),
+            "Coplanar 4-simplex at x=0.001 must not falsely enclose origin"
+        );
+
+        // Collinear 3-simplex separated from origin at x = +0.001 must NOT report intersection
+        let mut s3 = vec![
+            sp(0.001, -1.0, 0.0),
+            sp(0.001, 0.5, 0.0),
+            sp(0.001, 1.0, 0.0),
+        ];
+        assert!(
+            !update_simplex(&mut s3, &mut dir),
+            "Collinear 3-simplex at x=0.001 must not falsely enclose origin"
+        );
+
+        // Collinear 2-simplex with origin past `b` must NOT report intersection
+        let mut s2 = vec![sp(0.001, 0.0, 0.0), sp(0.005, 0.0, 0.0)];
+        assert!(
+            !update_simplex(&mut s2, &mut dir),
+            "Collinear 2-simplex strictly positive in X must not enclose origin"
+        );
+
+        // Small-scale separated triangle vs box (0.5mm gap)
+        let small_tri = ConvexView::TriPrism {
+            verts: [
+                Vector3::new(0.001, 0.0, 0.0),
+                Vector3::new(0.001, 0.002, 0.0),
+                Vector3::new(0.001, 0.0, 0.002),
+                Vector3::new(0.001, 0.0, 0.0),
+                Vector3::new(0.001, 0.002, 0.0),
+                Vector3::new(0.001, 0.0, 0.002),
+            ],
+        };
+        let sep_box = ConvexView::Cube {
+            center: Vector3::new(-0.005, 0.0, 0.0),
+            rot: Matrix3::identity(),
+            half_extents: Vector3::new(0.0055, 0.01, 0.01),
+        };
+        assert!(gjk_intersects(small_tri, sep_box).is_none());
+    }
+
+    #[test]
+    fn test_trimesh_coplanar_manifold_and_bore_clearance() {
+        use crate::joint::{CadJointType, MotorConfig};
+        use crate::rigid_body::{Collider, ColliderType};
+        use mcp_cad_core::dag::FeatureOp;
+        use mcp_cad_core::material::MaterialRegistry;
+        use mcp_cad_core::Part;
+
+        let reg = MaterialRegistry::new();
+        let steel = reg.get("steel_structural_aisi1020").unwrap().clone();
+
+        // 1. Shaft (r=15mm) rotating inside bored housing cap (r=17mm) -> 0 false hits
+        let mut cap = Part::new("cap", "Cap", steel.clone());
+        cap.dag.add_feature(
+            FeatureOp::AddBox {
+                width: 0.16,
+                height: 0.16,
+                depth: 0.02,
+                position: Some([0.0, 0.0, 0.06]),
+                rotation_deg: None,
+            },
+            None,
+        );
+        cap.dag.add_feature(
+            FeatureOp::CutHole {
+                center: [0.0, 0.0, 0.06],
+                normal: [0.0, 0.0, 1.0],
+                radius: 0.017,
+                depth: 0.03,
+                keyway_width: None,
+                keyway_depth: None,
+            },
+            None,
+        );
+        cap.rebuild().unwrap();
+
+        let mut shaft = Part::new("shaft", "Shaft", steel.clone());
+        shaft.dag.add_feature(
+            FeatureOp::AddCylinder {
+                radius: 0.015,
+                height: 0.20,
+                segments: 24,
+                position: None,
+                rotation_deg: None,
+            },
+            None,
+        );
+        shaft.rebuild().unwrap();
+
+        let cap_col = Collider::from_part(&cap, ColliderType::TriMesh).unwrap();
+        let mut shaft_col = Collider::from_part(&shaft, ColliderType::ConvexHull).unwrap();
+        for step in 0..360 {
+            let rot = UnitQuaternion::from_axis_angle(&Vector3::z_axis(), (step as f64).to_radians());
+            shaft_col.update_world_pose(Vector3::zeros(), rot);
+            if aabbs_overlap(&cap_col.world_aabb, &shaft_col.world_aabb) {
+                let contacts = collide_colliders(&cap_col, UnitQuaternion::identity(), &shaft_col, rot);
+                assert!(contacts.is_empty(), "False contact at {step} deg");
+            }
+        }
+
+        // 2. Stepped parallel TriMesh walls inside AABB must not merge non-coplanar planes
+        let step_verts = vec![
+            [0.040, -0.05, -0.05], [0.040, 0.05, -0.05], [0.040, 0.05, 0.05], [0.040, -0.05, 0.05],
+            [0.048, -0.05, -0.05], [0.048, 0.05, -0.05], [0.048, 0.05, 0.05], [0.048, -0.05, 0.05],
+        ];
+        let step_inds = vec![[0, 2, 1], [0, 3, 2], [4, 6, 5], [4, 7, 6]];
+        let step_bvh = TriMeshBvh::build(&step_verts, &step_inds);
+        let box_view = ConvexView::Cube {
+            center: Vector3::new(0.030, 0.0, 0.0),
+            rot: Matrix3::identity(),
+            half_extents: Vector3::new(0.0102, 0.02, 0.02),
+        };
+        let box_aabb = BoundingBox::new([0.0198, -0.02, -0.02], [0.049, 0.02, 0.02]);
+        let step_contacts = collide_trimesh_with_convex(
+            &step_verts,
+            &step_inds,
+            Some(&step_bvh),
+            Vector3::zeros(),
+            UnitQuaternion::identity(),
+            box_view,
+            &box_aabb,
+        );
+        assert!(!step_contacts.is_empty());
+        assert!(
+            step_contacts.iter().all(|c| (c.depth - 0.0002).abs() < 1e-6),
+            "Non-coplanar parallel wall polluted contact depth: {:?}",
+            step_contacts
+        );
+
+        // 3. 3-shaft gearbox inside concave hollow TriMesh housing simulates cleanly without NaN or false hits
+        let mut outer = Part::new("outer", "Outer", steel.clone());
+        outer.dag.add_feature(
+            FeatureOp::AddBox {
+                width: 0.22,
+                height: 0.20,
+                depth: 0.16,
+                position: None,
+                rotation_deg: None,
+            },
+            None,
+        );
+        outer.rebuild().unwrap();
+        let mut pocket = Part::new("pocket", "Pocket", steel.clone());
+        pocket.dag.add_feature(
+            FeatureOp::AddBox {
+                width: 0.18,
+                height: 0.16,
+                depth: 0.12,
+                position: None,
+                rotation_deg: None,
+            },
+            None,
+        );
+        pocket.rebuild().unwrap();
+        let mut h_conc = Part::new("housing", "Housing", steel.clone());
+        h_conc.is_fixed = true;
+        h_conc.mesh = mcp_cad_core::csg::csg_difference(&outer.mesh, &pocket.mesh);
+        for (px, pz) in [(-0.06, 0.0), (-0.01, -0.04), (0.04, 0.0)] {
+            let mut bore = Part::new("bore", "Bore", steel.clone());
+            bore.dag.add_feature(
+                FeatureOp::AddCylinder {
+                    radius: 0.015,
+                    height: 0.22,
+                    segments: 24,
+                    position: Some([px, 0.0, pz]),
+                    rotation_deg: Some([90.0, 0.0, 0.0]),
+                },
+                None,
+            );
+            bore.rebuild().unwrap();
+            h_conc.mesh = mcp_cad_core::csg::csg_difference(&h_conc.mesh, &bore.mesh);
+        }
+
+        let make_part = |name: &str, pos: [f64; 3], r: f64, l: f64| -> Part {
+            let mut p = Part::new(name, name, steel.clone());
+            p.dag.add_feature(
+                FeatureOp::AddCylinder {
+                    radius: r,
+                    height: l,
+                    segments: 24,
+                    position: Some(pos),
+                    rotation_deg: Some([90.0, 0.0, 0.0]),
+                },
+                None,
+            );
+            p.rebuild().unwrap();
+            p
+        };
+
+        let mut gw = crate::simulator::PhysicsWorld::with_gravity([0.0, 0.0, -9.81]);
+        gw.add_part(&h_conc, false).unwrap();
+        gw.add_part(&make_part("input_shaft", [-0.06, 0.0, 0.0], 0.012, 0.22), true).unwrap();
+        gw.add_part(&make_part("countershaft", [-0.01, 0.0, -0.04], 0.012, 0.22), true).unwrap();
+        gw.add_part(&make_part("output_shaft", [0.04, 0.0, 0.0], 0.012, 0.22), true).unwrap();
+        gw.add_part(&make_part("selector_12", [0.04, 0.03, 0.0], 0.025, 0.025), true).unwrap();
+        gw.add_part(&make_part("selector_rev", [0.04, -0.03, 0.0], 0.025, 0.025), true).unwrap();
+
+        gw.add_joint("j_in", "ground", "input_shaft", CadJointType::Revolute {
+            anchor_a: [-0.06, 0.0, 0.0], anchor_b: [-0.06, 0.0, 0.0], axis: [0.0, 1.0, 0.0], limits: None
+        }, Some(MotorConfig::new(10.0, 50.0))).unwrap();
+        gw.add_joint("j_cnt", "ground", "countershaft", CadJointType::Revolute {
+            anchor_a: [-0.01, 0.0, -0.04], anchor_b: [-0.01, 0.0, -0.04], axis: [0.0, 1.0, 0.0], limits: None
+        }, None).unwrap();
+        gw.add_joint("j_out", "ground", "output_shaft", CadJointType::Revolute {
+            anchor_a: [0.04, 0.0, 0.0], anchor_b: [0.04, 0.0, 0.0], axis: [0.0, 1.0, 0.0], limits: None
+        }, None).unwrap();
+        gw.add_joint("j_g1", "input_shaft", "countershaft", CadJointType::Gear {
+            ratio: 20.0 / 28.0, axis_a: [0.0, 1.0, 0.0], axis_b: [0.0, 1.0, 0.0]
+        }, None).unwrap();
+        gw.add_joint("j_g2", "countershaft", "output_shaft", CadJointType::Gear {
+            ratio: 20.0 / 40.0, axis_a: [0.0, 1.0, 0.0], axis_b: [0.0, 1.0, 0.0]
+        }, None).unwrap();
+        gw.add_joint("j_s12", "output_shaft", "selector_12", CadJointType::Prismatic {
+            anchor_a: [0.04, 0.03, 0.0], anchor_b: [0.04, 0.03, 0.0], axis: [0.0, 1.0, 0.0], limits: Some([0.0, 0.0])
+        }, None).unwrap();
+        gw.add_joint("j_srev", "output_shaft", "selector_rev", CadJointType::Prismatic {
+            anchor_a: [0.04, -0.03, 0.0], anchor_b: [0.04, -0.03, 0.0], axis: [0.0, 1.0, 0.0], limits: Some([0.0, 0.0])
+        }, None).unwrap();
+
+        let sim = gw.simulate(0.5, 0.01);
+        assert!(sim.success);
+        assert!(sim.collisions.is_empty(), "Unexpected collisions: {:?}", sim.collisions);
+        let w_out = gw.part_angular_velocity("output_shaft").unwrap()[1];
+        assert!((w_out - 3.57142857).abs() < 1e-4, "Unexpected output_shaft speed: {w_out}");
     }
 }

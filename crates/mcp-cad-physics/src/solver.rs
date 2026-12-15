@@ -233,6 +233,17 @@ impl MultiBodySolver {
 
         let g_vec = Vector3::new(gravity[0], gravity[1], gravity[2]);
 
+        // Snapshot pre-step dynamic body poses & velocities to prevent non-finite poisoning
+        let pre_step_states: Vec<(BodyHandle, Vector3<f64>, UnitQuaternion<f64>, Vector3<f64>, Vector3<f64>)> =
+            handles
+                .iter()
+                .filter_map(|&h| {
+                    bodies.get(h).filter(|b| b.is_dynamic).map(|b| {
+                        (h, b.position, b.orientation, b.linear_velocity, b.angular_velocity)
+                    })
+                })
+                .collect();
+
         // Synchronize collider world poses before contact detection
         sync_all_colliders(bodies, colliders);
 
@@ -513,6 +524,7 @@ impl MultiBodySolver {
         // 8. Check numerical stability / divergence
         let max_norm = self.config.max_state_norm;
         let mut success = true;
+        let mut has_non_finite = false;
         for &h in &handles {
             if let Some(b) = bodies.get(h) {
                 let p = b.position;
@@ -532,14 +544,27 @@ impl MultiBodySolver {
                     || !q.y.is_finite()
                     || !q.z.is_finite()
                     || !q.w.is_finite()
-                    || p.norm() > max_norm
-                    || v.norm() > max_norm
-                    || w.norm() > max_norm
                 {
+                    has_non_finite = true;
+                    success = false;
+                    break;
+                }
+                if p.norm() > max_norm || v.norm() > max_norm || w.norm() > max_norm {
                     success = false;
                     break;
                 }
             }
+        }
+        if has_non_finite {
+            for (h, pos, ori, lv, av) in pre_step_states {
+                if let Some(b) = bodies.get_mut(h) {
+                    b.position = pos;
+                    b.orientation = ori;
+                    b.linear_velocity = lv;
+                    b.angular_velocity = av;
+                }
+            }
+            sync_all_colliders(bodies, colliders);
         }
 
         (success, collision_events)
@@ -655,6 +680,9 @@ fn predict_angular_velocity_implicit_midpoint(
         }
         let jac = i_b + 0.5 * dt * (w_mid.cross_matrix() * i_b - m_mid.cross_matrix());
         if let Some(delta) = jac.lu().solve(&res) {
+            if !delta.iter().all(|v| v.is_finite()) {
+                break;
+            }
             w_b -= delta;
             if delta.norm_squared() <= 1e-30 {
                 break;
@@ -662,6 +690,10 @@ fn predict_angular_velocity_implicit_midpoint(
         } else {
             break;
         }
+    }
+
+    if !w_b.iter().all(|v| v.is_finite()) {
+        w_b = w_b0;
     }
 
     q_old * w_b
@@ -710,7 +742,10 @@ fn resolve_contact_penetrations(
 
     for (_, c) in pairs {
         let slop = 1e-5;
-        if c.depth <= slop {
+        if !c.depth.is_finite()
+            || c.depth <= slop
+            || !c.normal.iter().all(|v| v.is_finite())
+        {
             continue;
         }
         let ha = handles[c.body_a];
@@ -1540,6 +1575,56 @@ fn solve_2x2_coulomb_disk(
     (g1 * (r / nrm), g2 * (r / nrm), false)
 }
 
+/// Solves a dense linear system $A \mathbf{x} = \mathbf{b}$ with Cholesky, conditioned LU,
+/// and progressive Tikhonov regularization fallback so non-finite values never propagate.
+fn solve_linear_kkt_safe(a_mat: &DMatrix<f64>, rhs: &DVector<f64>) -> DVector<f64> {
+    let m = rhs.len();
+    if m == 0 {
+        return DVector::zeros(0);
+    }
+    if !a_mat.iter().all(|v| v.is_finite()) || !rhs.iter().all(|v| v.is_finite()) {
+        return DVector::zeros(m);
+    }
+
+    if let Some(chol) = a_mat.clone().cholesky() {
+        let sol = chol.solve(rhs);
+        if sol.iter().all(|v| v.is_finite()) {
+            return sol;
+        }
+    }
+
+    if let Some(sol) = a_mat.clone().lu().solve(rhs) {
+        if sol.iter().all(|v| v.is_finite()) {
+            return sol;
+        }
+    }
+
+    let mut max_diag = 1.0_f64;
+    for i in 0..m {
+        max_diag = max_diag.max(a_mat[(i, i)].abs());
+    }
+    for reg_scale in [1e-10, 1e-8, 1e-6, 1e-4] {
+        let mut reg_a = a_mat.clone();
+        let eps = reg_scale * max_diag;
+        for i in 0..m {
+            reg_a[(i, i)] += eps;
+        }
+        if let Some(chol) = reg_a.clone().cholesky() {
+            let sol = chol.solve(rhs);
+            if sol.iter().all(|v| v.is_finite()) {
+                return sol;
+            }
+        }
+        if let Some(sol) = reg_a.lu().solve(rhs) {
+            if sol.iter().all(|v| v.is_finite()) {
+                return sol;
+            }
+        }
+    }
+
+    DVector::zeros(m)
+}
+
 /// Active-set + Projected Gauss–Seidel fallback solver for the symmetric positive-definite
 /// Box-LCP KKT system $(J M^{-1} J^T + \Sigma_{\text{CFM}})\boldsymbol{\gamma} = \mathbf{r}$,
 /// $\gamma_i \in [l_i, u_i]$.
@@ -1561,12 +1646,7 @@ fn solve_box_constrained_kkt(
         .zip(upper.iter())
         .any(|(&l, &u)| l.is_finite() || u.is_finite());
     if !has_bounds {
-        return a_mat
-            .clone()
-            .cholesky()
-            .map(|chol| chol.solve(rhs))
-            .or_else(|| a_mat.clone().lu().solve(rhs))
-            .unwrap_or_else(|| DVector::zeros(m));
+        return solve_linear_kkt_safe(a_mat, rhs);
     }
 
     // Active-set Box-LCP iteration:
@@ -1611,12 +1691,7 @@ fn solve_box_constrained_kkt(
                 }
             }
 
-            let x_f = a_ff
-                .clone()
-                .cholesky()
-                .map(|chol| chol.solve(&b_f))
-                .or_else(|| a_ff.lu().solve(&b_f))
-                .unwrap_or_else(|| DVector::zeros(nf));
+            let x_f = solve_linear_kkt_safe(&a_ff, &b_f);
 
             for (fi, &r) in free_indices.iter().enumerate() {
                 x[r] = x_f[fi];
@@ -1634,6 +1709,9 @@ fn solve_box_constrained_kkt(
                 continue;
             }
             if state[i] == 0 {
+                if !x[i].is_finite() {
+                    x[i] = 0.0_f64.clamp(lower[i], upper[i]);
+                }
                 if x[i] < lower[i] - 1e-13 {
                     let viol = lower[i] - x[i];
                     if !single_pivot {
@@ -1701,6 +1779,11 @@ fn solve_box_constrained_kkt(
     }
 
     // Fallback: Projected Gauss–Seidel polish if active-set cycled
+    for i in 0..m {
+        if !x[i].is_finite() {
+            x[i] = 0.0_f64.clamp(lower[i], upper[i]);
+        }
+    }
     for _ in 0..(max_iters * 4) {
         for i in 0..m {
             if state[i] == 2 {
@@ -1708,7 +1791,7 @@ fn solve_box_constrained_kkt(
                 continue;
             }
             let diag = a_mat[(i, i)];
-            if diag.abs() <= 1e-20 {
+            if !diag.is_finite() || diag <= 1e-16 {
                 continue;
             }
             let mut sigma = 0.0;
@@ -1718,7 +1801,14 @@ fn solve_box_constrained_kkt(
                 }
             }
             let val = (rhs[i] - sigma) / diag;
-            x[i] = val.clamp(lower[i], upper[i]);
+            if val.is_finite() {
+                x[i] = val.clamp(lower[i], upper[i]);
+            }
+        }
+    }
+    for i in 0..m {
+        if !x[i].is_finite() {
+            x[i] = 0.0_f64.clamp(lower[i], upper[i]);
         }
     }
     x
@@ -2060,14 +2150,12 @@ fn project_holonomic_manifold(
             a_mat[(r, r)] += cfm;
         }
 
-        let mu = a_mat
-            .clone()
-            .cholesky()
-            .map(|chol| chol.solve(&(-&phi)))
-            .or_else(|| a_mat.lu().solve(&(-&phi)))
-            .unwrap_or_else(|| DVector::zeros(m));
+        let mu = solve_linear_kkt_safe(&a_mat, &(-&phi));
 
         let dq = jm_inv.transpose() * mu;
+        if !dq.iter().all(|v| v.is_finite()) {
+            break;
+        }
         for (i, &h) in handles.iter().enumerate() {
             let Some(b) = bodies.get_mut(h) else {
                 continue;
@@ -2217,7 +2305,9 @@ fn project_velocity_and_compute_reactions(
         let vel_deficit = b_rhs - &j_mat * &v_cur;
         let gamma_proj = solve_box_constrained_kkt(&a_proj, &vel_deficit, &lower, &upper, max_lcp_iters);
         let dv_proj = &minv_jt_proj * gamma_proj;
-        v_cur += dv_proj;
+        if dv_proj.iter().all(|v| v.is_finite()) {
+            v_cur += dv_proj;
+        }
 
         for (i, &h) in handles.iter().enumerate() {
             if let Some(b) = bodies.get_mut(h) {
@@ -2798,6 +2888,17 @@ mod p5_t4_coupling_tests {
         let updated = colliders.get(col_handle).unwrap();
         assert!((updated.local_aabb.max[1] - 0.018).abs() < 1e-9);
         assert!(updated.tri_bvh.is_some());
+    }
+
+    #[test]
+    fn test_singular_kkt_solver_remains_finite() {
+        let a_sing = DMatrix::from_row_slice(2, 2, &[1.0, 1.0, 1.0, 1.0]);
+        let b = DVector::from_vec(vec![1.0, 2.0]);
+        let sol = solve_linear_kkt_safe(&a_sing, &b);
+        assert!(sol.iter().all(|v| v.is_finite()));
+
+        let lcp = solve_box_constrained_kkt(&a_sing, &b, &[0.0, 0.0], &[f64::INFINITY, f64::INFINITY], 32);
+        assert!(lcp.iter().all(|v| v.is_finite() && *v >= 0.0));
     }
 }
 
