@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import {
   applyRigidAwareScaledDeformation,
   applyScaledDeformation,
+  buildCreasedSurfaceTopology,
   buildEnergyBalanceSeries,
   buildFieldLegend,
   computeYieldMarkerPct,
@@ -613,5 +614,33 @@ test('P5-T15: maps active FEM surface triangles, erosion cavity topology change,
   assert.deepEqual(cache.contactPoint, [0.04, 0.0, 0.0]);
   assert.equal(cache.bakeTimeMs, 18);
   assert.equal(cache.events[0].type, 'fragment_detachment');
+});
+
+test('buildCreasedSurfaceTopology splits sharp 90-deg corners while keeping smooth patches welded', () => {
+  // Two triangles meeting at 90 deg along shared edge (0-1) + one coplanar neighbor (0-2-4)
+  // Tri 0 (XY plane, normal +Z): (0,0,0), (1,0,0), (0,1,0)
+  // Tri 1 (XY plane, normal +Z): (0,1,0), (1,0,0), (1,1,0)
+  // Tri 2 (XZ plane, normal -Y): (0,0,0), (0,0,1), (1,0,0)
+  const positions = new Float32Array([
+    0, 0, 0, // 0
+    1, 0, 0, // 1
+    0, 1, 0, // 2
+    1, 1, 0, // 3
+    0, 0, 1, // 4
+  ]);
+  const indices = new Uint32Array([
+    0, 1, 2, // +Z
+    2, 1, 3, // +Z
+    0, 4, 1, // -Y (90 deg crease along 0-1)
+  ]);
+  const creased = buildCreasedSurfaceTopology(positions, indices, 38);
+  // Vertices 0 and 1 sit on the 90-deg crease so each splits into 2; vertices 2, 3, 4 stay single
+  assert.equal(creased.vertexCount, 7);
+  assert.equal(creased.sourceVertexMap.length, 7);
+  assert.equal(creased.creasedIndices.length, 9);
+  // Tri 0 and Tri 1 share vertex 1 on the +Z face, while Tri 2 uses a split vertex for 1
+  assert.equal(creased.creasedIndices[1], creased.creasedIndices[4]);
+  assert.notEqual(creased.creasedIndices[1], creased.creasedIndices[8]);
+  assert.equal(creased.sourceVertexMap[creased.creasedIndices[8]], 1);
 });
 

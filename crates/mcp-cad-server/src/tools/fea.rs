@@ -15,7 +15,7 @@ use mcp_cad_fea::{
 use mcp_cad_viewer::camera::CameraPreset;
 
 use crate::error::ServerError;
-use crate::state::EngineState;
+use crate::state::{EngineState, LengthUnit, SharedState};
 
 /// Helper to parse camera presets from string.
 pub fn parse_camera_preset(s: Option<&str>) -> CameraPreset {
@@ -152,10 +152,11 @@ fn parse_finite_vec3(arr: &[Value], field_name: &str) -> Result<[f64; 3], Server
     Ok(out)
 }
 
-type ResolvedFaceSelection<'a> = (String, Vec<&'a mcp_cad_core::FaceInfo>, Vec<[[f64; 3]; 3]>);
+pub(super) type ResolvedFaceSelection<'a> =
+    (String, Vec<&'a mcp_cad_core::FaceInfo>, Vec<[[f64; 3]; 3]>);
 
 /// Resolves a face selector entry against `part.mesh` and extracts its 3D triangles and metadata.
-fn resolve_face_triangles_and_info<'a>(
+pub(super) fn resolve_face_triangles_and_info<'a>(
     mesh: &'a TriangleMesh,
     selector: &Value,
     unit: crate::state::LengthUnit,
@@ -328,9 +329,303 @@ fn bind_positional_loads_to_mesh(
     bc
 }
 
+/// Builds an outward-oriented FEA boundary surface mesh with crease-aware vertex normals
+/// alongside per-vertex stress scalars and optional per-vertex displacements.
+///
+/// Splitting surface vertices at sharp creases (> 45°) prevents flat-face/side-wall normal
+/// blending and eliminates camera-angle normal-flip shading artifacts (such as `Y = 0` seams
+/// in `TOP` view caused by placeholder `[0, 1, 0]` normals).
+pub(crate) fn build_fea_surface_mesh_and_scalars(
+    tet_mesh: &TetrahedralMesh,
+    nodal_scalars: &[f32],
+    nodal_displacements: Option<&[[f64; 3]]>,
+) -> (TriangleMesh, Vec<f32>, Vec<[f64; 3]>) {
+    #[inline]
+    fn sub3(a: [f64; 3], b: [f64; 3]) -> [f64; 3] {
+        [a[0] - b[0], a[1] - b[1], a[2] - b[2]]
+    }
+    #[inline]
+    fn cross3(a: [f64; 3], b: [f64; 3]) -> [f64; 3] {
+        [
+            a[1] * b[2] - a[2] * b[1],
+            a[2] * b[0] - a[0] * b[2],
+            a[0] * b[1] - a[1] * b[0],
+        ]
+    }
+    #[inline]
+    fn dot3(a: [f64; 3], b: [f64; 3]) -> f64 {
+        a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
+    }
+    #[inline]
+    fn norm3(a: [f64; 3]) -> f64 {
+        dot3(a, a).sqrt()
+    }
+
+    let mut raw_tris: Vec<[usize; 3]> = Vec::new();
+    let is_tet10 = tet_mesh.is_tet10();
+
+    if is_tet10 {
+        // Key by sorted corner indices -> (count, [c0, c1, c2], [m01, m12, m20], opposite_corner)
+        let mut face_map: HashMap<[usize; 3], (usize, [usize; 3], [usize; 3], usize)> =
+            HashMap::with_capacity(tet_mesh.tet10_elements.len() * 2);
+        for ten in &tet_mesh.tet10_elements {
+            let [n0, n1, n2, n3, m01, m12, m20, m03, m13, m23] = *ten;
+            let faces = [
+                ([n0, n1, n2], [m01, m12, m20], n3),
+                ([n0, n2, n3], [m20, m23, m03], n1),
+                ([n0, n3, n1], [m03, m13, m01], n2),
+                ([n1, n3, n2], [m13, m23, m12], n0),
+            ];
+            for (corners, mids, opp) in faces {
+                let mut sorted = corners;
+                sorted.sort_unstable();
+                let entry = face_map.entry(sorted).or_insert((0, corners, mids, opp));
+                entry.0 += 1;
+            }
+        }
+        raw_tris.reserve(face_map.len());
+        for (_, (count, mut corners, mut mids, opp)) in face_map {
+            if count != 1 {
+                continue;
+            }
+            let pa = tet_mesh.nodes[corners[0]].position;
+            let pb = tet_mesh.nodes[corners[1]].position;
+            let pc = tet_mesh.nodes[corners[2]].position;
+            let pd = tet_mesh.nodes[opp].position;
+            if dot3(cross3(sub3(pb, pa), sub3(pc, pa)), sub3(pd, pa)) > 0.0 {
+                corners.swap(1, 2);
+                mids.swap(0, 2);
+            }
+            let [c0, c1, c2] = corners;
+            let [m01, m12, m20] = mids;
+            raw_tris.push([c0, m01, m20]);
+            raw_tris.push([m01, c1, m12]);
+            raw_tris.push([m20, m12, c2]);
+            raw_tris.push([m01, m12, m20]);
+        }
+    } else {
+        let mut face_map: HashMap<[usize; 3], (usize, [usize; 3], usize)> =
+            HashMap::with_capacity(tet_mesh.elements.len() * 2);
+        for elem in &tet_mesh.elements {
+            let [n0, n1, n2, n3] = elem.node_indices;
+            let faces = [
+                ([n0, n1, n2], n3),
+                ([n0, n2, n3], n1),
+                ([n0, n3, n1], n2),
+                ([n1, n3, n2], n0),
+            ];
+            for (corners, opp) in faces {
+                let mut sorted = corners;
+                sorted.sort_unstable();
+                let entry = face_map.entry(sorted).or_insert((0, corners, opp));
+                entry.0 += 1;
+            }
+        }
+        raw_tris.reserve(face_map.len());
+        for (_, (count, mut corners, opp)) in face_map {
+            if count != 1 {
+                continue;
+            }
+            let pa = tet_mesh.nodes[corners[0]].position;
+            let pb = tet_mesh.nodes[corners[1]].position;
+            let pc = tet_mesh.nodes[corners[2]].position;
+            let pd = tet_mesh.nodes[opp].position;
+            if dot3(cross3(sub3(pb, pa), sub3(pc, pa)), sub3(pd, pa)) > 0.0 {
+                corners.swap(1, 2);
+            }
+            raw_tris.push(corners);
+        }
+    }
+
+    if raw_tris.is_empty() {
+        return (TriangleMesh::new(Vec::new(), Vec::new()), Vec::new(), Vec::new());
+    }
+
+    const CREASE_COS_THRESHOLD: f64 = std::f64::consts::FRAC_1_SQRT_2; // 45 deg
+    // Per node: list of (rep_unit_normal, angle_weighted_normal_sum)
+    let mut node_clusters: Vec<Vec<([f64; 3], [f64; 3])>> =
+        vec![Vec::new(); tet_mesh.nodes.len()];
+    let mut tri_clusters: Vec<([usize; 3], [usize; 3])> = Vec::with_capacity(raw_tris.len());
+
+    for tri in raw_tris {
+        let [i0, i1, i2] = tri;
+        let v0 = tet_mesh.nodes[i0].position;
+        let v1 = tet_mesh.nodes[i1].position;
+        let v2 = tet_mesh.nodes[i2].position;
+
+        let e01 = sub3(v1, v0);
+        let e12 = sub3(v2, v1);
+        let e20 = sub3(v0, v2);
+        let neg_e20 = [-e20[0], -e20[1], -e20[2]];
+        let neg_e01 = [-e01[0], -e01[1], -e01[2]];
+        let neg_e12 = [-e12[0], -e12[1], -e12[2]];
+        let cross = cross3(e01, neg_e20);
+        let cross_norm = norm3(cross);
+        if cross_norm <= 1e-18 {
+            continue;
+        }
+        let unit_n = [
+            cross[0] / cross_norm,
+            cross[1] / cross_norm,
+            cross[2] / cross_norm,
+        ];
+
+        let l01 = norm3(e01);
+        let l12 = norm3(e12);
+        let l20 = norm3(e20);
+        let a0 = (dot3(neg_e20, e01) / (l20 * l01).max(1e-30))
+            .clamp(-1.0, 1.0)
+            .acos()
+            .max(1e-6);
+        let a1 = (dot3(neg_e01, e12) / (l01 * l12).max(1e-30))
+            .clamp(-1.0, 1.0)
+            .acos()
+            .max(1e-6);
+        let a2 = (dot3(neg_e12, e20) / (l12 * l20).max(1e-30))
+            .clamp(-1.0, 1.0)
+            .acos()
+            .max(1e-6);
+
+        let mut c_ids = [0usize; 3];
+        for (slot, &(ni, angle)) in [(i0, a0), (i1, a1), (i2, a2)].iter().enumerate() {
+            let clusters = &mut node_clusters[ni];
+            let mut found = None;
+            for (c_idx, (rep_n, accum)) in clusters.iter_mut().enumerate() {
+                if dot3(*rep_n, unit_n) >= CREASE_COS_THRESHOLD {
+                    accum[0] += unit_n[0] * angle;
+                    accum[1] += unit_n[1] * angle;
+                    accum[2] += unit_n[2] * angle;
+                    let n_len = norm3(*accum);
+                    if n_len > 1e-12 {
+                        *rep_n = [accum[0] / n_len, accum[1] / n_len, accum[2] / n_len];
+                    }
+                    found = Some(c_idx);
+                    break;
+                }
+            }
+            c_ids[slot] = match found {
+                Some(idx) => idx,
+                None => {
+                    let idx = clusters.len();
+                    clusters.push((
+                        unit_n,
+                        [unit_n[0] * angle, unit_n[1] * angle, unit_n[2] * angle],
+                    ));
+                    idx
+                }
+            };
+        }
+        tri_clusters.push((tri, c_ids));
+    }
+
+    let mut vertices = Vec::with_capacity(tri_clusters.len());
+    let mut out_scalars = Vec::with_capacity(tri_clusters.len());
+    let mut out_disps = Vec::with_capacity(if nodal_displacements.is_some() {
+        tri_clusters.len()
+    } else {
+        0
+    });
+    let mut vert_lookup: HashMap<(usize, usize), u32> = HashMap::with_capacity(tet_mesh.nodes.len());
+
+    let mut get_or_insert_vert = |node_id: usize, cluster_id: usize| -> u32 {
+        if let Some(&vid) = vert_lookup.get(&(node_id, cluster_id)) {
+            return vid;
+        }
+        let n_vec = node_clusters[node_id]
+            .get(cluster_id)
+            .map(|&(rep, accum)| {
+                let len = norm3(accum);
+                if len > 1e-12 {
+                    [accum[0] / len, accum[1] / len, accum[2] / len]
+                } else {
+                    rep
+                }
+            })
+            .unwrap_or([0.0, 0.0, 1.0]);
+        let vid = vertices.len() as u32;
+        vertices.push(Vertex::new(tet_mesh.nodes[node_id].position, n_vec));
+        out_scalars.push(nodal_scalars.get(node_id).copied().unwrap_or(0.0));
+        if let Some(disps) = nodal_displacements {
+            out_disps.push(disps.get(node_id).copied().unwrap_or([0.0; 3]));
+        }
+        vert_lookup.insert((node_id, cluster_id), vid);
+        vid
+    };
+
+    let mut indices = Vec::with_capacity(tri_clusters.len());
+    for (tri, c_ids) in tri_clusters {
+        let v0 = get_or_insert_vert(tri[0], c_ids[0]);
+        let v1 = get_or_insert_vert(tri[1], c_ids[1]);
+        let v2 = get_or_insert_vert(tri[2], c_ids[2]);
+        indices.push([v0, v1, v2]);
+    }
+
+    (TriangleMesh::new(vertices, indices), out_scalars, out_disps)
+}
+
 /// 11. `run_fea_analysis`: Tetrahedralizes a part (or tied multi-part assembly via `part_ids`),
 ///     solves 3D linear elasticity, and computes FoS (and optionally runs a multi-level mesh
 ///     convergence study in single-part mode when `convergence_study: true`).
+struct SinglePartFeaSolved {
+    response: Value,
+    report: mcp_cad_fea::result::FeaReport,
+    tet_mesh: TetrahedralMesh,
+    tet_surface_mesh: TriangleMesh,
+    tet_surface_scalars: Vec<f32>,
+    part_revision: u64,
+    fea_case: Option<String>,
+}
+
+/// Runs `run_fea_analysis` without holding `SharedState` locks during heavy meshing/solving (`BUG-04`).
+pub fn run_fea_analysis_shared(args: &Value, state: &SharedState) -> Result<Value, ServerError> {
+    if args.get("part_ids").is_some_and(|v| !v.is_null()) {
+        if args.get("part_id").is_some_and(|v| !v.is_null()) {
+            return Err(ServerError::InvalidArgument(
+                "Provide either 'part_id' or 'part_ids', not both".to_string(),
+            ));
+        }
+        let mut guard = state.write();
+        return run_multi_part_fea_analysis(args, &mut guard);
+    }
+
+    let part_id = args
+        .get("part_id")
+        .and_then(|v| v.as_str())
+        .ok_or_else(|| ServerError::InvalidArgument("Missing required argument 'part_id'".to_string()))?
+        .to_string();
+
+    let (part_snapshot, unit) = {
+        let guard = state.read();
+        let unit = guard.resolve_length_unit(args)?;
+        let part = guard
+            .parts
+            .get(&part_id)
+            .ok_or_else(|| ServerError::PartNotFound(part_id.clone()))?;
+        if part.mesh.vertices.is_empty() {
+            return Err(ServerError::InvalidArgument(
+                "Cannot run FEA on empty part. Add geometric features first.".to_string(),
+            ));
+        }
+        (part.clone(), unit)
+    };
+
+    let solved = execute_single_part_fea(args, &part_id, &part_snapshot, unit)?;
+
+    {
+        let mut guard = state.write();
+        guard.send_gui_fea(&solved.tet_surface_mesh, &solved.tet_surface_scalars);
+        guard.fea.record(
+            &part_id,
+            solved.part_revision,
+            solved.fea_case.as_deref(),
+            solved.report,
+            solved.tet_mesh,
+        );
+    }
+
+    Ok(solved.response)
+}
+
 pub fn run_fea_analysis(args: &Value, state: &mut EngineState) -> Result<Value, ServerError> {
     if args.get("part_ids").is_some_and(|v| !v.is_null()) {
         if args.get("part_id").is_some_and(|v| !v.is_null()) {
@@ -347,7 +642,6 @@ pub fn run_fea_analysis(args: &Value, state: &mut EngineState) -> Result<Value, 
         .ok_or_else(|| ServerError::InvalidArgument("Missing required argument 'part_id'".to_string()))?;
 
     let unit = state.resolve_length_unit(args)?;
-    let k_to_m = unit.to_meters_factor();
 
     let part = state
         .parts
@@ -359,6 +653,26 @@ pub fn run_fea_analysis(args: &Value, state: &mut EngineState) -> Result<Value, 
             "Cannot run FEA on empty part. Add geometric features first.".to_string(),
         ));
     }
+
+    let solved = execute_single_part_fea(args, part_id, part, unit)?;
+    state.send_gui_fea(&solved.tet_surface_mesh, &solved.tet_surface_scalars);
+    state.fea.record(
+        part_id,
+        solved.part_revision,
+        solved.fea_case.as_deref(),
+        solved.report,
+        solved.tet_mesh,
+    );
+    Ok(solved.response)
+}
+
+fn execute_single_part_fea(
+    args: &Value,
+    part_id: &str,
+    part: &Part,
+    unit: LengthUnit,
+) -> Result<SinglePartFeaSolved, ServerError> {
+    let k_to_m = unit.to_meters_factor();
 
     let convergence_study = match args.get("convergence_study") {
         None | Some(Value::Null) => false,
@@ -907,26 +1221,9 @@ pub fn run_fea_analysis(args: &Value, state: &mut EngineState) -> Result<Value, 
 
     let is_boundary_conforming = tet_mesh.is_boundary_conforming();
 
-    // Send FEA heatmap mesh and normalized stresses to interactive GUI
-    let surface_tris = tet_mesh.extract_surface_triangles();
-    let mut vertices = Vec::with_capacity(tet_mesh.nodes.len());
-    for node in &tet_mesh.nodes {
-        vertices.push(Vertex::new(node.position, [0.0, 1.0, 0.0]));
-    }
-    let indices: Vec<[u32; 3]> = surface_tris
-        .into_iter()
-        .map(|[a, b, c]| [a as u32, b as u32, c as u32])
-        .collect();
-    let tet_surface_mesh = TriangleMesh::new(vertices, indices);
-    state.send_gui_fea(&tet_surface_mesh, &report.normalized_stresses);
-
-    state.fea.record(
-        part_id,
-        part_revision,
-        fea_case_opt.as_deref(),
-        report.clone(),
-        tet_mesh,
-    );
+    // Build FEA heatmap mesh and normalized stresses for interactive GUI
+    let (tet_surface_mesh, tet_surface_scalars, _) =
+        build_fea_surface_mesh_and_scalars(&tet_mesh, &report.normalized_stresses, None);
 
     let mut out = json!({
         "max_von_mises_mpa": report.max_stress_von_mises_pa / 1.0e6,
@@ -965,7 +1262,15 @@ pub fn run_fea_analysis(args: &Value, state: &mut EngineState) -> Result<Value, 
         }
     }
 
-    Ok(out)
+    Ok(SinglePartFeaSolved {
+        response: out,
+        report,
+        tet_mesh,
+        tet_surface_mesh,
+        tet_surface_scalars,
+        part_revision,
+        fea_case: fea_case_opt,
+    })
 }
 
 fn parse_opt_str_strict<'a>(args: &'a Value, field: &str) -> Result<Option<&'a str>, ServerError> {
@@ -1943,14 +2248,17 @@ fn run_multi_part_fea_analysis(args: &Value, state: &mut EngineState) -> Result<
     for pr in &mut report.per_part_results {
         maybe_append_tet4_warning(&mut pr.report, element_order);
         let part_rev = state.parts.get(&pr.part_id).map(|p| p.revision).unwrap_or(0);
+        let (part_surf, part_scalars, _) = build_fea_surface_mesh_and_scalars(
+            &pr.tet_mesh,
+            &pr.report.normalized_stresses,
+            None,
+        );
         let v_offset = combined_vertices.len() as u32;
-        for node in &pr.tet_mesh.nodes {
-            combined_vertices.push(Vertex::new(node.position, [0.0, 1.0, 0.0]));
+        combined_vertices.extend_from_slice(&part_surf.vertices);
+        for [a, b, c] in part_surf.indices {
+            combined_indices.push([v_offset + a, v_offset + b, v_offset + c]);
         }
-        for [a, b, c] in pr.tet_mesh.extract_surface_triangles() {
-            combined_indices.push([v_offset + a as u32, v_offset + b as u32, v_offset + c as u32]);
-        }
-        combined_stresses.extend_from_slice(&pr.report.normalized_stresses);
+        combined_stresses.extend_from_slice(&part_scalars);
 
         state.fea.record(
             &pr.part_id,
@@ -2379,17 +2687,9 @@ pub fn run_fea_from_simulation(args: &Value, state: &mut EngineState) -> Result<
     maybe_append_tet4_warning(&mut report, element_order);
 
     // Send FEA heatmap mesh and normalized stresses to interactive GUI
-    let surface_tris = tet_mesh.extract_surface_triangles();
-    let mut vertices = Vec::with_capacity(tet_mesh.nodes.len());
-    for node in &tet_mesh.nodes {
-        vertices.push(Vertex::new(node.position, [0.0, 1.0, 0.0]));
-    }
-    let indices: Vec<[u32; 3]> = surface_tris
-        .into_iter()
-        .map(|[a, b, c]| [a as u32, b as u32, c as u32])
-        .collect();
-    let tet_surface_mesh = TriangleMesh::new(vertices, indices);
-    state.send_gui_fea(&tet_surface_mesh, &report.normalized_stresses);
+    let (tet_surface_mesh, tet_surface_scalars, _) =
+        build_fea_surface_mesh_and_scalars(&tet_mesh, &report.normalized_stresses, None);
+    state.send_gui_fea(&tet_surface_mesh, &tet_surface_scalars);
 
     let peak_loc = if report.critical_node_stress < tet_mesh.nodes.len() {
         let p = tet_mesh.nodes[report.critical_node_stress].position;
@@ -2503,24 +2803,22 @@ pub fn get_fea_heatmap_image(args: &Value, state: &mut EngineState) -> Result<Va
         .get(part_id)
         .ok_or_else(|| ServerError::PartNotFound(part_id.to_string()))?;
 
-    // Construct external boundary surface mesh corresponding 1:1 to tet_mesh nodes
-    let surface_tris = tet_mesh.extract_surface_triangles();
-    let mut vertices = Vec::with_capacity(tet_mesh.nodes.len());
-    for node in &tet_mesh.nodes {
-        vertices.push(Vertex::new(node.position, [0.0, 1.0, 0.0]));
-    }
-    let indices: Vec<[u32; 3]> = surface_tris
-        .into_iter()
-        .map(|[a, b, c]| [a as u32, b as u32, c as u32])
-        .collect();
+    // Construct outward-oriented external boundary surface mesh with crease-aware normals
+    let (tet_surface_mesh, tet_surface_scalars, _) =
+        build_fea_surface_mesh_and_scalars(tet_mesh, &report.normalized_stresses, None);
 
-    let tet_surface_mesh = TriangleMesh::new(vertices, indices);
+    options.fea_legend = Some(mcp_cad_viewer::FeaColorbarLegend {
+        min_mpa: 0.0,
+        max_mpa: report.max_stress_von_mises_pa / 1.0e6,
+        yield_strength_mpa: Some(report.yield_strength_pa / 1.0e6),
+        safety_factor: Some(report.factor_of_safety),
+    });
 
     let image_base64 = state
         .offscreen_renderer
         .render_fea_heatmap_base64_with_options(
             &tet_surface_mesh,
-            &report.normalized_stresses,
+            &tet_surface_scalars,
             &options,
             width,
             height,
@@ -3572,6 +3870,152 @@ mod tests {
                 .expect_err("Invalid multi-part FEA args must fail");
             assert_eq!(err.to_error_body().code, "INVALID_ARGUMENT");
         }
+    }
+
+    #[test]
+    fn test_coil_spring_static_tet10_and_nonblocking_shared_state() {
+        let shared = EngineState::new().expect("EngineState init").into_shared();
+        {
+            let mut guard = shared.write();
+            super::super::recipes::apply_recipe(
+                &json!({
+                    "recipe": "coil_spring",
+                    "params": { "part_id": "spring_fea_test" }
+                }),
+                &mut guard,
+            )
+            .expect("coil_spring recipe");
+        }
+
+        let shared_bg = std::sync::Arc::clone(&shared);
+        let handle = std::thread::spawn(move || {
+            run_fea_analysis_shared(
+                &json!({
+                    "part_id": "spring_fea_test",
+                    "mesh_density": "coarse",
+                    "element_order": 2,
+                    "accuracy_mode": "standard",
+                    "fixed": [{ "face": "cap_bottom" }],
+                    "loads": [{ "face": "cap_top", "force": [0.0, 0.0, 100.0] }]
+                }),
+                &shared_bg,
+            )
+        });
+
+        // Verify read access (e.g. list_parts) is not blocked while TET10 FEA is solving
+        std::thread::sleep(std::time::Duration::from_millis(150));
+        let t_read = std::time::Instant::now();
+        let part_count = {
+            let guard = shared.read();
+            guard.parts.len()
+        };
+        assert_eq!(part_count, 1);
+        assert!(
+            t_read.elapsed() < std::time::Duration::from_secs(1),
+            "EngineState read lock was blocked for {:?} during run_fea_analysis_shared",
+            t_read.elapsed()
+        );
+
+        let fea_res = handle
+            .join()
+            .expect("FEA thread join")
+            .expect("coil_spring TET10 FEA must succeed");
+        assert_eq!(fea_res["element_order"], 2);
+        assert!(fea_res["max_von_mises_mpa"].as_f64().unwrap() > 100.0);
+        assert!(fea_res["max_displacement_mm"].as_f64().unwrap() > 1.0);
+    }
+
+    #[test]
+    fn test_get_fea_heatmap_top_view_no_y0_seam_and_has_colorbar_legend() {
+        use base64::Engine;
+        let mut state = EngineState::new().expect("EngineState init");
+        create_part(
+            &json!({
+                "part_id": "plate_sym",
+                "name": "SymPlate",
+                "material": "steel_structural_aisi1020"
+            }),
+            &mut state,
+        )
+        .unwrap();
+        add_feature_primitive(
+            &json!({
+                "part_id": "plate_sym",
+                "primitive_type": "box",
+                "width": 100.0,
+                "height": 60.0,
+                "depth": 12.0
+            }),
+            &mut state,
+        )
+        .unwrap();
+
+        // Symmetric axial tension along +X: stress is uniform & symmetric about Y = 0
+        run_fea_analysis(
+            &json!({
+                "part_id": "plate_sym",
+                "fixed_faces": ["min_x"],
+                "applied_forces": [{"face_id": "max_x", "force_vector": [10000.0, 0.0, 0.0]}],
+                "mesh_density": "coarse"
+            }),
+            &mut state,
+        )
+        .expect("Symmetric plate FEA must succeed");
+
+        let img_res = get_fea_heatmap_image(
+            &json!({
+                "part_id": "plate_sym",
+                "camera_preset": "top",
+                "width": 400,
+                "height": 300
+            }),
+            &mut state,
+        )
+        .expect("get_fea_heatmap_image top view must succeed");
+
+        let bytes = base64::prelude::BASE64_STANDARD
+            .decode(img_res["image_base64"].as_str().unwrap())
+            .unwrap();
+        let (img_w, _img_h, rgba) = mcp_cad_viewer::offscreen::decode_png_rgba(&bytes).unwrap();
+        let pixel_at = |x: u32, y: u32| -> [u8; 4] {
+            let off = ((y * img_w + x) * 4) as usize;
+            [rgba[off], rgba[off + 1], rgba[off + 2], rgba[off + 3]]
+        };
+
+        // Sample rows just above and below the horizontal centerline Y = 0 (y = 142 vs y = 157)
+        // across the centered plate (x = 130..250). With true +Z normals on the top face,
+        // there must be NO shading flip across Y = 0!
+        let mut lum_above = 0.0_f64;
+        let mut lum_below = 0.0_f64;
+        let mut count = 0usize;
+        for x in 130..250 {
+            let pa = pixel_at(x, 142);
+            let pb = pixel_at(x, 157);
+            lum_above += (pa[0] as f64) + (pa[1] as f64) + (pa[2] as f64);
+            lum_below += (pb[0] as f64) + (pb[1] as f64) + (pb[2] as f64);
+            count += 1;
+        }
+        let avg_above = lum_above / (count as f64 * 3.0);
+        let avg_below = lum_below / (count as f64 * 3.0);
+        assert!(
+            (avg_above - avg_below).abs() < 6.0,
+            "TOP view must not have a shading jump across Y=0: avg_above={avg_above:.2}, avg_below={avg_below:.2}"
+        );
+
+        // Verify top-right colorbar legend is present on the PNG
+        let mut legend_red_px = 0usize;
+        for y in 10..200 {
+            for x in 290..395 {
+                let p = pixel_at(x, y);
+                if p[0] > 230 && p[1] < 40 && p[2] < 40 {
+                    legend_red_px += 1;
+                }
+            }
+        }
+        assert!(
+            legend_red_px >= 10,
+            "get_fea_heatmap_image PNG must include colorbar legend, got red pixels={legend_red_px}"
+        );
     }
 }
 

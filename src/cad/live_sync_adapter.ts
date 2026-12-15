@@ -58,6 +58,27 @@ export interface LiveMaterialInfo {
   friction_coeff?: number | null;
 }
 
+export interface LivePartFeaField {
+  part_id: string;
+  part_revision: number;
+  fea_revision: number;
+  is_stale: boolean;
+  max_von_mises_mpa: number;
+  min_von_mises_mpa: number;
+  yield_strength_mpa: number;
+  safety_factor: number;
+  max_displacement_mm: number;
+  verdict: string;
+  element_order: number;
+  node_count: number;
+  element_count: number;
+  positions: number[];
+  normals: number[];
+  indices: number[];
+  vertex_stress_mpa: number[];
+  vertex_displacements_m: number[];
+}
+
 export interface LiveScenePart {
   id: string;
   safe_id: string;
@@ -71,6 +92,7 @@ export interface LiveScenePart {
   mass_kg: number;
   bounding_box_m: [[number, number, number], [number, number, number]];
   stl_file?: string | null;
+  fea_file?: string | null;
   dag: LiveDagNode[];
   fea?: LivePartFeaSummary | null;
 }

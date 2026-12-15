@@ -348,3 +348,56 @@ test('LiveSyncStore.clearCoupledSimCache removes stale simulation files while pr
   }
 });
 
+test('LiveSyncStore reads and cleans up per-part .fea.json field payloads safely', () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'mcp-live-fea-store-test-'));
+  const tempLive = path.join(root, 'os_temp_live');
+  const legacyStl = path.join(root, 'output', '_mcp_preview_live.stl');
+
+  try {
+    const store = new LiveSyncStore({
+      workspaceRoot: root,
+      tempLiveDir: tempLive,
+      legacyStlPath: legacyStl,
+    });
+
+    const stl = makeMinimalBinaryStl(1);
+    store.pushSnapshot({
+      parts: [
+        {
+          id: 'plate_1',
+          name: 'Plate 1',
+          triangle_count: 1,
+          stl_base64: stl.toString('base64'),
+          fea_file: 'parts/plate_1.fea.json',
+        },
+      ],
+    });
+
+    const feaPath = path.join(store.getWorkspaceLiveDir(), 'parts', 'plate_1.fea.json');
+    fs.mkdirSync(path.dirname(feaPath), { recursive: true });
+    fs.writeFileSync(
+      feaPath,
+      JSON.stringify({
+        part_id: 'plate_1',
+        max_von_mises_mpa: 113.56,
+        positions: [0, 0, 0, 1, 0, 0, 0, 1, 0],
+        normals: [0, 0, 1, 0, 0, 1, 0, 0, 1],
+        indices: [0, 1, 2],
+        vertex_stress_mpa: [0, 50, 113.56],
+        vertex_displacements_m: [0, 0, 0, 0, 0, 0, 0, 0, 0],
+      })
+    );
+
+    const loaded = store.readPartFeaField('plate_1') as { max_von_mises_mpa?: number } | null;
+    assert.ok(loaded);
+    assert.equal(loaded.max_von_mises_mpa, 113.56);
+    assert.equal(store.readPartFeaField('../scene'), null);
+
+    store.clearSnapshot(true);
+    assert.equal(fs.existsSync(feaPath), false);
+    assert.equal(store.readPartFeaField('plate_1'), null);
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+

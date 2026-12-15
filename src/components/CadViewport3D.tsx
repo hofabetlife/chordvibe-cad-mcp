@@ -27,6 +27,7 @@ import {
 } from '../cad/orbit_camera';
 import {
   applyRigidAwareScaledDeformation,
+  buildCreasedSurfaceTopology,
   buildFieldLegend,
   DEFORMATION_SCALE_PRESETS,
   evalDamageColormap,
@@ -408,6 +409,9 @@ export const CadViewport3D: React.FC<CadViewport3DProps> = ({
         baseRoughness: number;
         baseMetalness: number;
         lastIndicesRef: Uint32Array | null;
+        sourceVertexMap: Uint32Array | null;
+        scaledPositionsScratch: Float32Array | null;
+        rawColorsScratch: Float32Array | null;
       }
     >
   >(new Map());
@@ -1304,15 +1308,19 @@ export const CadViewport3D: React.FC<CadViewport3DProps> = ({
     for (const part of parts) {
       if (!part.visible) continue;
 
+      const useFeaSurface =
+        renderMode === 'fea_heatmap' && Boolean(part.mesh.feaSurfaceMesh);
+      const renderSource = useFeaSurface ? part.mesh.feaSurfaceMesh! : part.mesh;
+
       const geom = new THREE.BufferGeometry();
-      const verts = new Float32Array(part.mesh.vertices);
+      const verts = new Float32Array(renderSource.vertices);
 
       if (
         renderMode === 'fea_heatmap' &&
-        part.mesh.feaDisplacements &&
-        part.mesh.feaDisplacements.length === verts.length
+        renderSource.feaDisplacements &&
+        renderSource.feaDisplacements.length === verts.length
       ) {
-        const disp = part.mesh.feaDisplacements;
+        const disp = renderSource.feaDisplacements;
         for (let i = 0; i < verts.length; i++) {
           verts[i] += disp[i] * deformScale;
         }
@@ -1321,9 +1329,9 @@ export const CadViewport3D: React.FC<CadViewport3DProps> = ({
       geom.setAttribute('position', new THREE.BufferAttribute(verts, 3));
       geom.setAttribute(
         'normal',
-        new THREE.BufferAttribute(part.mesh.normals, 3)
+        new THREE.BufferAttribute(renderSource.normals, 3)
       );
-      geom.setIndex(new THREE.BufferAttribute(part.mesh.indices, 1));
+      geom.setIndex(new THREE.BufferAttribute(renderSource.indices, 1));
 
       const matSpec = getMaterialById(part.materialId, materials);
       const isSelected = part.id === selectedPartId;
@@ -1358,12 +1366,17 @@ export const CadViewport3D: React.FC<CadViewport3DProps> = ({
           polygonOffsetFactor: 1,
           polygonOffsetUnits: 1,
         });
-      } else if (renderMode === 'fea_heatmap' && part.mesh.feaStressMPa) {
-        const stresses = part.mesh.feaStressMPa;
-        const maxStress = Math.max(feaResult?.maxVonMisesMPa || 100, 1);
-        const colors = new Float32Array(part.mesh.vertexCount * 3);
+      } else if (renderMode === 'fea_heatmap' && renderSource.feaStressMPa) {
+        const stresses = renderSource.feaStressMPa;
+        const maxStress = Math.max(
+          part.mesh.feaSurfaceMesh?.maxVonMisesMPa ??
+            feaResult?.maxVonMisesMPa ??
+            100,
+          1e-3
+        );
+        const colors = new Float32Array(renderSource.vertexCount * 3);
 
-        for (let i = 0; i < part.mesh.vertexCount; i++) {
+        for (let i = 0; i < renderSource.vertexCount; i++) {
           const [r, g, b] = vonMisesToRgb(stresses[i] / maxStress);
           colors[i * 3] = r;
           colors[i * 3 + 1] = g;
@@ -1426,12 +1439,12 @@ export const CadViewport3D: React.FC<CadViewport3DProps> = ({
       meshObj.receiveShadow = true;
       meshObj.userData = {
         partId: part.id,
-        basePositions: new Float32Array(part.mesh.vertices),
-        baseNormals: new Float32Array(part.mesh.normals),
+        basePositions: new Float32Array(renderSource.vertices),
+        baseNormals: new Float32Array(renderSource.normals),
         baseColorHex: matSpec.colorHex,
         baseRoughness: matSpec.roughness,
         baseMetalness: matSpec.metalness,
-        vertexCount: part.mesh.vertexCount,
+        vertexCount: renderSource.vertexCount,
         isDeformed: false,
       };
 
@@ -1801,6 +1814,9 @@ export const CadViewport3D: React.FC<CadViewport3DProps> = ({
         baseRoughness,
         baseMetalness,
         lastIndicesRef: null,
+        sourceVertexMap: null,
+        scaledPositionsScratch: null,
+        rawColorsScratch: null,
       });
     }
   }, [destructionCache]);
@@ -1889,7 +1905,20 @@ export const CadViewport3D: React.FC<CadViewport3DProps> = ({
       femEntry.mesh.scale.set(1, 1, 1);
 
       const geom = femEntry.geometry;
-      const vCount = surf.vertexCount;
+      const origVertCount = surf.vertexCount;
+      if (femEntry.lastIndicesRef !== surf.indices) {
+        const creased = buildCreasedSurfaceTopology(
+          surf.referenceVertices,
+          surf.indices,
+          38
+        );
+        femEntry.sourceVertexMap = creased.sourceVertexMap;
+        femEntry.lastIndicesRef = surf.indices;
+        geom.setIndex(new THREE.BufferAttribute(creased.creasedIndices, 1));
+      }
+
+      const srcMap = femEntry.sourceVertexMap;
+      const vCount = srcMap ? srcMap.length : origVertCount;
       let posAttr = geom.getAttribute('position') as
         | THREE.BufferAttribute
         | undefined;
@@ -1898,22 +1927,38 @@ export const CadViewport3D: React.FC<CadViewport3DProps> = ({
         geom.setAttribute('position', posAttr);
       }
       const outPos = posAttr.array as Float32Array;
+      let srcPos: Float32Array;
       if (destructionDeformScale === 1) {
-        outPos.set(surf.deformedVertices.subarray(0, vCount * 3));
+        srcPos = surf.deformedVertices;
       } else {
+        if (
+          !femEntry.scaledPositionsScratch ||
+          femEntry.scaledPositionsScratch.length !== origVertCount * 3
+        ) {
+          femEntry.scaledPositionsScratch = new Float32Array(origVertCount * 3);
+        }
         applyRigidAwareScaledDeformation(
           surf.referenceVertices,
           surf.displacements,
           destructionDeformScale,
-          outPos
+          femEntry.scaledPositionsScratch
         );
+        srcPos = femEntry.scaledPositionsScratch;
+      }
+
+      if (srcMap) {
+        for (let vi = 0; vi < vCount; vi++) {
+          const si = srcMap[vi] * 3;
+          const di = vi * 3;
+          outPos[di] = srcPos[si];
+          outPos[di + 1] = srcPos[si + 1];
+          outPos[di + 2] = srcPos[si + 2];
+        }
+      } else {
+        outPos.set(srcPos.subarray(0, vCount * 3));
       }
       posAttr.needsUpdate = true;
 
-      if (femEntry.lastIndicesRef !== surf.indices) {
-        geom.setIndex(new THREE.BufferAttribute(surf.indices, 1));
-        femEntry.lastIndicesRef = surf.indices;
-      }
       geom.computeVertexNormals();
       geom.computeBoundingSphere();
 
@@ -1929,20 +1974,52 @@ export const CadViewport3D: React.FC<CadViewport3DProps> = ({
           geom.setAttribute('color', colAttr);
         }
         const colBuf = colAttr.array as Float32Array;
-        fillVertexFieldColors(
-          destructionFieldMode,
-          vCount,
-          surf.nodalStressMPa,
-          surf.nodalPlasticStrain,
-          surf.nodalDamage,
-          stressScaleMax,
-          plasticScaleMax,
-          colBuf
-        );
-        for (let ci = 0; ci < vCount * 3; ci++) {
-          const c = colBuf[ci];
-          colBuf[ci] =
-            c <= 0.04045 ? c / 12.92 : Math.pow((c + 0.055) / 1.055, 2.4);
+        if (srcMap) {
+          if (
+            !femEntry.rawColorsScratch ||
+            femEntry.rawColorsScratch.length !== origVertCount * 3
+          ) {
+            femEntry.rawColorsScratch = new Float32Array(origVertCount * 3);
+          }
+          const rawCol = femEntry.rawColorsScratch;
+          fillVertexFieldColors(
+            destructionFieldMode,
+            origVertCount,
+            surf.nodalStressMPa,
+            surf.nodalPlasticStrain,
+            surf.nodalDamage,
+            stressScaleMax,
+            plasticScaleMax,
+            rawCol
+          );
+          for (let ci = 0; ci < origVertCount * 3; ci++) {
+            const c = rawCol[ci];
+            rawCol[ci] =
+              c <= 0.04045 ? c / 12.92 : Math.pow((c + 0.055) / 1.055, 2.4);
+          }
+          for (let vi = 0; vi < vCount; vi++) {
+            const si = srcMap[vi] * 3;
+            const di = vi * 3;
+            colBuf[di] = rawCol[si];
+            colBuf[di + 1] = rawCol[si + 1];
+            colBuf[di + 2] = rawCol[si + 2];
+          }
+        } else {
+          fillVertexFieldColors(
+            destructionFieldMode,
+            vCount,
+            surf.nodalStressMPa,
+            surf.nodalPlasticStrain,
+            surf.nodalDamage,
+            stressScaleMax,
+            plasticScaleMax,
+            colBuf
+          );
+          for (let ci = 0; ci < vCount * 3; ci++) {
+            const c = colBuf[ci];
+            colBuf[ci] =
+              c <= 0.04045 ? c / 12.92 : Math.pow((c + 0.055) / 1.055, 2.4);
+          }
         }
         colAttr.needsUpdate = true;
         if (!femEntry.material.vertexColors) {

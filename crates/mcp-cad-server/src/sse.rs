@@ -47,6 +47,8 @@ use crate::tools::coupled_sim::{
 
 /// Maximum binary STL upload size accepted by `POST /api/parts/import-stl-bytes` (64 MiB).
 const MAX_STL_UPLOAD_BYTES: usize = 64 * 1024 * 1024;
+/// Maximum JSON project payload size accepted by `POST /api/project/import` (128 MiB).
+const MAX_PROJECT_IMPORT_BYTES: usize = 128 * 1024 * 1024;
 /// Magic header `"MCPM"` (`0x4D43504D` LE) for `GET /api/parts/:part_id/mesh`.
 const MCPM_MAGIC: u32 = 0x4D43_504D;
 
@@ -1095,6 +1097,15 @@ async fn studio_import_stl_bytes_handler(
         guard.send_gui_mesh(&part.mesh);
         guard.parts.insert(part_id.clone(), part);
 
+        crate::live_sync::publish_live_snapshot(
+            &mut guard,
+            "import_stl",
+            &json!({ "part_id": part_id, "name": part_name }),
+            false,
+            0.0,
+            "web_studio",
+        );
+
         json!({
             "part_id": part_id,
             "name": part_name,
@@ -1117,6 +1128,103 @@ async fn studio_import_stl_bytes_handler(
 
     emit_scene_changed(&app_state);
     Ok(Json(resp))
+}
+
+/// Query parameters for `GET /api/project/export`.
+#[derive(Debug, Default, Deserialize)]
+pub struct ExportProjectQuery {
+    pub project_name: Option<String>,
+    pub include_simulation_data: Option<bool>,
+}
+
+/// `GET /api/project/export`: Serializes the complete Rust engine state (CAD DAG, materials,
+/// joints, requirements, FEA reports/meshes, physics telemetry, and coupled simulations) into a `ProjectFile` JSON.
+async fn studio_project_export_handler(
+    State(app_state): State<AppState>,
+    Query(q): Query<ExportProjectQuery>,
+) -> impl IntoResponse {
+    let project_name = q
+        .project_name
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("MCP-CAD Project")
+        .to_string();
+    let include_sim = q.include_simulation_data.unwrap_or(true);
+
+    let project_file = {
+        let guard = app_state.engine.read();
+        crate::tools::project::build_project_file(&guard, &project_name, include_sim, include_sim, None)
+    };
+
+    match serde_json::to_vec_pretty(&project_file) {
+        Ok(bytes) => (
+            StatusCode::OK,
+            [
+                (header::CONTENT_TYPE, "application/json"),
+                (header::CACHE_CONTROL, "no-store"),
+            ],
+            bytes,
+        )
+            .into_response(),
+        Err(e) => error_response(ServerError::Json(e)).into_response(),
+    }
+}
+
+/// `POST /api/project/import`: Atomically restores a `ProjectFile` JSON document into `EngineState`,
+/// rebuilds DAG geometry, physics, FEA, and coupled simulations, and publishes Live Sync + session checkpoint.
+async fn studio_project_import_handler(
+    State(app_state): State<AppState>,
+    body: Bytes,
+) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    if body.is_empty() {
+        return Err(error_response(ServerError::InvalidArgument(
+            "Project JSON payload is empty".to_string(),
+        )));
+    }
+    let project_file: crate::tools::project::ProjectFile =
+        serde_json::from_slice(&body).map_err(|e| error_response(ServerError::Json(e)))?;
+
+    let resp = {
+        let mut guard = app_state.engine.write();
+        let info = crate::tools::project::apply_project_file(project_file, &mut guard)
+            .map_err(error_response)?;
+
+        crate::live_sync::publish_live_snapshot(
+            &mut guard,
+            "load_project",
+            &json!({ "project": info.project, "source": "web_studio" }),
+            false,
+            0.0,
+            "web_studio",
+        );
+
+        json!({
+            "status": "loaded",
+            "schema_version": info.schema_version,
+            "project": info.project,
+            "saved_at_ms": info.saved_at_ms,
+            "parts_count": guard.parts.len(),
+            "joints_count": guard.physics_world.joints().len(),
+            "materials_count": guard.materials.len(),
+            "fea_reports_count": info.fea_reports_count,
+            "has_physics_simulation": info.has_physics_simulation,
+            "coupled_simulations_count": info.coupled_simulations_count,
+            "length_unit": guard.length_unit.as_str(),
+            "units": guard.length_unit.units_metadata(),
+            "workspace_meta": info.workspace_meta,
+            "parts": info.parts_summary,
+            "joints": info.joints_summary,
+        })
+    };
+
+    emit_scene_changed(&app_state);
+    Ok(Json(resp))
+}
+
+/// `GET /api/project/session-status`: Reports metadata about the auto-saved session checkpoint on disk.
+async fn studio_project_session_status_handler() -> Json<Value> {
+    Json(crate::tools::project::session_status_from_live_dirs())
 }
 
 /// Creates the Axum router for the MCP HTTP/SSE server including coupled simulation baking,
@@ -1160,6 +1268,16 @@ pub fn build_router(engine: SharedState) -> (Router, broadcast::Sender<String>) 
             "/api/parts/import-stl-bytes",
             post(studio_import_stl_bytes_handler)
                 .layer(DefaultBodyLimit::max(MAX_STL_UPLOAD_BYTES)),
+        )
+        .route("/api/project/export", get(studio_project_export_handler))
+        .route(
+            "/api/project/import",
+            post(studio_project_import_handler)
+                .layer(DefaultBodyLimit::max(MAX_PROJECT_IMPORT_BYTES)),
+        )
+        .route(
+            "/api/project/session-status",
+            get(studio_project_session_status_handler),
         )
         .route("/api/live/scene", get(app_live_scene_handler))
         .route("/api/live/part/:part_id", get(app_live_part_stl_handler))
@@ -2547,5 +2665,84 @@ mod tests {
             .expect("POST /message");
         assert_eq!(msg_resp.status(), StatusCode::OK);
         assert!(live_rx.try_recv().is_ok(), "POST /message tools/call must emit scene event");
+    }
+
+    #[tokio::test]
+    async fn test_studio_project_export_and_import_roundtrip() {
+        let mut engine = EngineState::new().expect("EngineState");
+        let mat = engine.materials.get("aluminum_6061_t6").unwrap().clone();
+        let mut part = Part::new("proj_box", "Project Box", mat);
+        part.dag.add_feature(
+            mcp_cad_core::dag::FeatureOp::AddBox {
+                width: 0.05,
+                height: 0.04,
+                depth: 0.03,
+                position: None,
+                rotation_deg: None,
+            },
+            None,
+        );
+        part.rebuild().unwrap();
+        engine.physics_world.add_part(&part, true).unwrap();
+        engine.parts.insert(part.id.clone(), part);
+        engine.last_simulation = Some(engine.physics_world.simulate(0.02, 0.01));
+
+        let shared = engine.into_shared();
+        let (app1, _) = build_router(shared);
+
+        // 1. Export project JSON
+        let exp_resp = app1
+            .oneshot(
+                Request::builder()
+                    .method("GET")
+                    .uri("/api/project/export?project_name=StudioRoundtrip")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .expect("GET /api/project/export");
+        assert_eq!(exp_resp.status(), StatusCode::OK);
+        let exported_json = read_json_body(exp_resp).await;
+        assert_eq!(exported_json["project"], "StudioRoundtrip");
+        assert_eq!(exported_json["parts"].as_array().unwrap().len(), 1);
+        assert!(exported_json["last_simulation"].is_object());
+
+        // 2. Import into fresh EngineState
+        let fresh_engine = EngineState::new().expect("fresh EngineState").into_shared();
+        let (app2, _) = build_router(fresh_engine.clone());
+        let imp_resp = app2
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/project/import")
+                    .header("content-type", "application/json")
+                    .body(Body::from(exported_json.to_string()))
+                    .unwrap(),
+            )
+            .await
+            .expect("POST /api/project/import");
+        assert_eq!(imp_resp.status(), StatusCode::OK);
+        let imp_json = read_json_body(imp_resp).await;
+        assert_eq!(imp_json["status"], "loaded");
+        assert_eq!(imp_json["parts_count"], 1);
+        assert_eq!(imp_json["has_physics_simulation"], true);
+
+        let guard = fresh_engine.read();
+        assert!(guard.parts.contains_key("proj_box"));
+        assert!(guard.last_simulation.is_some());
+
+        // 3. Session status endpoint responds cleanly
+        let sess_resp = app2
+            .oneshot(
+                Request::builder()
+                    .method("GET")
+                    .uri("/api/project/session-status")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .expect("GET /api/project/session-status");
+        assert_eq!(sess_resp.status(), StatusCode::OK);
     }
 }

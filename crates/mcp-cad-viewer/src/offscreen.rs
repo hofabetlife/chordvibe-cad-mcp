@@ -161,6 +161,19 @@ pub enum ViewportAnnotation {
     },
 }
 
+/// Optional von Mises stress colorbar legend drawn onto FEA heatmap PNG renders.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct FeaColorbarLegend {
+    /// Minimum stress value at the bottom (blue) end of the scale in MPa.
+    pub min_mpa: f64,
+    /// Maximum stress value at the top (red) end of the scale in MPa.
+    pub max_mpa: f64,
+    /// Optional material yield strength in MPa (displayed when space permits).
+    pub yield_strength_mpa: Option<f64>,
+    /// Optional factor of safety (`yield_strength / max_stress`).
+    pub safety_factor: Option<f64>,
+}
+
 /// Unified rendering options for `capture_viewport` and `get_fea_heatmap_image`.
 #[derive(Debug, Clone, Default)]
 pub struct ViewportRenderOptions {
@@ -170,6 +183,7 @@ pub struct ViewportRenderOptions {
     pub clip_plane: Option<ClipPlaneInput>,
     pub annotations: Vec<ViewportAnnotation>,
     pub show_annotations: bool,
+    pub fea_legend: Option<FeaColorbarLegend>,
 }
 
 /// Debug rendering modes for geometry inspection and defect audit.
@@ -1620,7 +1634,15 @@ impl OffscreenRenderer {
         }
 
         let camera = Self::resolve_camera_for_mesh(&options.camera, mesh, width, height);
-        self.render_single_fea_with_camera(mesh, stress_scalars, options, &camera, width, height)
+        self.render_single_fea_with_camera(
+            mesh,
+            stress_scalars,
+            options,
+            &camera,
+            width,
+            height,
+            true,
+        )
     }
 
     /// Renders an FEA heatmap mesh with full [`ViewportRenderOptions`] into Base64 PNG.
@@ -1689,9 +1711,15 @@ impl OffscreenRenderer {
                 right_cam_opt = Some(cam.clone());
             }
             let q_png = match stress_scalars {
-                Some(scalars) => {
-                    self.render_single_fea_with_camera(mesh, scalars, options, &cam, qw, qh)?
-                }
+                Some(scalars) => self.render_single_fea_with_camera(
+                    mesh,
+                    scalars,
+                    options,
+                    &cam,
+                    qw,
+                    qh,
+                    false,
+                )?,
                 None => self.render_single_cad_with_camera(mesh, options, &cam, qw, qh)?,
             };
             let q_img = image::load_from_memory(&q_png)?.to_rgba8();
@@ -1725,6 +1753,12 @@ impl OffscreenRenderer {
                 bottom_h,
                 right_cam,
             );
+        }
+
+        if stress_scalars.is_some() {
+            if let Some(ref legend) = options.fea_legend {
+                draw_fea_colorbar_legend(&mut canvas, legend);
+            }
         }
 
         encode_rgba_png(&canvas)
@@ -1803,6 +1837,7 @@ impl OffscreenRenderer {
         camera: &OrbitCamera,
         width: u32,
         height: u32,
+        draw_legend: bool,
     ) -> Result<Vec<u8>, ViewerError> {
         let bbox = mesh.bounding_box();
         let scene_diag = bbox_diagonal(bbox.min, bbox.max);
@@ -1828,9 +1863,18 @@ impl OffscreenRenderer {
             self.render_fea_heatmap_png_with_camera(mesh, stress_scalars, camera, width, height)?
         };
 
-        if options.show_annotations && !options.annotations.is_empty() {
+        let needs_annotations = options.show_annotations && !options.annotations.is_empty();
+        let needs_legend = draw_legend && options.fea_legend.is_some();
+        if needs_annotations || needs_legend {
             let mut img = image::load_from_memory(&png)?.to_rgba8();
-            draw_annotations_onto_rgba(&mut img, &options.annotations, camera, scene_diag);
+            if needs_annotations {
+                draw_annotations_onto_rgba(&mut img, &options.annotations, camera, scene_diag);
+            }
+            if needs_legend {
+                if let Some(ref legend) = options.fea_legend {
+                    draw_fea_colorbar_legend(&mut img, legend);
+                }
+            }
             return encode_rgba_png(&img);
         }
         Ok(png)
@@ -2059,6 +2103,13 @@ fn encode_rgba_png(img: &image::RgbaImage) -> Result<Vec<u8>, ViewerError> {
     let mut cursor = std::io::Cursor::new(&mut png_bytes);
     img.write_to(&mut cursor, image::ImageFormat::Png)?;
     Ok(png_bytes)
+}
+
+/// Decodes PNG bytes into `(width, height, rgba8_pixels)`.
+pub fn decode_png_rgba(png_bytes: &[u8]) -> Result<(u32, u32, Vec<u8>), ViewerError> {
+    let img = image::load_from_memory(png_bytes)?.to_rgba8();
+    let (w, h) = img.dimensions();
+    Ok((w, h, img.into_raw()))
 }
 
 /// Computes the Euclidean diagonal length of an axis-aligned bounding box.
@@ -2639,6 +2690,231 @@ fn draw_scale_bar(
     draw_text_pill(img, text_x, y_bar - 13, &label, bar_col, None);
 }
 
+/// Evaluates the 5-stop Jet colormap matching `FEA_HEATMAP_SHADER_WGSL::colormap_jet`.
+fn eval_jet_rgb_u8(t: f32) -> [u8; 4] {
+    let val = if t.is_finite() { t.clamp(0.0, 1.0) } else { 0.0 };
+    let [r, g, b] = if val <= 0.25 {
+        let f = val / 0.25;
+        [0.0, f, 1.0]
+    } else if val <= 0.50 {
+        let f = (val - 0.25) / 0.25;
+        [0.0, 1.0, 1.0 - f]
+    } else if val <= 0.75 {
+        let f = (val - 0.50) / 0.25;
+        [f, 1.0, 0.0]
+    } else {
+        let f = (val - 0.75) / 0.25;
+        [1.0, 1.0 - f, 0.0]
+    };
+    [
+        (r * 255.0).round() as u8,
+        (g * 255.0).round() as u8,
+        (b * 255.0).round() as u8,
+        255,
+    ]
+}
+
+fn format_stress_tick_mpa(val: f64) -> String {
+    let v = if val.is_finite() { val.max(0.0) } else { 0.0 };
+    if v >= 1000.0 {
+        format!("{v:.0}")
+    } else if v >= 10.0 || v == 0.0 {
+        format!("{v:.1}")
+    } else {
+        format!("{v:.2}")
+    }
+}
+
+/// Draws a vertical Jet colorbar legend with numeric MPa tick labels and FoS summary
+/// in the top-right corner of an FEA heatmap image.
+fn draw_fea_colorbar_legend(img: &mut image::RgbaImage, legend: &FeaColorbarLegend) {
+    let (w, h) = img.dimensions();
+    if w < 180 || h < 140 {
+        return;
+    }
+
+    let min_mpa = if legend.min_mpa.is_finite() {
+        legend.min_mpa
+    } else {
+        0.0
+    };
+    let max_mpa = if legend.max_mpa.is_finite() {
+        legend.max_mpa.max(min_mpa)
+    } else {
+        min_mpa
+    };
+
+    let ticks = [1.0_f64, 0.75, 0.50, 0.25, 0.0];
+    let tick_labels: Vec<String> = ticks
+        .iter()
+        .map(|&t| format_stress_tick_mpa(min_mpa + (max_mpa - min_mpa) * t))
+        .collect();
+    let max_label_chars = tick_labels
+        .iter()
+        .map(|s| s.chars().count())
+        .max()
+        .unwrap_or(4);
+
+    let fos_line = legend
+        .safety_factor
+        .filter(|v| v.is_finite())
+        .map(|fos| {
+            let clamped = fos.min(99.9);
+            format!("FoS:{clamped:.2}")
+        });
+    let footer_chars = fos_line.as_ref().map_or(0, |s| s.chars().count());
+
+    let bar_w: i32 = 14;
+    let bar_h: i32 = ((h as f32) * 0.38).round().clamp(96.0, 210.0) as i32;
+    let label_w = (max_label_chars as i32) * 6 + 6;
+    let content_w = (bar_w + 8 + label_w).max((footer_chars as i32) * 6);
+    let pad_x: i32 = 8;
+    let pad_y: i32 = 8;
+    let header_h: i32 = 14;
+    let footer_h: i32 = if fos_line.is_some() { 15 } else { 4 };
+
+    let panel_w = content_w + pad_x * 2;
+    let panel_h = pad_y * 2 + header_h + bar_h + footer_h;
+    if panel_w + 20 >= w as i32 || panel_h + 20 >= h as i32 {
+        return;
+    }
+
+    let panel_x = w as i32 - panel_w - 10;
+    let panel_y = 10;
+
+    // Translucent dark card + crisp 1px border
+    fill_rect_alpha(img, panel_x, panel_y, panel_w, panel_h, [16, 20, 28, 214]);
+    let border_col = [95, 110, 132, 220];
+    draw_line_2d(
+        img,
+        panel_x as f32,
+        panel_y as f32,
+        (panel_x + panel_w - 1) as f32,
+        panel_y as f32,
+        border_col,
+    );
+    draw_line_2d(
+        img,
+        panel_x as f32,
+        (panel_y + panel_h - 1) as f32,
+        (panel_x + panel_w - 1) as f32,
+        (panel_y + panel_h - 1) as f32,
+        border_col,
+    );
+    draw_line_2d(
+        img,
+        panel_x as f32,
+        panel_y as f32,
+        panel_x as f32,
+        (panel_y + panel_h - 1) as f32,
+        border_col,
+    );
+    draw_line_2d(
+        img,
+        (panel_x + panel_w - 1) as f32,
+        panel_y as f32,
+        (panel_x + panel_w - 1) as f32,
+        (panel_y + panel_h - 1) as f32,
+        border_col,
+    );
+
+    // Header: "MPa"
+    draw_text_pill(
+        img,
+        panel_x + pad_x,
+        panel_y + pad_y,
+        "MPa",
+        [240, 205, 110, 255],
+        None,
+    );
+
+    let bar_x = panel_x + pad_x;
+    let bar_y = panel_y + pad_y + header_h;
+
+    // Gradient fill (top = 1.0 red, bottom = 0.0 blue)
+    for dy in 0..bar_h {
+        let t = 1.0 - (dy as f32) / ((bar_h - 1).max(1) as f32);
+        let col = eval_jet_rgb_u8(t);
+        for dx in 0..bar_w {
+            blend_pixel(img, bar_x + dx, bar_y + dy, col);
+        }
+    }
+
+    // Crisp outline around bar
+    let bar_border = [210, 220, 232, 200];
+    draw_line_2d(
+        img,
+        bar_x as f32,
+        bar_y as f32,
+        (bar_x + bar_w - 1) as f32,
+        bar_y as f32,
+        bar_border,
+    );
+    draw_line_2d(
+        img,
+        bar_x as f32,
+        (bar_y + bar_h - 1) as f32,
+        (bar_x + bar_w - 1) as f32,
+        (bar_y + bar_h - 1) as f32,
+        bar_border,
+    );
+    draw_line_2d(
+        img,
+        bar_x as f32,
+        bar_y as f32,
+        bar_x as f32,
+        (bar_y + bar_h - 1) as f32,
+        bar_border,
+    );
+    draw_line_2d(
+        img,
+        (bar_x + bar_w - 1) as f32,
+        bar_y as f32,
+        (bar_x + bar_w - 1) as f32,
+        (bar_y + bar_h - 1) as f32,
+        bar_border,
+    );
+
+    // 5 tick marks and numeric MPa labels
+    for (idx, (&t, lbl)) in ticks.iter().zip(tick_labels.iter()).enumerate() {
+        let ty = bar_y + (((1.0 - t) * ((bar_h - 1) as f64)).round() as i32);
+        draw_line_2d(
+            img,
+            (bar_x + bar_w) as f32,
+            ty as f32,
+            (bar_x + bar_w + 4) as f32,
+            ty as f32,
+            [225, 232, 242, 240],
+        );
+        let text_y = (ty - 3).clamp(bar_y - 2, bar_y + bar_h - 6);
+        let fg = if idx == 0 {
+            [255, 130, 120, 255]
+        } else {
+            [228, 236, 246, 255]
+        };
+        draw_text_pill(img, bar_x + bar_w + 7, text_y, lbl, fg, None);
+    }
+
+    if let Some(ref fos_str) = fos_line {
+        let fos_val = legend.safety_factor.unwrap_or(1.0);
+        let fos_col = if fos_val >= 1.5 {
+            [74, 222, 128, 255]
+        } else if fos_val >= 1.0 {
+            [250, 204, 21, 255]
+        } else {
+            [248, 113, 113, 255]
+        };
+        draw_text_pill(
+            img,
+            panel_x + pad_x,
+            bar_y + bar_h + 7,
+            fos_str,
+            fos_col,
+            None,
+        );
+    }
+}
+
 /// Projects 3D engineering annotations (fixed supports, force vectors, joint axes) onto an `RgbaImage`.
 fn draw_annotations_onto_rgba(
     img: &mut image::RgbaImage,
@@ -3153,5 +3429,71 @@ mod tests {
             .render_fea_heatmap_png_with_options(&mesh, &scalars, &opts, 240, 180)
             .expect("Clipped FEA heatmap render must succeed");
         assert_eq!(&png[0..8], &PNG_MAGIC);
+    }
+
+    #[test]
+    fn test_fea_colorbar_legend_rendered_in_single_and_multiview_png() {
+        let renderer = OffscreenRenderer::new_software_cpu();
+        let mesh = create_box(0.10, 0.04, 0.02);
+        let scalars: Vec<f32> = mesh
+            .vertices
+            .iter()
+            .map(|v| ((v.position[0] + 0.05) / 0.10) as f32)
+            .collect();
+
+        let opts_no_legend = ViewportRenderOptions {
+            camera: ViewportCameraSpec::Preset(CameraPreset::Isometric),
+            layout: ViewportLayoutMode::Single,
+            fea_legend: None,
+            ..Default::default()
+        };
+        let opts_with_legend = ViewportRenderOptions {
+            camera: ViewportCameraSpec::Preset(CameraPreset::Isometric),
+            layout: ViewportLayoutMode::Single,
+            fea_legend: Some(FeaColorbarLegend {
+                min_mpa: 0.0,
+                max_mpa: 113.56,
+                yield_strength_mpa: Some(250.0),
+                safety_factor: Some(2.20),
+            }),
+            ..Default::default()
+        };
+
+        let png_no_leg = renderer
+            .render_fea_heatmap_png_with_options(&mesh, &scalars, &opts_no_legend, 400, 300)
+            .unwrap();
+        let png_with_leg = renderer
+            .render_fea_heatmap_png_with_options(&mesh, &scalars, &opts_with_legend, 400, 300)
+            .unwrap();
+        assert_ne!(png_no_leg, png_with_leg, "Colorbar legend must be drawn onto the PNG");
+
+        let img = image::load_from_memory(&png_with_leg).unwrap().to_rgba8();
+        // Top-right corner region should contain pure red (top of colorbar) and pure blue (bottom of colorbar)
+        let mut red_bar_px = 0usize;
+        let mut blue_bar_px = 0usize;
+        for y in 0..220 {
+            for x in 280..400 {
+                let p = img.get_pixel(x, y).0;
+                if p[0] > 230 && p[1] < 40 && p[2] < 40 {
+                    red_bar_px += 1;
+                }
+                if p[2] > 230 && p[0] < 40 && p[1] < 40 {
+                    blue_bar_px += 1;
+                }
+            }
+        }
+        assert!(red_bar_px >= 10, "Expected red peak bar pixels in top-right legend, got {red_bar_px}");
+        assert!(blue_bar_px >= 10, "Expected blue min bar pixels in top-right legend, got {blue_bar_px}");
+
+        // Multiview 2x2 should also render the colorbar legend cleanly without panic
+        let mv_opts = ViewportRenderOptions {
+            layout: ViewportLayoutMode::Multiview2x2,
+            fea_legend: opts_with_legend.fea_legend,
+            ..Default::default()
+        };
+        let mv_png = renderer
+            .render_fea_heatmap_png_with_options(&mesh, &scalars, &mv_opts, 640, 480)
+            .unwrap();
+        assert_eq!(&mv_png[0..8], &PNG_MAGIC);
     }
 }

@@ -17,22 +17,52 @@ pub async fn run_stdio(state: SharedState) -> Result<(), Box<dyn std::error::Err
 
     let mut reader = BufReader::new(stdin);
     let mut writer = stdout;
+    let (resp_tx, mut resp_rx) = tokio::sync::mpsc::unbounded_channel::<String>();
+
+    let writer_handle = tokio::spawn(async move {
+        while let Some(serialized) = resp_rx.recv().await {
+            writer.write_all(serialized.as_bytes()).await?;
+            writer.write_all(b"\n").await?;
+            writer.flush().await?;
+        }
+        Ok::<(), std::io::Error>(())
+    });
 
     let mut line = String::new();
 
     while reader.read_line(&mut line).await? > 0 {
-        let trimmed = line.trim();
-        if !trimmed.is_empty() {
-            tracing::debug!("stdio received: {}", trimmed);
-
-            if let Some(resp) = handle_message(trimmed, &state).await {
-                let serialized = serde_json::to_string(&resp)?;
-                writer.write_all(serialized.as_bytes()).await?;
-                writer.write_all(b"\n").await?;
-                writer.flush().await?;
-            }
-        }
+        let trimmed = line.trim().to_string();
         line.clear();
+        if trimmed.is_empty() {
+            continue;
+        }
+        tracing::debug!("stdio received: {}", trimmed);
+
+        let state_req = state.clone();
+        let tx_req = resp_tx.clone();
+        tokio::spawn(async move {
+            if let Some(resp) = handle_message(&trimmed, &state_req).await {
+                match serde_json::to_string(&resp) {
+                    Ok(serialized) => {
+                        let _ = tx_req.send(serialized);
+                    }
+                    Err(e) => {
+                        tracing::error!("Failed to serialize stdio JSON-RPC response: {e}");
+                    }
+                }
+            }
+        });
+    }
+
+    drop(resp_tx);
+    match writer_handle.await {
+        Ok(res) => res?,
+        Err(e) => {
+            return Err(std::io::Error::other(format!(
+                "stdio writer task failed: {e}"
+            ))
+            .into());
+        }
     }
 
     Ok(())

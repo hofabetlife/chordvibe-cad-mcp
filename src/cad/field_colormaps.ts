@@ -1460,3 +1460,120 @@ export function convertRustCoupledSimToDestructionCache(
     maxEnergyOverallJ: Number(maxEnergyOverallJ.toFixed(4)),
   };
 }
+
+export interface CreasedSurfaceTopology {
+  sourceVertexMap: Uint32Array;
+  creasedIndices: Uint32Array;
+  vertexCount: number;
+}
+
+/**
+ * Splits shared vertices across sharp dihedral edges (> `creaseAngleDeg`) on an exterior FEM
+ * surface mesh so `computeVertexNormals()` preserves crisp rims/caps while smoothly shading
+ * curved cylinders and flanks, and keeps a compact `sourceVertexMap` for zero-GC frame updates.
+ */
+export function buildCreasedSurfaceTopology(
+  positions: Float32Array,
+  indices: Uint32Array,
+  creaseAngleDeg = 38
+): CreasedSurfaceTopology {
+  const origVertCount = Math.floor(positions.length / 3);
+  const triCount = Math.floor(indices.length / 3);
+  if (origVertCount === 0 || triCount === 0) {
+    return {
+      sourceVertexMap: new Uint32Array(0),
+      creasedIndices: new Uint32Array(0),
+      vertexCount: 0,
+    };
+  }
+
+  const cosThresh = Math.cos((creaseAngleDeg * Math.PI) / 180);
+  const triNormals = new Float32Array(triCount * 3);
+  const vertCorners: number[][] = Array.from({ length: origVertCount }, () => []);
+
+  for (let t = 0; t < triCount; t++) {
+    const i0 = indices[t * 3];
+    const i1 = indices[t * 3 + 1];
+    const i2 = indices[t * 3 + 2];
+    const ax = positions[i0 * 3];
+    const ay = positions[i0 * 3 + 1];
+    const az = positions[i0 * 3 + 2];
+    const abx = positions[i1 * 3] - ax;
+    const aby = positions[i1 * 3 + 1] - ay;
+    const abz = positions[i1 * 3 + 2] - az;
+    const acx = positions[i2 * 3] - ax;
+    const acy = positions[i2 * 3 + 1] - ay;
+    const acz = positions[i2 * 3 + 2] - az;
+    const nx = aby * acz - abz * acy;
+    const ny = abz * acx - abx * acz;
+    const nz = abx * acy - aby * acx;
+    const len = Math.hypot(nx, ny, nz);
+    if (len > 1e-18) {
+      const inv = 1 / len;
+      triNormals[t * 3] = nx * inv;
+      triNormals[t * 3 + 1] = ny * inv;
+      triNormals[t * 3 + 2] = nz * inv;
+    } else {
+      triNormals[t * 3 + 2] = 1;
+    }
+    if (i0 < origVertCount) vertCorners[i0].push(t * 3);
+    if (i1 < origVertCount) vertCorners[i1].push(t * 3 + 1);
+    if (i2 < origVertCount) vertCorners[i2].push(t * 3 + 2);
+  }
+
+  const creasedIndices = new Uint32Array(indices.length);
+  const sourceVertexList: number[] = [];
+
+  for (let v = 0; v < origVertCount; v++) {
+    const corners = vertCorners[v];
+    if (corners.length === 0) continue;
+
+    const clusters: {
+      nx: number;
+      ny: number;
+      nz: number;
+      outIdx: number;
+    }[] = [];
+
+    for (let ci = 0; ci < corners.length; ci++) {
+      const cornerIdx = corners[ci];
+      const t = Math.floor(cornerIdx / 3);
+      const tnx = triNormals[t * 3];
+      const tny = triNormals[t * 3 + 1];
+      const tnz = triNormals[t * 3 + 2];
+
+      let matched = -1;
+      let bestDot = cosThresh;
+      for (let k = 0; k < clusters.length; k++) {
+        const cl = clusters[k];
+        const clLen = Math.hypot(cl.nx, cl.ny, cl.nz);
+        if (clLen > 1e-12) {
+          const dot = (cl.nx * tnx + cl.ny * tny + cl.nz * tnz) / clLen;
+          if (dot >= bestDot) {
+            bestDot = dot;
+            matched = k;
+          }
+        }
+      }
+
+      if (matched >= 0) {
+        const cl = clusters[matched];
+        cl.nx += tnx;
+        cl.ny += tny;
+        cl.nz += tnz;
+        creasedIndices[cornerIdx] = cl.outIdx;
+      } else {
+        const outIdx = sourceVertexList.length;
+        sourceVertexList.push(v);
+        clusters.push({ nx: tnx, ny: tny, nz: tnz, outIdx });
+        creasedIndices[cornerIdx] = outIdx;
+      }
+    }
+  }
+
+  return {
+    sourceVertexMap: new Uint32Array(sourceVertexList),
+    creasedIndices,
+    vertexCount: sourceVertexList.length,
+  };
+}

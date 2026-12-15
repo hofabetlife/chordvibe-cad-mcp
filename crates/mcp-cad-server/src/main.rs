@@ -38,6 +38,10 @@ struct Args {
     #[arg(long)]
     stl: Option<std::path::PathBuf>,
 
+    /// Optional path to a JSON FEA surface heatmap sidecar (`positions`, `normals`, `indices`, `scalars`).
+    #[arg(long)]
+    fea: Option<std::path::PathBuf>,
+
     /// Positional path to an STL file to open and display upon launch.
     #[arg(value_name = "STL_FILE")]
     file: Option<std::path::PathBuf>,
@@ -49,6 +53,42 @@ struct Args {
     /// Print Markdown API reference generated from live tool schemas to stdout and exit.
     #[arg(long, default_value_t = false)]
     dump_api_docs: bool,
+}
+
+fn maybe_restore_saved_session(engine: &mcp_cad_server::state::SharedState) -> Option<mcp_cad_core::topology::TriangleMesh> {
+    if std::env::var("MCP_CAD_DISABLE_AUTO_RESUME").as_deref() == Ok("1") {
+        return None;
+    }
+    let mut guard = engine.write();
+    match mcp_cad_server::tools::project::restore_session_from_live_dirs(&mut guard) {
+        Ok(true) => {
+            let parts_count = guard.parts.len();
+            let joints_count = guard.physics_world.joints().len();
+            let fea_count = guard.fea.reports.len();
+            let coupled_count = guard.coupled_sim.read().list_cached_simulation_ids().len();
+            tracing::info!(
+                "Resumed saved CAD session: {parts_count} parts, {joints_count} joints, {fea_count} FEA reports, {coupled_count} coupled sims"
+            );
+            mcp_cad_server::live_sync::publish_live_snapshot(
+                &mut guard,
+                "restore_session",
+                &serde_json::json!({}),
+                false,
+                0.0,
+                "auto_resume",
+            );
+            guard
+                .parts
+                .values()
+                .find(|p| !p.mesh.vertices.is_empty())
+                .map(|p| p.mesh.clone())
+        }
+        Ok(false) => None,
+        Err(e) => {
+            tracing::warn!("Failed to restore saved CAD session (starting fresh): {e}");
+            None
+        }
+    }
 }
 
 fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
@@ -85,6 +125,12 @@ fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
             .with_tool_profile(tool_profile)
             .with_gui_proxy(proxy.clone())
             .into_shared();
+
+        let restored_gui_mesh = if args.stl.is_none() && args.file.is_none() && args.fea.is_none() {
+            maybe_restore_saved_session(&engine)
+        } else {
+            None
+        };
 
         let proxy_clone = proxy.clone();
         let sse_port = args.port.unwrap_or(8080);
@@ -136,19 +182,73 @@ fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
             exit_on_close: true,
             ..Default::default()
         };
+        if let Some(mesh) = restored_gui_mesh {
+            app.scene.mesh = Some(mesh);
+        }
+
+        let mut loaded_fea = false;
+        if let Some(ref fea_path) = args.fea {
+            if let Ok(raw) = std::fs::read_to_string(fea_path) {
+                if let Ok(val) = serde_json::from_str::<serde_json::Value>(&raw) {
+                    if let (Some(pos_arr), Some(norm_arr), Some(idx_arr), Some(scal_arr)) = (
+                        val.get("positions").and_then(|v| v.as_array()),
+                        val.get("normals").and_then(|v| v.as_array()),
+                        val.get("indices").and_then(|v| v.as_array()),
+                        val.get("scalars").and_then(|v| v.as_array()),
+                    ) {
+                        let vertices: Vec<mcp_cad_core::topology::Vertex> = pos_arr
+                            .iter()
+                            .zip(norm_arr.iter())
+                            .filter_map(|(p, n)| {
+                                let pa = p.as_array()?;
+                                let na = n.as_array()?;
+                                Some(mcp_cad_core::topology::Vertex::new(
+                                    [pa.first()?.as_f64()?, pa.get(1)?.as_f64()?, pa.get(2)?.as_f64()?],
+                                    [na.first()?.as_f64()?, na.get(1)?.as_f64()?, na.get(2)?.as_f64()?],
+                                ))
+                            })
+                            .collect();
+                        let indices: Vec<[u32; 3]> = idx_arr
+                            .iter()
+                            .filter_map(|t| {
+                                let ta = t.as_array()?;
+                                Some([
+                                    ta.first()?.as_u64()? as u32,
+                                    ta.get(1)?.as_u64()? as u32,
+                                    ta.get(2)?.as_u64()? as u32,
+                                ])
+                            })
+                            .collect();
+                        let scalars: Vec<f32> = scal_arr
+                            .iter()
+                            .filter_map(|s| s.as_f64().map(|v| v as f32))
+                            .collect();
+                        if !vertices.is_empty() && !indices.is_empty() && scalars.len() == vertices.len() {
+                            app.scene.mesh = Some(mcp_cad_core::topology::TriangleMesh::new(vertices, indices));
+                            app.scene.stress_scalars = Some(scalars);
+                            app.scene.current_mode = mcp_cad_viewer::RenderMode::Fea;
+                            loaded_fea = true;
+                            tracing::info!("Loaded startup FEA heatmap sidecar: {:?}", fea_path);
+                        }
+                    }
+                }
+            }
+        }
 
         let stl_to_load = args.stl.as_ref().or(args.file.as_ref());
         if let Some(stl_path) = stl_to_load {
-            match mcp_cad_core::import_stl_file(stl_path) {
-                Ok(mesh) => {
-                    if let Some(fname) = stl_path.file_name() {
-                        app.title = format!("MCP-CAD Preview - {}", fname.to_string_lossy());
+            if let Some(fname) = stl_path.file_name() {
+                app.title = format!("MCP-CAD Preview - {}", fname.to_string_lossy());
+            }
+            if !loaded_fea {
+                match mcp_cad_core::import_stl_file(stl_path) {
+                    Ok(mesh) => {
+                        app.scene.mesh = Some(mesh);
+                        tracing::info!("Loaded startup STL file: {:?}", stl_path);
                     }
-                    app.scene.mesh = Some(mesh);
-                    tracing::info!("Loaded startup STL file: {:?}", stl_path);
-                }
-                Err(e) => {
-                    tracing::error!("Failed to load startup STL {:?}: {e}", stl_path);
+                    Err(e) => {
+                        tracing::error!("Failed to load startup STL {:?}: {e}", stl_path);
+                    }
                 }
             }
         }
@@ -164,6 +264,7 @@ fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
             let engine = EngineState::new()?
                 .with_tool_profile(tool_profile)
                 .into_shared();
+            let _ = maybe_restore_saved_session(&engine);
             if let Some(port) = args.port {
                 run_sse(engine, port).await?;
             } else if args.mode.to_lowercase() == "sse" {

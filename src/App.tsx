@@ -29,19 +29,24 @@ import { useScenePresets } from './hooks/useScenePresets';
 import { useLiveSync } from './hooks/useLiveSync';
 import { useCadWorkspaceActions } from './hooks/useCadWorkspaceActions';
 import { useStudioHotkeys } from './hooks/useStudioHotkeys';
+import {
+  resolveInitialUiMode,
+  toggleResponsiveSidePanel,
+  useInitialStudioSession,
+  useProjectSessionPersistence,
+} from './hooks/useProjectSessionPersistence';
+import type { StudioWorkspaceSession } from './cad/project_persistence';
 
 export function App() {
-  const [uiMode, setUiMode] = useState<'windows_preview' | 'studio_ide'>(() => {
-    if (typeof window !== 'undefined') {
-      const viewParam = new URLSearchParams(window.location.search).get('view');
-      if (viewParam === 'studio' || viewParam === 'ide') {
-        return 'studio_ide';
-      }
-    }
-    return 'windows_preview';
-  });
+  const initialSession = useInitialStudioSession();
+
+  const [uiMode, setUiMode] = useState<'windows_preview' | 'studio_ide'>(() =>
+    resolveInitialUiMode(initialSession)
+  );
   const [activeWorkbench, setActiveWorkbench] =
-    useState<EngineeringWorkbench>('modeling');
+    useState<EngineeringWorkbench>(
+      () => initialSession?.activeWorkbench ?? 'modeling'
+    );
   const [showLeftPanel, setShowLeftPanel] = useState<boolean>(() =>
     typeof window === 'undefined' ? true : window.innerWidth >= 1024
   );
@@ -52,18 +57,24 @@ export function App() {
   const [activePreset, setActivePreset] = useState<string>(() =>
     resolveInitialPresetId(
       typeof window !== 'undefined' ? window.location.search : '',
-      'v8_piston'
+      initialSession?.activePreset ?? 'v8_piston'
     )
   );
-  const [quality, setQuality] = useState<QualityPreset>('standard');
-  const [renderMode, setRenderMode] = useState<RenderMode>('shaded');
+  const [quality, setQuality] = useState<QualityPreset>(
+    initialSession?.quality ?? 'standard'
+  );
+  const [renderMode, setRenderMode] = useState<RenderMode>(
+    initialSession?.renderMode ?? 'shaded'
+  );
   const [fitTrigger, setFitTrigger] = useState<number>(1);
   const [bridgeStatus, setBridgeStatus] =
     useState<NativeBridgeStatus>(DEFAULT_BRIDGE_STATUS);
 
   const [materials, setMaterials] = useState<MaterialSpec[]>(DEFAULT_MATERIALS);
   const [parts, setParts] = useState<CadPart[]>([]);
-  const [selectedPartId, setSelectedPartId] = useState<string>('');
+  const [selectedPartId, setSelectedPartId] = useState<string>(
+    initialSession?.selectedPartId ?? ''
+  );
   const [joints, setJoints] = useState<KinematicJoint[]>([]);
   const [physicsFrames, setPhysicsFrames] = useState<PhysicsTrajectoryFrame[]>(
     []
@@ -80,26 +91,7 @@ export function App() {
     text: string;
   } | null>(null);
 
-  const [mcpHistory, setMcpHistory] = useState<McpToolExecution[]>([
-    {
-      id: 'init_1',
-      timestamp: '00:00:00',
-      toolName: 'add_feature_primitive',
-      params: {
-        part_id: 'spur_gear_1',
-        primitive_type: 'spur_gear',
-        params: {
-          teeth: 20,
-          module: 2.0,
-          bore_diameter: 0.012,
-          keyway_width: 0.004,
-        },
-      },
-      response: { status: 'ok', watertight: true, euler_genus: 1 },
-      durationMs: 4.2,
-      status: 'success',
-    },
-  ]);
+  const [mcpHistory, setMcpHistory] = useState<McpToolExecution[]>([]);
 
   const showToast = useCallback(
     (text: string, type: 'success' | 'error' = 'success') => {
@@ -119,25 +111,17 @@ export function App() {
   const selectedPartIdRef = useRef<string>(selectedPartId);
   const materialsRef = useRef<MaterialSpec[]>(materials);
   const qualityRef = useRef<QualityPreset>(quality);
+  const renderModeRef = useRef<RenderMode>(renderMode);
   const loadScenePresetRef = useRef<
     (presetId: string, q?: QualityPreset, keepRenderMode?: RenderMode) => void
   >(() => {});
 
-  useEffect(() => {
-    activePresetRef.current = activePreset;
-  }, [activePreset]);
-  useEffect(() => {
-    partsRef.current = parts;
-  }, [parts]);
-  useEffect(() => {
-    selectedPartIdRef.current = selectedPartId;
-  }, [selectedPartId]);
-  useEffect(() => {
-    materialsRef.current = materials;
-  }, [materials]);
-  useEffect(() => {
-    qualityRef.current = quality;
-  }, [quality]);
+  activePresetRef.current = activePreset;
+  partsRef.current = parts;
+  selectedPartIdRef.current = selectedPartId;
+  materialsRef.current = materials;
+  qualityRef.current = quality;
+  renderModeRef.current = renderMode;
 
   // Sync authoritative Rust material palette & subscribe to /api/events channel
   useEffect(() => {
@@ -223,6 +207,10 @@ export function App() {
 
   loadScenePresetRef.current = scenePresets.loadScenePreset;
 
+  const applyWorkspaceMetaRef = useRef<
+    (meta: Partial<StudioWorkspaceSession>, markHydrated?: boolean) => void
+  >(() => {});
+
   const liveSync = useLiveSync({
     bridgeStatus,
     setBridgeStatus,
@@ -232,12 +220,14 @@ export function App() {
     selectedPartIdRef,
     materialsRef,
     qualityRef,
+    renderModeRef,
     followLiveFrameRef: destructionSim.followLiveFrameRef,
     liveFemStatusRef: destructionSim.liveFemStatusRef,
     rustAccuracyLevel: destructionSim.rustAccuracyLevel,
     setRustAccuracyLevel: destructionSim.setRustAccuracyLevel,
     setNativeBakeError: destructionSim.setNativeBakeError,
     setActivePreset,
+    setRenderMode,
     setIsSimulatingPhysics,
     setParts,
     setSelectedPartId,
@@ -257,6 +247,7 @@ export function App() {
     setBakeStageLabel: destructionSim.setBakeStageLabel,
     setFollowLiveFrame: destructionSim.setFollowLiveFrame,
     loadScenePreset: scenePresets.loadScenePreset,
+    onRestoreSessionMeta: (s) => applyWorkspaceMetaRef.current(s, true),
     showToast,
   });
 
@@ -273,6 +264,10 @@ export function App() {
     quality,
     renderMode,
     activePreset,
+    uiMode,
+    activeWorkbench,
+    liveSyncEnabled: liveSync.liveSyncEnabled,
+    initialSession,
     bridgeStatus,
     isSimulatingPhysics,
     destructionCache: destructionSim.destructionCache,
@@ -295,8 +290,29 @@ export function App() {
     setIsHelixModalOpen,
     loadScenePreset: scenePresets.loadScenePreset,
     handleLoadNativeStlUrl: scenePresets.handleLoadNativeStlUrl,
+    refreshFromLiveSyncNow: liveSync.refreshFromLiveSyncNow,
+    onApplyLoadedWorkspaceMeta: (meta) => applyWorkspaceMetaRef.current(meta),
     showToast,
   });
+
+  const { applyWorkspaceMeta } = useProjectSessionPersistence({
+    uiMode, activeWorkbench, activePreset, quality, renderMode,
+    projectionMode: cadActions.projectionMode,
+    viewportLayout: cadActions.viewportLayout,
+    showCadEdges: cadActions.showCadEdges,
+    showReferenceGrid: cadActions.showReferenceGrid,
+    selectedPartId,
+    liveSyncEnabled: liveSync.liveSyncEnabled,
+    destructionFieldMode: destructionSim.destructionVisualState.fieldMode,
+    destructionFrame: destructionSim.destructionBakeState.currentFrame,
+    selectedPartIdRef,
+    setUiMode, setActiveWorkbench, setQuality, setRenderMode, setSelectedPartId,
+    setProjectionMode: cadActions.setProjectionMode,
+    setViewportLayout: cadActions.setViewportLayout,
+    setShowCadEdges: cadActions.setShowCadEdges,
+    setShowReferenceGrid: cadActions.setShowReferenceGrid,
+  });
+  applyWorkspaceMetaRef.current = applyWorkspaceMeta;
 
   useStudioHotkeys({
     destructionCache: destructionSim.destructionCache,
@@ -383,6 +399,8 @@ export function App() {
         onOpenDestructionMode={destructionSim.handleOpenDestructionMode}
         onSwitchToStudioIde={() => setUiMode('studio_ide')}
         onBakeDestructionCache={destructionSim.handleBakeDestructionCache}
+        onSaveProject={() => void cadActions.handleSaveProjectFile()}
+        onLoadProjectFile={(file) => void cadActions.handleLoadProjectFile(file)}
         showToast={showToast}
       />
     );
@@ -442,24 +460,8 @@ export function App() {
       onChangeQuality={scenePresets.handleChangeQuality}
       onImportStlFile={scenePresets.handleImportStlFile}
       onLoadNativeStlUrl={scenePresets.handleLoadNativeStlUrl}
-      onToggleLeftPanel={() =>
-        setShowLeftPanel((v) => {
-          const next = !v;
-          if (next && typeof window !== 'undefined' && window.innerWidth < 1024) {
-            setShowRightPanel(false);
-          }
-          return next;
-        })
-      }
-      onToggleRightPanel={() =>
-        setShowRightPanel((v) => {
-          const next = !v;
-          if (next && typeof window !== 'undefined' && window.innerWidth < 1024) {
-            setShowLeftPanel(false);
-          }
-          return next;
-        })
-      }
+      onToggleLeftPanel={() => toggleResponsiveSidePanel(setShowLeftPanel, setShowRightPanel)}
+      onToggleRightPanel={() => toggleResponsiveSidePanel(setShowRightPanel, setShowLeftPanel)}
       onSwitchToPreviewWindow={() => setUiMode('windows_preview')}
       onOpenHelp={() => setIsHelpOpen(true)}
       onCloseHelp={() => setIsHelpOpen(false)}
@@ -484,6 +486,8 @@ export function App() {
       onUpdateJointMotor={cadActions.handleUpdateJointMotor}
       onAddJoint={cadActions.handleAddJoint}
       onDeleteJoint={cadActions.handleDeleteJoint}
+      onSaveProject={() => void cadActions.handleSaveProjectFile()}
+      onLoadProjectFile={(file) => void cadActions.handleLoadProjectFile(file)}
       showToast={showToast}
     />
   );

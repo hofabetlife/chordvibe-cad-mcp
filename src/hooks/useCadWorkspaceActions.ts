@@ -47,6 +47,13 @@ import {
 } from '../cad/live_sync_adapter';
 import { resolveRustMaterialForPart } from '../cad/rust_scene_sync';
 import {
+  buildFallbackProjectFileFromStudio,
+  exportProjectFromRust,
+  importProjectToRust,
+  triggerDownloadJson,
+  type StudioWorkspaceSession,
+} from '../cad/project_persistence';
+import {
   executeRemoteWindowsMcpTool,
   fetchRustPartFeaField,
   fetchRustPartMeshBinary,
@@ -183,6 +190,10 @@ export interface UseCadWorkspaceActionsOptions {
   quality: QualityPreset;
   renderMode: RenderMode;
   activePreset: string;
+  uiMode?: 'windows_preview' | 'studio_ide';
+  activeWorkbench?: EngineeringWorkbench;
+  liveSyncEnabled?: boolean;
+  initialSession?: StudioWorkspaceSession | null;
   bridgeStatus: NativeBridgeStatus;
   isSimulatingPhysics: boolean;
   destructionCache: DestructionCache | null;
@@ -215,6 +226,14 @@ export interface UseCadWorkspaceActionsOptions {
     label: string,
     options?: NativeStlLoadOptions
   ) => Promise<void>;
+  refreshFromLiveSyncNow?: (options?: {
+    preservePreset?: string;
+    preserveRenderMode?: boolean;
+    silent?: boolean;
+  }) => Promise<boolean>;
+  onApplyLoadedWorkspaceMeta?: (
+    meta: Partial<StudioWorkspaceSession>
+  ) => void;
   showToast: (text: string, type?: 'success' | 'error') => void;
 }
 
@@ -232,6 +251,10 @@ export function useCadWorkspaceActions({
   quality,
   renderMode,
   activePreset,
+  uiMode = 'windows_preview',
+  activeWorkbench = 'modeling',
+  liveSyncEnabled = true,
+  initialSession,
   bridgeStatus,
   isSimulatingPhysics,
   destructionCache,
@@ -254,14 +277,22 @@ export function useCadWorkspaceActions({
   setIsHelixModalOpen,
   loadScenePreset,
   handleLoadNativeStlUrl,
+  refreshFromLiveSyncNow,
+  onApplyLoadedWorkspaceMeta,
   showToast,
 }: UseCadWorkspaceActionsOptions) {
-  const [showCadEdges, setShowCadEdges] = useState<boolean>(false);
-  const [showReferenceGrid, setShowReferenceGrid] = useState<boolean>(false);
-  const [projectionMode, setProjectionMode] =
-    useState<ProjectionMode>('perspective');
-  const [viewportLayout, setViewportLayout] =
-    useState<ViewportLayout>('single');
+  const [showCadEdges, setShowCadEdges] = useState<boolean>(
+    () => initialSession?.showCadEdges ?? false
+  );
+  const [showReferenceGrid, setShowReferenceGrid] = useState<boolean>(
+    () => initialSession?.showReferenceGrid ?? false
+  );
+  const [projectionMode, setProjectionMode] = useState<ProjectionMode>(
+    () => initialSession?.projectionMode ?? 'perspective'
+  );
+  const [viewportLayout, setViewportLayout] = useState<ViewportLayout>(
+    () => initialSession?.viewportLayout ?? 'single'
+  );
   const [deformScale, setDeformScale] = useState<number>(15);
   const [fps, setFps] = useState<number>(60);
 
@@ -1296,10 +1327,171 @@ export function useCadWorkspaceActions({
     [bridgeStatus.endpointUrl, setJoints]
   );
 
+  const handleSaveProjectFile = useCallback(async () => {
+    const projectName =
+      parts.length === 1
+        ? parts[0].name || parts[0].id
+        : activePreset && activePreset !== 'mcp_live_agent'
+          ? activePreset
+          : 'mcp-cad-project';
+    const safeStem = projectName
+      .toLowerCase()
+      .replace(/[^a-z0-9а-яё_-]+/gi, '_')
+      .replace(/^_+|_+$/g, '') || 'mcp_cad_project';
+
+    const workspaceMeta: Partial<StudioWorkspaceSession> = {
+      version: 1,
+      savedAtMs: Date.now(),
+      uiMode,
+      activeWorkbench,
+      activePreset,
+      quality,
+      renderMode,
+      projectionMode,
+      viewportLayout,
+      showCadEdges,
+      showReferenceGrid,
+      selectedPartId,
+      liveSyncEnabled,
+    };
+
+    try {
+      const rustProject = await exportProjectFromRust(
+        bridgeStatus.endpointUrl,
+        projectName
+      );
+      if (rustProject && Array.isArray(rustProject.parts)) {
+        const payload = {
+          ...rustProject,
+          workspace_meta: workspaceMeta,
+        };
+        triggerDownloadJson(payload, `${safeStem}.mcpcad.json`);
+        const simCount = Array.isArray(
+          (rustProject.coupled_simulations as { simulations?: unknown[] } | undefined)
+            ?.simulations
+        )
+          ? (
+              rustProject.coupled_simulations as { simulations: unknown[] }
+            ).simulations.length
+          : 0;
+        const feaCount =
+          rustProject.fea &&
+          typeof rustProject.fea === 'object' &&
+          (rustProject.fea as { reports?: Record<string, unknown> }).reports
+            ? Object.keys(
+                (rustProject.fea as { reports: Record<string, unknown> }).reports
+              ).length
+            : 0;
+        const details: string[] = [`${rustProject.parts.length} дет.`];
+        if (feaCount > 0) details.push(`МКЭ: ${feaCount}`);
+        if (simCount > 0) details.push(`симуляций: ${simCount}`);
+        showToast(`Проект сохранён (${details.join(', ')})`);
+        return;
+      }
+    } catch {
+      // Fall through to studio fallback export
+    }
+
+    const fallback = buildFallbackProjectFileFromStudio({
+      projectName,
+      parts,
+      materials,
+      joints,
+      feaResult,
+      workspaceMeta,
+    });
+    triggerDownloadJson(fallback, `${safeStem}.mcpcad.json`);
+    showToast(`Проект сохранён локально (${parts.length} дет.)`);
+  }, [
+    activePreset,
+    activeWorkbench,
+    bridgeStatus.endpointUrl,
+    feaResult,
+    joints,
+    liveSyncEnabled,
+    materials,
+    parts,
+    projectionMode,
+    quality,
+    renderMode,
+    selectedPartId,
+    showCadEdges,
+    showReferenceGrid,
+    showToast,
+    uiMode,
+    viewportLayout,
+  ]);
+
+  const handleLoadProjectFile = useCallback(
+    async (file: File) => {
+      try {
+        const rawText = await file.text();
+        const parsed = JSON.parse(rawText) as Record<string, unknown>;
+        if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+          throw new Error('Файл не является корректным JSON-проектом');
+        }
+
+        const res = await importProjectToRust(bridgeStatus.endpointUrl, parsed);
+        const meta =
+          (res.workspace_meta && typeof res.workspace_meta === 'object'
+            ? res.workspace_meta
+            : null) ??
+          (parsed.workspace_meta && typeof parsed.workspace_meta === 'object'
+            ? (parsed.workspace_meta as Partial<StudioWorkspaceSession>)
+            : null);
+
+        if (meta) {
+          onApplyLoadedWorkspaceMeta?.(meta);
+        }
+
+        const hydrated = await refreshFromLiveSyncNow?.({
+          preservePreset:
+            typeof meta?.activePreset === 'string'
+              ? meta.activePreset
+              : undefined,
+          preserveRenderMode: Boolean(meta?.renderMode),
+          silent: true,
+        });
+
+        if (!hydrated && Array.isArray((res as { parts?: unknown[] }).parts)) {
+          const stateSnap = await fetchRustSceneState(bridgeStatus.endpointUrl);
+          if (Array.isArray(stateSnap.materials)) {
+            setMaterials((prev) => mergeRustMaterials(stateSnap.materials, prev));
+          }
+        }
+
+        setFitTrigger((c) => c + 1);
+        const partsCount = res.parts_count ?? 0;
+        const feaCount = res.fea_reports_count ?? 0;
+        const coupledCount = res.coupled_simulations_count ?? 0;
+        const summaryBits = [`${partsCount} дет.`];
+        if (feaCount > 0) summaryBits.push(`МКЭ: ${feaCount}`);
+        if (coupledCount > 0) summaryBits.push(`симуляций: ${coupledCount}`);
+        showToast(
+          `Проект загружен: ${res.project || file.name} (${summaryBits.join(', ')})`
+        );
+      } catch (err: any) {
+        showToast(
+          err?.message || 'Не удалось загрузить файл проекта',
+          'error'
+        );
+      }
+    },
+    [
+      bridgeStatus.endpointUrl,
+      onApplyLoadedWorkspaceMeta,
+      refreshFromLiveSyncNow,
+      setFitTrigger,
+      setMaterials,
+      showToast,
+    ]
+  );
+
   return {
     showCadEdges,
     setShowCadEdges,
     showReferenceGrid,
+    setShowReferenceGrid,
     projectionMode,
     setProjectionMode,
     viewportLayout,
@@ -1330,5 +1522,7 @@ export function useCadWorkspaceActions({
     handleUpdateJointMotor,
     handleAddJoint,
     handleDeleteJoint,
+    handleSaveProjectFile,
+    handleLoadProjectFile,
   };
 }

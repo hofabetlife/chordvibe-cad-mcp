@@ -110,7 +110,7 @@ pub use solver::{
 };
 pub use sparse_solver::{
     rcm_ordering, solve_ic_pcg, solve_linear_robust, solve_spd_newton_robust, solve_ssor_pcg,
-    LinearSolverKind, SparseLdlt,
+    solve_static_spd, LinearSolverKind, SparseLdlt,
 };
 pub use tetra_mesh::{
     mesh_max_edge_length, refine_mesh_max_edge_length, ElementOrder, MeshDensity, TetElement,

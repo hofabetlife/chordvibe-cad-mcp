@@ -39,7 +39,7 @@ use crate::live_sync::{
     clear_live_coupled_sim_files, now_unix_ms, publish_live_coupled_sim_progress,
     LiveCoupledSimProgress,
 };
-use crate::state::{EngineState, LengthUnit};
+use crate::state::{EngineState, LengthUnit, SharedState};
 
 /// Maximum number of completed coupled simulations retained in the in-memory frame cache.
 const MAX_CACHED_SIMULATIONS: usize = 8;
@@ -727,6 +727,62 @@ impl CoupledSimulationManager {
     pub fn list_cached_simulation_ids(&self) -> Vec<String> {
         self.simulation_order.clone()
     }
+
+    /// Returns the ID of the most recently completed or active simulation, if any.
+    pub fn latest_simulation_id(&self) -> Option<&str> {
+        self.latest_simulation_id.as_deref()
+    }
+
+    /// Exports all completed cached simulations in chronological order along with `latest_simulation_id`.
+    pub fn export_cached_simulations(&self) -> (Vec<BakedSimulationRecord>, Option<String>) {
+        let mut records = Vec::new();
+        for id in &self.simulation_order {
+            if let Some(rec) = self.simulations.get(id) {
+                records.push((**rec).clone());
+            }
+        }
+        (records, self.latest_simulation_id.clone())
+    }
+
+    /// Replaces cached coupled simulations from a restored project or session snapshot.
+    pub fn restore_cached_simulations(
+        &mut self,
+        records: Vec<BakedSimulationRecord>,
+        latest_id: Option<String>,
+    ) {
+        let active_job_ids: Vec<String> = self.jobs.keys().cloned().collect();
+        for job_id in active_job_ids {
+            self.cancel_job(&job_id);
+        }
+        self.jobs.clear();
+        self.job_starts.clear();
+        self.cancel_flags.clear();
+        self.active_builds.clear();
+        self.active_sim_order.clear();
+        self.simulations.clear();
+        self.simulation_order.clear();
+        self.latest_simulation_id = None;
+        self.latest_job_id = None;
+
+        for rec in records {
+            let sim_id = rec.simulation_id.clone();
+            self.simulations.insert(sim_id.clone(), Arc::new(rec));
+            self.simulation_order.retain(|id| id != &sim_id);
+            self.simulation_order.push(sim_id);
+        }
+        while self.simulation_order.len() > MAX_CACHED_SIMULATIONS {
+            let oldest = self.simulation_order.remove(0);
+            self.simulations.remove(&oldest);
+        }
+        if let Some(lid) = latest_id {
+            if self.simulations.contains_key(&lid) {
+                self.latest_simulation_id = Some(lid);
+            }
+        }
+        if self.latest_simulation_id.is_none() {
+            self.latest_simulation_id = self.simulation_order.last().cloned();
+        }
+    }
 }
 
 /// Thread-safe handle to the coupled simulation cache & job manager.
@@ -749,10 +805,10 @@ pub struct PreparedCoupledBake {
     pub applied_gear_couplings: Vec<GearJointCouplingSpec>,
 }
 
-/// Parsed per-part AABB face load entry (`face`, `force` in Newtons, optional `tolerance` in meters).
+/// Parsed per-part face load entry (AABB face or CAD face selector, `force` in Newtons, optional `tolerance` in meters).
 #[derive(Debug, Clone)]
 struct PartFaceLoadSpec {
-    face: String,
+    selector: Value,
     force: [f64; 3],
     tolerance_m: Option<f64>,
 }
@@ -768,6 +824,15 @@ fn parse_aabb_face(s: &str) -> Option<AabbFace> {
         "max_z" | "maxz" | "+z" => Some(AabbFace::MaxZ),
         _ => None,
     }
+}
+
+/// Extracts an AABB face when `selector` is a string or `{"face"|"face_id": "<aabb_name>"}`.
+fn extract_aabb_face_from_selector(selector: &Value) -> Option<AabbFace> {
+    selector
+        .as_str()
+        .or_else(|| selector.get("face").and_then(|v| v.as_str()))
+        .or_else(|| selector.get("face_id").and_then(|v| v.as_str()))
+        .and_then(parse_aabb_face)
 }
 
 /// Parses a 3-element finite `f64` vector from JSON.
@@ -1476,27 +1541,40 @@ pub fn prepare_coupled_bake_from_parts_with_physics(
         ids
     };
 
-    // Per-part fixed faces map: accepts either simple strings ["min_x"] (applied to first part)
-    // or objects [{"part_id": "p1", "face": "min_x", "tolerance": 1.0}] (tolerance in active length_unit).
-    let mut fixed_by_part: HashMap<String, Vec<(String, Option<f64>)>> = HashMap::new();
+    // Per-part fixed faces map: accepts either simple strings ["min_x" | "cap_bottom"] (applied to first part)
+    // or objects [{"part_id": "p1", "face": "min_x" | "cap_bottom", "tolerance": 1.0}] (tolerance in active length_unit).
+    let mut fixed_by_part: HashMap<String, Vec<(Value, Option<f64>)>> = HashMap::new();
     if let Some(arr) = parse_opt_array(args, "fixed_faces")? {
         for item in arr {
             if let Some(face_str) = item.as_str() {
+                if face_str.trim().is_empty() {
+                    return Err(ServerError::InvalidArgument(
+                        "Invalid 'fixed_faces[]': face name cannot be empty".to_string(),
+                    ));
+                }
                 fixed_by_part
                     .entry(selected_ids[0].clone())
                     .or_default()
-                    .push((face_str.to_string(), None));
+                    .push((Value::String(face_str.to_string()), None));
             } else if let Some(obj) = item.as_object() {
                 let pid = parse_opt_str_value(obj.get("part_id"), "fixed_faces[].part_id")?
                     .unwrap_or(&selected_ids[0])
                     .to_string();
-                let face_str = parse_opt_str_value(obj.get("face"), "fixed_faces[].face")?
-                    .ok_or_else(|| {
-                        ServerError::InvalidArgument(
-                            "Invalid 'fixed_faces[].face': each object in 'fixed_faces' must specify 'face'"
-                                .to_string(),
-                        )
-                    })?;
+                let has_alt_selector = obj.contains_key("face_id")
+                    || obj.contains_key("faces")
+                    || obj.contains_key("where");
+                let selector = if obj.contains_key("face") || !has_alt_selector {
+                    let face_str = parse_opt_str_value(obj.get("face"), "fixed_faces[].face")?
+                        .ok_or_else(|| {
+                            ServerError::InvalidArgument(
+                                "Invalid 'fixed_faces[].face': each object in 'fixed_faces' must specify 'face'"
+                                    .to_string(),
+                            )
+                        })?;
+                    Value::String(face_str.to_string())
+                } else {
+                    item.clone()
+                };
                 let tol = match parse_opt_f64_value(
                     obj.get("tolerance"),
                     "fixed_faces[].tolerance",
@@ -1512,7 +1590,7 @@ pub fn prepare_coupled_bake_from_parts_with_physics(
                 fixed_by_part
                     .entry(pid)
                     .or_default()
-                    .push((face_str.to_string(), tol));
+                    .push((selector, tol));
             } else {
                 return Err(ServerError::InvalidArgument(
                     "Invalid 'fixed_faces[]': each entry must be a face string or an object {\"face\": ..., \"part_id\": ..., \"tolerance\": ...}"
@@ -1522,7 +1600,7 @@ pub fn prepare_coupled_bake_from_parts_with_physics(
         }
     }
 
-    // Per-part loads: [{"part_id": ..., "face": "max_x", "force": [fx, fy, fz], "tolerance": 1.0}] (tolerance in active length_unit)
+    // Per-part loads: [{"part_id": ..., "face": "max_x" | "cap_top", "force": [fx, fy, fz], "tolerance": 1.0}] (tolerance in active length_unit)
     let mut loads_by_part: HashMap<String, Vec<PartFaceLoadSpec>> = HashMap::new();
     if let Some(arr) = parse_opt_array(args, "loads")? {
         for item in arr {
@@ -1534,9 +1612,17 @@ pub fn prepare_coupled_bake_from_parts_with_physics(
             let pid = parse_opt_str_value(obj.get("part_id"), "loads[].part_id")?
                 .unwrap_or(&selected_ids[0])
                 .to_string();
-            let face = parse_opt_str_value(obj.get("face"), "loads[].face")?
-                .unwrap_or("max_x")
-                .to_string();
+            let has_alt_selector = obj.contains_key("face_id")
+                || obj.contains_key("faces")
+                || obj.contains_key("where");
+            let selector = if obj.contains_key("face") || !has_alt_selector {
+                let face = parse_opt_str_value(obj.get("face"), "loads[].face")?
+                    .unwrap_or("max_x")
+                    .to_string();
+                Value::String(face)
+            } else {
+                item.clone()
+            };
             let force_val = obj.get("force").ok_or_else(|| {
                 ServerError::InvalidArgument(
                     "Each entry in 'loads' must specify 'force': [fx, fy, fz] in Newtons"
@@ -1558,7 +1644,7 @@ pub fn prepare_coupled_bake_from_parts_with_physics(
                 .entry(pid)
                 .or_default()
                 .push(PartFaceLoadSpec {
-                    face,
+                    selector,
                     force,
                     tolerance_m,
                 });
@@ -1662,33 +1748,60 @@ pub fn prepare_coupled_bake_from_parts_with_physics(
             mcp_cad_core::dag::FeatureOp::AddSpurGear { teeth, .. } => Some(*teeth),
             _ => None,
         });
-        let part_acc_mode = if is_gear_part && matches!(acc_mode, AccuracyMode::Fast) {
+        let part_acc_mode = if (is_gear_part || spur_gear_teeth.is_some())
+            && matches!(acc_mode, AccuracyMode::Fast)
+        {
             AccuracyMode::Standard
         } else {
             acc_mode
         };
         let part_mesh_density = if mesh_density_opt.is_none()
-            && matches!(mesh_density, MeshDensity::Coarse)
-            && (is_gear_part || (matches!(part_acc_mode, AccuracyMode::High) && spur_gear_teeth.is_some()))
+            && (is_gear_part || spur_gear_teeth.is_some())
         {
             let dims = part.bounding_box().dimensions();
             let max_dim = dims[0].max(dims[1]).max(dims[2]);
             let min_dim = dims[0].min(dims[1]).min(dims[2]);
-            let h_gear = if matches!(part_acc_mode, AccuracyMode::High) {
-                // Ultra (AccuracyMode::High, 2-level octree + TET10): target leaf cell size ~= 0.68*module
-                // so every tooth flank, tip, root valley, circular bore, and keyway is sub-module resolved
-                // while keeping Z layers compact and DOF count bounded.
-                if let Some(teeth) = spur_gear_teeth {
-                    let module_est = max_dim / (teeth as f64 + 2.0);
-                    (0.68 * module_est)
-                        .min(max_dim / 26.0)
-                        .max(max_dim / 40.0)
-                        .max(1e-4)
-                } else {
-                    (max_dim / 32.0).min(min_dim / 4.0).max(1e-4)
+            let h_gear = match accuracy_level {
+                CoupledAccuracyLevel::Ultra => {
+                    // Ultra (AccuracyMode::High, 2-level octree + TET10): target leaf cell size ~= 0.68*module
+                    // so every tooth flank, tip, root valley, circular bore, and keyway is sub-module resolved
+                    // while keeping Z layers compact and DOF count bounded.
+                    if let Some(teeth) = spur_gear_teeth {
+                        let module_est = max_dim / (teeth as f64 + 2.0);
+                        (0.68 * module_est)
+                            .min(max_dim / 26.0)
+                            .max(max_dim / 40.0)
+                            .max(1e-4)
+                    } else {
+                        (max_dim / 32.0).min(min_dim / 4.0).max(1e-4)
+                    }
                 }
-            } else {
-                (max_dim / 14.0).min(min_dim / 3.0).max(1e-4)
+                CoupledAccuracyLevel::High => {
+                    // High (AccuracyMode::Standard, 1-level octree + snapped TET4): sub-module leaf size
+                    // (~0.75*module) resolves every tooth, root valley, bore, and circular hub cleanly.
+                    if let Some(teeth) = spur_gear_teeth {
+                        let module_est = max_dim / (teeth as f64 + 2.0);
+                        (0.75 * module_est)
+                            .min(max_dim / 24.0)
+                            .max(max_dim / 38.0)
+                            .max(1e-4)
+                    } else {
+                        (max_dim / 24.0).min(min_dim / 4.0).max(1e-4)
+                    }
+                }
+                CoupledAccuracyLevel::Standard => {
+                    // Standard (AccuracyMode::Standard, 1-level octree + snapped TET4): module-scaled leaf size
+                    // (~0.95*module) avoids bridging tooth valleys or merging adjacent teeth while staying fast.
+                    if let Some(teeth) = spur_gear_teeth {
+                        let module_est = max_dim / (teeth as f64 + 2.0);
+                        (0.95 * module_est)
+                            .min(max_dim / 18.0)
+                            .max(max_dim / 28.0)
+                            .max(1e-4)
+                    } else {
+                        (max_dim / 18.0).min(min_dim / 3.0).max(1e-4)
+                    }
+                }
             };
             MeshDensity::Custom {
                 max_element_size: h_gear,
@@ -1712,32 +1825,46 @@ pub fn prepare_coupled_bake_from_parts_with_physics(
         let default_aabb_tol = (0.04 * min_dim).clamp(2.5e-4, 2.0e-3);
         let has_explicit_fixed = fixed_by_part.get(pid).is_some_and(|v| !v.is_empty());
         if let Some(faces) = fixed_by_part.get(pid) {
-            for (f_str, tol_opt) in faces {
-                let face = parse_aabb_face(f_str).ok_or_else(|| {
-                    ServerError::InvalidArgument(format!(
-                        "Invalid AABB face '{f_str}' in 'fixed_faces': expected min_x, max_x, min_y, max_y, min_z, or max_z"
-                    ))
-                })?;
-                bc.dirichlet.push(DirichletConstraint::FixedAabbFace {
-                    face,
-                    tolerance: tol_opt.unwrap_or(default_aabb_tol),
-                    components: DofComponent::All,
-                });
+            for (selector, tol_opt) in faces {
+                if let Some(face) = extract_aabb_face_from_selector(selector) {
+                    bc.dirichlet.push(DirichletConstraint::FixedAabbFace {
+                        face,
+                        tolerance: tol_opt.unwrap_or(default_aabb_tol),
+                        components: DofComponent::All,
+                    });
+                } else {
+                    let (label, _, triangles) =
+                        super::fea::resolve_face_triangles_and_info(&part.mesh, selector, unit)?;
+                    bc.fix_surface_triangles(
+                        Some(label),
+                        triangles,
+                        tol_opt.unwrap_or(0.0),
+                        DofComponent::All,
+                    );
+                }
             }
         }
         if let Some(part_loads) = loads_by_part.get(pid) {
             for load in part_loads {
-                let face = parse_aabb_face(&load.face).ok_or_else(|| {
-                    ServerError::InvalidArgument(format!(
-                        "Invalid AABB face '{}' in 'loads': expected min_x, max_x, min_y, max_y, min_z, or max_z",
-                        load.face
-                    ))
-                })?;
-                bc.neumann.push(NeumannLoad::AabbFaceForce {
-                    face,
-                    tolerance: load.tolerance_m.unwrap_or(default_aabb_tol),
-                    total_force: load.force,
-                });
+                if let Some(face) = extract_aabb_face_from_selector(&load.selector) {
+                    bc.neumann.push(NeumannLoad::AabbFaceForce {
+                        face,
+                        tolerance: load.tolerance_m.unwrap_or(default_aabb_tol),
+                        total_force: load.force,
+                    });
+                } else {
+                    let (label, _, triangles) = super::fea::resolve_face_triangles_and_info(
+                        &part.mesh,
+                        &load.selector,
+                        unit,
+                    )?;
+                    bc.add_surface_triangles_force(
+                        Some(label),
+                        triangles,
+                        load.tolerance_m.unwrap_or(0.0),
+                        load.force,
+                    );
+                }
             }
         }
 
@@ -2553,6 +2680,12 @@ pub fn execute_prepared_bake_blocking(
                 let live_prog = build_live_progress_snapshot(&status);
                 publish_live_coupled_sim_progress(&live_prog, Some(&stored));
             }
+            if !stored.frames.is_empty() {
+                let m_guard = manager.read();
+                let (records, latest_id) = m_guard.export_cached_simulations();
+                drop(m_guard);
+                crate::tools::project::save_coupled_sim_session_to_live_dirs(&records, latest_id);
+            }
 
             if cancelled {
                 let _ = events_tx.send(CoupledSimSseEvent::Cancelled {
@@ -3097,6 +3230,37 @@ pub fn query_cached_frame_from_manager(
     }
 }
 
+/// Lock-free entrypoint for `bake_coupled_simulation` using `SharedState` (`BUG-04`).
+pub fn bake_coupled_simulation_shared(
+    args: &Value,
+    state: &SharedState,
+) -> Result<Value, ServerError> {
+    let action = parse_opt_str(args, "action")?
+        .unwrap_or("bake")
+        .trim()
+        .to_ascii_lowercase();
+
+    let (unit, manager, events_tx, prepared_opt) = {
+        let guard = state.read();
+        let unit = guard.resolve_length_unit(args)?;
+        let manager = Arc::clone(&guard.coupled_sim);
+        let events_tx = guard.coupled_sim_events_tx.clone();
+        let prepared_opt = if action == "bake" {
+            Some(prepare_coupled_bake_from_parts_with_physics(
+                args,
+                &guard.parts,
+                Some(&guard.physics_world),
+                unit,
+            )?)
+        } else {
+            None
+        };
+        (unit, manager, events_tx, prepared_opt)
+    };
+
+    execute_coupled_sim_action(args, &action, unit, manager, events_tx, prepared_opt)
+}
+
 /// MCP Tool #42: `bake_coupled_simulation`
 ///
 /// Supports `action`: `"bake"` (default), `"status"`, or `"cancel"`.
@@ -3106,8 +3270,35 @@ pub fn bake_coupled_simulation(args: &Value, state: &mut EngineState) -> Result<
         .unwrap_or("bake")
         .trim()
         .to_ascii_lowercase();
+    let prepared_opt = if action == "bake" {
+        Some(prepare_coupled_bake_from_parts_with_physics(
+            args,
+            &state.parts,
+            Some(&state.physics_world),
+            unit,
+        )?)
+    } else {
+        None
+    };
+    execute_coupled_sim_action(
+        args,
+        &action,
+        unit,
+        Arc::clone(&state.coupled_sim),
+        state.coupled_sim_events_tx.clone(),
+        prepared_opt,
+    )
+}
 
-    match action.as_str() {
+fn execute_coupled_sim_action(
+    args: &Value,
+    action: &str,
+    unit: LengthUnit,
+    manager: SharedCoupledSimManager,
+    events_tx: broadcast::Sender<CoupledSimSseEvent>,
+    prepared_opt: Option<PreparedCoupledBake>,
+) -> Result<Value, ServerError> {
+    match action {
         "status" => {
             let job_id = parse_opt_str(args, "job_id")?;
             let wait_ms = parse_opt_u64(args, "wait_timeout_ms")?
@@ -3116,7 +3307,7 @@ pub fn bake_coupled_simulation(args: &Value, state: &mut EngineState) -> Result<
             let wait_for_new_frame = parse_opt_bool(args, "wait_for_new_frame")?.unwrap_or(false);
 
             let initial_status = {
-                let m = state.coupled_sim.read();
+                let m = manager.read();
                 m.job_status(job_id).ok_or_else(|| {
                     ServerError::InvalidArgument(
                         "JOB_NOT_FOUND: No coupled simulation bake job matches the requested job_id."
@@ -3136,7 +3327,7 @@ pub fn bake_coupled_simulation(args: &Value, state: &mut EngineState) -> Result<
                 loop {
                     std::thread::sleep(Duration::from_millis(50));
                     let latest_opt = {
-                        let m = state.coupled_sim.read();
+                        let m = manager.read();
                         m.job_status(Some(&initial_status.job_id))
                     };
                     let Some(latest) = latest_opt else {
@@ -3178,7 +3369,7 @@ pub fn bake_coupled_simulation(args: &Value, state: &mut EngineState) -> Result<
             };
 
             let cached_simulations = {
-                let m = state.coupled_sim.read();
+                let m = manager.read();
                 m.list_cached_simulation_ids()
             };
             Ok(json!({
@@ -3192,7 +3383,7 @@ pub fn bake_coupled_simulation(args: &Value, state: &mut EngineState) -> Result<
             let job_id = parse_opt_str(args, "job_id")?
                 .map(str::to_string)
                 .or_else(|| {
-                    let m = state.coupled_sim.read();
+                    let m = manager.read();
                     m.job_status(None).map(|j| j.job_id)
                 })
                 .ok_or_else(|| {
@@ -3201,7 +3392,7 @@ pub fn bake_coupled_simulation(args: &Value, state: &mut EngineState) -> Result<
                     )
                 })?;
             let cancelled = {
-                let mut m = state.coupled_sim.write();
+                let mut m = manager.write();
                 m.cancel_job(&job_id)
             };
             if !cancelled {
@@ -3216,18 +3407,8 @@ pub fn bake_coupled_simulation(args: &Value, state: &mut EngineState) -> Result<
             }))
         }
         "bake" => {
-            let prepared = prepare_coupled_bake_from_parts_with_physics(
-                args,
-                &state.parts,
-                Some(&state.physics_world),
-                unit,
-            )?;
-            launch_prepared_bake(
-                prepared,
-                Arc::clone(&state.coupled_sim),
-                state.coupled_sim_events_tx.clone(),
-                unit,
-            )
+            let prepared = prepared_opt.expect("prepared bake built for action='bake'");
+            launch_prepared_bake(prepared, manager, events_tx, unit)
         }
         other => Err(ServerError::InvalidArgument(format!(
             "Invalid 'action' '{other}': expected 'bake', 'status', or 'cancel'"
@@ -3444,6 +3625,140 @@ mod tests {
             "Ultra coupled gear volume error {:+.2}% exceeds +-1.5%",
             dev.volume_error_pct
         );
+    }
+
+    #[test]
+    fn test_standard_and_high_coupled_gear_meshes_preserve_teeth_and_circular_hub() {
+        let mat = MaterialRegistry::new()
+            .get("brass_c360")
+            .expect("brass_c360 preset")
+            .clone();
+
+        for (label, teeth, bore_r, hub_d) in [
+            ("gear_z18", 18usize, 0.006_f64, 0.024_f64),
+            ("gear_z22", 22usize, 0.007_f64, 0.028_f64),
+        ] {
+            let mut gear = Part::new(label, label, mat.clone());
+            gear.dag.add_feature(
+                FeatureOp::AddSpurGear {
+                    module: 0.0022,
+                    teeth,
+                    pressure_angle_deg: 20.0,
+                    face_width: 0.016,
+                    bore_radius: Some(bore_r),
+                    keyway_width: Some(0.004),
+                    keyway_depth: Some(0.0018),
+                    hub_diameter: Some(hub_d),
+                    hub_length: Some(0.006),
+                    position: None,
+                    rotation_deg: None,
+                },
+                Some(label.to_string()),
+            );
+            gear.rebuild().expect("rebuild gear must succeed");
+            let outer_r = 0.5 * 0.0022 * (teeth as f64 + 2.0);
+            let hub_r = 0.5 * hub_d;
+
+            let mut parts = HashMap::new();
+            parts.insert(label.to_string(), gear);
+
+            for (acc_str, max_m2c_rms_mm, max_c2m_rms_mm, max_hausdorff_mm, max_hub_err_mm) in [
+                ("standard", 0.30_f64, 0.45_f64, 1.40_f64, 0.70_f64),
+                ("high", 0.22_f64, 0.35_f64, 1.10_f64, 0.50_f64),
+            ] {
+                let args = json!({
+                    "part_ids": [label],
+                    "accuracy_level": acc_str,
+                    "duration_s": 0.01
+                });
+                let prep = prepare_coupled_bake_from_parts(&args, &parts, LengthUnit::M)
+                    .expect("gear bake prep must succeed");
+                let tet_mesh = &prep.bodies[0].mesh;
+                assert!(
+                    !tet_mesh.is_tet10(),
+                    "{label}/{acc_str}: Standard/High must stay linear TET4 for fast solves"
+                );
+                assert!(tet_mesh.is_boundary_conforming());
+
+                let surf_tris = tet_mesh.extract_surface_triangles();
+                let mut surf_nodes = HashSet::new();
+                for &[a, b, c] in &surf_tris {
+                    surf_nodes.insert(a);
+                    surf_nodes.insert(b);
+                    surf_nodes.insert(c);
+                }
+
+                let mut sector_max_r = vec![0.0_f64; teeth];
+                let mut hub_max_err_mm = 0.0_f64;
+                for &nid in &surf_nodes {
+                    let p = tet_mesh.nodes[nid].position;
+                    let r = (p[0] * p[0] + p[1] * p[1]).sqrt();
+                    if p[2].abs() < 0.007 {
+                        let ang = (p[1].atan2(p[0]) + std::f64::consts::PI)
+                            / (2.0 * std::f64::consts::PI);
+                        let s = ((ang * teeth as f64) as usize).min(teeth - 1);
+                        if r > sector_max_r[s] {
+                            sector_max_r[s] = r;
+                        }
+                    }
+                    if p[2] > 0.0088 && p[2] < 0.0132 && r > bore_r + 0.0035 {
+                        hub_max_err_mm = hub_max_err_mm.max((r - hub_r).abs() * 1000.0);
+                    }
+                }
+                let min_peak_mm =
+                    sector_max_r.iter().copied().fold(f64::INFINITY, f64::min) * 1000.0;
+                let cad_mesh = &parts[label].mesh;
+                let dev =
+                    mcp_cad_fea::evaluate_bidirectional_surface_deviation(tet_mesh, cad_mesh);
+                let metrics = tet_mesh.evaluate_quality(cad_mesh, None, 0.0);
+                eprintln!(
+                    "[{label}/{acc_str}] nodes={} elems={} min_Js={:.3} min_peak={:.2}mm hub_err={:.3}mm | m2c_rms={:.3} c2m_rms={:.3} hausdorff={:.3}mm vol_err={:+.2}% | open={} nm_e={} nm_v={}",
+                    tet_mesh.node_count(),
+                    tet_mesh.element_count(),
+                    metrics.min_scaled_jacobian,
+                    min_peak_mm,
+                    hub_max_err_mm,
+                    dev.mesh_to_cad_rms_mm,
+                    dev.cad_to_mesh_rms_mm,
+                    dev.hausdorff_mm,
+                    dev.volume_error_pct,
+                    dev.open_edges,
+                    dev.non_manifold_edges,
+                    dev.non_manifold_vertices,
+                );
+
+                assert_eq!(metrics.inverted_elements, 0);
+                assert_eq!(dev.open_edges, 0);
+                assert_eq!(dev.non_manifold_edges, 0);
+                assert_eq!(dev.non_manifold_vertices, 0);
+                assert!(
+                    min_peak_mm >= outer_r * 1000.0 - 1.2,
+                    "{label}/{acc_str}: all {teeth} teeth must be captured near {:.2}mm, got min={min_peak_mm:.2}mm",
+                    outer_r * 1000.0
+                );
+                assert!(
+                    hub_max_err_mm <= max_hub_err_mm,
+                    "{label}/{acc_str}: hub wall error {hub_max_err_mm:.3}mm > {max_hub_err_mm:.3}mm"
+                );
+                assert!(
+                    dev.mesh_to_cad_rms_mm <= max_m2c_rms_mm
+                        && dev.cad_to_mesh_rms_mm <= max_c2m_rms_mm,
+                    "{label}/{acc_str}: RMS too high: m2c={:.3} c2m={:.3}",
+                    dev.mesh_to_cad_rms_mm,
+                    dev.cad_to_mesh_rms_mm
+                );
+                assert!(
+                    dev.hausdorff_mm <= max_hausdorff_mm,
+                    "{label}/{acc_str}: Hausdorff {:.3}mm > {max_hausdorff_mm:.3}mm",
+                    dev.hausdorff_mm
+                );
+                assert!(
+                    dev.volume_error_pct.abs() <= 4.0,
+                    "{label}/{acc_str}: volume error {:+.2}% exceeds +-4%",
+                    dev.volume_error_pct
+                );
+            }
+        }
     }
 
     #[test]
@@ -4311,6 +4626,88 @@ mod tests {
             assert!((p0["max_crack_self_penetration_m"].as_f64().unwrap() - 2.5e-6).abs() < 1e-12);
             assert!((p0["crack_self_contact_force_n"].as_f64().unwrap() - 142.5).abs() < 1e-12);
         }
+    }
+
+    #[test]
+    fn test_coil_spring_named_faces_and_coupled_bake_convergence() {
+        let mut engine = EngineState::new().expect("EngineState init");
+        super::super::recipes::apply_recipe(
+            &json!({
+                "recipe": "coil_spring",
+                "params": { "part_id": "coil_spring_1" }
+            }),
+            &mut engine,
+        )
+        .expect("coil_spring recipe must succeed");
+
+        // 1. Named CAD faces (cap_bottom / cap_top) resolve cleanly in prepare_coupled_bake_from_parts
+        let prep = prepare_coupled_bake_from_parts(
+            &json!({
+                "part_ids": ["coil_spring_1"],
+                "accuracy_level": "standard",
+                "duration_s": 0.004,
+                "dt_ms": 0.5,
+                "dt_min_ms": 0.05,
+                "corotated": true,
+                "enable_contact": false,
+                "fixed_faces": [{ "part_id": "coil_spring_1", "face": "cap_bottom" }],
+                "loads": [{ "part_id": "coil_spring_1", "face": "cap_top", "force": [0.0, 0.0, 800.0] }]
+            }),
+            &engine.parts,
+            LengthUnit::Mm,
+        )
+        .expect("named faces cap_bottom/cap_top must resolve on coil_spring");
+
+        assert!(matches!(
+            &prep.bodies[0].boundary.dirichlet[0],
+            DirichletConstraint::FixedSurfaceTriangles { face_name: Some(lbl), .. } if lbl == "cap_bottom"
+        ));
+        assert!(matches!(
+            &prep.bodies[0].boundary.neumann[0],
+            NeumannLoad::SurfaceTrianglesForce { face_name: Some(lbl), .. } if lbl == "cap_top"
+        ));
+
+        // 2. Coupled bake with impulsive step load (Constant 800 N) converges cleanly without step-0 blowup
+        let res_const = bake_coupled_simulation(
+            &json!({
+                "action": "bake",
+                "part_ids": ["coil_spring_1"],
+                "accuracy_level": "standard",
+                "duration_s": 0.004,
+                "dt_ms": 0.5,
+                "dt_min_ms": 0.05,
+                "corotated": true,
+                "enable_contact": false,
+                "fixed_faces": [{ "part_id": "coil_spring_1", "face": "cap_bottom" }],
+                "loads": [{ "part_id": "coil_spring_1", "face": "cap_top", "force": [0.0, 0.0, 800.0] }],
+                "async_mode": false
+            }),
+            &mut engine,
+        )
+        .expect("coil_spring coupled bake with 800 N step load must converge");
+        assert_eq!(res_const["status"], "completed");
+        assert!(res_const["peak_displacement_mm"].as_f64().unwrap() > 0.0);
+
+        // 3. Ramp force_curve on cap_bottom/cap_top with plasticity + fracture + contact enabled
+        let res_ramp = bake_coupled_simulation(
+            &json!({
+                "action": "bake",
+                "part_ids": ["coil_spring_1"],
+                "accuracy_level": "standard",
+                "duration_s": 0.004,
+                "dt_ms": 1.0,
+                "enable_plasticity": true,
+                "enable_fracture": true,
+                "enable_contact": true,
+                "fixed_faces": [{ "part_id": "coil_spring_1", "face": "cap_bottom" }],
+                "loads": [{ "part_id": "coil_spring_1", "face": "cap_top", "force": [0.0, 0.0, 2500.0] }],
+                "force_curve": { "type": "ramp", "duration_s": 0.004 },
+                "async_mode": false
+            }),
+            &mut engine,
+        )
+        .expect("coil_spring coupled bake with 2500 N ramp must converge");
+        assert_eq!(res_ramp["status"], "completed");
     }
 }
 

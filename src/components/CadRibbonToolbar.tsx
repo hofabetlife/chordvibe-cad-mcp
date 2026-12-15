@@ -14,6 +14,8 @@ import {
   Upload,
   Download,
   Camera,
+  Save,
+  FolderOpen,
   ShieldCheck,
   FastForward,
   Grid,
@@ -301,6 +303,7 @@ export const CadRibbonToolbar: React.FC<CadRibbonToolbarProps> = ({
   const onBakeDestructionCache = destruction?.actions.onBakeCache;
   const onClearDestructionCache = destruction?.actions.onClearCache;
   const fileInputRef = useRef<HTMLInputElement | null>(null);
+  const projectFileInputRef = useRef<HTMLInputElement | null>(null);
 
   const [isAssembliesOpen, setIsAssembliesOpen] = useState(false);
   const [assembliesMenuCoords, setAssembliesMenuCoords] = useState<{ top: number; left: number } | null>(null);
@@ -584,6 +587,49 @@ export const CadRibbonToolbar: React.FC<CadRibbonToolbarProps> = ({
             <Download className="w-3.5 h-3.5 text-zinc-400" />
             <span>STL</span>
           </button>
+
+          {(fileIo.onSaveProject || fileIo.onLoadProjectFile) && (
+            <>
+              <div className="h-4 w-px bg-white/[0.08] mx-0.5 shrink-0" />
+              {fileIo.onLoadProjectFile && (
+                <>
+                  <input
+                    ref={projectFileInputRef}
+                    type="file"
+                    accept=".json,.mcpcad.json"
+                    className="hidden"
+                    onChange={(e) => {
+                      const file = e.target.files?.[0];
+                      if (file) {
+                        fileIo.onLoadProjectFile?.(file);
+                        e.target.value = '';
+                      }
+                    }}
+                  />
+                  <button
+                    type="button"
+                    onClick={() => projectFileInputRef.current?.click()}
+                    title="Открыть сохранённый проект (.mcpcad.json)"
+                    className="flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg text-xs font-medium bg-white/[0.03] hover:bg-white/[0.08] text-zinc-200 border border-white/[0.07] transition-colors cursor-pointer whitespace-nowrap shrink-0"
+                  >
+                    <FolderOpen className="w-3.5 h-3.5 text-zinc-400" />
+                    <span>Открыть</span>
+                  </button>
+                </>
+              )}
+              {fileIo.onSaveProject && (
+                <button
+                  type="button"
+                  onClick={fileIo.onSaveProject}
+                  title="Сохранить проект целиком (CAD, материалы, шарниры, МКЭ и симуляции)"
+                  className="flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg text-xs font-medium bg-[#38bdf8]/12 hover:bg-[#38bdf8]/20 text-[#7dd3fc] border border-[#38bdf8]/25 transition-colors cursor-pointer whitespace-nowrap shrink-0"
+                >
+                  <Save className="w-3.5 h-3.5" />
+                  <span>Проект</span>
+                </button>
+              )}
+            </>
+          )}
         </div>
       )}
 

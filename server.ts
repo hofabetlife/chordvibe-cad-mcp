@@ -178,7 +178,7 @@ async function callRustMcp(
 
 async function startServer() {
   const app = express();
-  app.use(express.json({ limit: '50mb' }));
+  app.use(express.json({ limit: '128mb' }));
 
   // 0. Cross-Process Live MCP Sync Store (bridges stdio/sse MCP agents <-> Web CAD Studio)
   const liveSyncStore = new LiveSyncStore({
@@ -292,6 +292,24 @@ async function startServer() {
     }
 
     res.status(404).json({ error: `Live STL not found for part '${partId}'` });
+  });
+
+  // 0b1. Serve FEA surface mesh & nodal stress/displacement field for a part in the live MCP scene
+  app.get('/api/live-sync/fea/:partId', async (req, res) => {
+    const { partId } = req.params;
+    if (!isSafeLivePartId(partId)) {
+      res.status(400).json({ error: 'Invalid part_id format' });
+      return;
+    }
+
+    const diskFea = liveSyncStore.readPartFeaField(partId);
+    if (diskFea) {
+      res.setHeader('Cache-Control', 'no-store');
+      res.json(diskFea);
+      return;
+    }
+
+    res.status(404).json({ error: `Live FEA field not found for part '${partId}'` });
   });
 
   // 0b2. Serve live coupled HHT-α simulation frames exported alongside scene.json
@@ -745,6 +763,85 @@ async function startServer() {
       }
     }
   );
+
+  app.get('/api/project/export', async (req, res) => {
+    const sp = new URLSearchParams();
+    if (typeof req.query.project_name === 'string' && req.query.project_name.trim()) {
+      sp.set('project_name', req.query.project_name.trim().slice(0, 128));
+    }
+    if (
+      req.query.include_simulation_data === 'true' ||
+      req.query.include_simulation_data === 'false'
+    ) {
+      sp.set('include_simulation_data', req.query.include_simulation_data);
+    }
+    const qs = sp.toString();
+    await forwardRustJson(
+      `${RUST_API_BASE}/api/project/export${qs ? `?${qs}` : ''}`,
+      'GET',
+      undefined,
+      res
+    );
+  });
+
+  app.post('/api/project/import', async (req, res) => {
+    await forwardRustJson(`${RUST_API_BASE}/api/project/import`, 'POST', req.body, res);
+  });
+
+  app.get('/api/project/session-status', async (_req, res) => {
+    await forwardRustJson(
+      `${RUST_API_BASE}/api/project/session-status`,
+      'GET',
+      undefined,
+      res
+    );
+  });
+
+  const studioSessionPath = path.join(
+    liveSyncStore.getWorkspaceLiveDir(),
+    'studio_workspace.json'
+  );
+
+  app.get('/api/studio/session', (_req, res) => {
+    try {
+      if (!fs.existsSync(studioSessionPath)) {
+        res.json({ exists: false, session: null });
+        return;
+      }
+      const raw = fs.readFileSync(studioSessionPath, 'utf8');
+      const parsed = JSON.parse(raw) as unknown;
+      res.json({ exists: true, session: parsed });
+    } catch {
+      res.json({ exists: false, session: null });
+    }
+  });
+
+  app.post('/api/studio/session', (req, res) => {
+    try {
+      if (!req.body || typeof req.body !== 'object') {
+        res.status(400).json({ error: 'Invalid studio session payload' });
+        return;
+      }
+      fs.mkdirSync(path.dirname(studioSessionPath), { recursive: true });
+      const tmpPath = `${studioSessionPath}.${process.pid}.${Date.now()}.tmp`;
+      fs.writeFileSync(tmpPath, JSON.stringify(req.body), 'utf8');
+      fs.renameSync(tmpPath, studioSessionPath);
+      res.json({ ok: true });
+    } catch (err) {
+      res.status(500).json({ error: String(err) });
+    }
+  });
+
+  app.delete('/api/studio/session', (_req, res) => {
+    try {
+      if (fs.existsSync(studioSessionPath)) {
+        fs.unlinkSync(studioSessionPath);
+      }
+      res.json({ ok: true });
+    } catch (err) {
+      res.status(500).json({ error: String(err) });
+    }
+  });
 
   app.post('/api/coupled-sim/bake', async (req, res) => {
     // Immediately clear stale coupled_sim.json from the live-sync bus before starting a new bake

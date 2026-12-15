@@ -33,7 +33,7 @@ use crate::tetra_mesh::{ElementOrder, MeshDensity, TetElement, TetNode, Tetrahed
 pub enum AccuracyMode {
     /// Fast screening mode: unsnapped linear `TET4` voxel mesh, no local octree refinement.
     Fast,
-    /// Balanced mode: boundary-conforming snapped `TET4` mesh without local octree subdivision.
+    /// Balanced mode: boundary-conforming snapped `TET4` mesh with 1-level 2:1 balanced octree refinement.
     #[default]
     Standard,
     /// High-accuracy engineering mode (`P5-T2` standard): quadratic `TET10` (`element_order = 2`),
@@ -179,10 +179,10 @@ impl ConformingMeshOptions {
     /// Constructs options tuned for the requested `AccuracyMode` and `MeshDensity`.
     pub fn for_accuracy_mode(mode: AccuracyMode, density: MeshDensity) -> Self {
         let max_leaf_cells = match density {
-            MeshDensity::Coarse => 6_000,
-            MeshDensity::Medium => 8_000,
-            MeshDensity::Fine => 11_000,
-            MeshDensity::Custom { .. } => 20_000,
+            MeshDensity::Coarse => 5_000,
+            MeshDensity::Medium => 11_000,
+            MeshDensity::Fine => 24_000,
+            MeshDensity::Custom { .. } => 28_000,
         };
         match mode {
             AccuracyMode::Fast => Self {
@@ -203,8 +203,8 @@ impl ConformingMeshOptions {
                 snap_to_boundary: true,
                 snap: SnapOptions::default(),
                 refinement: LocalRefinementOptions {
-                    enabled: false,
-                    max_depth: 0,
+                    enabled: true,
+                    max_depth: 1,
                     max_leaf_cells,
                     ..LocalRefinementOptions::default()
                 },
@@ -979,6 +979,80 @@ impl SharpFeatureIndex {
     ) -> Option<([f64; 3], f64, [f64; 3])> {
         self.project_to_sharp_edge_with_normals_scratch(p, max_dist, scratch)
             .map(|proj| (proj.point, proj.dist, proj.tangent))
+    }
+
+    fn project_to_sharp_edge_oriented_with_scratch(
+        &self,
+        p: [f64; 3],
+        max_dist: f64,
+        expected_normal: [f64; 3],
+        cad_normal_sign: f64,
+        scratch: &mut SpatialQueryScratch,
+    ) -> Option<([f64; 3], f64, [f64; 3])> {
+        let en = Vector3::from(expected_normal);
+        if en.norm_squared() <= 1e-12 || self.edges.is_empty() {
+            return self.project_to_sharp_edge_with_scratch(p, max_dist, scratch);
+        }
+        let stamp = scratch.next_stamp(self.edges.len());
+        let r_max = ((max_dist * self.inv_cell).ceil() as i32 + 1).clamp(1, 4);
+        let ci = ((p[0] - self.min_bound[0]) * self.inv_cell).floor() as i32;
+        let cj = ((p[1] - self.min_bound[1]) * self.inv_cell).floor() as i32;
+        let ck = ((p[2] - self.min_bound[2]) * self.inv_cell).floor() as i32;
+
+        let mut best_orient_pt = p;
+        let mut best_orient_dist = max_dist;
+        let mut best_orient_tang = [1.0, 0.0, 0.0];
+        let mut found_orient = false;
+
+        let mut best_any_pt = p;
+        let mut best_any_dist = max_dist;
+        let mut best_any_tang = [1.0, 0.0, 0.0];
+        let mut found_any = false;
+
+        for r in 0_i32..=r_max {
+            for di in -r..=r {
+                for dj in -r..=r {
+                    for dk in -r..=r {
+                        if di.abs() != r && dj.abs() != r && dk.abs() != r {
+                            continue;
+                        }
+                        if let Some(list) = self.edge_grid.get(&(ci + di, cj + dj, ck + dk)) {
+                            for &e_idx in list {
+                                if scratch.mark(e_idx, stamp) {
+                                    let (a, b) = self.edges[e_idx];
+                                    let (q, d, t) = closest_point_on_segment_3d(p, a, b);
+                                    if d <= best_any_dist {
+                                        best_any_dist = d;
+                                        best_any_pt = q;
+                                        best_any_tang = t;
+                                        found_any = true;
+                                    }
+                                    let (na, nb) = self.edge_face_normals[e_idx];
+                                    let bisector = (na + nb) * cad_normal_sign;
+                                    if bisector.dot(&en) > -0.10 && d <= best_orient_dist {
+                                        best_orient_dist = d;
+                                        best_orient_pt = q;
+                                        best_orient_tang = t;
+                                        found_orient = true;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            if found_orient && r >= 1 && best_orient_dist < ((r - 1) as f64) * self.cell_size {
+                break;
+            }
+        }
+
+        if found_orient {
+            Some((best_orient_pt, best_orient_dist, best_orient_tang))
+        } else if found_any {
+            Some((best_any_pt, best_any_dist, best_any_tang))
+        } else {
+            None
+        }
     }
 
     fn project_to_sharp_edge_with_normals_scratch(
@@ -1968,12 +2042,12 @@ pub(crate) fn build_octree_conforming_tet4(
     let max_dim = dims[0].max(dims[1]).max(dims[2]);
     let min_dim = dims[0].min(dims[1]).min(dims[2]);
     let target_root_cells: f64 = match density {
-        MeshDensity::Coarse => 120.0,
-        MeshDensity::Medium => 240.0,
-        MeshDensity::Fine => 450.0,
+        MeshDensity::Coarse => 96.0,
+        MeshDensity::Medium => 220.0,
+        MeshDensity::Fine => 680.0,
         MeshDensity::Custom { max_element_size } => {
             let h0 = (max_element_size * (1usize << max_depth.min(2)) as f64).max(1e-5);
-            (vol_aabb / (h0 * h0 * h0)).clamp(32.0, 1200.0)
+            (vol_aabb / (h0 * h0 * h0)).clamp(32.0, 1600.0)
         }
     };
     let h0 = if let Some(d_wire) = helical_wire_diam {
@@ -1997,31 +2071,57 @@ pub(crate) fn build_octree_conforming_tet4(
         }
     };
 
-    let max_root_axis = if helical_wire_diam.is_some() { 42 } else { 30 };
+    let max_root_axis = if helical_wire_diam.is_some() { 48 } else { 44 };
+    let max_thin_root = match density {
+        MeshDensity::Coarse => 2,
+        MeshDensity::Medium => 3,
+        MeshDensity::Fine => 4,
+        MeshDensity::Custom { .. } => 4,
+    };
     let min_count = dims
         .iter()
         .filter(|&&d| (d - min_dim).abs() <= 0.15 * min_dim)
         .count();
-    let axis_cells = |d: f64| -> usize {
-        let is_sole_min = min_count == 1 && (d - min_dim).abs() <= 1e-9;
-        let raw = (d / h0).round() as usize;
-        if is_sole_min && d < 0.15 * max_dim {
-            // Thin plate thickness: 1 root cell -> 2 cells at level 1, 4 cells at level 2 right at hole!
-            raw.clamp(1, 3)
-        } else if is_sole_min && d < 0.70 * max_dim {
-            // Moderate-thickness disk/gear/flange: keep root cells mildly stretched along the
-            // extrusion axis (<=1.50x) so XY features (teeth, hubs, bores, keyways) get high
-            // resolution without wasting Z layers.
-            let raw_short = (d / (1.50 * h0)).round() as usize;
-            raw_short.clamp(2, max_root_axis)
-        } else {
-            raw.clamp(4, max_root_axis)
-        }
+
+    let mut counts = [1usize; 3];
+    let sole_thin_idx = if min_count == 1 {
+        dims.iter().position(|&d| (d - min_dim).abs() <= 1e-9)
+    } else {
+        None
     };
 
-    let nx0 = axis_cells(dims[0]);
-    let ny0 = axis_cells(dims[1]);
-    let nz0 = axis_cells(dims[2]);
+    if let (None, Some(thin_ax)) = (helical_wire_diam, sole_thin_idx) {
+        let d_thin = dims[thin_ax];
+        let thin_n = if d_thin < 0.15 * max_dim {
+            ((d_thin / h0).round() as usize).clamp(1, max_thin_root)
+        } else if d_thin < 0.70 * max_dim {
+            ((d_thin / (1.50 * h0)).round() as usize).clamp(2, max_root_axis)
+        } else {
+            ((d_thin / h0).round() as usize).clamp(4, max_root_axis)
+        };
+        counts[thin_ax] = thin_n;
+        let other_axes: Vec<usize> = (0..3).filter(|&a| a != thin_ax).collect();
+        let area_other = (dims[other_axes[0]] * dims[other_axes[1]]).max(1e-18);
+        let target_inplane = (target_root_cells / (thin_n as f64)).max(16.0);
+        let h_inplane = (area_other / target_inplane).sqrt().max(1e-5);
+        for &ax in &other_axes {
+            counts[ax] = ((dims[ax] / h_inplane).round() as usize).clamp(4, max_root_axis);
+        }
+    } else {
+        for (ax, &d) in dims.iter().enumerate() {
+            let is_sole_min = sole_thin_idx == Some(ax);
+            let raw = (d / h0).round() as usize;
+            counts[ax] = if is_sole_min && d < 0.15 * max_dim {
+                raw.clamp(1, max_thin_root)
+            } else if is_sole_min && d < 0.70 * max_dim {
+                ((d / (1.50 * h0)).round() as usize).clamp(2, max_root_axis)
+            } else {
+                raw.clamp(4, max_root_axis)
+            };
+        }
+    }
+
+    let (nx0, ny0, nz0) = (counts[0], counts[1], counts[2]);
     let dx0 = dims[0] / nx0 as f64;
     let dy0 = dims[1] / ny0 as f64;
     let dz0 = dims[2] / nz0 as f64;
@@ -3192,6 +3292,7 @@ pub fn snap_mesh_to_surface(
 
     let mut is_boundary = vec![false; num_nodes];
     let mut boundary_adj: HashMap<usize, Vec<usize>> = HashMap::new();
+    let mut ext_faces: Vec<([usize; 3], usize)> = Vec::new();
     let mut node_surf_normals: HashMap<usize, Vec<Vector3<f64>>> = HashMap::new();
     let mut node_normal_accum: Vec<Vector3<f64>> = vec![Vector3::zeros(); num_nodes];
     let mut node_min_edge: Vec<f64> = vec![f64::INFINITY; num_nodes];
@@ -3201,6 +3302,7 @@ pub fn snap_mesh_to_surface(
         if cnt != 1 {
             continue;
         }
+        ext_faces.push(([a, b, c], opp));
         is_boundary[a] = true;
         is_boundary[b] = true;
         is_boundary[c] = true;
@@ -3243,7 +3345,7 @@ pub fn snap_mesh_to_surface(
     }
 
     let cad_normal_sign = if cad_surface.volume() >= 0.0 { 1.0 } else { -1.0 };
-    let node_avg_normal: Vec<[f64; 3]> = node_normal_accum
+    let mut node_avg_normal: Vec<[f64; 3]> = node_normal_accum
         .iter()
         .map(|v| {
             let len = v.norm();
@@ -3255,6 +3357,31 @@ pub fn snap_mesh_to_surface(
             }
         })
         .collect();
+    let recompute_avg_normals = |nodes: &[TetNode], out: &mut [[f64; 3]]| {
+        let mut accum = vec![Vector3::<f64>::zeros(); num_nodes];
+        for &([a, b, c], opp) in &ext_faces {
+            let va = nodes[a].pos_vec();
+            let vb = nodes[b].pos_vec();
+            let vc = nodes[c].pos_vec();
+            let vo = nodes[opp].pos_vec();
+            let mut cross = (vb - va).cross(&(vc - va));
+            if cross.dot(&(vo - va)) > 0.0 {
+                cross = -cross;
+            }
+            accum[a] += cross;
+            accum[b] += cross;
+            accum[c] += cross;
+        }
+        for (i, v) in accum.iter().enumerate() {
+            let len = v.norm();
+            if len > 1e-18 {
+                let u = (*v / len) * cad_normal_sign;
+                out[i] = [u.x, u.y, u.z];
+            } else {
+                out[i] = [0.0, 0.0, 0.0];
+            }
+        }
+    };
     let node_char_edge: Vec<f64> = (0..num_nodes)
         .map(|i| {
             let mn = node_min_edge[i];
@@ -3413,6 +3540,7 @@ pub fn snap_mesh_to_surface(
 
     let target_for_node = |nid: usize,
                            cur_pos: [f64; 3],
+                           avg_normal: [f64; 3],
                            ts: &mut SpatialQueryScratch,
                            es: &mut SpatialQueryScratch|
      -> ([f64; 3], [f64; 3]) {
@@ -3424,15 +3552,19 @@ pub fn snap_mesh_to_surface(
             }
             BoundaryNodeClass::SharpCrease => {
                 if let Some(ref sidx) = sharp_index {
-                    if let Some((pt, _, tang)) =
-                        sidx.project_to_sharp_edge_with_scratch(cur_pos, 1.60 * h_local, es)
-                    {
+                    if let Some((pt, _, tang)) = sidx.project_to_sharp_edge_oriented_with_scratch(
+                        cur_pos,
+                        1.60 * h_local,
+                        avg_normal,
+                        cad_normal_sign,
+                        es,
+                    ) {
                         return (pt, tang);
                     }
                 }
                 let (pt, _, _, n) = spatial.project_point_normal_aware_with_scratch(
                     cur_pos,
-                    node_avg_normal[nid],
+                    avg_normal,
                     0.20,
                     3.0,
                     1.5 * h_local,
@@ -3443,7 +3575,7 @@ pub fn snap_mesh_to_surface(
             _ => {
                 let (pt, _, _, n) = spatial.project_point_normal_aware_with_scratch(
                     cur_pos,
-                    node_avg_normal[nid],
+                    avg_normal,
                     0.20,
                     3.0,
                     1.5 * h_local,
@@ -3460,14 +3592,22 @@ pub fn snap_mesh_to_surface(
     // 4. Alternating boundary projection + tangential relaxation + interior Laplacian smoothing
     for pass in 0..total_passes {
         let frac = ((pass + 1) as f64) / (total_passes as f64);
+        if pass > 0 {
+            recompute_avg_normals(&mesh.nodes, &mut node_avg_normal);
+        }
 
         // Step A: Incremental projection toward exact CAD surface / sharp crease with backtracking.
         // Strictly preserves `Js >= min_sj_barrier` for all elements starting above the barrier,
         // and never worsens any element that started below the barrier.
         for &nid in &boundary_indices {
             let cur_pos = mesh.nodes[nid].position;
-            let (target_pos, _) =
-                target_for_node(nid, cur_pos, &mut tri_scratch, &mut edge_scratch);
+            let (target_pos, _) = target_for_node(
+                nid,
+                cur_pos,
+                node_avg_normal[nid],
+                &mut tri_scratch,
+                &mut edge_scratch,
+            );
             let step_target = [
                 cur_pos[0] + frac * (target_pos[0] - cur_pos[0]),
                 cur_pos[1] + frac * (target_pos[1] - cur_pos[1]),
@@ -3496,6 +3636,8 @@ pub fn snap_mesh_to_surface(
                 alpha *= 0.5;
             }
         }
+
+        recompute_avg_normals(&mesh.nodes, &mut node_avg_normal);
 
         // Step B: Tangential surface relaxation (corners stay locked; creases slide only along crease tangent)
         for _ in 0..opts.surface_tangential_sweeps {
@@ -3533,8 +3675,13 @@ pub fn snap_mesh_to_surface(
                         avg += mesh.nodes[nb].pos_vec();
                     }
                     avg /= crease_nbs.len() as f64;
-                    let (_, tang) =
-                        target_for_node(nid, cur_pos, &mut tri_scratch, &mut edge_scratch);
+                    let (_, tang) = target_for_node(
+                        nid,
+                        cur_pos,
+                        node_avg_normal[nid],
+                        &mut tri_scratch,
+                        &mut edge_scratch,
+                    );
                     let t_vec = Vector3::from(tang);
                     let delta = avg - cur_v;
                     let tang_delta = t_vec * delta.dot(&t_vec);
@@ -3542,6 +3689,7 @@ pub fn snap_mesh_to_surface(
                     let (proj, _) = target_for_node(
                         nid,
                         [cand_raw.x, cand_raw.y, cand_raw.z],
+                        node_avg_normal[nid],
                         &mut tri_scratch,
                         &mut edge_scratch,
                     );
@@ -3638,11 +3786,17 @@ pub fn snap_mesh_to_surface(
     }
 
     // 5. Final multi-cycle interior relaxation + exact boundary polish with bisection line search
+    recompute_avg_normals(&mesh.nodes, &mut node_avg_normal);
     for polish_cycle in 0..3 {
         for &nid in &boundary_indices {
             let cur_pos = mesh.nodes[nid].position;
-            let (target_pos, _) =
-                target_for_node(nid, cur_pos, &mut tri_scratch, &mut edge_scratch);
+            let (target_pos, _) = target_for_node(
+                nid,
+                cur_pos,
+                node_avg_normal[nid],
+                &mut tri_scratch,
+                &mut edge_scratch,
+            );
             let dist = (Vector3::from(target_pos) - Vector3::from(cur_pos)).norm();
             if dist > 1e-9 {
                 let cur_sj = min_incident_sj(&mesh.nodes, &mesh.elements, nid, cur_pos);
@@ -3760,6 +3914,7 @@ pub fn snap_mesh_to_surface(
         }
 
         // Exact-surface tangential quality polish for boundary nodes incident to low-Js tets
+        recompute_avg_normals(&mesh.nodes, &mut node_avg_normal);
         for &nid in &boundary_indices {
             let cls = node_class[nid];
             if cls == BoundaryNodeClass::SharpCorner {
@@ -3799,14 +3954,20 @@ pub fn snap_mesh_to_surface(
                         avg += mesh.nodes[nb].pos_vec();
                     }
                     avg /= crease_nbs.len() as f64;
-                    let (_, tang) =
-                        target_for_node(nid, cur_pos, &mut tri_scratch, &mut edge_scratch);
+                    let (_, tang) = target_for_node(
+                        nid,
+                        cur_pos,
+                        node_avg_normal[nid],
+                        &mut tri_scratch,
+                        &mut edge_scratch,
+                    );
                     let t_vec = Vector3::from(tang);
                     let delta = avg - cur_v;
                     let cand_raw = cur_v + t_vec * (delta.dot(&t_vec) * omega);
                     let (proj, _) = target_for_node(
                         nid,
                         [cand_raw.x, cand_raw.y, cand_raw.z],
+                        node_avg_normal[nid],
                         &mut tri_scratch,
                         &mut edge_scratch,
                     );
@@ -3821,11 +3982,23 @@ pub fn snap_mesh_to_surface(
                         &mut tri_scratch,
                     );
                     let n1 = Vector3::from(best_n);
+                    let my_n = Vector3::from(node_avg_normal[nid]);
                     let mut avg = Vector3::zeros();
+                    let mut nb_count = 0usize;
                     for &nb in neighbors {
-                        avg += mesh.nodes[nb].pos_vec();
+                        let nb_n = Vector3::from(node_avg_normal[nb]);
+                        if my_n.norm_squared() < 1e-12
+                            || nb_n.norm_squared() < 1e-12
+                            || my_n.dot(&nb_n) > 0.35
+                        {
+                            avg += mesh.nodes[nb].pos_vec();
+                            nb_count += 1;
+                        }
                     }
-                    avg /= neighbors.len() as f64;
+                    if nb_count == 0 {
+                        break;
+                    }
+                    avg /= nb_count as f64;
                     let delta = avg - cur_v;
                     let tang_delta = delta - n1 * delta.dot(&n1);
                     let cand_raw = cur_v + tang_delta * omega;

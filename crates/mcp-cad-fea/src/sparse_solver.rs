@@ -2399,6 +2399,60 @@ fn add_diagonal_shift(matrix: &CsrMatrix, shift: f64) -> CsrMatrix {
     CsrMatrix::from_row_entries(matrix.nrows, matrix.ncols, rows)
 }
 
+/// Solves a symmetric positive-definite static linear FEA system $K u = F$ using AMD-ordered
+/// sparse direct $LDL^T$ (`require_spd = true`) when tractable, falling back to `IC(0)-PCG`,
+/// `SSOR-PCG`, and `Jacobi-PCG` without diagonal regularization so unconstrained rigid-body modes
+/// are strictly rejected with `FeaError::UnconstrainedModel`.
+pub fn solve_static_spd(
+    matrix: &CsrMatrix,
+    rhs: &[f64],
+    options: SolverOptions,
+) -> Result<Vec<f64>, FeaError> {
+    let n = matrix.nrows;
+    if n == 0 {
+        return Ok(Vec::new());
+    }
+    let norm_b = norm(rhs);
+    if norm_b <= 1e-15 {
+        return Ok(vec![0.0; n]);
+    }
+
+    if n <= 80_000 {
+        if let Ok(sym) = SymbolicLdlt::analyze(matrix) {
+            let flops_ok = sym.estimated_flops() <= 2.5e9 || n <= 2_500;
+            if flops_ok {
+                let mut scratch = SparseLdltScratch::default();
+                if let Ok(factor) = SparseLdlt::factorize_with_symbolic_into(
+                    &sym,
+                    matrix,
+                    true,
+                    None,
+                    &mut scratch,
+                ) {
+                    scratch.solve_work.resize(n, 0.0);
+                    let mut x = vec![0.0_f64; n];
+                    factor.solve_into(rhs, &mut x, &mut scratch.solve_work);
+                    if x.iter().all(|v| v.is_finite()) {
+                        return Ok(x);
+                    }
+                }
+            }
+        }
+    }
+
+    if let Ok(x) = solve_ic_pcg(matrix, rhs, options) {
+        if x.iter().all(|v| v.is_finite()) {
+            return Ok(x);
+        }
+    }
+    if let Ok(x) = solve_ssor_pcg(matrix, rhs, options) {
+        if x.iter().all(|v| v.is_finite()) {
+            return Ok(x);
+        }
+    }
+    solve_pcg(matrix, rhs, options)
+}
+
 /// Solves a symmetric linear system $A x = b$ robustly using the requested [`LinearSolverKind`],
 /// with automatic fallback between sparse direct $LDL^T$, `IC(0)-PCG`, `SSOR-PCG`, and diagonal
 /// Levenberg–Marquardt regularization on severely ill-conditioned contact/softening matrices.
@@ -2537,7 +2591,7 @@ fn solve_linear_internal(
             // Use AMD-ordered direct LDL^T with cached symbolic analysis whenever estimated flops are tractable.
             if n <= 80_000 {
                 if let Ok(sym) = cache.ensure_symbolic(matrix) {
-                    let flops_ok = sym.estimated_flops() <= 6.0e8 || n <= 2_500;
+                    let flops_ok = sym.estimated_flops() <= 2.5e9 || n <= 2_500;
                     if flops_ok {
                         if let Ok(x) = try_direct_cached(matrix, require_descent, cache) {
                             return Ok(x);
@@ -2719,5 +2773,31 @@ mod tests {
                 .collect::<Vec<_>>(),
         ) / norm(&x_exact);
         assert!(rel_err < 1e-12, "2D grid Auto solve error: {rel_err:.3e}");
+    }
+
+    #[test]
+    fn test_solve_static_spd_rejects_singular_unconstrained_matrix() {
+        // 3x3 rank-deficient matrix (zero eigenvalue on [1, 1, 1]^T) with load in nullspace
+        // must fail (never silently regularize rigid-body modes).
+        let a = CsrMatrix::from_triplets(
+            3,
+            3,
+            &[
+                (0, 0, 1.0),
+                (0, 1, -1.0),
+                (1, 0, -1.0),
+                (1, 1, 2.0),
+                (1, 2, -1.0),
+                (2, 1, -1.0),
+                (2, 2, 1.0),
+            ],
+        );
+        let b = vec![1.0, 1.0, 1.0];
+        let err = solve_static_spd(&a, &b, SolverOptions::default())
+            .expect_err("singular matrix with nullspace load must fail");
+        assert!(matches!(
+            err,
+            FeaError::UnconstrainedModel | FeaError::SolverConvergenceFailed { .. }
+        ));
     }
 }

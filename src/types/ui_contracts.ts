@@ -142,6 +142,8 @@ export interface FileIoToolbarActions {
   onImportStlFile: (file: File) => void;
   onExportStl: () => void;
   onCaptureViewport: () => void;
+  onSaveProject?: () => void;
+  onLoadProjectFile?: (file: File) => void;
 }
 
 export interface SceneBundle {

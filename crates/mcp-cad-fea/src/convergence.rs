@@ -371,6 +371,7 @@ fn finalize_convergence_report(
     disp_tol_pct: f64,
     stress_tol_pct: f64,
     has_non_axial_boundary: bool,
+    used_conforming_octree: bool,
     last_report: Option<&FeaReport>,
     partial_result: bool,
     max_seconds: Option<f64>,
@@ -470,10 +471,17 @@ fn finalize_convergence_report(
     }
 
     if grid_clamped_detected {
-        warnings.push(format!(
-            "Voxel grid axis saturation detected: effective 3D refinement ratio r_eff = {:.3} is below minimum {:.2} (the 60-cell axis cap prevented in-plane refinement between the last two levels).",
-            effective_refinement_ratio, MIN_EFFECTIVE_REFINEMENT_RATIO
-        ));
+        if used_conforming_octree {
+            warnings.push(format!(
+                "Insufficient 3D mesh refinement ratio r_eff = {:.3} < {:.2} between the last two levels; use wider 'levels' spacing or custom target sizes for Richardson extrapolation.",
+                effective_refinement_ratio, MIN_EFFECTIVE_REFINEMENT_RATIO
+            ));
+        } else {
+            warnings.push(format!(
+                "Voxel grid axis saturation detected: effective 3D refinement ratio r_eff = {:.3} is below minimum {:.2} (the axis cap prevented in-plane refinement between the last two levels).",
+                effective_refinement_ratio, MIN_EFFECTIVE_REFINEMENT_RATIO
+            ));
+        }
     }
 
     if voxel_staircase_detected {
@@ -521,11 +529,19 @@ fn finalize_convergence_report(
             last_disp_change
         )
     } else if grid_clamped_detected {
-        format!(
-            "NOT_CONVERGED: Voxel grid reached the 60-cell axis limit (effective 3D refinement ratio r_eff = {:.2} < {:.2}), preventing true mesh refinement between the last two levels.",
-            effective_refinement_ratio,
-            MIN_EFFECTIVE_REFINEMENT_RATIO
-        )
+        if used_conforming_octree {
+            format!(
+                "NOT_CONVERGED: Effective 3D refinement ratio between the last two levels is too small (r_eff = {:.2} < {:.2}). Specify wider 'levels' spacing or custom element sizes.",
+                effective_refinement_ratio,
+                MIN_EFFECTIVE_REFINEMENT_RATIO
+            )
+        } else {
+            format!(
+                "NOT_CONVERGED: Voxel grid reached the axis cell limit (effective 3D refinement ratio r_eff = {:.2} < {:.2}), preventing true mesh refinement between the last two levels.",
+                effective_refinement_ratio,
+                MIN_EFFECTIVE_REFINEMENT_RATIO
+            )
+        }
     } else if singularity_detected {
         "NOT_CONVERGED: Stress singularity detected (displacement converged while peak stress continues to grow). Evaluate structural safety using max_stress_excluding_constraint_zone_mpa or add fillets.".to_string()
     } else {
@@ -737,6 +753,7 @@ where
         CONVERGENCE_DISP_TOLERANCE_PCT,
         CONVERGENCE_STRESS_TOLERANCE_PCT,
         has_non_axial_boundary,
+        false,
         last_report.as_ref(),
         partial_result,
         max_seconds,
@@ -877,6 +894,7 @@ where
         CONVERGENCE_DISP_TOLERANCE_PCT,
         CONVERGENCE_STRESS_TOLERANCE_PCT,
         has_non_axial_staircase,
+        true,
         last_report.as_ref(),
         partial_result,
         max_seconds,
@@ -972,6 +990,7 @@ pub fn run_mesh_convergence_study_part(
         CONVERGENCE_DISP_TOLERANCE_PCT,
         stress_tol,
         has_non_axial_boundary,
+        false,
         last_report.as_ref(),
         false,
         None,
@@ -1050,6 +1069,7 @@ where
         steps,
         CONVERGENCE_DISP_TOLERANCE_PCT,
         stress_tol,
+        false,
         false,
         last_report.as_ref(),
         false,

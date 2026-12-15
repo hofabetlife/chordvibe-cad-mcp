@@ -69,6 +69,53 @@ Adds centered [-height/2, +height/2] primitive (auto csg_union; cone supports ra
 |---|---|---|---|
 | `length_unit` | `string` | Нет |  |
 | `params` | `object` | Да |  |
+| `params.angle_deg` | `number` | Нет | deg |
+| `params.bolt_hole_diameter` | `number` | Нет | mm |
+| `params.bolt_holes_count` | `integer` | Нет | dimensionless |
+| `params.bore_diameter` | `number` | Нет | mm |
+| `params.bore_radius` | `number` | Нет | mm |
+| `params.chamfer` | `number` | Нет | deg |
+| `params.depth` | `number` | Нет | mm |
+| `params.face_width` | `number` | Нет | mm |
+| `params.flange_diameter` | `number` | Нет | mm |
+| `params.height` | `number` | Нет | mm |
+| `params.helix_radius` | `number` | Нет | mm |
+| `params.hub_bore_diameter` | `number` | Нет | mm |
+| `params.hub_diameter` | `number` | Нет | mm |
+| `params.hub_length` | `number` | Нет | mm |
+| `params.inner_radius` | `number` | Нет | mm |
+| `params.is_right_hand` | `boolean` | Нет |  |
+| `params.keyway_depth` | `number` | Нет | mm |
+| `params.keyway_width` | `number` | Нет | mm |
+| `params.module` | `number` | Нет | length_unit |
+| `params.offset_et` | `number` | Нет | mm |
+| `params.pcd_diameter` | `number` | Нет | mm |
+| `params.pitch` | `number` | Нет | mm |
+| `params.position` | `array` | Нет | mm |
+| `params.pressure_angle_deg` | `number` | Нет | deg |
+| `params.profile` | `array` | Нет | mm |
+| `params.radius` | `number` | Нет | mm |
+| `params.radius_bottom` | `number` | Нет | mm |
+| `params.radius_top` | `number` | Нет | mm |
+| `params.rim_diameter` | `number` | Нет | mm |
+| `params.rim_width` | `number` | Нет | mm |
+| `params.rotation_deg` | `array` | Нет | deg |
+| `params.scale` | `number` | Нет | mm |
+| `params.sectors` | `integer` | Нет | dimensionless |
+| `params.segments` | `integer` | Нет | dimensionless |
+| `params.sides` | `integer` | Нет | mm |
+| `params.spoke_thickness` | `number` | Нет | mm |
+| `params.spoke_width` | `number` | Нет | mm |
+| `params.spokes_count` | `integer` | Нет | dimensionless |
+| `params.stacks` | `integer` | Нет | dimensionless |
+| `params.starts` | `integer` | Нет | mm |
+| `params.subdivisions` | `integer` | Нет | mm |
+| `params.teeth` | `integer` | Нет | dimensionless |
+| `params.turns` | `number` | Нет | dimensionless |
+| `params.width` | `number` | Нет | mm |
+| `params.width_across_flats` | `number` | Нет | mm |
+| `params.wire_diameter` | `number` | Нет | mm |
+| `params.wire_radius` | `number` | Нет | mm |
 | `part_id` | `string` | Да |  |
 | `primitive_type` | `string` | Да |  |
 
@@ -309,6 +356,9 @@ Renders an offscreen 3D view of the part colo.... Units: mm|m. Common errors: IN
 |---|---|---|---|
 | `camera_eye` | `array` | Нет | mm |
 | `camera_orbit` | `object` | Нет |  |
+| `camera_orbit.azimuth_deg` | `number` | Нет | deg |
+| `camera_orbit.elevation_deg` | `number` | Нет | deg |
+| `camera_orbit.zoom` | `number` | Нет | mm |
 | `camera_preset` | `string` | Нет |  |
 | `camera_target` | `array` | Нет | mm |
 | `clip_plane` | `any` | Нет |  |
@@ -337,6 +387,9 @@ Captures an offscreen 3D render of the curren.... Units: mm|m. Common errors: IN
 |---|---|---|---|
 | `camera_eye` | `array` | Нет | mm |
 | `camera_orbit` | `object` | Нет |  |
+| `camera_orbit.azimuth_deg` | `number` | Нет | deg |
+| `camera_orbit.elevation_deg` | `number` | Нет | deg |
+| `camera_orbit.zoom` | `number` | Нет | mm |
 | `camera_preset` | `string` | Нет |  |
 | `camera_target` | `array` | Нет | mm |
 | `clip_plane` | `any` | Нет |  |
@@ -541,6 +594,8 @@ Applies translation, Euler RPY rotation, dime.... Units: mm|m. Common errors: IN
 | Параметр | Тип | Обязателен | Описание |
 |---|---|---|---|
 | `align_face` | `object` | Нет |  |
+| `align_face.face` | `any` | Нет |  |
+| `align_face.target_point` | `array` | Нет | mm |
 | `length_unit` | `string` | Нет |  |
 | `part_id` | `string` | Да |  |
 | `pivot_face` | `any` | Нет |  |
@@ -918,6 +973,45 @@ Applies a named parametric engineering recipe.... Units: mm|m. Common errors: IN
 |---|---|---|---|
 | `length_unit` | `string` | Нет |  |
 | `params` | `object` | Нет |  |
+| `params.active_coils` | `number` | Нет | dimensionless |
+| `params.bolt_hole_diameter` | `number` | Нет | mm |
+| `params.bolt_holes_count` | `integer` | Нет | dimensionless |
+| `params.bore_diameter` | `number` | Нет | mm |
+| `params.face_width` | `number` | Нет | mm |
+| `params.flange_diameter` | `number` | Нет | mm |
+| `params.flange_position` | `string` | Нет | enum: bottom, top, center |
+| `params.flange_thickness` | `number` | Нет | mm |
+| `params.frame_clearance` | `number` | Нет | mm |
+| `params.frame_id` | `string` | Нет |  |
+| `params.frame_material` | `string` | Нет |  |
+| `params.frame_thickness` | `number` | Нет | mm |
+| `params.free_length` | `number` | Нет | mm |
+| `params.gear_id` | `string` | Нет |  |
+| `params.helix_radius` | `number` | Нет | mm |
+| `params.id_prefix` | `string` | Нет |  |
+| `params.is_fixed` | `boolean` | Нет |  |
+| `params.is_right_hand` | `boolean` | Нет |  |
+| `params.keyway_depth` | `number` | Нет | mm |
+| `params.keyway_length` | `number` | Нет | mm |
+| `params.keyway_step_index` | `integer` | Нет | dimensionless |
+| `params.keyway_width` | `number` | Нет | mm |
+| `params.length_unit` | `string` | Нет | enum: mm, m |
+| `params.material` | `string` | Нет |  |
+| `params.module` | `number` | Нет | mm |
+| `params.motor_max_torque_nm` | `number` | Нет | N*m |
+| `params.motor_velocity_rad_s` | `number` | Нет | rad/s |
+| `params.name` | `string` | Нет |  |
+| `params.part_id` | `string` | Нет |  |
+| `params.pcd_diameter` | `number` | Нет | mm |
+| `params.pinion_id` | `string` | Нет |  |
+| `params.pitch` | `number` | Нет | mm |
+| `params.pressure_angle_deg` | `number` | Нет | deg |
+| `params.sleeve_length` | `number` | Нет | mm |
+| `params.sleeve_outer_diameter` | `number` | Нет | mm |
+| `params.steps` | `array` | Нет |  |
+| `params.teeth_gear` | `integer` | Нет | dimensionless |
+| `params.teeth_pinion` | `integer` | Нет | dimensionless |
+| `params.wire_radius` | `number` | Нет | mm |
 | `recipe` | `string` | Да |  |
 
 #### Пример запроса
@@ -951,8 +1045,15 @@ Runs, monitors, or cancels a server-side coup.... Units: mm|m. Common errors: IN
 | `enable_fracture` | `boolean` | Нет |  |
 | `enable_plasticity` | `boolean` | Нет |  |
 | `face_split_normal_alignment` | `number` | Нет | dimensionless |
-| `fixed_faces` | `array` | Нет | Selectors (tolerance in length_unit) |
-| `force_curve` | `object` | Нет |  |
+| `fixed_faces` | `array` | Нет | AABB (min_x..max_z) or named CAD faces (e.g. cap_bottom, cap_top); tolerance in length_unit |
+| `force_curve` | `object` | Нет | Load time curve: type (constant\|ramp\|pulse\|sine), amplitude, duration_s (ramp), start_s/end_s (pulse), frequency_hz/phase_rad (sine) |
+| `force_curve.amplitude` | `number` | Нет | dimensionless |
+| `force_curve.duration_s` | `number` | Нет | second |
+| `force_curve.end_s` | `number` | Нет | second |
+| `force_curve.frequency_hz` | `number` | Нет | Hz |
+| `force_curve.phase_rad` | `number` | Нет | dimensionless |
+| `force_curve.start_s` | `number` | Нет | second |
+| `force_curve.type` | `string` | Нет | enum: constant, ramp, pulse, sine |
 | `fracture_topology_mode` | `string` | Нет |  |
 | `gravity` | `array` | Нет | m/s |
 | `hht_alpha` | `number` | Нет | dimensionless |
@@ -962,7 +1063,7 @@ Runs, monitors, or cancels a server-side coup.... Units: mm|m. Common errors: IN
 | `job_id` | `string` | Нет |  |
 | `length_unit` | `string` | Нет |  |
 | `linear_solver` | `string` | Нет |  |
-| `loads` | `array` | Нет | Selectors (tolerance in length_unit) |
+| `loads` | `array` | Нет | AABB (min_x..max_z) or named CAD faces (e.g. cap_bottom, cap_top); tolerance in length_unit |
 | `mass_matrix` | `string` | Нет |  |
 | `max_frames` | `integer` | Нет | mm |
 | `mesh_density` | `string` | Нет |  |

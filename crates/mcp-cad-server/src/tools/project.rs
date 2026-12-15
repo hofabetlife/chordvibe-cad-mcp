@@ -5,6 +5,7 @@
 //! Boundary surface meshes are re-evaluated from the DAG on load to keep files compact.
 
 use std::collections::HashMap;
+use std::path::{Path, PathBuf};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
@@ -12,14 +13,22 @@ use mcp_cad_core::dag::FeatureTree;
 use mcp_cad_core::material::{Material, MaterialRegistry};
 use mcp_cad_core::part::Part;
 use mcp_cad_core::topology::TriangleMesh;
+use mcp_cad_fea::result::FeaReport;
+use mcp_cad_fea::tetra_mesh::TetrahedralMesh;
 use mcp_cad_physics::joint::{CadJointType, MotorConfig};
 use mcp_cad_physics::simulator::{CadJointRecord, PhysicsWorld};
+use mcp_cad_physics::telemetry::SimulationSummary;
 
 use crate::error::ServerError;
-use crate::state::{EngineState, LengthUnit};
+use crate::state::{EngineState, FeaCache, LengthUnit};
+use crate::tools::coupled_sim::BakedSimulationRecord;
 
 /// Canonical schema version supported by this server.
 pub const PROJECT_SCHEMA_VERSION: &str = "1.0.0";
+/// Filename used for automatic session state persistence inside live-sync directories.
+pub const SESSION_FILE_NAME: &str = "project_session.json";
+/// Sidecar filename storing cached coupled HHT-α simulations for session resume.
+pub const SESSION_COUPLED_FILE_NAME: &str = "project_session_coupled.json";
 
 fn default_project_name() -> String {
     "MCP-CAD Project".to_string()
@@ -89,6 +98,38 @@ impl From<&CadJointRecord> for SavedJoint {
     }
 }
 
+/// Serialized named FEA load case entry `(part_id, case_name) -> (FeaReport, revision)`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SavedFeaCaseReport {
+    pub part_id: String,
+    pub case_name: String,
+    pub report: FeaReport,
+    #[serde(default)]
+    pub revision: u64,
+}
+
+/// Serialized FEA results cache (`FeaCache`) stored inside a project or session file.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct SavedFeaState {
+    #[serde(default, skip_serializing_if = "HashMap::is_empty")]
+    pub reports: HashMap<String, FeaReport>,
+    #[serde(default, skip_serializing_if = "HashMap::is_empty")]
+    pub revisions: HashMap<String, u64>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub case_reports: Vec<SavedFeaCaseReport>,
+    #[serde(default, skip_serializing_if = "HashMap::is_empty")]
+    pub meshes: HashMap<String, TetrahedralMesh>,
+}
+
+/// Serialized coupled HHT-α dynamic simulations cached on the server.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct SavedCoupledSimulations {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub latest_simulation_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub simulations: Vec<BakedSimulationRecord>,
+}
+
 /// Complete serialized document schema for a CAD project file.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ProjectFile {
@@ -100,12 +141,18 @@ pub struct ProjectFile {
     /// Human-readable project title or description.
     #[serde(default = "default_project_name")]
     pub project: String,
+    /// Unix timestamp in milliseconds when this snapshot was saved.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub saved_at_ms: Option<u64>,
     /// Active linear length unit ("mm" or "m").
     #[serde(default = "default_length_unit")]
     pub length_unit: String,
     /// Full unit metadata dictionary.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub units: Option<Value>,
+    /// Gravity vector in m/s^2 for rigid-body physics.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub gravity_m_s2: Option<[f64; 3]>,
     /// Custom materials defined in this session beyond standard built-in presets.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub materials: Vec<Material>,
@@ -118,6 +165,176 @@ pub struct ProjectFile {
     /// Engineering requirements and auto-check configuration.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub requirements: Option<crate::tools::requirements::RequirementsState>,
+    /// Cached static/simulation FEA reports and tetrahedral meshes.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fea: Option<SavedFeaState>,
+    /// Most recent multi-body physics simulation telemetry summary.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_simulation: Option<SimulationSummary>,
+    /// Cached coupled dynamic HHT-α simulation frames and topologies.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub coupled_simulations: Option<SavedCoupledSimulations>,
+    /// Optional Web Studio workspace UI state (workbench, render mode, camera, selection).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub workspace_meta: Option<Value>,
+}
+
+/// Summary returned after applying a [`ProjectFile`] to [`EngineState`].
+#[derive(Debug, Clone)]
+pub struct AppliedProjectInfo {
+    pub project: String,
+    pub schema_version: String,
+    pub saved_at_ms: Option<u64>,
+    pub fea_reports_count: usize,
+    pub has_physics_simulation: bool,
+    pub coupled_simulations_count: usize,
+    pub workspace_meta: Option<Value>,
+    pub parts_summary: Vec<Value>,
+    pub joints_summary: Vec<Value>,
+}
+
+fn capture_saved_fea(fea: &FeaCache) -> Option<SavedFeaState> {
+    if fea.reports.is_empty()
+        && fea.revisions.is_empty()
+        && fea.case_reports.is_empty()
+        && fea.meshes.is_empty()
+    {
+        return None;
+    }
+    let mut case_reports: Vec<SavedFeaCaseReport> = fea
+        .case_reports
+        .iter()
+        .map(|((part_id, case_name), (report, revision))| SavedFeaCaseReport {
+            part_id: part_id.clone(),
+            case_name: case_name.clone(),
+            report: report.clone(),
+            revision: *revision,
+        })
+        .collect();
+    case_reports.sort_by(|a, b| (&a.part_id, &a.case_name).cmp(&(&b.part_id, &b.case_name)));
+
+    Some(SavedFeaState {
+        reports: fea.reports.clone(),
+        revisions: fea.revisions.clone(),
+        case_reports,
+        meshes: fea.meshes.clone(),
+    })
+}
+
+fn restore_fea_cache(saved: Option<SavedFeaState>) -> FeaCache {
+    let Some(s) = saved else {
+        return FeaCache::default();
+    };
+    let mut case_reports = HashMap::new();
+    for entry in s.case_reports {
+        case_reports.insert(
+            (entry.part_id, entry.case_name),
+            (entry.report, entry.revision),
+        );
+    }
+    FeaCache {
+        reports: s.reports,
+        revisions: s.revisions,
+        case_reports,
+        meshes: s.meshes,
+    }
+}
+
+/// Builds a serializable [`ProjectFile`] snapshot from the current [`EngineState`].
+pub fn build_project_file(
+    state: &EngineState,
+    project_name: &str,
+    include_simulation_data: bool,
+    include_coupled_simulations: bool,
+    workspace_meta: Option<Value>,
+) -> ProjectFile {
+    let default_reg = MaterialRegistry::new();
+    let mut custom_materials: Vec<Material> = state
+        .materials
+        .list()
+        .into_iter()
+        .filter(|m| default_reg.get(&m.name) != Some(m))
+        .cloned()
+        .collect();
+    custom_materials.sort_by(|a, b| a.name.cmp(&b.name));
+
+    let mut sorted_parts: Vec<&Part> = state.parts.values().collect();
+    sorted_parts.sort_by(|a, b| a.id.cmp(&b.id));
+
+    let project_parts: Vec<ProjectPart> = sorted_parts
+        .into_iter()
+        .map(|p| {
+            let mesh = if p.dag.nodes.is_empty() && !p.mesh.vertices.is_empty() {
+                Some(p.mesh.clone())
+            } else {
+                None
+            };
+            ProjectPart {
+                id: p.id.clone(),
+                name: p.name.clone(),
+                material: PartMaterialRef::Full(p.material.clone()),
+                dag: p.dag.clone(),
+                mesh,
+                is_fixed: p.is_fixed,
+                revision: p.revision,
+            }
+        })
+        .collect();
+
+    let mut sorted_joints: Vec<&CadJointRecord> = state.physics_world.joints().values().collect();
+    sorted_joints.sort_by(|a, b| a.id.cmp(&b.id));
+    let saved_joints: Vec<SavedJoint> = sorted_joints.into_iter().map(SavedJoint::from).collect();
+
+    let requirements = if state.requirements.is_empty() {
+        None
+    } else {
+        Some(state.requirements.clone())
+    };
+
+    let fea = if include_simulation_data {
+        capture_saved_fea(&state.fea)
+    } else {
+        None
+    };
+
+    let last_simulation = if include_simulation_data {
+        state.last_simulation.clone()
+    } else {
+        None
+    };
+
+    let coupled_simulations = if include_simulation_data && include_coupled_simulations {
+        let (simulations, latest_simulation_id) =
+            state.coupled_sim.read().export_cached_simulations();
+        if simulations.is_empty() {
+            None
+        } else {
+            Some(SavedCoupledSimulations {
+                latest_simulation_id,
+                simulations,
+            })
+        }
+    } else {
+        None
+    };
+
+    ProjectFile {
+        schema: Some("https://json-schema.org/draft/2020-12/schema".to_string()),
+        schema_version: PROJECT_SCHEMA_VERSION.to_string(),
+        project: project_name.to_string(),
+        saved_at_ms: Some(crate::live_sync::now_unix_ms()),
+        length_unit: state.length_unit.as_str().to_string(),
+        units: Some(state.length_unit.units_metadata()),
+        gravity_m_s2: Some(state.physics_world.gravity()),
+        materials: custom_materials,
+        parts: project_parts,
+        joints: saved_joints,
+        requirements,
+        fea,
+        last_simulation,
+        coupled_simulations,
+        workspace_meta,
+    }
 }
 
 /// 30. `save_project`: Persists active assembly state to a versioned JSON file on disk.
@@ -139,64 +356,17 @@ pub fn save_project(args: &Value, state: &mut EngineState) -> Result<Value, Serv
         .unwrap_or("MCP-CAD Project")
         .to_string();
 
-    // 1. Gather custom materials (those not matching defaults)
-    let default_reg = MaterialRegistry::new();
-    let mut custom_materials: Vec<Material> = state
-        .materials
-        .list()
-        .into_iter()
-        .filter(|m| default_reg.get(&m.name) != Some(m))
-        .cloned()
-        .collect();
-    custom_materials.sort_by(|a, b| a.name.cmp(&b.name));
+    let include_simulation_data =
+        parse_opt_bool_strict(args, "include_simulation_data")?.unwrap_or(true);
+    let workspace_meta = args.get("workspace_meta").cloned().filter(|v| !v.is_null());
 
-    // 2. Gather parts deterministically sorted by ID
-    let mut sorted_parts: Vec<&Part> = state.parts.values().collect();
-    sorted_parts.sort_by(|a, b| a.id.cmp(&b.id));
-
-    let project_parts: Vec<ProjectPart> = sorted_parts
-        .into_iter()
-        .map(|p| {
-            // Re-evaluate from DAG on load; only store raw mesh if DAG has no procedural nodes
-            let mesh = if p.dag.nodes.is_empty() && !p.mesh.vertices.is_empty() {
-                Some(p.mesh.clone())
-            } else {
-                None
-            };
-            ProjectPart {
-                id: p.id.clone(),
-                name: p.name.clone(),
-                material: PartMaterialRef::Full(p.material.clone()),
-                dag: p.dag.clone(),
-                mesh,
-                is_fixed: p.is_fixed,
-                revision: p.revision,
-            }
-        })
-        .collect();
-
-    // 3. Gather joints deterministically sorted by ID
-    let mut sorted_joints: Vec<&CadJointRecord> = state.physics_world.joints().values().collect();
-    sorted_joints.sort_by(|a, b| a.id.cmp(&b.id));
-    let saved_joints: Vec<SavedJoint> = sorted_joints.into_iter().map(SavedJoint::from).collect();
-
-    let requirements = if state.requirements.is_empty() {
-        None
-    } else {
-        Some(state.requirements.clone())
-    };
-
-    let project_file = ProjectFile {
-        schema: Some("https://json-schema.org/draft/2020-12/schema".to_string()),
-        schema_version: PROJECT_SCHEMA_VERSION.to_string(),
-        project: project_name,
-        length_unit: state.length_unit.as_str().to_string(),
-        units: Some(state.length_unit.units_metadata()),
-        materials: custom_materials,
-        parts: project_parts,
-        joints: saved_joints,
-        requirements,
-    };
+    let project_file = build_project_file(
+        state,
+        &project_name,
+        include_simulation_data,
+        include_simulation_data,
+        workspace_meta,
+    );
 
     let json_str = serde_json::to_string_pretty(&project_file)?;
 
@@ -210,14 +380,29 @@ pub fn save_project(args: &Value, state: &mut EngineState) -> Result<Value, Serv
 
     std::fs::write(target_path, &json_str)?;
 
+    let fea_reports_count = project_file
+        .fea
+        .as_ref()
+        .map(|f| f.reports.len())
+        .unwrap_or(0);
+    let coupled_simulations_count = project_file
+        .coupled_simulations
+        .as_ref()
+        .map(|c| c.simulations.len())
+        .unwrap_or(0);
+
     Ok(json!({
         "status": "saved",
         "path": path_str,
         "schema_version": PROJECT_SCHEMA_VERSION,
         "project": project_file.project,
+        "saved_at_ms": project_file.saved_at_ms,
         "parts_count": project_file.parts.len(),
         "joints_count": project_file.joints.len(),
         "materials_count": project_file.materials.len(),
+        "fea_reports_count": fea_reports_count,
+        "has_physics_simulation": project_file.last_simulation.is_some(),
+        "coupled_simulations_count": coupled_simulations_count,
         "file_size_bytes": json_str.len(),
         "length_unit": state.length_unit.as_str(),
         "units": state.length_unit.units_metadata(),
@@ -240,9 +425,35 @@ pub fn load_project(args: &Value, state: &mut EngineState) -> Result<Value, Serv
     let target_path = resolved_path.as_path();
     let content = std::fs::read_to_string(target_path)?;
     let project_file: ProjectFile = serde_json::from_str(&content)?;
+    let info = apply_project_file(project_file, state)?;
 
+    Ok(json!({
+        "status": "loaded",
+        "path": path_str,
+        "schema_version": info.schema_version,
+        "project": info.project,
+        "saved_at_ms": info.saved_at_ms,
+        "parts_count": state.parts.len(),
+        "joints_count": state.physics_world.joints().len(),
+        "materials_count": state.materials.len(),
+        "fea_reports_count": info.fea_reports_count,
+        "has_physics_simulation": info.has_physics_simulation,
+        "coupled_simulations_count": info.coupled_simulations_count,
+        "length_unit": state.length_unit.as_str(),
+        "units": state.length_unit.units_metadata(),
+        "parts": info.parts_summary,
+        "joints": info.joints_summary,
+    }))
+}
+
+/// Validates and atomically applies a parsed [`ProjectFile`] to [`EngineState`],
+/// rebuilding procedural DAG meshes, physics joints, FEA cache, and coupled simulations.
+pub fn apply_project_file(
+    project_file: ProjectFile,
+    state: &mut EngineState,
+) -> Result<AppliedProjectInfo, ServerError> {
     // Validate schema version
-    if project_file.schema_version != PROJECT_SCHEMA_VERSION {
+    if project_file.schema_version != PROJECT_SCHEMA_VERSION && project_file.schema_version != "1.1.0" {
         return Err(ServerError::InvalidArgument(format!(
             "Unsupported project schema_version '{}'. Current supported version is '{}'.",
             project_file.schema_version, PROJECT_SCHEMA_VERSION
@@ -303,7 +514,10 @@ pub fn load_project(args: &Value, state: &mut EngineState) -> Result<Value, Serv
         new_parts.insert(p_id, part);
     }
 
-    let mut new_physics_world = PhysicsWorld::new();
+    let mut new_physics_world = match project_file.gravity_m_s2 {
+        Some(g) if g.iter().all(|v| v.is_finite()) => PhysicsWorld::with_gravity(g),
+        _ => PhysicsWorld::new(),
+    };
     for part in new_parts.values() {
         if !part.mesh.vertices.is_empty() {
             new_physics_world
@@ -350,17 +564,47 @@ pub fn load_project(args: &Value, state: &mut EngineState) -> Result<Value, Serv
             .map_err(ServerError::Physics)?;
     }
 
+    let restored_fea = restore_fea_cache(project_file.fea);
+    let fea_reports_count = restored_fea.reports.len();
+    let has_physics_simulation = project_file.last_simulation.is_some();
+
     // All validation and geometry rebuilds succeeded: perform atomic state swap
     state.length_unit = new_unit;
     state.materials = new_materials;
     state.parts = new_parts;
     state.physics_world = new_physics_world;
-    state.fea.clear();
-    state.last_simulation = None;
+    state.fea = restored_fea;
+    state.last_simulation = project_file.last_simulation;
     state.requirements = project_file.requirements.unwrap_or_default();
+
+    state.live_sync.exported_part_revisions.clear();
+    state.live_sync.exported_fea_signatures.clear();
+    state.live_sync.exported_coupled_sim_id = None;
+    state.live_sync.exported_session_coupled_sim_id = None;
+
+    let coupled_simulations_count = match project_file.coupled_simulations {
+        Some(saved_coupled) if !saved_coupled.simulations.is_empty() => {
+            let count = saved_coupled.simulations.len();
+            let mut sim_guard = state.coupled_sim.write();
+            sim_guard.restore_cached_simulations(
+                saved_coupled.simulations,
+                saved_coupled.latest_simulation_id,
+            );
+            count
+        }
+        _ => {
+            let mut sim_guard = state.coupled_sim.write();
+            sim_guard.restore_cached_simulations(Vec::new(), None);
+            drop(sim_guard);
+            crate::live_sync::clear_live_coupled_sim_files();
+            0
+        }
+    };
 
     if let Some(first_mesh) = state.parts.values().find(|p| !p.mesh.vertices.is_empty()).map(|p| &p.mesh) {
         state.send_gui_mesh(first_mesh);
+    } else {
+        state.send_gui_mesh(&TriangleMesh::empty());
     }
 
     let u_str = state.length_unit.as_str();
@@ -524,20 +768,212 @@ pub fn load_project(args: &Value, state: &mut EngineState) -> Result<Value, Serv
         joints_summary.push(joint_obj);
     }
 
-    Ok(json!({
-        "status": "loaded",
-        "path": path_str,
-        "schema_version": project_file.schema_version,
-        "project": project_file.project,
-        "parts_count": state.parts.len(),
-        "joints_count": state.physics_world.joints().len(),
-        "materials_count": state.materials.len(),
-        "length_unit": state.length_unit.as_str(),
-        "units": state.length_unit.units_metadata(),
-        "parts": parts_summary,
-        "joints": joints_summary,
-    }))
+    Ok(AppliedProjectInfo {
+        project: project_file.project,
+        schema_version: project_file.schema_version,
+        saved_at_ms: project_file.saved_at_ms,
+        fea_reports_count,
+        has_physics_simulation,
+        coupled_simulations_count,
+        workspace_meta: project_file.workspace_meta,
+        parts_summary,
+        joints_summary,
+    })
 }
+
+/// Automatically persists the active session (`project_session.json` + sidecar `project_session_coupled.json`)
+/// to all provided live-sync directories so work can be resumed across server restarts.
+pub fn save_session_to_dirs(state: &mut EngineState, dirs: &[PathBuf]) {
+    if dirs.is_empty() {
+        return;
+    }
+
+    let project_file = build_project_file(state, "Active Session", true, false, None);
+    let Ok(session_bytes) = serde_json::to_vec(&project_file) else {
+        return;
+    };
+    for dir in dirs {
+        let target = dir.join(SESSION_FILE_NAME);
+        if let Err(e) = crate::live_sync::atomic_write_bytes(&target, &session_bytes) {
+            tracing::debug!("Session auto-save skipped for {:?}: {e}", target);
+        }
+    }
+
+    let (records, latest_id) = state.coupled_sim.read().export_cached_simulations();
+    if records.is_empty() {
+        let needs_remove = state.live_sync.exported_session_coupled_sim_id.is_some()
+            || dirs.iter().any(|d| d.join(SESSION_COUPLED_FILE_NAME).exists());
+        if needs_remove {
+            for dir in dirs {
+                let _ = std::fs::remove_file(dir.join(SESSION_COUPLED_FILE_NAME));
+            }
+            state.live_sync.exported_session_coupled_sim_id = None;
+        }
+        return;
+    }
+
+    let needs_coupled_write = state.live_sync.exported_session_coupled_sim_id != latest_id
+        || dirs.iter().any(|d| !d.join(SESSION_COUPLED_FILE_NAME).exists());
+    if needs_coupled_write {
+        let coupled_payload = SavedCoupledSimulations {
+            latest_simulation_id: latest_id.clone(),
+            simulations: records,
+        };
+        if let Ok(coupled_bytes) = serde_json::to_vec(&coupled_payload) {
+            for dir in dirs {
+                let target = dir.join(SESSION_COUPLED_FILE_NAME);
+                if let Err(e) = crate::live_sync::atomic_write_bytes(&target, &coupled_bytes) {
+                    tracing::debug!("Session coupled-sim auto-save skipped for {:?}: {e}", target);
+                }
+            }
+            state.live_sync.exported_session_coupled_sim_id = latest_id;
+        }
+    }
+}
+
+/// Persists the active session into all resolved live-sync directories.
+pub fn save_session_to_live_dirs(state: &mut EngineState) {
+    let dirs = crate::live_sync::resolve_live_sync_dirs();
+    save_session_to_dirs(state, &dirs);
+}
+
+/// Persists completed coupled HHT-α simulations directly into `project_session_coupled.json`
+/// in all resolved live-sync directories.
+pub fn save_coupled_sim_session_to_live_dirs(
+    records: &[BakedSimulationRecord],
+    latest_id: Option<String>,
+) {
+    let dirs = crate::live_sync::resolve_live_sync_dirs();
+    if dirs.is_empty() {
+        return;
+    }
+    if records.is_empty() {
+        for dir in &dirs {
+            let _ = std::fs::remove_file(dir.join(SESSION_COUPLED_FILE_NAME));
+        }
+        return;
+    }
+    let payload = SavedCoupledSimulations {
+        latest_simulation_id: latest_id,
+        simulations: records.to_vec(),
+    };
+    if let Ok(bytes) = serde_json::to_vec(&payload) {
+        for dir in &dirs {
+            let target = dir.join(SESSION_COUPLED_FILE_NAME);
+            if let Err(e) = crate::live_sync::atomic_write_bytes(&target, &bytes) {
+                tracing::debug!("Session coupled-sim save skipped for {:?}: {e}", target);
+            }
+        }
+    }
+}
+
+fn find_freshest_session_file(dirs: &[PathBuf]) -> Option<(PathBuf, ProjectFile)> {
+    let mut best: Option<(u64, PathBuf, ProjectFile)> = None;
+    for dir in dirs {
+        let session_path = dir.join(SESSION_FILE_NAME);
+        let Ok(content) = std::fs::read_to_string(&session_path) else {
+            continue;
+        };
+        let Ok(parsed) = serde_json::from_str::<ProjectFile>(&content) else {
+            continue;
+        };
+        let mtime_ms = std::fs::metadata(&session_path)
+            .and_then(|m| m.modified())
+            .ok()
+            .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+            .map(|d| d.as_millis() as u64)
+            .unwrap_or(0);
+        let freshness = parsed.saved_at_ms.unwrap_or(0).max(mtime_ms);
+        let is_newer = match &best {
+            None => true,
+            Some((best_ts, _, _)) => freshness > *best_ts,
+        };
+        if is_newer {
+            best = Some((freshness, dir.clone(), parsed));
+        }
+    }
+    best.map(|(_, dir, file)| (dir, file))
+}
+
+/// Restores the freshest auto-saved session from `dirs` into `state`.
+/// Returns `Ok(true)` if a session file was found and restored, `Ok(false)` if none existed.
+pub fn restore_session_from_dirs(
+    state: &mut EngineState,
+    dirs: &[PathBuf],
+) -> Result<bool, ServerError> {
+    let Some((dir, mut project_file)) = find_freshest_session_file(dirs) else {
+        return Ok(false);
+    };
+
+    if project_file.coupled_simulations.is_none() {
+        let coupled_path = dir.join(SESSION_COUPLED_FILE_NAME);
+        if let Ok(raw) = std::fs::read_to_string(&coupled_path) {
+            if let Ok(coupled) = serde_json::from_str::<SavedCoupledSimulations>(&raw) {
+                if !coupled.simulations.is_empty() {
+                    project_file.coupled_simulations = Some(coupled);
+                }
+            }
+        }
+    }
+
+    let restored_latest_coupled = project_file
+        .coupled_simulations
+        .as_ref()
+        .and_then(|c| c.latest_simulation_id.clone());
+
+    apply_project_file(project_file, state)?;
+    state.live_sync.exported_session_coupled_sim_id = restored_latest_coupled;
+    Ok(true)
+}
+
+/// Restores the freshest auto-saved session from resolved live-sync directories into `state`.
+pub fn restore_session_from_live_dirs(state: &mut EngineState) -> Result<bool, ServerError> {
+    let dirs = crate::live_sync::resolve_live_sync_dirs();
+    restore_session_from_dirs(state, &dirs)
+}
+
+/// Inspects resolved live-sync directories and returns summary metadata about the saved session.
+pub fn session_status_from_live_dirs() -> Value {
+    let dirs = crate::live_sync::resolve_live_sync_dirs();
+    let Some((dir, mut project_file)) = find_freshest_session_file(&dirs) else {
+        return json!({
+            "exists": false,
+            "parts_count": 0,
+            "joints_count": 0,
+            "fea_reports_count": 0,
+            "has_physics_simulation": false,
+            "coupled_simulations_count": 0,
+        });
+    };
+
+    if project_file.coupled_simulations.is_none() {
+        let coupled_path = dir.join(SESSION_COUPLED_FILE_NAME);
+        if let Ok(raw) = std::fs::read_to_string(&coupled_path) {
+            if let Ok(coupled) = serde_json::from_str::<SavedCoupledSimulations>(&raw) {
+                if !coupled.simulations.is_empty() {
+                    project_file.coupled_simulations = Some(coupled);
+                }
+            }
+        }
+    }
+
+    let session_path = dir.join(SESSION_FILE_NAME);
+    json!({
+        "exists": true,
+        "path": session_path.to_string_lossy(),
+        "project": project_file.project,
+        "saved_at_ms": project_file.saved_at_ms,
+        "length_unit": project_file.length_unit,
+        "parts_count": project_file.parts.len(),
+        "joints_count": project_file.joints.len(),
+        "fea_reports_count": project_file.fea.as_ref().map(|f| f.reports.len()).unwrap_or(0),
+        "has_physics_simulation": project_file.last_simulation.is_some(),
+        "coupled_simulations_count": project_file.coupled_simulations.as_ref().map(|c| c.simulations.len()).unwrap_or(0),
+    })
+}
+
+/// Ensures `Path` import stays used if needed by callers.
+fn _ensure_path_ref(_p: &Path) {}
 
 fn parse_opt_bool_strict(args: &Value, field: &str) -> Result<Option<bool>, ServerError> {
     let Some(v) = args.get(field) else {
@@ -1008,6 +1444,225 @@ mod tests {
         .unwrap();
         assert_eq!(res_full["length_unit"], "mm");
         assert!(!state.materials.contains("custom_clear_mat"));
+    }
+
+    #[test]
+    fn test_save_and_load_project_preserves_fea_physics_and_coupled_sim() {
+        use crate::tools::coupled_sim::{
+            BakedFrameCache, BakedPartFrame, BakedPartTopology, BakedSimulationRecord,
+            CoupledAccuracyLevel,
+        };
+        use mcp_cad_fea::dynamics::DynamicEnergyBalance;
+        use mcp_cad_fea::fracture::FractureTopologyMode;
+        use mcp_cad_fea::result::{FeaDiagnostics, FeaReport};
+        use mcp_cad_fea::tetra_mesh::{TetElement, TetNode, TetrahedralMesh};
+
+        let mut state = test_engine_state();
+        let mat = state.materials.get("aluminum_6061_t6").unwrap().clone();
+        let mut p = Part::new("beam_fea", "Cantilever Beam", mat);
+        p.dag.add_feature(
+            FeatureOp::AddBox {
+                width: 0.1,
+                height: 0.02,
+                depth: 0.02,
+                position: None,
+                rotation_deg: None,
+            },
+            None,
+        );
+        p.rebuild().unwrap();
+        state.physics_world.set_gravity([0.0, 0.0, -3.71]);
+        state.physics_world.add_part(&p, true).unwrap();
+        state.parts.insert(p.id.clone(), p.clone());
+
+        // Populate FEA cache (report + named load case + tet mesh)
+        let rep = FeaReport {
+            part_id: "beam_fea".to_string(),
+            element_order: 1,
+            node_count: 4,
+            element_count: 1,
+            max_displacement_m: 0.00025,
+            max_stress_von_mises_pa: 45.0e6,
+            yield_strength_pa: 276.0e6,
+            factor_of_safety: 6.13,
+            verdict: "PASS".to_string(),
+            confidence: "high".to_string(),
+            diagnostics: FeaDiagnostics::default(),
+            accuracy: None,
+            source: None,
+            nonlinear: None,
+            critical_node_displacement: 1,
+            critical_node_stress: 0,
+            nodal_displacements: vec![[0.0, 0.0, -0.00025]; 4],
+            nodal_von_mises_stresses: vec![45.0e6; 4],
+            normalized_stresses: vec![1.0; 4],
+            computation_time_ms: 2.5,
+        };
+
+        let tet_mesh = TetrahedralMesh::new(
+            vec![
+                TetNode { id: 0, position: [0.0, 0.0, 0.0] },
+                TetNode { id: 1, position: [0.02, 0.0, 0.0] },
+                TetNode { id: 2, position: [0.0, 0.02, 0.0] },
+                TetNode { id: 3, position: [0.0, 0.0, 0.02] },
+            ],
+            vec![TetElement {
+                id: 0,
+                node_indices: [0, 1, 2, 3],
+            }],
+        );
+        state
+            .fea
+            .record("beam_fea", p.revision, Some("peak_load"), rep, tet_mesh);
+
+        // Populate rigid-body physics summary
+        state.last_simulation = Some(state.physics_world.simulate(0.02, 0.01));
+
+        // Populate coupled HHT-α simulation cache
+        let sim_record = BakedSimulationRecord {
+            simulation_id: "sim_persist_1".to_string(),
+            job_id: "job_persist_1".to_string(),
+            accuracy_level: CoupledAccuracyLevel::Standard,
+            part_ids: vec!["beam_fea".to_string()],
+            duration_s: 0.01,
+            topologies: vec![BakedPartTopology {
+                part_id: "beam_fea".to_string(),
+                node_count: 4,
+                element_count: 1,
+                element_order: "TET4".to_string(),
+                reference_positions_m: vec![[0.0, 0.0, 0.0], [0.02, 0.0, 0.0], [0.0, 0.02, 0.0], [0.0, 0.0, 0.02]],
+            }],
+            surface_topologies: Vec::new(),
+            fragment_meshes: Vec::new(),
+            frames: vec![BakedFrameCache {
+                frame_index: 0,
+                time_s: 0.0,
+                dt_used_s: 0.001,
+                newton_iterations: 2,
+                parts: vec![BakedPartFrame {
+                    part_id: "beam_fea".to_string(),
+                    node_count: 4,
+                    deformed_positions_m: vec![[0.0, 0.0, 0.0]; 4],
+                    displacements_m: vec![[0.0, 0.0, -0.0001]; 4],
+                    nodal_von_mises_mpa: vec![12.0; 4],
+                    nodal_equiv_plastic_strain: vec![0.0; 4],
+                    nodal_damage: vec![0.0; 4],
+                    eroded_element_indices: Vec::new(),
+                    active_element_count: 1,
+                    max_displacement_mm: 0.1,
+                    max_von_mises_mpa: 12.0,
+                    max_equiv_plastic_strain: 0.0,
+                    max_damage: 0.0,
+                    split_face_count: 0,
+                    max_crack_self_penetration_m: 0.0,
+                    crack_self_contact_force_n: 0.0,
+                    surface_topology_index: 0,
+                }],
+                contact_forces: Vec::new(),
+                detached_fragments: Vec::new(),
+                energy: DynamicEnergyBalance::default(),
+                hub_reactions: Vec::new(),
+            }],
+            events: Vec::new(),
+            total_steps: 10,
+            total_newton_iterations: 20,
+            total_bisections: 0,
+            min_dt_used_s: 0.001,
+            max_dt_used_s: 0.001,
+            cfl_critical_dt_s: 0.002,
+            cfl_ratio_max: 0.5,
+            initial_total_energy_j: 1.0,
+            final_total_energy_j: 0.99,
+            max_energy_drift_pct: 1.0,
+            cancelled: false,
+            elapsed_ms: 12.0,
+            fracture_topology_mode: FractureTopologyMode::ElementErosion,
+            total_split_faces: 0,
+            max_crack_self_penetration_m: 0.0,
+            applied_joint_couplings: Vec::new(),
+            applied_gear_couplings: Vec::new(),
+        };
+        state
+            .coupled_sim
+            .write()
+            .finish_job_with_record("job_persist_1", sim_record);
+
+        let temp_dir = std::env::temp_dir().join(format!("mcpcad_sim_proj_{}", uuid::Uuid::new_v4()));
+        let proj_path = temp_dir.join("full_sim_project.json");
+        let path_str = proj_path.to_str().unwrap();
+
+        let save_res = save_project(
+            &json!({ "path": path_str, "project_name": "Full CAE Project" }),
+            &mut state,
+        )
+        .expect("save_project");
+        assert_eq!(save_res["fea_reports_count"], 1);
+        assert_eq!(save_res["has_physics_simulation"], true);
+        assert_eq!(save_res["coupled_simulations_count"], 1);
+
+        let mut loaded_state = test_engine_state();
+        let load_res = load_project(&json!({ "path": path_str }), &mut loaded_state)
+            .expect("load_project");
+        assert_eq!(load_res["fea_reports_count"], 1);
+        assert_eq!(load_res["has_physics_simulation"], true);
+        assert_eq!(load_res["coupled_simulations_count"], 1);
+        assert_eq!(loaded_state.physics_world.gravity(), [0.0, 0.0, -3.71]);
+
+        let (restored_rep, restored_rev) = loaded_state
+            .fea
+            .lookup_case_or_latest("beam_fea", Some("peak_load"))
+            .expect("FEA case report restored");
+        assert_eq!(restored_rev, p.revision);
+        assert!((restored_rep.max_stress_von_mises_pa - 45.0e6).abs() < 1e-3);
+        assert!(loaded_state.fea.has_heatmap_data("beam_fea"));
+        assert!(loaded_state.last_simulation.is_some());
+
+        let restored_sim = loaded_state
+            .coupled_sim
+            .read()
+            .get_simulation(Some("sim_persist_1"))
+            .expect("coupled simulation restored");
+        assert_eq!(restored_sim.frames.len(), 1);
+        assert_eq!(restored_sim.part_ids, vec!["beam_fea".to_string()]);
+
+        let _ = std::fs::remove_dir_all(temp_dir);
+    }
+
+    #[test]
+    fn test_session_autosave_and_restore_roundtrip() {
+        let mut state = test_engine_state();
+        let mat = state.materials.get("steel_structural_aisi1020").unwrap().clone();
+        let mut p = Part::new("shaft_1", "Drive Shaft", mat);
+        p.dag.add_feature(
+            FeatureOp::AddCylinder {
+                radius: 0.015,
+                height: 0.12,
+                segments: 32,
+                position: None,
+                rotation_deg: None,
+            },
+            None,
+        );
+        p.rebuild().unwrap();
+        state.physics_world.add_part(&p, true).unwrap();
+        state.parts.insert(p.id.clone(), p);
+        state.length_unit = LengthUnit::M;
+
+        let temp_dir = std::env::temp_dir().join(format!("mcpcad_sess_{}", uuid::Uuid::new_v4()));
+        let dirs = vec![temp_dir.clone()];
+
+        save_session_to_dirs(&mut state, &dirs);
+        assert!(temp_dir.join(SESSION_FILE_NAME).exists());
+
+        let mut resumed_state = test_engine_state();
+        let restored = restore_session_from_dirs(&mut resumed_state, &dirs)
+            .expect("restore_session_from_dirs");
+        assert!(restored);
+        assert_eq!(resumed_state.length_unit, LengthUnit::M);
+        assert!(resumed_state.parts.contains_key("shaft_1"));
+        assert!(!resumed_state.parts["shaft_1"].mesh.vertices.is_empty());
+
+        let _ = std::fs::remove_dir_all(temp_dir);
     }
 }
 

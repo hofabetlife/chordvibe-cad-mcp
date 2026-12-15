@@ -8,7 +8,7 @@ use crate::boundary::ResolvedBoundary;
 use crate::elasticity::{GaussPointState, J2MaterialParams};
 use crate::element::{Tet10Element, Tet4Element, Vector12, Vector30};
 use crate::error::FeaError;
-use crate::sparse_solver::{solve_spd_newton_robust, LinearSolverKind};
+use crate::sparse_solver::{solve_spd_newton_robust, solve_static_spd, LinearSolverKind};
 use crate::tetra_mesh::TetrahedralMesh;
 
 /// Minimum element count before switching element evaluation loops to `rayon` multi-threading.
@@ -381,7 +381,7 @@ pub fn assemble_and_solve(
 
     let k_free = CsrMatrix::from_row_entries(num_free, num_free, row_entries);
     let solver_opts = options.unwrap_or_default();
-    let u_free = solve_pcg(&k_free, &f_free, solver_opts)?;
+    let u_free = solve_static_spd(&k_free, &f_free, solver_opts)?;
 
     // Reconstruct full displacement vector
     let mut u_full = vec![0.0; total_dofs];
@@ -506,7 +506,7 @@ pub fn assemble_and_solve_tet10(
 
     let k_free = CsrMatrix::from_row_entries(num_free, num_free, row_entries);
     let solver_opts = options.unwrap_or_default();
-    let u_free = solve_pcg(&k_free, &f_free, solver_opts)?;
+    let u_free = solve_static_spd(&k_free, &f_free, solver_opts)?;
 
     // Reconstruct full displacement vector
     let mut u_full = vec![0.0; total_dofs];

@@ -160,6 +160,8 @@ export interface StudioIdeViewProps {
   ) => void;
   onAddJoint: (joint: KinematicJoint) => void;
   onDeleteJoint: (jointId: string) => void;
+  onSaveProject?: () => void;
+  onLoadProjectFile?: (file: File) => void;
   showToast: (text: string, type?: 'success' | 'error') => void;
 }
 
@@ -247,6 +249,8 @@ export function StudioIdeView({
   onUpdateJointMotor,
   onAddJoint,
   onDeleteJoint,
+  onSaveProject,
+  onLoadProjectFile,
   showToast,
 }: StudioIdeViewProps) {
   const showDestructionDock =
@@ -303,6 +307,8 @@ export function StudioIdeView({
         livePartsCount={liveSnapshot?.parts.length ?? 0}
         liveLastToolName={liveSnapshot?.last_tool?.tool_name}
         onToggleLiveSync={() => void onToggleLiveSync()}
+        onSaveProject={onSaveProject}
+        onLoadProjectFile={onLoadProjectFile}
       />
 
       {/* 2. Contextual Engineering Ribbon Toolbar */}
@@ -363,6 +369,8 @@ export function StudioIdeView({
               showToast(`Скриншот сохранен (${renderMode})`);
             }
           },
+          onSaveProject,
+          onLoadProjectFile,
         }}
         sculpting={sculptingBundle}
       />

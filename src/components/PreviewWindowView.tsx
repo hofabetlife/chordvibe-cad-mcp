@@ -7,12 +7,14 @@ import {
   CheckCircle2,
   Download,
   Flame,
+  FolderOpen,
   HelpCircle,
   PanelRight,
   Pause,
   Play,
   Radio,
   RotateCcw,
+  Save,
   SlidersHorizontal,
 } from 'lucide-react';
 import {
@@ -103,6 +105,8 @@ export interface PreviewWindowViewProps {
   onOpenDestructionMode: () => void;
   onSwitchToStudioIde: () => void;
   onBakeDestructionCache: () => void;
+  onSaveProject?: () => void;
+  onLoadProjectFile?: (file: File) => void;
   showToast: (text: string, type?: 'success' | 'error') => void;
 }
 
@@ -156,10 +160,13 @@ export function PreviewWindowView({
   onOpenDestructionMode,
   onSwitchToStudioIde,
   onBakeDestructionCache,
+  onSaveProject,
+  onLoadProjectFile,
   showToast,
 }: PreviewWindowViewProps) {
   const [previewSettingsOpen, setPreviewSettingsOpen] = useState<boolean>(false);
   const previewSettingsRef = useRef<HTMLDivElement | null>(null);
+  const projectFileInputRef = useRef<HTMLInputElement | null>(null);
 
   useEffect(() => {
     if (!previewSettingsOpen) return;
@@ -459,6 +466,45 @@ export function PreviewWindowView({
           >
             <Download className="w-4 h-4" />
           </button>
+
+          {onLoadProjectFile && (
+            <>
+              <input
+                ref={projectFileInputRef}
+                type="file"
+                accept=".json,.mcpcad.json"
+                className="hidden"
+                onChange={(e) => {
+                  const file = e.target.files?.[0];
+                  if (file) {
+                    onLoadProjectFile(file);
+                    e.target.value = '';
+                  }
+                }}
+              />
+              <button
+                type="button"
+                onClick={() => projectFileInputRef.current?.click()}
+                aria-label="Открыть проект"
+                title="Открыть сохранённый проект (.mcpcad.json)"
+                className="p-1.5 rounded-lg text-zinc-400 hover:text-zinc-100 hover:bg-white/[0.07] cursor-pointer transition-colors"
+              >
+                <FolderOpen className="w-4 h-4" />
+              </button>
+            </>
+          )}
+
+          {onSaveProject && (
+            <button
+              type="button"
+              onClick={onSaveProject}
+              aria-label="Сохранить проект"
+              title="Сохранить проект целиком (.mcpcad.json)"
+              className="p-1.5 rounded-lg text-[#7dd3fc] hover:text-white hover:bg-[#38bdf8]/20 cursor-pointer transition-colors"
+            >
+              <Save className="w-4 h-4" />
+            </button>
+          )}
 
           <button
             type="button"

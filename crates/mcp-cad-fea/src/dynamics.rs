@@ -6177,6 +6177,30 @@ where
                 let mut u_tr = vec![0.0; nd];
                 let mut v_tr = vec![0.0; nd];
                 let mut a_tr = vec![0.0; nd];
+                let bbox_dims = body.mesh.bounding_box().dimensions();
+                let bbox_diag = (bbox_dims[0] * bbox_dims[0]
+                    + bbox_dims[1] * bbox_dims[1]
+                    + bbox_dims[2] * bbox_dims[2])
+                    .sqrt()
+                    .max(1e-4);
+                let safe_pred_disp = (0.01 * bbox_diag).min(5e-3);
+                let safe_accel_disp = 2e-4_f64;
+                let mut use_quadratic_pred = step_bisections == 0 && total_steps > 0;
+                if use_quadratic_pred {
+                    for d in 0..nd {
+                        if !body.boundary.fixed_dofs.contains_key(&d) {
+                            let accel_disp = 0.5 * step_dt * step_dt * body.a[d];
+                            let du_pred = step_dt * body.v[d] + accel_disp;
+                            if !du_pred.is_finite()
+                                || accel_disp.abs() > safe_accel_disp
+                                || du_pred.abs() > safe_pred_disp
+                            {
+                                use_quadratic_pred = false;
+                                break;
+                            }
+                        }
+                    }
+                }
                 for d in 0..nd {
                     if body.boundary.fixed_dofs.contains_key(&d) {
                         let fixed_val = body.boundary.fixed_dofs[&d];
@@ -6190,15 +6214,17 @@ where
                             + step_dt * body.v[d]
                             + 0.5 * step_dt * step_dt * (1.0 - 2.0 * beta) * body.a[d];
                         vt[d] = body.v[d] + step_dt * (1.0 - gamma) * body.a[d];
-                        if step_bisections == 0 && total_steps > 0 {
+                        if use_quadratic_pred {
                             u_tr[d] = ut[d] + beta * step_dt * step_dt * body.a[d];
                             v_tr[d] = vt[d] + gamma * step_dt * body.a[d];
                             a_tr[d] = body.a[d];
                         } else {
-                            // Initial Newton guess = predictor (a_{n+1} = 0)
-                            u_tr[d] = ut[d];
-                            v_tr[d] = vt[d];
-                            a_tr[d] = 0.0;
+                            // Start Newton from the converged previous configuration u_n (never an
+                            // uninverted explicit predictor when a_n has impulsive step loads), with
+                            // consistent Newmark trial kinematics a_tr = c0 * (u_n - u_tilde).
+                            u_tr[d] = body.u[d];
+                            v_tr[d] = vt[d] + c1 * (body.u[d] - ut[d]);
+                            a_tr[d] = c0 * (body.u[d] - ut[d]);
                         }
                     }
                 }

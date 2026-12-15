@@ -143,12 +143,23 @@ export interface MeshValidationReport {
   principalInertia: [number, number, number];
 }
 
+export interface FeaSurfaceMeshData {
+  vertices: Float32Array;
+  normals: Float32Array;
+  indices: Uint32Array;
+  vertexCount: number;
+  feaStressMPa: Float32Array;
+  feaDisplacements: Float32Array;
+  maxVonMisesMPa?: number;
+}
+
 export interface MeshGeometryData {
   vertices: Float32Array; // x, y, z
   normals: Float32Array; // nx, ny, nz
   indices: Uint32Array;
   feaStressMPa?: Float32Array; // Per-vertex von Mises stress in MPa
   feaDisplacements?: Float32Array; // dx, dy, dz per vertex
+  feaSurfaceMesh?: FeaSurfaceMeshData; // Outward-oriented tetrahedral FEA surface mesh with exact nodal field
   boundaryEdgePositions?: Float32Array; // Line segments (x1,y1,z1, x2,y2,z2) for open boundary edges
   triangleCount: number;
   vertexCount: number;

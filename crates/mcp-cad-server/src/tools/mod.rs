@@ -17,7 +17,7 @@ use serde_json::{json, Value};
 
 use crate::error::ServerError;
 use crate::protocol::{ToolCallResult, ToolDefinition};
-use crate::state::{EngineState, ToolProfile};
+use crate::state::{EngineState, SharedState, ToolProfile};
 
 /// Strips redundant legacy alias properties from public `tools/list` JSON schemas
 /// (backend parsers still accept all aliases for backward compatibility) and trims
@@ -37,11 +37,12 @@ fn compact_tool_definitions(mut tools: Vec<ToolDefinition>) -> Vec<ToolDefinitio
         .replace("Optional ", "")
     }
 
-    fn is_contract_preserved(raw_desc: &str) -> bool {
+    fn is_contract_preserved(raw_desc: &str, prop_key: Option<&str>) -> bool {
         (raw_desc.contains("tolerance") && raw_desc.contains("length_unit"))
             || (raw_desc.contains("milliseconds") && raw_desc.contains("(ms"))
             || raw_desc.contains("limits_unit")
             || (raw_desc.contains("aluminum_6061_t6") && raw_desc.contains("borosilicate_glass"))
+            || prop_key == Some("force_curve")
     }
 
     fn detect_unit_keyword(desc: &str, prop_key: Option<&str>) -> &'static str {
@@ -72,6 +73,7 @@ fn compact_tool_definitions(mut tools: Vec<ToolDefinition>) -> Vec<ToolDefinitio
             ("watt", "watt"),
             ("kw", "kW"),
             ("rpm", "rpm"),
+            ("hz", "Hz"),
             ("mm", "mm"),
         ];
         for (needle, canonical) in UNIT_KEYWORDS {
@@ -127,7 +129,7 @@ fn compact_tool_definitions(mut tools: Vec<ToolDefinition>) -> Vec<ToolDefinitio
                     .and_then(|v| v.as_str())
                     .unwrap_or("")
                     .to_string();
-                let preserve_full = is_contract_preserved(&raw_desc);
+                let preserve_full = is_contract_preserved(&raw_desc, prop_key);
                 let orig_desc = shorten_text(&raw_desc);
 
                 if is_numeric {
@@ -167,11 +169,17 @@ fn compact_tool_definitions(mut tools: Vec<ToolDefinition>) -> Vec<ToolDefinitio
                     }
                 } else if preserve_full {
                     let compact_special = if raw_desc.contains("tolerance") && raw_desc.contains("length_unit") {
-                        "Selectors (tolerance in length_unit)".to_string()
+                        if matches!(prop_key, Some("fixed_faces" | "loads")) {
+                            "AABB (min_x..max_z) or named CAD faces (e.g. cap_bottom, cap_top); tolerance in length_unit".to_string()
+                        } else {
+                            "Selectors (tolerance in length_unit)".to_string()
+                        }
                     } else if raw_desc.contains("aluminum_6061_t6") && raw_desc.contains("borosilicate_glass") {
                         raw_desc
                     } else if prop_key == Some("limits_unit") {
                         "limits_unit: 'deg' or 'rad'".to_string()
+                    } else if prop_key == Some("force_curve") {
+                        "Load time curve: type (constant|ramp|pulse|sine), amplitude, duration_s (ramp), start_s/end_s (pulse), frequency_hz/phase_rad (sine)".to_string()
                     } else {
                         orig_desc
                     };
@@ -408,6 +416,35 @@ pub fn render_api_reference_markdown() -> String {
                     .replace('|', "\\|")
                     .replace('\n', " ");
                 out.push_str(&format!("| `{k}` | `{ty}` | {req} | {pdesc} |\n"));
+                if let Some(sub_props) = v.get("properties").and_then(|sp| sp.as_object()) {
+                    let sub_req: Vec<&str> = v
+                        .get("required")
+                        .and_then(|r| r.as_array())
+                        .map(|arr| arr.iter().filter_map(|x| x.as_str()).collect())
+                        .unwrap_or_default();
+                    for (sk, sv) in sub_props {
+                        let sty = sv.get("type").and_then(|t| t.as_str()).unwrap_or("any");
+                        let sreq = if sub_req.contains(&sk.as_str()) { "Да" } else { "Нет" };
+                        let mut sdesc = sv
+                            .get("description")
+                            .and_then(|d| d.as_str())
+                            .unwrap_or("")
+                            .replace('|', "\\|")
+                            .replace('\n', " ");
+                        if let Some(enum_vals) = sv.get("enum").and_then(|e| e.as_array()) {
+                            let choices: Vec<&str> = enum_vals.iter().filter_map(|x| x.as_str()).collect();
+                            if !choices.is_empty() {
+                                let enum_note = format!("enum: {}", choices.join(", "));
+                                if sdesc.is_empty() {
+                                    sdesc = enum_note;
+                                } else {
+                                    sdesc = format!("{sdesc} ({enum_note})");
+                                }
+                            }
+                        }
+                        out.push_str(&format!("| `{k}.{sk}` | `{sty}` | {sreq} | {sdesc} |\n"));
+                    }
+                }
             }
         }
         out.push_str("\n#### Пример запроса\n\n```json\n{\"name\": \"");
@@ -1673,7 +1710,7 @@ fn build_all_tools() -> Vec<ToolDefinition> {
         // 30. save_project
         ToolDefinition {
             name: "save_project".to_string(),
-            description: "Saves the complete CAD engine state (parts with parametric DAG histories, custom materials, physics joints with motors, engineering requirements, and active length_unit) to a versioned JSON project file (schema_version='1.0.0'). Units: file_size_bytes is reported in bytes (dimensionless integer); internal DAG parameters are stored in SI meters (m). Example: {\"path\": \"./output/assembly.json\", \"project_name\": \"Gearbox Assembly\"}. Common errors: INVALID_ARGUMENT (empty path), IO_ERROR (filesystem write failure). Next step: call 'load_project' to restore the project in a future session.".to_string(),
+            description: "Saves the complete CAD/CAE engine state (parts with parametric DAG histories, custom materials, physics joints with motors, engineering requirements, active length_unit, and cached FEA/physics/coupled simulation results) to a versioned JSON project file (schema_version='1.0.0'). Units: file_size_bytes is reported in bytes (dimensionless integer); internal DAG parameters are stored in SI meters (m). Example: {\"path\": \"./output/assembly.json\", \"project_name\": \"Gearbox Assembly\"}. Common errors: INVALID_ARGUMENT (empty path), IO_ERROR (filesystem write failure). Next step: call 'load_project' to restore the project in a future session.".to_string(),
             input_schema: json!({
                 "type": "object",
                 "properties": {
@@ -1684,6 +1721,10 @@ fn build_all_tools() -> Vec<ToolDefinition> {
                     "project_name": {
                         "type": "string",
                         "description": "Optional human-readable project title or description (default: 'MCP-CAD Project')"
+                    },
+                    "include_simulation_data": {
+                        "type": "boolean",
+                        "description": "Whether to embed cached FEA reports/meshes, physics telemetry, and coupled simulation frames (default: true)"
                     }
                 },
                 "required": ["path"]
@@ -1692,7 +1733,7 @@ fn build_all_tools() -> Vec<ToolDefinition> {
         // 31. load_project
         ToolDefinition {
             name: "load_project".to_string(),
-            description: "Atomically loads a CAD project from a versioned JSON file (schema_version='1.0.0'), rebuilding 3D meshes from parametric DAGs and restoring materials, joints, requirements, and length_unit. Units: returned part volumes use the project's length_unit^3 (mm^3 or m^3) and masses use kilograms (kg). Example: {\"path\": \"./output/assembly.json\"}. Common errors: PROJECT_SCHEMA_MISMATCH (unsupported schema_version), IO_ERROR (missing file), JSON_ERROR (corrupted JSON; preserves existing session state). Next step: call 'get_scene_summary' or 'check_requirements' to inspect the loaded assembly.".to_string(),
+            description: "Atomically loads a CAD/CAE project from a versioned JSON file (schema_version='1.0.0'), rebuilding 3D meshes from parametric DAGs and restoring materials, joints, requirements, length_unit, and cached FEA/physics/coupled simulation results. Units: returned part volumes use the project's length_unit^3 (mm^3 or m^3) and masses use kilograms (kg). Example: {\"path\": \"./output/assembly.json\"}. Common errors: PROJECT_SCHEMA_MISMATCH (unsupported schema_version), IO_ERROR (missing file), JSON_ERROR (corrupted JSON; preserves existing session state). Next step: call 'get_scene_summary' or 'check_requirements' to inspect the loaded assembly.".to_string(),
             input_schema: json!({
                 "type": "object",
                 "properties": {
@@ -2473,18 +2514,49 @@ fn build_all_tools() -> Vec<ToolDefinition> {
                     },
                     "fixed_faces": {
                         "type": "array",
-                        "description": "List of fixed support faces: strings like 'min_x' or objects {\"part_id\": \"...\", \"face\": \"min_x|max_x|min_y|max_y|min_z|max_z\", \"tolerance\": ...} where optional positive tolerance is in active length_unit ('mm' by default, or 'm')"
+                        "description": "List of fixed support faces: strings like 'min_x' or 'cap_bottom', or objects {\"part_id\": \"...\", \"face\": \"min_x|max_x|min_y|max_y|min_z|max_z|cap_bottom|...\", \"tolerance\": ...} where optional positive tolerance is in active length_unit ('mm' by default, or 'm')"
                     },
                     "loads": {
                         "type": "array",
-                        "description": "List of external force loads: objects {\"part_id\": \"...\", \"face\": \"max_x\", \"force\": [fx, fy, fz], \"tolerance\": ...} where force is in Newtons (N) and optional positive tolerance is in active length_unit ('mm' by default, or 'm')"
+                        "description": "List of external force loads: objects {\"part_id\": \"...\", \"face\": \"max_x|cap_top|...\", \"force\": [fx, fy, fz], \"tolerance\": ...} where force is in Newtons (N) and optional positive tolerance is in active length_unit ('mm' by default, or 'm')"
                     },
                     "initial_velocities": {
                         "description": "Optional uniform initial velocity per part in m/s as object {\"part_id\": [vx, vy, vz]} or array [{\"part_id\": \"...\", \"velocity\": [vx, vy, vz]}]"
                     },
                     "force_curve": {
                         "type": "object",
-                        "description": "Optional time modulation for external loads: {\"type\": \"constant|ramp|pulse|sine\", \"amplitude\": 1.0, \"duration_s\": ..., \"start_s\": ..., \"end_s\": ..., \"frequency_hz\": ...} (time in seconds (s), amplitude dimensionless)"
+                        "description": "Optional time modulation for external loads: {\"type\": \"constant|ramp|pulse|sine\", \"amplitude\": 1.0, \"duration_s\": ..., \"start_s\": ..., \"end_s\": ..., \"frequency_hz\": ..., \"phase_rad\": ...}",
+                        "properties": {
+                            "type": {
+                                "type": "string",
+                                "enum": ["constant", "ramp", "pulse", "sine"],
+                                "description": "Time modulation profile (default: 'constant')"
+                            },
+                            "amplitude": {
+                                "type": "number",
+                                "description": "dimensionless scale factor (default: 1.0)"
+                            },
+                            "duration_s": {
+                                "type": "number",
+                                "description": "Ramp rise duration in seconds (s, > 0; required when type='ramp')"
+                            },
+                            "start_s": {
+                                "type": "number",
+                                "description": "Pulse start time in seconds (s, default: 0.0)"
+                            },
+                            "end_s": {
+                                "type": "number",
+                                "description": "Pulse end time in seconds (s, > start_s; required when type='pulse')"
+                            },
+                            "frequency_hz": {
+                                "type": "number",
+                                "description": "Sine frequency in Hz (> 0; required when type='sine')"
+                            },
+                            "phase_rad": {
+                                "type": "number",
+                                "description": "Sine phase offset in radians (dimensionless, default: 0.0)"
+                            }
+                        }
                     },
                     "async_mode": {
                         "type": "boolean",
@@ -2985,6 +3057,37 @@ fn build_all_tools() -> Vec<ToolDefinition> {
     ]
 }
 
+/// Dispatches an MCP tool call using `SharedState` so long-running solvers (`run_fea_analysis`,
+/// `bake_coupled_simulation`) do not hold the global `EngineState` lock during solve/wait (`BUG-04`).
+pub fn dispatch_tool_shared(
+    name: &str,
+    args: &Value,
+    state: &SharedState,
+) -> Result<ToolCallResult, ServerError> {
+    match name {
+        "run_fea_analysis" => {
+            let res = fea::run_fea_analysis_shared(args, state)?;
+            ToolCallResult::json(&res).map_err(ServerError::Json)
+        }
+        "bake_coupled_simulation" => {
+            let res = coupled_sim::bake_coupled_simulation_shared(args, state)?;
+            ToolCallResult::json(&res).map_err(ServerError::Json)
+        }
+        "query_simulation_frame" => {
+            let (unit, manager) = {
+                let guard = state.read();
+                (guard.resolve_length_unit(args)?, std::sync::Arc::clone(&guard.coupled_sim))
+            };
+            let res = coupled_sim::query_cached_frame_from_manager(args, &manager, unit)?;
+            ToolCallResult::json(&res).map_err(ServerError::Json)
+        }
+        _ => {
+            let mut engine = state.write();
+            dispatch_tool(name, args, &mut engine)
+        }
+    }
+}
+
 /// Dispatches an MCP tool call by name to the appropriate handler.
 pub fn dispatch_tool(
     name: &str,
@@ -3270,5 +3373,52 @@ mod tests {
         assert!(basic.len() < eng.len());
         assert!(!eng.iter().any(|t| t.name == "sculpt_stroke"));
         assert!(!basic.iter().any(|t| t.name == "run_fea_analysis"));
+    }
+
+    #[test]
+    fn test_bake_coupled_simulation_schema_documents_force_curve_and_named_faces() {
+        let tools = list_tools();
+        let bake = tools
+            .iter()
+            .find(|t| t.name == "bake_coupled_simulation")
+            .expect("bake_coupled_simulation tool must exist");
+        let props = bake.input_schema["properties"]
+            .as_object()
+            .expect("properties object");
+
+        let fc = props.get("force_curve").expect("force_curve property");
+        assert_eq!(fc["type"], json!("object"));
+        assert!(fc["description"]
+            .as_str()
+            .is_some_and(|d| d.contains("ramp") && d.contains("duration_s")));
+        let fc_props = fc["properties"]
+            .as_object()
+            .expect("force_curve.properties must be populated");
+        for key in [
+            "type",
+            "amplitude",
+            "duration_s",
+            "start_s",
+            "end_s",
+            "frequency_hz",
+            "phase_rad",
+        ] {
+            assert!(fc_props.contains_key(key), "missing force_curve.{key}");
+        }
+        assert_eq!(
+            fc_props["type"]["enum"],
+            json!(["constant", "ramp", "pulse", "sine"])
+        );
+        assert_eq!(fc_props["frequency_hz"]["description"], json!("Hz"));
+
+        for key in ["fixed_faces", "loads"] {
+            let desc = props[key]["description"]
+                .as_str()
+                .expect("description must exist");
+            assert!(
+                desc.contains("cap_bottom"),
+                "{key} description must mention named faces: {desc}"
+            );
+        }
     }
 }

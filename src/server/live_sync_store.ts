@@ -341,6 +341,41 @@ export class LiveSyncStore extends EventEmitter {
     return null;
   }
 
+  public readPartFeaField(partId: string): unknown | null {
+    if (!isSafeLivePartId(partId)) {
+      return null;
+    }
+
+    const candidate = this.resolveFreshestCandidate();
+    if (!candidate || candidate.sourceKind === 'legacy_stl') {
+      return null;
+    }
+
+    const safeStem = sanitizeLivePartId(partId);
+    const orderedDirs = [
+      candidate.sourceDir,
+      ...this.getManifestDirs().filter((d) => d !== candidate.sourceDir),
+    ];
+
+    for (const dir of orderedDirs) {
+      const feaPath = path.join(dir, 'parts', `${safeStem}.fea.json`);
+      const resolvedPartsRoot = path.resolve(dir, 'parts');
+      const resolvedTarget = path.resolve(feaPath);
+      if (
+        !resolvedTarget.startsWith(resolvedPartsRoot + path.sep) &&
+        resolvedTarget !== resolvedPartsRoot
+      ) {
+        continue;
+      }
+      const parsed = readJsonSafely<unknown>(resolvedTarget);
+      if (parsed) {
+        return parsed.value;
+      }
+    }
+
+    return null;
+  }
+
   public readCoupledSimJson(): unknown | null {
     const candidate = this.resolveFreshestCandidate();
     const orderedDirs = candidate && candidate.sourceKind === 'manifest'
@@ -589,7 +624,11 @@ export class LiveSyncStore extends EventEmitter {
       try {
         if (fs.existsSync(partsDir)) {
           for (const entry of fs.readdirSync(partsDir)) {
-            if (entry.endsWith('.stl') || entry.endsWith('.tmp')) {
+            if (
+              entry.endsWith('.stl') ||
+              entry.endsWith('.fea.json') ||
+              entry.endsWith('.tmp')
+            ) {
               fs.unlinkSync(path.join(partsDir, entry));
             }
           }

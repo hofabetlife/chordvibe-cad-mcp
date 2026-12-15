@@ -4,7 +4,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
 use crate::state::SharedState;
-use crate::tools::{dispatch_tool, list_tools_for_profile};
+use crate::tools::{dispatch_tool_shared, list_tools_for_profile};
 
 /// MCP JSON-RPC 2.0 Request envelope.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -245,32 +245,50 @@ pub async fn handle_request(req: JsonRpcRequest, state: &SharedState) -> Option<
                 }
             };
 
-            let tool_result = {
+            let tool_name_owned = tool_name.to_string();
+            let arguments_bg = arguments.clone();
+            let state_bg = std::sync::Arc::clone(state);
+            let tool_result = match tokio::task::spawn_blocking(move || {
                 let t0 = std::time::Instant::now();
-                let mut engine = state.write();
-                let call_res = dispatch_tool(tool_name, &arguments, &mut engine);
+                let call_res = dispatch_tool_shared(&tool_name_owned, &arguments_bg, &state_bg);
                 let is_err = call_res.is_err();
                 let result = match call_res {
                     Ok(res) => res,
                     Err(err) => {
-                        let mut existing_parts: Vec<String> = engine.parts.keys().cloned().collect();
+                        let mut existing_parts: Vec<String> = {
+                            let engine = state_bg.read();
+                            engine.parts.keys().cloned().collect()
+                        };
                         existing_parts.sort();
                         let error_body = err.to_error_body_with_parts(Some(&existing_parts));
                         ToolCallResult::error(error_body.to_json_string())
                     }
                 };
-                if crate::live_sync::should_publish_for_tool(tool_name) {
+                if crate::live_sync::should_publish_for_tool(&tool_name_owned) {
                     let duration_ms = t0.elapsed().as_secs_f64() * 1000.0;
+                    let mut engine = state_bg.write();
                     crate::live_sync::publish_live_snapshot(
                         &mut engine,
-                        tool_name,
-                        &arguments,
+                        &tool_name_owned,
+                        &arguments_bg,
                         is_err,
                         duration_ms,
                         "mcp-cad-server",
                     );
                 }
                 result
+            })
+            .await
+            {
+                Ok(res) => res,
+                Err(join_err) => {
+                    return Some(JsonRpcResponse::error(
+                        id,
+                        JsonRpcError::internal_error(format!(
+                            "Tool execution task panicked or was cancelled: {join_err}"
+                        )),
+                    ));
+                }
             };
 
             let res_value = match serde_json::to_value(&tool_result) {

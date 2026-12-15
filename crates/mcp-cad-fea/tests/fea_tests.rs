@@ -1798,6 +1798,69 @@ fn test_ultra_bidirectional_geometry_deviation() {
     );
 }
 
+#[test]
+fn test_132mm_perforated_plate_convergence_avoids_60_cell_saturation_and_supports_refinement() {
+    use mcp_cad_core::primitives::cut_hole;
+    use mcp_cad_fea::convergence::run_fea_with_convergence_with_accuracy;
+    use mcp_cad_fea::{AccuracyMode, ElementOrder, MIN_EFFECTIVE_REFINEMENT_RATIO};
+
+    let plate_box = create_box(0.132, 0.044, 0.012);
+    let perforated = cut_hole(
+        &plate_box,
+        [0.0, 0.0, -0.01],
+        [0.0, 0.0, 1.0],
+        0.008,
+        0.03,
+        None,
+        None,
+    );
+    let material = Material::new(
+        "steel_structural_aisi1020",
+        205.0,
+        0.30,
+        250.0,
+        7850.0,
+        "AISI 1020",
+    );
+
+    // 1. Standard accuracy convergence study on 132mm perforated plate must refine adequately
+    //    between Medium and Fine (r_eff >= 1.25, grid_clamped_detected = false)
+    let (rep, _mesh, study) = run_fea_with_convergence_with_accuracy(
+        "plate_132mm_conv",
+        &perforated,
+        &material,
+        &[MeshDensity::Coarse, MeshDensity::Medium, MeshDensity::Fine],
+        AccuracyMode::Standard,
+        ElementOrder::Quadratic,
+        &[],
+        None,
+        None,
+        |_tet| {
+            let mut bc = BoundaryConditions::new();
+            bc.fix_aabb_face(AabbFace::MinX, 1e-4);
+            bc.add_aabb_face_force(AabbFace::MaxX, 1e-4, [5_000.0, 0.0, 0.0]);
+            Ok(bc)
+        },
+    )
+    .expect("132mm perforated plate convergence study must succeed");
+
+    let acc = rep.accuracy.as_ref().expect("accuracy block present");
+    assert!(!acc.grid_clamped_detected, "Standard mode must not clamp Medium->Fine: {acc:?}");
+    assert!(
+        acc.effective_refinement_ratio >= MIN_EFFECTIVE_REFINEMENT_RATIO,
+        "Expected r_eff >= {MIN_EFFECTIVE_REFINEMENT_RATIO}, got {:.3} (levels: {:?})",
+        acc.effective_refinement_ratio,
+        acc.levels
+    );
+    assert!(!study.grid_clamped_detected);
+
+    // 2. Fast voxel mesher on 132mm x 44mm x 12mm part at Fine density should allow > 60 cells
+    //    along the 132mm axis since total voxel count is well within the 24k voxel budget
+    let fine_voxel = TetrahedralMesh::from_mesh(&perforated, MeshDensity::Fine)
+        .expect("Fine voxel mesh must succeed");
+    assert!(fine_voxel.element_count() > 2000);
+}
+
 
 
 

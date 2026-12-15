@@ -597,11 +597,21 @@ impl TetrahedralMesh {
                 h = h.min((d_wire * factor).max(1e-4));
             }
         }
-        let max_axis_cells = if helical_wire_diam.is_some() { 88 } else { 60 };
+        let raw_nx = ((dims[0] / h).round() as usize).max(2);
+        let raw_ny = ((dims[1] / h).round() as usize).max(2);
+        let raw_nz = ((dims[2] / h).round() as usize).max(2);
+        let raw_total = raw_nx.saturating_mul(raw_ny).saturating_mul(raw_nz);
+        let max_axis_cells = if helical_wire_diam.is_some() {
+            88
+        } else if raw_total <= 24_000 {
+            96
+        } else {
+            60
+        };
 
-        let nx = ((dims[0] / h).round() as usize).clamp(2, max_axis_cells);
-        let ny = ((dims[1] / h).round() as usize).clamp(2, max_axis_cells);
-        let nz = ((dims[2] / h).round() as usize).clamp(2, max_axis_cells);
+        let nx = raw_nx.clamp(2, max_axis_cells);
+        let ny = raw_ny.clamp(2, max_axis_cells);
+        let nz = raw_nz.clamp(2, max_axis_cells);
 
         // Check if the input mesh is a standard axis-aligned box
         if is_axis_aligned_box(mesh, &aabb) {

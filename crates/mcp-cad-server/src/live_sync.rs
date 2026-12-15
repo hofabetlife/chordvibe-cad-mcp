@@ -34,6 +34,7 @@ const STUDIO_HEARTBEAT_MAX_AGE_MS: u64 = 15_000;
 const MAX_RECENT_TOOLS: usize = 25;
 
 static LIVE_SNAPSHOT_SEQ: AtomicU64 = AtomicU64::new(0);
+static ATOMIC_WRITE_SEQ: AtomicU64 = AtomicU64::new(0);
 
 /// Compact record of an MCP tool execution shown in Web Studio's live agent feed.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -108,6 +109,8 @@ pub struct LiveScenePart {
     pub bounding_box_m: [[f64; 3]; 2],
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub stl_file: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fea_file: Option<String>,
     pub dag: Vec<LiveDagNode>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub fea: Option<LivePartFeaSummary>,
@@ -249,7 +252,9 @@ pub struct LiveSceneSnapshot {
 pub struct LiveSyncTracker {
     pub recent_tools: Vec<LiveToolEvent>,
     pub exported_part_revisions: HashMap<String, (u64, usize)>,
+    pub exported_fea_signatures: HashMap<String, (u64, usize, u64)>,
     pub exported_coupled_sim_id: Option<String>,
+    pub exported_session_coupled_sim_id: Option<String>,
 }
 
 impl LiveSyncTracker {
@@ -973,6 +978,7 @@ pub fn build_live_snapshot(state: &EngineState, source: &str) -> LiveSceneSnapsh
                     is_stale: fea_rev != p.revision,
                 }
             });
+            let has_fea_field = state.fea.has_heatmap_data(&p.id);
 
             LiveScenePart {
                 id: p.id.clone(),
@@ -1000,6 +1006,11 @@ pub fn build_live_snapshot(state: &EngineState, source: &str) -> LiveSceneSnapsh
                 bounding_box_m: [aabb.min, aabb.max],
                 stl_file: if has_mesh {
                     Some(format!("parts/{safe_id}.stl"))
+                } else {
+                    None
+                },
+                fea_file: if has_fea_field {
+                    Some(format!("parts/{safe_id}.fea.json"))
                 } else {
                     None
                 },
@@ -1258,7 +1269,7 @@ pub fn build_live_coupled_sim_payload(record: &BakedSimulationRecord) -> Value {
 }
 
 /// Atomically writes bytes to `target_path` by writing to a sibling `.tmp` file first and renaming.
-fn atomic_write_bytes(target_path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+pub fn atomic_write_bytes(target_path: &Path, bytes: &[u8]) -> std::io::Result<()> {
     if let Some(parent) = target_path.parent() {
         fs::create_dir_all(parent)?;
     }
@@ -1269,7 +1280,7 @@ fn atomic_write_bytes(target_path: &Path, bytes: &[u8]) -> std::io::Result<()> {
             .and_then(|n| n.to_str())
             .unwrap_or("live"),
         std::process::id(),
-        LIVE_SNAPSHOT_SEQ.load(Ordering::Relaxed)
+        ATOMIC_WRITE_SEQ.fetch_add(1, Ordering::Relaxed)
     );
     let tmp_path = target_path.with_file_name(tmp_name);
     fs::write(&tmp_path, bytes)?;
@@ -1378,6 +1389,108 @@ fn publish_live_snapshot_to_dirs(
         .exported_part_revisions
         .retain(|safe_id, _| active_safe_ids.contains(safe_id));
 
+    // Export FEA surface heatmap & displacement payload (`parts/<safe_id>.fea.json`) for Web Studio Live Sync
+    let mut updated_feas: Vec<(String, Vec<u8>)> = Vec::new();
+    let mut active_fea_ids = std::collections::HashSet::new();
+    for part in state.parts.values() {
+        let safe_id = sanitize_part_id(&part.id);
+        let (Some((report, fea_rev)), Some(tet_mesh)) = (
+            state.fea.report_with_revision(&part.id),
+            state.fea.meshes.get(&part.id),
+        ) else {
+            continue;
+        };
+        if tet_mesh.nodes.is_empty()
+            || report.nodal_von_mises_stresses.len() != tet_mesh.nodes.len()
+            || report.nodal_displacements.len() != tet_mesh.nodes.len()
+        {
+            continue;
+        }
+        active_fea_ids.insert(safe_id.clone());
+        let sig = (
+            fea_rev,
+            report.element_count,
+            report.max_stress_von_mises_pa.to_bits() ^ report.max_displacement_m.to_bits(),
+        );
+        let prev_sig = state.live_sync.exported_fea_signatures.get(&safe_id).copied();
+        let needs_fea_write = prev_sig != Some(sig)
+            || dirs
+                .iter()
+                .any(|d| !d.join("parts").join(format!("{safe_id}.fea.json")).exists());
+        if needs_fea_write {
+            let nodal_mpa: Vec<f32> = report
+                .nodal_von_mises_stresses
+                .iter()
+                .map(|&s| (s / 1.0e6) as f32)
+                .collect();
+            let (surf_mesh, surf_stress_mpa, surf_disps) =
+                crate::tools::fea::build_fea_surface_mesh_and_scalars(
+                    tet_mesh,
+                    &nodal_mpa,
+                    Some(&report.nodal_displacements),
+                );
+            if !surf_mesh.vertices.is_empty() && !surf_mesh.indices.is_empty() {
+                let mut positions = Vec::with_capacity(surf_mesh.vertices.len() * 3);
+                let mut normals = Vec::with_capacity(surf_mesh.vertices.len() * 3);
+                for v in &surf_mesh.vertices {
+                    positions.push(v.position[0] as f32);
+                    positions.push(v.position[1] as f32);
+                    positions.push(v.position[2] as f32);
+                    normals.push(v.normal[0] as f32);
+                    normals.push(v.normal[1] as f32);
+                    normals.push(v.normal[2] as f32);
+                }
+                let mut indices = Vec::with_capacity(surf_mesh.indices.len() * 3);
+                for tri in &surf_mesh.indices {
+                    indices.push(tri[0]);
+                    indices.push(tri[1]);
+                    indices.push(tri[2]);
+                }
+                let mut disps_flat = Vec::with_capacity(surf_disps.len() * 3);
+                for d in &surf_disps {
+                    disps_flat.push(d[0] as f32);
+                    disps_flat.push(d[1] as f32);
+                    disps_flat.push(d[2] as f32);
+                }
+                let payload = json!({
+                    "part_id": part.id,
+                    "part_revision": part.revision,
+                    "fea_revision": fea_rev,
+                    "is_stale": fea_rev != part.revision,
+                    "max_von_mises_mpa": report.max_stress_von_mises_pa / 1.0e6,
+                    "min_von_mises_mpa": 0.0,
+                    "yield_strength_mpa": report.yield_strength_pa / 1.0e6,
+                    "safety_factor": report.factor_of_safety,
+                    "max_displacement_mm": report.max_displacement_m * 1000.0,
+                    "verdict": report.verdict,
+                    "element_order": report.element_order,
+                    "node_count": report.node_count,
+                    "element_count": report.element_count,
+                    "positions": positions,
+                    "normals": normals,
+                    "indices": indices,
+                    "vertex_stress_mpa": surf_stress_mpa,
+                    "vertex_displacements_m": disps_flat,
+                });
+                if let Ok(bytes) = serde_json::to_vec(&payload) {
+                    updated_feas.push((safe_id.clone(), bytes));
+                    state.live_sync.exported_fea_signatures.insert(safe_id, sig);
+                }
+            }
+        }
+    }
+    let stale_fea_ids: Vec<String> = state
+        .live_sync
+        .exported_fea_signatures
+        .keys()
+        .filter(|id| !active_fea_ids.contains(*id))
+        .cloned()
+        .collect();
+    state
+        .live_sync
+        .exported_fea_signatures
+        .retain(|safe_id, _| active_fea_ids.contains(safe_id));
+
     let mut coupled_sim_bytes: Option<Vec<u8>> = None;
     if let Some(record) = state.coupled_sim.read().get_simulation(None) {
         if !record.frames.is_empty() {
@@ -1406,6 +1519,16 @@ fn publish_live_snapshot_to_dirs(
                 tracing::debug!("Live sync STL write skipped for {:?}: {e}", target);
             }
         }
+        for (safe_id, fea_bytes) in &updated_feas {
+            let target = parts_dir.join(format!("{safe_id}.fea.json"));
+            if let Err(e) = atomic_write_bytes(&target, fea_bytes) {
+                tracing::debug!("Live sync FEA write skipped for {:?}: {e}", target);
+            }
+        }
+        for safe_id in &stale_fea_ids {
+            let target = parts_dir.join(format!("{safe_id}.fea.json"));
+            let _ = fs::remove_file(&target);
+        }
         if let Some(ref c_bytes) = coupled_sim_bytes {
             let coupled_path = dir.join("coupled_sim.json");
             if let Err(e) = atomic_write_bytes(&coupled_path, c_bytes) {
@@ -1417,6 +1540,8 @@ fn publish_live_snapshot_to_dirs(
             tracing::debug!("Live sync manifest write skipped for {:?}: {e}", manifest_path);
         }
     }
+
+    crate::tools::project::save_session_to_dirs(state, dirs);
 }
 
 /// Removes stale `coupled_sim.json` files from all live-sync directories before a new
@@ -1857,5 +1982,76 @@ mod tests {
         assert_eq!(sculpt_dag[2].op_type, "sculpt_stroke");
         assert_eq!(sculpt_dag[2].params["points_count"], 1);
         assert!(sculpt_dag[2].params.get("points").is_none());
+    }
+
+    #[test]
+    fn test_live_sync_publishes_fea_surface_field_json_after_fea_analysis() {
+        let temp_root =
+            std::env::temp_dir().join(format!("mcp_cad_live_fea_test_{}", uuid::Uuid::new_v4()));
+        let dirs = vec![temp_root.clone()];
+
+        let mut state = EngineState::new().expect("EngineState init");
+        crate::tools::cad::create_part(
+            &json!({
+                "part_id": "beam_live_fea",
+                "name": "BeamLiveFea",
+                "material": "steel_structural_aisi1020"
+            }),
+            &mut state,
+        )
+        .unwrap();
+        crate::tools::cad::add_feature_primitive(
+            &json!({
+                "part_id": "beam_live_fea",
+                "primitive_type": "box",
+                "width": 100.0,
+                "height": 20.0,
+                "depth": 20.0
+            }),
+            &mut state,
+        )
+        .unwrap();
+
+        let fea_args = json!({
+            "part_id": "beam_live_fea",
+            "fixed_faces": ["min_x"],
+            "applied_forces": [{"face_id": "max_x", "force_vector": [0.0, -500.0, 0.0]}],
+            "mesh_density": "coarse"
+        });
+        crate::tools::fea::run_fea_analysis(&fea_args, &mut state)
+            .expect("FEA must succeed");
+
+        publish_live_snapshot_to_dirs(
+            &mut state,
+            "run_fea_analysis",
+            &fea_args,
+            false,
+            12.0,
+            "stdio",
+            &dirs,
+        );
+
+        let manifest_raw = std::fs::read_to_string(temp_root.join("scene.json")).unwrap();
+        let manifest: LiveSceneSnapshot = serde_json::from_str(&manifest_raw).unwrap();
+        assert_eq!(manifest.parts.len(), 1);
+        assert_eq!(
+            manifest.parts[0].fea_file.as_deref(),
+            Some("parts/beam_live_fea.fea.json")
+        );
+        assert!(manifest.parts[0].fea.is_some());
+
+        let fea_path = temp_root.join("parts").join("beam_live_fea.fea.json");
+        assert!(fea_path.exists(), "FEA field JSON must be written to live sync dir");
+        let fea_json: Value =
+            serde_json::from_str(&std::fs::read_to_string(&fea_path).unwrap()).unwrap();
+        let pos_len = fea_json["positions"].as_array().unwrap().len();
+        let stress_len = fea_json["vertex_stress_mpa"].as_array().unwrap().len();
+        let disp_len = fea_json["vertex_displacements_m"].as_array().unwrap().len();
+        assert!(pos_len > 0);
+        assert_eq!(pos_len, stress_len * 3);
+        assert_eq!(pos_len, disp_len);
+        assert!(fea_json["indices"].as_array().unwrap().len() >= 12);
+
+        let _ = std::fs::remove_dir_all(&temp_root);
     }
 }

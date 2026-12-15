@@ -284,6 +284,7 @@ pub(crate) fn parse_viewport_render_options(
             clip_plane,
             annotations: Vec::new(),
             show_annotations,
+            fea_legend: None,
         },
         preset,
     ))
@@ -514,6 +515,26 @@ pub fn open_preview_window(args: &Value, state: &EngineState) -> Result<Value, S
                 .parts
                 .get(part_id)
                 .ok_or_else(|| ServerError::PartNotFound(part_id.to_string()))?;
+            if let (Some((report, fea_rev)), Some(tet_mesh)) = (
+                state.fea.report_with_revision(part_id),
+                state.fea.meshes.get(part_id),
+            ) {
+                if fea_rev == part.revision && !tet_mesh.nodes.is_empty() {
+                    let (fea_surf, fea_scalars, _) =
+                        crate::tools::fea::build_fea_surface_mesh_and_scalars(
+                            tet_mesh,
+                            &report.normalized_stresses,
+                            None,
+                        );
+                    state.send_gui_fea(&fea_surf, &fea_scalars);
+                    return Ok(json!({
+                        "status": "opened",
+                        "part_id": part_id,
+                        "mode": "fea_heatmap",
+                        "message": format!("Preview window opened showing FEA heatmap for part '{}'", part.name)
+                    }));
+                }
+            }
             state.send_gui_mesh(&part.mesh);
             Ok(json!({
                 "status": "opened",
@@ -626,6 +647,52 @@ pub fn open_preview_window(args: &Value, state: &EngineState) -> Result<Value, S
             let _ = mcp_cad_core::export_stl::export_stl_binary(&target_mesh, &mut f);
         }
 
+        // Also export a companion FEA surface + normalized scalar payload when fresh FEA exists
+        let mut preview_fea_path: Option<std::path::PathBuf> = None;
+        if !running_in_test_binary {
+            let fea_part_id = part_id_opt.or_else(|| {
+                if state.parts.len() == 1 {
+                    state.parts.keys().next().map(|s| s.as_str())
+                } else {
+                    None
+                }
+            });
+            if let Some(pid) = fea_part_id {
+                if let (Some(part), Some((report, fea_rev)), Some(tet_mesh)) = (
+                    state.parts.get(pid),
+                    state.fea.report_with_revision(pid),
+                    state.fea.meshes.get(pid),
+                ) {
+                    if fea_rev == part.revision && !tet_mesh.nodes.is_empty() {
+                        let (fea_surf, fea_scalars, _) =
+                            crate::tools::fea::build_fea_surface_mesh_and_scalars(
+                                tet_mesh,
+                                &report.normalized_stresses,
+                                None,
+                            );
+                        if !fea_surf.vertices.is_empty() && !fea_surf.indices.is_empty() {
+                            let fea_sidecar = preview_stl_path.with_extension("fea.json");
+                            let positions: Vec<[f64; 3]> =
+                                fea_surf.vertices.iter().map(|v| v.position).collect();
+                            let normals: Vec<[f64; 3]> =
+                                fea_surf.vertices.iter().map(|v| v.normal).collect();
+                            let payload = json!({
+                                "positions": positions,
+                                "normals": normals,
+                                "indices": fea_surf.indices,
+                                "scalars": fea_scalars,
+                            });
+                            if let Ok(bytes) = serde_json::to_vec(&payload) {
+                                if std::fs::write(&fea_sidecar, bytes).is_ok() {
+                                    preview_fea_path = Some(fea_sidecar);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
         if disable_spawn {
             return Ok(json!({
                 "status": "headless",
@@ -655,9 +722,12 @@ pub fn open_preview_window(args: &Value, state: &EngineState) -> Result<Value, S
             }
         };
 
-        match std::process::Command::new(exe_path)
-            .arg("--stl")
-            .arg(&preview_stl_path)
+        let mut cmd = std::process::Command::new(exe_path);
+        cmd.arg("--stl").arg(&preview_stl_path);
+        if let Some(ref fea_path) = preview_fea_path {
+            cmd.arg("--fea").arg(fea_path);
+        }
+        match cmd
             .stdin(std::process::Stdio::null())
             .stdout(std::process::Stdio::null())
             .stderr(std::process::Stdio::null())

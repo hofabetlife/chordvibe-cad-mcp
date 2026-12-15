@@ -5,11 +5,13 @@ import {
   DestructionFieldMode,
   DestructionSimConfig,
   FeaSimulationResult,
+  FeaSurfaceMeshData,
   KinematicJoint,
   MaterialSpec,
   McpToolExecution,
   MeshGeometryData,
   QualityPreset,
+  RenderMode,
 } from '../types/cad';
 import type { RustBridgeBundle } from '../types/ui_contracts';
 import {
@@ -22,6 +24,7 @@ import {
   MCP_LIVE_PRESET_ID,
   shouldAutoFitCamera,
   upsertMaterialsList,
+  type LivePartFeaField,
   type LiveSceneSnapshot,
   type LiveSyncApiResponse,
 } from '../cad/live_sync_adapter';
@@ -48,6 +51,12 @@ import {
   NativeBridgeStatus,
   probeWindowsMcpServer,
 } from '../cad/native_bridge';
+import {
+  fetchStudioSessionFromServer,
+  loadStudioSessionFromStorage,
+  pickFreshestStudioSession,
+  type StudioWorkspaceSession,
+} from '../cad/project_persistence';
 import type { RustAccuracyLevel } from '../cad/rust_scene_sync';
 
 export interface UseLiveSyncOptions {
@@ -59,12 +68,14 @@ export interface UseLiveSyncOptions {
   selectedPartIdRef: React.MutableRefObject<string>;
   materialsRef: React.MutableRefObject<MaterialSpec[]>;
   qualityRef: React.MutableRefObject<QualityPreset>;
+  renderModeRef: React.MutableRefObject<RenderMode>;
   followLiveFrameRef: React.MutableRefObject<boolean>;
   liveFemStatusRef: React.MutableRefObject<LiveFemSolveStatus | null>;
   rustAccuracyLevel: RustAccuracyLevel;
   setRustAccuracyLevel: React.Dispatch<React.SetStateAction<RustAccuracyLevel>>;
   setNativeBakeError: React.Dispatch<React.SetStateAction<string | null>>;
   setActivePreset: React.Dispatch<React.SetStateAction<string>>;
+  setRenderMode: React.Dispatch<React.SetStateAction<RenderMode>>;
   setIsSimulatingPhysics: React.Dispatch<React.SetStateAction<boolean>>;
   setParts: React.Dispatch<React.SetStateAction<CadPart[]>>;
   setSelectedPartId: React.Dispatch<React.SetStateAction<string>>;
@@ -83,7 +94,12 @@ export interface UseLiveSyncOptions {
   setBakeProgressPct: React.Dispatch<React.SetStateAction<number>>;
   setBakeStageLabel: React.Dispatch<React.SetStateAction<string>>;
   setFollowLiveFrame: React.Dispatch<React.SetStateAction<boolean>>;
-  loadScenePreset: (presetId: string, q?: QualityPreset) => void;
+  loadScenePreset: (
+    presetId: string,
+    q?: QualityPreset,
+    keepRenderMode?: RenderMode
+  ) => void;
+  onRestoreSessionMeta?: (session: StudioWorkspaceSession) => void;
   showToast: (text: string, type?: 'success' | 'error') => void;
 }
 
@@ -100,12 +116,14 @@ export function useLiveSync({
   selectedPartIdRef,
   materialsRef,
   qualityRef: _qualityRef,
+  renderModeRef,
   followLiveFrameRef,
   liveFemStatusRef,
   rustAccuracyLevel,
   setRustAccuracyLevel,
   setNativeBakeError,
   setActivePreset,
+  setRenderMode,
   setIsSimulatingPhysics,
   setParts,
   setSelectedPartId,
@@ -125,6 +143,7 @@ export function useLiveSync({
   setBakeStageLabel,
   setFollowLiveFrame,
   loadScenePreset,
+  onRestoreSessionMeta,
   showToast,
 }: UseLiveSyncOptions) {
   const [isProbingRust, setIsProbingRust] = useState<boolean>(false);
@@ -135,6 +154,10 @@ export function useLiveSync({
       if (urlPreset && urlPreset !== MCP_LIVE_PRESET_ID) {
         return false;
       }
+      const saved = loadStudioSessionFromStorage();
+      if (saved && typeof saved.liveSyncEnabled === 'boolean') {
+        return saved.liveSyncEnabled;
+      }
     }
     return true;
   });
@@ -144,6 +167,7 @@ export function useLiveSync({
   );
 
   const liveStlCacheRef = useRef<Map<string, MeshGeometryData>>(new Map());
+  const liveFeaCacheRef = useRef<Map<string, FeaSurfaceMeshData>>(new Map());
   const liveApplySeqRef = useRef<number>(0);
   const liveLastAppliedKeyRef = useRef<string>('');
   const liveSyncEnabledRef = useRef<boolean>(liveSyncEnabled);
@@ -168,14 +192,26 @@ export function useLiveSync({
   const applyLiveSnapshot = useCallback(
     async (
       snapshot: LiveSceneSnapshot,
-      options?: { forceSwitch?: boolean; silent?: boolean }
+      options?: {
+        forceSwitch?: boolean;
+        silent?: boolean;
+        preservePreset?: string;
+        preserveRenderMode?: boolean;
+      }
     ) => {
       if (!snapshot || !Array.isArray(snapshot.parts) || snapshot.parts.length === 0) {
         return false;
       }
 
       const snapshotKey = `${snapshot.source}:${snapshot.revision}:${snapshot.timestamp_ms}:${snapshot.parts
-        .map((p) => `${p.safe_id}@${p.revision}:${p.triangle_count}`)
+        .map(
+          (p) =>
+            `${p.safe_id}@${p.revision}:${p.triangle_count}:${p.fea_file ? 'fea' : 'nofea'}:${
+              p.fea
+                ? `${p.fea.max_von_mises_mpa}:${p.fea.element_count}:${p.fea.is_stale}`
+                : ''
+            }`
+        )
         .join(',')}`;
       if (
         !options?.forceSwitch &&
@@ -262,6 +298,59 @@ export function useLiveSync({
           );
         }
 
+        if (livePart.fea_file || livePart.fea) {
+          const feaCacheKey = `${safeId}:${livePart.revision}:${livePart.fea?.element_count ?? 0}:${livePart.fea?.max_von_mises_mpa ?? 0}:${livePart.fea?.is_stale ?? false}`;
+          let feaSurface = liveFeaCacheRef.current.get(feaCacheKey) ?? null;
+          if (!feaSurface) {
+            try {
+              const feaRes = await fetch(
+                `/api/live-sync/fea/${encodeURIComponent(safeId)}?rev=${encodeURIComponent(
+                  String(livePart.revision)
+                )}&elem=${encodeURIComponent(
+                  String(livePart.fea?.element_count ?? 0)
+                )}&t=${encodeURIComponent(String(snapshot.timestamp_ms))}`,
+                { cache: 'no-store' }
+              );
+              if (feaRes.ok) {
+                const rawFea = (await feaRes.json()) as LivePartFeaField;
+                if (
+                  rawFea &&
+                  Array.isArray(rawFea.positions) &&
+                  Array.isArray(rawFea.normals) &&
+                  Array.isArray(rawFea.indices) &&
+                  Array.isArray(rawFea.vertex_stress_mpa) &&
+                  rawFea.positions.length > 0 &&
+                  rawFea.vertex_stress_mpa.length === rawFea.positions.length / 3
+                ) {
+                  feaSurface = {
+                    vertices: new Float32Array(rawFea.positions),
+                    normals: new Float32Array(rawFea.normals),
+                    indices: new Uint32Array(rawFea.indices),
+                    vertexCount: rawFea.vertex_stress_mpa.length,
+                    feaStressMPa: new Float32Array(rawFea.vertex_stress_mpa),
+                    feaDisplacements: new Float32Array(
+                      Array.isArray(rawFea.vertex_displacements_m) &&
+                        rawFea.vertex_displacements_m.length === rawFea.positions.length
+                        ? rawFea.vertex_displacements_m
+                        : new Array(rawFea.positions.length).fill(0)
+                    ),
+                    maxVonMisesMPa: rawFea.max_von_mises_mpa,
+                  };
+                  if (liveFeaCacheRef.current.size > 32) {
+                    liveFeaCacheRef.current.clear();
+                  }
+                  liveFeaCacheRef.current.set(feaCacheKey, feaSurface);
+                }
+              }
+            } catch {
+              // Ignore missing live FEA field sidecar
+            }
+          }
+          if (feaSurface) {
+            mesh = { ...mesh, feaSurfaceMesh: feaSurface };
+          }
+        }
+
         hydratedParts.push({
           id: livePart.id,
           name: livePart.name || livePart.id,
@@ -305,9 +394,21 @@ export function useLiveSync({
       const selectedLivePart = snapshot.parts.find(
         (p) => p.id === nextSelectedId
       );
-      const mappedFea = selectedLivePart
-        ? mapRustFeaSummaryToWebStudio(selectedLivePart.id, selectedLivePart.fea)
+      const feaDisplayLivePart =
+        selectedLivePart?.fea
+          ? selectedLivePart
+          : snapshot.parts.find((p) => Boolean(p.fea && !p.fea.is_stale)) ??
+            selectedLivePart;
+      const mappedFea = feaDisplayLivePart
+        ? mapRustFeaSummaryToWebStudio(
+            feaDisplayLivePart.id,
+            feaDisplayLivePart.fea
+          )
         : null;
+      const hasAnyFreshFea = hydratedParts.some((hp) => {
+        const lp = snapshot.parts.find((sp) => sp.id === hp.id);
+        return Boolean(lp?.fea && !lp.fea.is_stale && hp.mesh.feaSurfaceMesh);
+      });
 
       const mappedJoints = mapRustJointsToWebStudio(snapshot.joints);
       const simConfigForLive: DestructionSimConfig = {
@@ -372,12 +473,39 @@ export function useLiveSync({
         return false;
       }
 
-      setActivePreset(MCP_LIVE_PRESET_ID);
+      setActivePreset(options?.preservePreset ?? MCP_LIVE_PRESET_ID);
       setIsSimulatingPhysics(false);
       setParts(hydratedParts);
       setSelectedPartId(nextSelectedId);
       setJoints(mappedJoints);
       setFeaResult(mappedFea);
+
+      const lastToolName = snapshot.last_tool?.tool_name ?? '';
+      const lastToolOk = snapshot.last_tool?.status !== 'error';
+      const isFeaTool =
+        lastToolName === 'run_fea_analysis' ||
+        lastToolName === 'run_fea_from_simulation' ||
+        lastToolName === 'get_fea_heatmap_image';
+      if (!options?.preserveRenderMode) {
+        if (
+          lastToolOk &&
+          hasAnyFreshFea &&
+          !autoSimCache &&
+          (isFeaTool ||
+            lastToolName === 'open_preview_window' ||
+            options?.forceSwitch ||
+            !wasLiveMode)
+        ) {
+          setRenderMode('fea_heatmap');
+        } else if (
+          !hasAnyFreshFea &&
+          !isFeaTool &&
+          lastToolName !== 'open_preview_window' &&
+          renderModeRef.current === 'fea_heatmap'
+        ) {
+          setRenderMode('shaded');
+        }
+      }
 
       if (autoSimCache) {
         const isStreamingNow = Boolean(liveFemStatusRef.current?.active);
@@ -425,6 +553,10 @@ export function useLiveSync({
           showToast(
             `MCP Симуляция: ${autoSimCache.totalFrames + 1} кадр., σ_max=${autoSimCache.maxStressOverallMPa.toFixed(0)} МПа (${autoSimCache.solverLabel})`
           );
+        } else if (isFeaTool && mappedFea) {
+          showToast(
+            `MCP МКЭ: σ_max=${mappedFea.maxVonMisesMPa.toFixed(1)} МПа, запас FoS=${mappedFea.safetyFactor.toFixed(2)}`
+          );
         } else {
           const toolMsg =
             snapshot.last_tool?.summary ||
@@ -443,6 +575,7 @@ export function useLiveSync({
       liveFemStatusRef,
       materialsRef,
       partsRef,
+      renderModeRef,
       selectedPartIdRef,
       setActivePreset,
       setDestructionCache,
@@ -458,6 +591,7 @@ export function useLiveSync({
       setMaterials,
       setMcpHistory,
       setParts,
+      setRenderMode,
       setSelectedPartId,
       showToast,
     ]
@@ -562,7 +696,8 @@ export function useLiveSync({
     [isProbingRust, setNativeBakeError, showToast]
   );
 
-  // Startup initialization: prefer active Live MCP Agent scene if present (unless ?preset= is explicitly specified)
+  // Startup initialization: prefer active Live MCP Agent / resumed Rust session if present,
+  // restoring saved Web Studio workspace metadata (workbench, camera projection, render mode, selection).
   useEffect(() => {
     let cancelled = false;
     const urlPreset =
@@ -576,8 +711,24 @@ export function useLiveSync({
     }
 
     (async () => {
+      const localSession = loadStudioSessionFromStorage();
+      let savedSession: StudioWorkspaceSession | null = localSession;
       try {
-        const { sceneData, progressData } = await fetchInitialLiveSyncBootstrap();
+        const [{ sceneData, progressData }, serverSession] = await Promise.all([
+          fetchInitialLiveSyncBootstrap(),
+          fetchStudioSessionFromServer(),
+        ]);
+        savedSession = pickFreshestStudioSession(localSession, serverSession);
+        if (!cancelled && savedSession) {
+          onRestoreSessionMeta?.(savedSession);
+          if (typeof savedSession.liveSyncEnabled === 'boolean') {
+            setLiveSyncEnabled(savedSession.liveSyncEnabled);
+            liveSyncEnabledRef.current = savedSession.liveSyncEnabled;
+          }
+          if (savedSession.selectedPartId) {
+            selectedPartIdRef.current = savedSession.selectedPartId;
+          }
+        }
 
         if (!cancelled && progressData) {
           const progData = progressData as {
@@ -600,21 +751,49 @@ export function useLiveSync({
           const data = sceneData as LiveSyncApiResponse;
           if (data.active && data.snapshot && data.snapshot.parts.length > 0) {
             setLiveSnapshot(data.snapshot);
+            const preservePreset =
+              savedSession &&
+              !savedSession.liveSyncEnabled &&
+              savedSession.activePreset &&
+              savedSession.activePreset !== MCP_LIVE_PRESET_ID
+                ? savedSession.activePreset
+                : undefined;
             const applied = await applyLiveSnapshot(data.snapshot, {
               forceSwitch: true,
               silent: true,
+              preservePreset,
+              preserveRenderMode: Boolean(savedSession),
             });
             if (applied) {
+              if (
+                savedSession?.destructionFieldMode &&
+                savedSession.destructionFieldMode !== 'shaded'
+              ) {
+                setDestructionFieldMode(savedSession.destructionFieldMode);
+              }
+              if (typeof savedSession?.destructionFrame === 'number') {
+                setDestructionFrame(savedSession.destructionFrame);
+                setIsPlayingDestruction(false);
+              }
               return;
             }
           }
         }
       } catch {
-        // Fallback to default preset when backend is unreachable
+        // Fallback to saved preset or default preset when backend is unreachable
       }
 
       if (!cancelled) {
-        loadScenePreset('v8_piston', 'standard');
+        const fallbackPreset =
+          savedSession?.activePreset &&
+          savedSession.activePreset !== MCP_LIVE_PRESET_ID
+            ? savedSession.activePreset
+            : 'v8_piston';
+        loadScenePreset(
+          fallbackPreset,
+          savedSession?.quality ?? 'standard',
+          savedSession?.renderMode
+        );
       }
     })();
 
@@ -622,6 +801,34 @@ export function useLiveSync({
       cancelled = true;
     };
   }, []);
+
+  const refreshFromLiveSyncNow = useCallback(
+    async (options?: {
+      preservePreset?: string;
+      preserveRenderMode?: boolean;
+      silent?: boolean;
+    }): Promise<boolean> => {
+      try {
+        const res = await fetch('/api/live-sync/scene', { cache: 'no-store' });
+        if (!res.ok) return false;
+        const data = (await res.json()) as LiveSyncApiResponse;
+        if (data.active && data.snapshot && data.snapshot.parts.length > 0) {
+          setLiveSnapshot(data.snapshot);
+          liveLastAppliedKeyRef.current = '';
+          return await applyLiveSnapshot(data.snapshot, {
+            forceSwitch: true,
+            silent: options?.silent ?? true,
+            preservePreset: options?.preservePreset,
+            preserveRenderMode: options?.preserveRenderMode,
+          });
+        }
+        return false;
+      } catch {
+        return false;
+      }
+    },
+    [applyLiveSnapshot]
+  );
 
   // Subscribe to real-time SSE updates from /api/live-sync/events
   useEffect(() => {
@@ -867,6 +1074,7 @@ export function useLiveSync({
     liveSnapshot,
     handleUserSelectPreset,
     handleToggleLiveSync,
+    refreshFromLiveSyncNow,
     rustBridgeBundle,
   };
 }

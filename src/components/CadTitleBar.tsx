@@ -1,4 +1,4 @@
-import React from 'react';
+import React, { useRef } from 'react';
 import {
   Cpu,
   HelpCircle,
@@ -11,6 +11,8 @@ import {
   Radio,
   ChevronDown,
   Brush,
+  Save,
+  FolderOpen,
 } from 'lucide-react';
 import { EngineeringWorkbench, QualityPreset } from '../types/cad';
 import { ENGINEERING_WORKBENCHES } from '../cad/workbenches';
@@ -40,6 +42,8 @@ interface CadTitleBarProps {
   livePartsCount?: number;
   liveLastToolName?: string;
   onToggleLiveSync?: () => void;
+  onSaveProject?: () => void;
+  onLoadProjectFile?: (file: File) => void;
 }
 
 const PRESET_GROUPS: {
@@ -112,7 +116,10 @@ export const CadTitleBar: React.FC<CadTitleBarProps> = ({
   livePartsCount = 0,
   liveLastToolName,
   onToggleLiveSync,
+  onSaveProject,
+  onLoadProjectFile,
 }) => {
+  const projectInputRef = useRef<HTMLInputElement>(null);
   const getWorkbenchIcon = (id: EngineeringWorkbench) => {
     switch (id) {
       case 'modeling':
@@ -268,6 +275,48 @@ export const CadTitleBar: React.FC<CadTitleBarProps> = ({
             <PanelRight className="w-3.5 h-3.5" />
           </button>
         </div>
+
+        {(onSaveProject || onLoadProjectFile) && (
+          <div className="flex items-center gap-0.5 bg-white/[0.03] p-0.5 rounded-lg border border-white/[0.07]">
+            {onLoadProjectFile && (
+              <>
+                <input
+                  ref={projectInputRef}
+                  type="file"
+                  accept=".json,.mcpcad.json"
+                  className="hidden"
+                  onChange={(e) => {
+                    const file = e.target.files?.[0];
+                    if (file) {
+                      onLoadProjectFile(file);
+                      e.target.value = '';
+                    }
+                  }}
+                />
+                <button
+                  type="button"
+                  onClick={() => projectInputRef.current?.click()}
+                  title="Открыть сохранённый проект (.mcpcad.json)"
+                  aria-label="Открыть проект"
+                  className="p-1.5 rounded-md text-zinc-400 hover:text-zinc-100 hover:bg-white/[0.07] transition-colors cursor-pointer"
+                >
+                  <FolderOpen className="w-3.5 h-3.5" />
+                </button>
+              </>
+            )}
+            {onSaveProject && (
+              <button
+                type="button"
+                onClick={onSaveProject}
+                title="Сохранить проект (.mcpcad.json)"
+                aria-label="Сохранить проект"
+                className="p-1.5 rounded-md text-[#7dd3fc] hover:text-white hover:bg-[#38bdf8]/20 transition-colors cursor-pointer"
+              >
+                <Save className="w-3.5 h-3.5" />
+              </button>
+            )}
+          </div>
+        )}
 
         {onOpenHelp && (
           <button
