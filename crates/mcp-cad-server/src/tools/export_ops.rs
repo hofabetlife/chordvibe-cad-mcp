@@ -390,10 +390,47 @@ mod step_brep {
 
     use super::MM_PER_M;
 
+    /// Context for structured B-Rep diagnostics (`BREP_BOOLEAN_ERROR` / non-analytical hints).
+    #[derive(Clone, Copy)]
+    struct BrepOpCtx<'a> {
+        part_id: &'a str,
+        feature_id: Option<&'a str>,
+        feature_type: &'a str,
+    }
+
+    fn feature_op_type_name(op: &FeatureOp) -> &'static str {
+        match op {
+            FeatureOp::AddBox { .. } => "AddBox",
+            FeatureOp::AddCylinder { .. } => "AddCylinder",
+            FeatureOp::AddCone { .. } => "AddCone",
+            FeatureOp::AddSphere { .. } => "AddSphere",
+            FeatureOp::AddPolygonPrism { .. } => "AddPolygonPrism",
+            FeatureOp::AddRevolve { .. } => "AddRevolve",
+            FeatureOp::ExtrudeSketch { .. } => "ExtrudeSketch",
+            FeatureOp::CutHole { .. } => "CutHole",
+            FeatureOp::Transform { .. } => "Transform",
+            FeatureOp::LinearPattern { .. } => "LinearPattern",
+            FeatureOp::CircularPattern { .. } => "CircularPattern",
+            FeatureOp::ImportedMesh { .. } => "ImportedMesh",
+            FeatureOp::SculptStroke { .. } => "SculptStroke",
+            FeatureOp::SubdivideMesh { .. } => "SubdivideMesh",
+            FeatureOp::BooleanDifferenceMesh { .. } => "BooleanDifferenceMesh",
+            FeatureOp::BooleanUnionMesh { .. } => "BooleanUnionMesh",
+            FeatureOp::BooleanIntersectionMesh { .. } => "BooleanIntersectionMesh",
+            FeatureOp::CutHelicalGroove { .. } => "CutHelicalGroove",
+            FeatureOp::Mirror { .. } => "Mirror",
+            _ => "Other",
+        }
+    }
+
     /// Returns a human-friendly error instructing clients to use mesh exports for non-analytical ops.
-    fn non_brep_err(part_id: &str, feature_desc: &str) -> ServerError {
+    fn non_brep_err(part_id: &str, feature_id: Option<&str>, feature_desc: &str) -> ServerError {
+        let feat_ctx = match feature_id {
+            Some(fid) => format!("{feature_desc}, feature_id={fid}"),
+            None => feature_desc.to_string(),
+        };
         ServerError::InvalidArgument(format!(
-            "Part '{part_id}' contains non-analytical or mesh-based geometry ({feature_desc}) that cannot be exported to exact B-Rep STEP. Use 'export_stl' or 'export_3mf' instead."
+            "Part '{part_id}' contains non-analytical or mesh-based geometry ({feat_ctx}) that cannot be exported to exact B-Rep STEP. Use 'export_stl' or 'export_3mf' instead."
         ))
     }
 
@@ -499,7 +536,7 @@ mod step_brep {
     }
 
     /// Computes the bounding box `(min, max)` of a `Solid` by sampling vertices and edge curves.
-    fn solid_aabb(solid: &mt::Solid) -> ([f64; 3], [f64; 3]) {
+    pub(super) fn solid_aabb(solid: &mt::Solid) -> ([f64; 3], [f64; 3]) {
         let mut min_pt = [f64::INFINITY; 3];
         let mut max_pt = [f64::NEG_INFINITY; 3];
         let mut visit = |p: mt::Point3| {
@@ -524,13 +561,62 @@ mod step_brep {
         (min_pt, max_pt)
     }
 
+    fn aabbs_overlap_or_touch(
+        min_a: &[f64; 3],
+        max_a: &[f64; 3],
+        min_b: &[f64; 3],
+        max_b: &[f64; 3],
+        tol: f64,
+    ) -> bool {
+        (0..3).all(|i| max_a[i] + tol >= min_b[i] && max_b[i] + tol >= min_a[i])
+    }
+
+    fn aabbs_have_coplanar_or_tangent_boundary(
+        min_a: &[f64; 3],
+        max_a: &[f64; 3],
+        min_b: &[f64; 3],
+        max_b: &[f64; 3],
+        tol: f64,
+    ) -> bool {
+        (0..3).any(|i| {
+            (min_a[i] - min_b[i]).abs() <= tol
+                || (max_a[i] - max_b[i]).abs() <= tol
+                || (min_a[i] - max_b[i]).abs() <= tol
+                || (max_a[i] - min_b[i]).abs() <= tol
+        })
+    }
+
+    fn is_valid_boolean_output(
+        a: &mt::Solid,
+        b: &mt::Solid,
+        out: &mt::Solid,
+        is_union: bool,
+        require_single_shell: bool,
+    ) -> bool {
+        let boundaries = out.boundaries();
+        if boundaries.is_empty() || boundaries.iter().any(|sh| sh.is_empty()) {
+            return false;
+        }
+        if require_single_shell
+            && is_union
+            && a.boundaries().len() == 1
+            && b.boundaries().len() == 1
+            && boundaries.len() != 1
+        {
+            return false;
+        }
+        true
+    }
+
     /// Executes a B-Rep boolean (`or` when `is_union`, `difference` otherwise) in a
-    /// scale-normalized coordinate frame (`max_extent = 4.0`) for `monstertruck-solid` robustness.
+    /// scale-normalized coordinate frame (`max_extent = 4.0`) for `monstertruck-solid` robustness,
+    /// with a microscopic centroid-scale fallback for coplanar/tangent boundary degeneracies.
     fn brep_boolean_op(
         a: &mt::Solid,
         b: &mt::Solid,
         is_union: bool,
         op_label: &str,
+        ctx: BrepOpCtx<'_>,
     ) -> Result<mt::Solid, ServerError> {
         let (min_a, max_a) = solid_aabb(a);
         let (min_b, max_b) = solid_aabb(b);
@@ -546,23 +632,128 @@ mod step_brep {
         let b_norm = mt::builder::transformed(b, mt::Matrix4::from_scale(norm_scale));
         let inv_scale = mt::Matrix4::from_scale(1.0 / norm_scale);
 
+        let aabb_tol = (max_extent * 1e-3).max(1e-3);
+        let coplanar_or_tangent =
+            aabbs_have_coplanar_or_tangent_boundary(&min_a, &max_a, &min_b, &max_b, aabb_tol);
+
         let mut last_err = None;
-        for tol in [0.01, 0.02, 0.005] {
+        for tol in [0.01, 0.02, 0.005, 0.002] {
             let res = if is_union {
                 monstertruck_solid::or(&a_norm, &b_norm, tol)
             } else {
                 monstertruck_solid::difference(&a_norm, &b_norm, tol)
             };
             match res {
-                Ok(out_norm) => return Ok(mt::builder::transformed(&out_norm, inv_scale)),
+                Ok(out_norm)
+                    if is_valid_boolean_output(&a_norm, &b_norm, &out_norm, is_union, false) =>
+                {
+                    return Ok(mt::builder::transformed(&out_norm, inv_scale));
+                }
+                Ok(_) => {}
                 Err(e) => last_err = Some(e),
             }
         }
 
-        Err(ServerError::Internal(format!(
-            "B-Rep boolean {op_label} failed ({:?}); try 'export_stl' or 'export_3mf'",
-            last_err
-        )))
+        // Micro-perturbation fallback around b's AABB center when coplanar/tangent faces break classic SSI.
+        if aabbs_overlap_or_touch(&min_a, &max_a, &min_b, &max_b, aabb_tol) {
+            let cb = mt::Vector3::new(
+                0.5 * (min_b[0] + max_b[0]) * norm_scale,
+                0.5 * (min_b[1] + max_b[1]) * norm_scale,
+                0.5 * (min_b[2] + max_b[2]) * norm_scale,
+            );
+            let scale_factors: &[f64] = if is_union {
+                &[0.999, 1.001, 0.998, 1.002, 0.995, 1.005]
+            } else {
+                &[1.001, 1.002, 1.005]
+            };
+            for &sf in scale_factors {
+                let mat = mt::Matrix4::from_translation(cb)
+                    * mt::Matrix4::from_scale(sf)
+                    * mt::Matrix4::from_translation(-cb);
+                let b_pert = mt::builder::transformed(&b_norm, mat);
+                let require_single = sf < 1.0;
+                for &tol in &[0.01, 0.005, 0.002, 0.001] {
+                    let res = if is_union {
+                        monstertruck_solid::or(&a_norm, &b_pert, tol)
+                    } else {
+                        monstertruck_solid::difference(&a_norm, &b_pert, tol)
+                    };
+                    match res {
+                        Ok(out_norm)
+                            if is_valid_boolean_output(
+                                &a_norm,
+                                &b_pert,
+                                &out_norm,
+                                is_union,
+                                require_single,
+                            ) =>
+                        {
+                            return Ok(mt::builder::transformed(&out_norm, inv_scale));
+                        }
+                        Ok(_) => {}
+                        Err(e) => last_err = Some(e),
+                    }
+                }
+            }
+
+            // Flush-contact fallback for unions: nudge b slightly toward a's AABB center or along
+            // principal axes so zero-overlap face-to-face features (e.g. a flange sitting at z=28) intersect.
+            if is_union {
+                let ca = mt::Vector3::new(
+                    0.5 * (min_a[0] + max_a[0]) * norm_scale,
+                    0.5 * (min_a[1] + max_a[1]) * norm_scale,
+                    0.5 * (min_a[2] + max_a[2]) * norm_scale,
+                );
+                let diff = ca - cb;
+                let dist = mt::InnerSpace::magnitude(diff);
+                let mut nudge_vecs: Vec<mt::Vector3> = Vec::with_capacity(8);
+                if dist > 1e-6 {
+                    let dir = diff / dist;
+                    nudge_vecs.push(dir * 0.002);
+                    nudge_vecs.push(dir * 0.005);
+                }
+                for d in [
+                    mt::Vector3::new(0.0, 0.0, -0.005),
+                    mt::Vector3::new(0.0, 0.0, 0.005),
+                    mt::Vector3::new(-0.005, 0.0, 0.0),
+                    mt::Vector3::new(0.005, 0.0, 0.0),
+                    mt::Vector3::new(0.0, -0.005, 0.0),
+                    mt::Vector3::new(0.0, 0.005, 0.0),
+                ] {
+                    nudge_vecs.push(d);
+                }
+                for offset in nudge_vecs {
+                    let b_nudged = mt::builder::translated(&b_norm, offset);
+                    for &tol in &[0.002, 0.001, 0.005, 0.01] {
+                        if let Ok(out_norm) = monstertruck_solid::or(&a_norm, &b_nudged, tol) {
+                            if is_valid_boolean_output(&a_norm, &b_nudged, &out_norm, true, true) {
+                                return Ok(mt::builder::transformed(&out_norm, inv_scale));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        let reason = match last_err {
+            Some(e) => format!("{e:?}"),
+            None => "boolean produced disconnected or empty boundary shell".to_string(),
+        };
+        let hint = if coplanar_or_tangent {
+            "B-Rep boolean failed near coplanar or tangent faces. Build the unified 2D contour with 'extrude_sketch' (without tangent primitive seams), ensure a small overlap between solids, or export via 'export_stl' / 'export_3mf'."
+        } else {
+            "Ensure the combined solids overlap cleanly (non-disjoint) with finite analytical geometry, or export via 'export_stl' / 'export_3mf'."
+        };
+
+        Err(ServerError::BrepBoolean {
+            part_id: ctx.part_id.to_string(),
+            feature_id: ctx.feature_id.map(str::to_string),
+            feature_type: ctx.feature_type.to_string(),
+            op_label: op_label.to_string(),
+            reason,
+            coplanar_or_tangent,
+            hint: hint.to_string(),
+        })
     }
 
     /// Constructs a centered B-Rep box in mm.
@@ -1251,16 +1442,17 @@ mod step_brep {
                 )?;
                 apply_opt_pos_rot(s, *position, *rotation_deg)
             }
-            FeatureOp::AddSpurGear { .. } => Err(non_brep_err(part_id, "AddSpurGear")),
-            FeatureOp::AddWheelRim { .. } => Err(non_brep_err(part_id, "AddWheelRim")),
-            FeatureOp::AddHelix { .. } => Err(non_brep_err(part_id, "AddHelix")),
+            FeatureOp::AddSpurGear { .. } => Err(non_brep_err(part_id, None, "AddSpurGear")),
+            FeatureOp::AddWheelRim { .. } => Err(non_brep_err(part_id, None, "AddWheelRim")),
+            FeatureOp::AddHelix { .. } => Err(non_brep_err(part_id, None, "AddHelix")),
             FeatureOp::AddSculptClaySphere { .. } => {
-                Err(non_brep_err(part_id, "AddSculptClaySphere"))
+                Err(non_brep_err(part_id, None, "AddSculptClaySphere"))
             }
             FeatureOp::AddSculptBustBlank { .. } => {
-                Err(non_brep_err(part_id, "AddSculptBustBlank"))
+                Err(non_brep_err(part_id, None, "AddSculptBustBlank"))
             }
-            _ => Err(non_brep_err(part_id, "non-additive feature")),
+            FeatureOp::AddCurveTube { .. } => Err(non_brep_err(part_id, None, "AddCurveTube")),
+            _ => Err(non_brep_err(part_id, None, "non-additive feature")),
         }
     }
 
@@ -1279,10 +1471,12 @@ mod step_brep {
                 | FeatureOp::AddHelix { .. }
                 | FeatureOp::AddSculptClaySphere { .. }
                 | FeatureOp::AddSculptBustBlank { .. }
+                | FeatureOp::AddCurveTube { .. }
         )
     }
 
     /// Cuts a cylindrical hole (with optional DIN 6885 keyway) from `solid` via B-Rep `difference`.
+    #[allow(clippy::too_many_arguments)]
     fn apply_cut_hole(
         solid: mt::Solid,
         center_m: [f64; 3],
@@ -1291,6 +1485,7 @@ mod step_brep {
         depth_m: f64,
         keyway_width_m: Option<f64>,
         keyway_depth_m: Option<f64>,
+        ctx: BrepOpCtx<'_>,
     ) -> Result<mt::Solid, ServerError> {
         if !radius_m.is_finite()
             || !depth_m.is_finite()
@@ -1352,7 +1547,7 @@ mod step_brep {
         let cyl_local = make_brep_cylinder(radius_mm, tool_height)?;
         let hole_tool = mt::builder::transformed(&cyl_local, tool_xform);
 
-        let mut out = brep_boolean_op(&solid, &hole_tool, false, "CutHole")?;
+        let mut out = brep_boolean_op(&solid, &hole_tool, false, "CutHole", ctx)?;
 
         if let (Some(kw_m), Some(kd_m)) = (keyway_width_m, keyway_depth_m) {
             let kw = kw_m * MM_PER_M;
@@ -1364,7 +1559,7 @@ mod step_brep {
                 ]);
                 let keyway_tool =
                     mt::builder::transformed(&mt::primitive::cuboid(bbox), tool_xform);
-                out = brep_boolean_op(&out, &keyway_tool, false, "CutHole keyway")?;
+                out = brep_boolean_op(&out, &keyway_tool, false, "CutHole keyway", ctx)?;
             }
         }
         Ok(out)
@@ -1387,12 +1582,201 @@ mod step_brep {
         )))
     }
 
+    #[derive(Clone, Copy)]
+    struct ZCylSpec {
+        cx: f64,
+        cy: f64,
+        r: f64,
+        z0: f64,
+        z1: f64,
+    }
+
+    #[derive(Clone, Copy)]
+    struct ZBoxSpec {
+        x0: f64,
+        x1: f64,
+        y0: f64,
+        y1: f64,
+        z0: f64,
+        z1: f64,
+    }
+
+    fn as_axis_aligned_zcyl(op: &FeatureOp) -> Option<ZCylSpec> {
+        let FeatureOp::AddCylinder {
+            radius,
+            height,
+            position,
+            rotation_deg,
+            ..
+        } = op
+        else {
+            return None;
+        };
+        if let Some([rx, ry, _rz]) = rotation_deg {
+            if rx.abs() > 1e-6 || ry.abs() > 1e-6 {
+                return None;
+            }
+        }
+        let pos = position.unwrap_or([0.0, 0.0, 0.0]);
+        let r = *radius * MM_PER_M;
+        let h = *height * MM_PER_M;
+        let cz = pos[2] * MM_PER_M;
+        Some(ZCylSpec {
+            cx: pos[0] * MM_PER_M,
+            cy: pos[1] * MM_PER_M,
+            r,
+            z0: cz - 0.5 * h,
+            z1: cz + 0.5 * h,
+        })
+    }
+
+    fn as_axis_aligned_zbox(op: &FeatureOp) -> Option<ZBoxSpec> {
+        let FeatureOp::AddBox {
+            width,
+            height,
+            depth,
+            position,
+            rotation_deg,
+        } = op
+        else {
+            return None;
+        };
+        if let Some([rx, ry, rz]) = rotation_deg {
+            if rx.abs() > 1e-6 || ry.abs() > 1e-6 || rz.abs() > 1e-6 {
+                return None;
+            }
+        }
+        let pos = position.unwrap_or([0.0, 0.0, 0.0]);
+        let cx = pos[0] * MM_PER_M;
+        let cy = pos[1] * MM_PER_M;
+        let cz = pos[2] * MM_PER_M;
+        let hw = 0.5 * *width * MM_PER_M;
+        let hh = 0.5 * *height * MM_PER_M;
+        let hd = 0.5 * *depth * MM_PER_M;
+        Some(ZBoxSpec {
+            x0: cx - hw,
+            x1: cx + hw,
+            y0: cy - hh,
+            y1: cy + hh,
+            z0: cz - hd,
+            z1: cz + hd,
+        })
+    }
+
+    /// Attempts to merge a coplanar-Z tangent `AddCylinder` + `AddBox` (+ optional second `AddCylinder`)
+    /// run at the start of a DAG into a single exact analytical extruded B-Rep solid (`line` + `circle_arc`)
+    /// without intermediate boolean seams or height steps.
+    fn try_merge_initial_cyl_box_run(nodes: &[&FeatureNode]) -> Result<Option<(mt::Solid, usize)>, ServerError> {
+        if nodes.len() < 2 {
+            return Ok(None);
+        }
+        let (cyl1, bx, consumed_two) = match (
+            as_axis_aligned_zcyl(&nodes[0].op),
+            as_axis_aligned_zbox(&nodes[1].op),
+        ) {
+            (Some(c), Some(b)) => (c, b, 2usize),
+            _ => match (
+                as_axis_aligned_zbox(&nodes[0].op),
+                as_axis_aligned_zcyl(&nodes[1].op),
+            ) {
+                (Some(b), Some(c)) => (c, b, 2usize),
+                _ => return Ok(None),
+            },
+        };
+
+        let tol = 1e-4;
+        if (cyl1.z0 - bx.z0).abs() > tol || (cyl1.z1 - bx.z1).abs() > tol {
+            return Ok(None);
+        }
+        // Horizontal X-bridging: box Y spans [cyl1.cy - r, cyl1.cy + r] and cyl1.cx is near bx.x0 or bx.x1
+        let y_match = (bx.y0 - (cyl1.cy - cyl1.r)).abs() <= tol
+            && (bx.y1 - (cyl1.cy + cyl1.r)).abs() <= tol;
+        if !y_match {
+            return Ok(None);
+        }
+        let at_left = (cyl1.cx - bx.x0).abs() <= tol;
+        let at_right = (cyl1.cx - bx.x1).abs() <= tol;
+        if !at_left && !at_right {
+            return Ok(None);
+        }
+
+        let mut left_arc = at_left;
+        let mut right_arc = at_right;
+        let mut consumed = consumed_two;
+
+        if nodes.len() >= 3 {
+            if let Some(cyl2) = as_axis_aligned_zcyl(&nodes[2].op) {
+                if (cyl2.z0 - bx.z0).abs() <= tol
+                    && (cyl2.z1 - bx.z1).abs() <= tol
+                    && (cyl2.r - cyl1.r).abs() <= tol
+                    && (cyl2.cy - cyl1.cy).abs() <= tol
+                {
+                    if !left_arc && (cyl2.cx - bx.x0).abs() <= tol {
+                        left_arc = true;
+                        consumed = 3;
+                    } else if !right_arc && (cyl2.cx - bx.x1).abs() <= tol {
+                        right_arc = true;
+                        consumed = 3;
+                    }
+                }
+            }
+        }
+
+        let r = cyl1.r;
+        let cy = cyl1.cy;
+        let z0 = cyl1.z0;
+        let z1 = cyl1.z1;
+        let v_tl = mt::builder::vertex(mt::Point3::new(bx.x0, cy + r, z0));
+        let v_bl = mt::builder::vertex(mt::Point3::new(bx.x0, cy - r, z0));
+        let v_br = mt::builder::vertex(mt::Point3::new(bx.x1, cy - r, z0));
+        let v_tr = mt::builder::vertex(mt::Point3::new(bx.x1, cy + r, z0));
+
+        let mut edges = Vec::with_capacity(4);
+        // Left boundary: top-left -> bottom-left
+        if left_arc {
+            edges.push(mt::builder::circle_arc(
+                &v_tl,
+                &v_bl,
+                mt::Point3::new(bx.x0 - r, cy, z0),
+            ));
+        } else {
+            edges.push(mt::builder::line(&v_tl, &v_bl));
+        }
+        // Bottom edge: bottom-left -> bottom-right
+        edges.push(mt::builder::line(&v_bl, &v_br));
+        // Right boundary: bottom-right -> top-right
+        if right_arc {
+            edges.push(mt::builder::circle_arc(
+                &v_br,
+                &v_tr,
+                mt::Point3::new(bx.x1 + r, cy, z0),
+            ));
+        } else {
+            edges.push(mt::builder::line(&v_br, &v_tr));
+        }
+        // Top edge: top-right -> top-left
+        edges.push(mt::builder::line(&v_tr, &v_tl));
+
+        let wire = mt::Wire::from(edges);
+        let mut base: mt::Face = mt::profile::attach_plane_normalized(vec![wire]).map_err(|e| {
+            ServerError::Internal(format!(
+                "Failed to attach plane to merged Cylinder+Box profile: {e}"
+            ))
+        })?;
+        let extrude_dir = mt::Vector3::new(0.0, 0.0, z1 - z0);
+        if base.oriented_surface().normal(0.5, 0.5).dot(extrude_dir) < 0.0 {
+            base.invert();
+        }
+        let solid = mt::builder::extrude(&base, extrude_dir);
+        Ok(Some((solid, consumed)))
+    }
+
     /// Translates an entire parametric `Part` DAG into an analytical B-Rep `Solid` in millimeters.
     pub fn build_brep_solid_for_part(part: &Part) -> Result<mt::Solid, ServerError> {
         let enabled: Vec<&FeatureNode> = part.dag.nodes.iter().filter(|n| n.enabled).collect();
         if enabled.is_empty() {
             if !part.mesh().vertices.is_empty() {
-                return Err(non_brep_err(&part.id, "ImportedMesh / raw triangle mesh"));
+                return Err(non_brep_err(&part.id, None, "ImportedMesh / raw triangle mesh"));
             }
             return Err(ServerError::InvalidArgument(format!(
                 "Part '{}' has no enabled geometry features to export.",
@@ -1401,15 +1785,28 @@ mod step_brep {
         }
 
         let mut current: Option<mt::Solid> = None;
+        let mut start_idx = 0usize;
+        if let Some((merged_solid, consumed)) = try_merge_initial_cyl_box_run(&enabled)? {
+            current = Some(merged_solid);
+            start_idx = consumed;
+        }
 
-        for (idx, node) in enabled.iter().enumerate() {
+        for (idx, node) in enabled.iter().enumerate().skip(start_idx) {
+            let node_id_str = node.id.to_string();
+            let feat_type = feature_op_type_name(&node.op);
+            let ctx = BrepOpCtx {
+                part_id: &part.id,
+                feature_id: Some(&node_id_str),
+                feature_type: feat_type,
+            };
+
             if is_additive_op(&node.op) {
                 let prim = build_additive_brep(&part.id, &node.op)?;
                 current = match current {
                     None => Some(prim),
                     Some(existing) => {
                         let label = format!("union on feature '{}'", node.name);
-                        let merged = brep_boolean_op(&existing, &prim, true, &label)?;
+                        let merged = brep_boolean_op(&existing, &prim, true, &label, ctx)?;
                         Some(merged)
                     }
                 };
@@ -1436,6 +1833,7 @@ mod step_brep {
                         *depth,
                         *keyway_width,
                         *keyway_depth,
+                        ctx,
                     )?);
                 }
                 FeatureOp::Transform {
@@ -1541,6 +1939,7 @@ mod step_brep {
                                             *depth,
                                             *keyway_width,
                                             *keyway_depth,
+                                            ctx,
                                         )?;
                                     }
                                 }
@@ -1561,11 +1960,18 @@ mod step_brep {
                                             &copy,
                                             true,
                                             "LinearPattern union",
+                                            ctx,
                                         )?;
                                     }
                                 }
                             }
-                            _ => return Err(non_brep_err(&part.id, "LinearPattern target")),
+                            _ => {
+                                return Err(non_brep_err(
+                                    &part.id,
+                                    Some(&node_id_str),
+                                    "LinearPattern target",
+                                ))
+                            }
                         }
                     } else {
                         let base = solid.clone();
@@ -1583,6 +1989,7 @@ mod step_brep {
                                     &copy,
                                     true,
                                     "LinearPattern union",
+                                    ctx,
                                 )?;
                             }
                         }
@@ -1659,6 +2066,7 @@ mod step_brep {
                                         *depth,
                                         *keyway_width,
                                         *keyway_depth,
+                                        ctx,
                                     )?;
                                 }
                             }
@@ -1672,10 +2080,17 @@ mod step_brep {
                                         &copy,
                                         true,
                                         "CircularPattern union",
+                                        ctx,
                                     )?;
                                 }
                             }
-                            _ => return Err(non_brep_err(&part.id, "CircularPattern target")),
+                            _ => {
+                                return Err(non_brep_err(
+                                    &part.id,
+                                    Some(&node_id_str),
+                                    "CircularPattern target",
+                                ))
+                            }
                         }
                     } else {
                         let base = solid.clone();
@@ -1687,30 +2102,49 @@ mod step_brep {
                                 &copy,
                                 true,
                                 "CircularPattern union",
+                                ctx,
                             )?;
                         }
                     }
                     current = Some(solid);
                 }
-                FeatureOp::ImportedMesh { .. } => return Err(non_brep_err(&part.id, "ImportedMesh")),
-                FeatureOp::SculptStroke { .. } => return Err(non_brep_err(&part.id, "SculptStroke")),
+                FeatureOp::ImportedMesh { .. } => {
+                    return Err(non_brep_err(&part.id, Some(&node_id_str), "ImportedMesh"))
+                }
+                FeatureOp::SculptStroke { .. } => {
+                    return Err(non_brep_err(&part.id, Some(&node_id_str), "SculptStroke"))
+                }
                 FeatureOp::SubdivideMesh { .. } => {
-                    return Err(non_brep_err(&part.id, "SubdivideMesh"))
+                    return Err(non_brep_err(&part.id, Some(&node_id_str), "SubdivideMesh"))
                 }
                 FeatureOp::BooleanDifferenceMesh { .. } => {
-                    return Err(non_brep_err(&part.id, "BooleanDifferenceMesh"))
+                    return Err(non_brep_err(
+                        &part.id,
+                        Some(&node_id_str),
+                        "BooleanDifferenceMesh",
+                    ))
                 }
                 FeatureOp::BooleanUnionMesh { .. } => {
-                    return Err(non_brep_err(&part.id, "BooleanUnionMesh"))
+                    return Err(non_brep_err(&part.id, Some(&node_id_str), "BooleanUnionMesh"))
                 }
                 FeatureOp::BooleanIntersectionMesh { .. } => {
-                    return Err(non_brep_err(&part.id, "BooleanIntersectionMesh"))
+                    return Err(non_brep_err(
+                        &part.id,
+                        Some(&node_id_str),
+                        "BooleanIntersectionMesh",
+                    ))
                 }
                 FeatureOp::CutHelicalGroove { .. } => {
-                    return Err(non_brep_err(&part.id, "CutHelicalGroove"))
+                    return Err(non_brep_err(
+                        &part.id,
+                        Some(&node_id_str),
+                        "CutHelicalGroove",
+                    ))
                 }
-                FeatureOp::Mirror { .. } => return Err(non_brep_err(&part.id, "Mirror")),
-                _ => return Err(non_brep_err(&part.id, &node.name)),
+                FeatureOp::Mirror { .. } => {
+                    return Err(non_brep_err(&part.id, Some(&node_id_str), "Mirror"))
+                }
+                _ => return Err(non_brep_err(&part.id, Some(&node_id_str), feat_type)),
             }
         }
 
@@ -2682,5 +3116,152 @@ mod tests {
         )
         .expect_err("invalid glb_unit must be rejected");
         assert!(err_glb_unit.to_string().contains("glb_unit"));
+    }
+
+    #[cfg(feature = "step-export")]
+    #[test]
+    fn test_export_step_tangent_coplanar_cylinder_box_chain_and_cut_hole() {
+        let mut state = EngineState::new().unwrap();
+        let mat = state
+            .materials
+            .get("steel_structural_aisi1020")
+            .unwrap()
+            .clone();
+        let mut part = Part::new("zf_tangent", "ZF Tangent Bracket", mat);
+        part.dag.add_feature(
+            FeatureOp::AddCylinder {
+                radius: 0.025,
+                height: 0.028,
+                segments: 64,
+                position: Some([0.0, 0.0, 0.014]),
+                rotation_deg: None,
+            },
+            Some("Cyl1".into()),
+        );
+        part.dag.add_feature(
+            FeatureOp::AddBox {
+                width: 0.066,
+                height: 0.050,
+                depth: 0.028,
+                position: Some([0.033, 0.0, 0.014]),
+                rotation_deg: None,
+            },
+            Some("Box1".into()),
+        );
+        part.dag.add_feature(
+            FeatureOp::AddCylinder {
+                radius: 0.025,
+                height: 0.076,
+                segments: 64,
+                position: Some([0.066, 0.0, 0.038]),
+                rotation_deg: None,
+            },
+            Some("Cyl2".into()),
+        );
+        part.dag.add_feature(
+            FeatureOp::ExtrudeSketch {
+                profile: vec![
+                    [-0.020, -0.020],
+                    [0.020, -0.020],
+                    [0.020, 0.020],
+                    [-0.020, 0.020],
+                ],
+                holes: vec![],
+                depth: 0.010,
+                plane: SketchPlane::Xy,
+                corner_fillet_radius: 0.004,
+                centered: false,
+                position: Some([0.0, 0.0, 0.025]),
+                rotation_deg: None,
+            },
+            Some("Flange".into()),
+        );
+        part.dag.add_feature(
+            FeatureOp::CutHole {
+                center: [0.0, 0.0, 0.014],
+                normal: [0.0, 0.0, 1.0],
+                radius: 0.010,
+                depth: 0.060,
+                keyway_width: None,
+                keyway_depth: None,
+            },
+            Some("Bore1".into()),
+        );
+        part.dag.add_feature(
+            FeatureOp::CutHole {
+                center: [0.066, 0.0, 0.038],
+                normal: [0.0, 0.0, 1.0],
+                radius: 0.012,
+                depth: 0.090,
+                keyway_width: None,
+                keyway_depth: None,
+            },
+            Some("Bore2".into()),
+        );
+        part.rebuild().expect("rebuild tangent bracket");
+        state.parts.insert(part.id.clone(), part);
+
+        let step_path = temp_out_path("zf_tangent.step");
+        let res = export_step(
+            &json!({
+                "part_id": "zf_tangent",
+                "filepath": step_path.to_string_lossy()
+            }),
+            &state,
+        )
+        .expect("export_step must succeed on tangent/coplanar cylinder+box+extrude+cut_hole chain");
+        assert_eq!(res["status"], "exported");
+        assert_eq!(res["format"], "STEP");
+        assert!(res["step_entities_count"].as_u64().unwrap() > 100);
+        let contents = std::fs::read_to_string(&step_path).unwrap();
+        assert!(contents.starts_with("ISO-10303-21;"));
+        assert!(contents.trim_end().ends_with("END-ISO-10303-21;"));
+        let _ = std::fs::remove_file(&step_path);
+    }
+
+    #[cfg(feature = "step-export")]
+    #[test]
+    fn test_export_step_disjoint_boolean_returns_structured_brep_boolean_error() {
+        let mut state = EngineState::new().unwrap();
+        let mat = state.materials.get("aluminum_6061_t6").unwrap().clone();
+        let mut part = Part::new("disjoint_1", "Disjoint", mat);
+        part.dag.add_feature(
+            FeatureOp::AddBox {
+                width: 0.02,
+                height: 0.02,
+                depth: 0.02,
+                position: Some([0.0, 0.0, 0.0]),
+                rotation_deg: None,
+            },
+            Some("BoxA".into()),
+        );
+        let feat_b_id = part.dag.add_feature(
+            FeatureOp::CutHole {
+                center: [0.0, 0.0, 0.0],
+                normal: [0.0, 0.0, 1.0],
+                radius: 0.05,
+                depth: 0.05,
+                keyway_width: None,
+                keyway_depth: None,
+            },
+            Some("OversizedCut".into()),
+        );
+        state.parts.insert(part.id.clone(), part);
+
+        let err = export_step(
+            &json!({
+                "part_id": "disjoint_1",
+                "filepath": temp_out_path("disjoint.step").to_string_lossy()
+            }),
+            &state,
+        )
+        .expect_err("full-subtraction CutHole must fail with structured BREP_BOOLEAN_ERROR");
+
+        let body = err.to_error_body();
+        assert_eq!(body.code, "BREP_BOOLEAN_ERROR");
+        assert_eq!(body.details["part_id"], "disjoint_1");
+        assert_eq!(body.details["feature_id"], feat_b_id.to_string());
+        assert_eq!(body.details["feature_type"], "CutHole");
+        assert!(body.hint.is_some());
     }
 }

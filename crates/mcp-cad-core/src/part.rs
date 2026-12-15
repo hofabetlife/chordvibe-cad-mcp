@@ -7,6 +7,17 @@ use crate::material::Material;
 use crate::tessellation::{TessellationQuality, TessellationSettings};
 use crate::topology::{BoundingBox, GeometryInspection, TriangleMesh};
 
+/// Bounded per-revision multi-quality tessellation cache (`(revision, settings, mesh)`).
+/// Ignored during serialization and `PartialEq` so structural equality across save/load is invariant.
+#[derive(Debug, Clone, Default)]
+pub struct TessellationLruCache(Vec<(u64, TessellationSettings, TriangleMesh)>);
+
+impl PartialEq for TessellationLruCache {
+    fn eq(&self, _other: &Self) -> bool {
+        true
+    }
+}
+
 /// A complete CAD part comprising identity, material, parametric DAG, and generated boundary mesh.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Part {
@@ -27,6 +38,9 @@ pub struct Part {
     /// Settings corresponding to cached_mesh.
     #[serde(default)]
     pub cached_settings: Option<TessellationSettings>,
+    /// Multi-quality cache keyed by `(revision, settings)` so switching coarse/medium/fine avoids re-evaluating the DAG.
+    #[serde(skip, default)]
+    pub tessellation_cache: TessellationLruCache,
     /// Indicates whether the part should be treated as fixed/static in physics simulations.
     #[serde(default)]
     pub is_fixed: bool,
@@ -46,6 +60,7 @@ impl Part {
             mesh: TriangleMesh::empty(),
             cached_mesh: None,
             cached_settings: None,
+            tessellation_cache: TessellationLruCache::default(),
             is_fixed: false,
             revision: 0,
         }
@@ -55,6 +70,22 @@ impl Part {
     #[inline]
     pub fn bump_revision(&mut self) {
         self.revision = self.revision.saturating_add(1);
+        let rev = self.revision;
+        self.tessellation_cache.0.retain(|(r, _, _)| *r == rev);
+    }
+
+    fn record_tessellation_cache(&mut self, settings: &TessellationSettings, mesh: TriangleMesh) {
+        const MAX_CACHED_QUALITIES: usize = 4;
+        let rev = self.revision;
+        self.tessellation_cache
+            .0
+            .retain(|(r, s, _)| *r == rev && s != settings);
+        if self.tessellation_cache.0.len() >= MAX_CACHED_QUALITIES {
+            self.tessellation_cache.0.remove(0);
+        }
+        self.tessellation_cache
+            .0
+            .push((rev, settings.clone(), mesh));
     }
 
     /// Ensures that if a part has a non-empty boundary mesh (`!self.mesh.vertices.is_empty()`)
@@ -79,16 +110,37 @@ impl Part {
     /// does not modify the part's parametric DAG or structural geometry.
     pub fn tessellate(&mut self, settings: &TessellationSettings) -> Result<&TriangleMesh, CadError> {
         self.ensure_imported_mesh_in_dag();
+        if let Some(ref cached) = self.cached_mesh {
+            if *cached != self.mesh {
+                self.invalidate_cache();
+            }
+        }
         if let (Some(ref cached), Some(ref s)) = (&self.cached_mesh, &self.cached_settings) {
             if s == settings && *cached == self.mesh {
                 return Ok(&self.mesh);
             }
         }
+        if let Some(pos) = self
+            .tessellation_cache
+            .0
+            .iter()
+            .position(|(rev, s, _)| *rev == self.revision && s == settings)
+        {
+            let (_, _, cached_hit) = self.tessellation_cache.0.remove(pos);
+            self.mesh = cached_hit.clone();
+            self.cached_mesh = Some(cached_hit.clone());
+            self.cached_settings = Some(settings.clone());
+            self.tessellation_cache
+                .0
+                .push((self.revision, settings.clone(), cached_hit));
+            return Ok(&self.mesh);
+        }
 
         let evaluated = self.dag.evaluate_with_settings(settings)?;
         self.mesh = evaluated.clone();
-        self.cached_mesh = Some(evaluated);
+        self.cached_mesh = Some(evaluated.clone());
         self.cached_settings = Some(settings.clone());
+        self.record_tessellation_cache(settings, evaluated);
         Ok(&self.mesh)
     }
 
@@ -105,9 +157,12 @@ impl Part {
         let settings = self.cached_settings.clone().unwrap_or_default();
         let evaluated = self.dag.evaluate_with_settings(&settings)?;
         self.mesh = evaluated.clone();
-        self.cached_mesh = Some(evaluated);
-        self.cached_settings = Some(settings);
+        self.cached_mesh = Some(evaluated.clone());
+        self.cached_settings = Some(settings.clone());
         self.revision = self.revision.saturating_add(1);
+        let rev = self.revision;
+        self.tessellation_cache.0.retain(|(r, _, _)| *r == rev);
+        self.record_tessellation_cache(&settings, evaluated);
         Ok(())
     }
 
@@ -115,6 +170,7 @@ impl Part {
     pub fn invalidate_cache(&mut self) {
         self.cached_mesh = None;
         self.cached_settings = None;
+        self.tessellation_cache.0.clear();
     }
 
     /// Runs the Cost-Based CAD Query Optimizer on this part's parametric FeatureTree (DAG).

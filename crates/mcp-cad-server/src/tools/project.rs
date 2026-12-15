@@ -495,6 +495,7 @@ pub fn apply_project_file(
             mesh: p_proj.mesh.unwrap_or_else(TriangleMesh::empty),
             cached_mesh: None,
             cached_settings: None,
+            tessellation_cache: Default::default(),
             is_fixed: p_proj.is_fixed,
             revision: saved_revision,
         };

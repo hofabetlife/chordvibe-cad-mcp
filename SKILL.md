@@ -1,7 +1,7 @@
 ---
 name: mcp-cad
 description: >-
-  Operational guide for AI agents using the MCP-CAD Engine server (63 tools):
+  Operational guide for AI agents using the MCP-CAD Engine server (65 tools):
   parametric 3D CAD (FeatureTree DAG, extrude_sketch, linear/circular/mirror
   patterns, fillet_edges/chamfer_edges/shell_part, manifold-rust CSG), assembly
   mating (mate_parts), mesh topology verification, named faces, single- &
@@ -40,7 +40,7 @@ description: >-
    - `run_fea_analysis` defaults to `accuracy_mode: "standard"` + `element_order: 2` (**TET10**). Passing `element_order: 1` (or `accuracy_mode: "fast"`, linear **TET4**) emits warning `TET4_SHEAR_LOCKING_RISK`. Supports single-part (`part_id`) and multi-part assembly FEA (`part_ids` + optional `tied_contacts`).
    - Any geometry or material edit (`add_feature_primitive`, `extrude_sketch`, `cut_hole`, `modify_feature`, `manage_feature`, `update_part`, `transform_part`, `mate_parts`, `fillet_edges`, `chamfer_edges`, `shell_part`, `boolean_*`, `sculpt_stroke`, `subdivide_mesh`) increments `part.revision` and marks prior FEA results `STALE`—re-run FEA. `tessellate_part` updates surface mesh density only and does **not** invalidate `revision` or FEA.
 7. **Tool profiles & Error recovery (`isError: true`)**:
-   - Server supports `--tool-profile <full|engineering|cad_basic>` (`full`: all 63 tools; `engineering`: 61 tools excluding `sculpt_stroke`/`subdivide_mesh`; `cad_basic`: 36 core modeling, assembly, validation, export, and project tools).
+   - Server supports `--tool-profile <full|engineering|cad_basic>` (`full`: all 65 tools; `engineering`: 62 tools excluding `sculpt_stroke`/`subdivide_mesh`/`remesh_mesh`; `cad_basic`: 36 core modeling, assembly, validation, export, and project tools).
    - On `isError: true`, `result.content[0].text` contains `{"error": {"code", "message", "param", "hint", "retryable", "details"}}`. Fix `error.param` using `error.hint` and `error.details` instead of retrying blindly.
 
 ---
@@ -196,11 +196,12 @@ Atomically creates verified watertight parts and coupled joints with rollback on
 - `coil_spring`: round-wire helical spring with engineering metrics (`C`, `Kw`, stiffness `k` in N/mm, solid height `Ls`, wire length `Lw`): `helix_radius` / `mean_diameter`, `wire_radius` / `wire_diameter`, `pitch`, `active_coils` / `free_length`, `is_right_hand`
 
 ### E. Organic Sculpting (Z-Sculpt & Dyntopo)
-Flow: `create_part` → `add_feature_primitive` (`sculpt_clay_sphere` | `sculpt_bust_blank`) → (optional) `subdivide_mesh` → `sculpt_stroke` (repeat as needed; use `manage_feature` to delete/suppress an errant stroke) → `validate_mesh` → `capture_viewport` (`layout: "multiview_2x2"`) → `export_stl` / `export_3mf` / `export_glb`.
-1. **Create clay blank**: `sculpt_clay_sphere` (`radius`, `subdivisions: 1..=6`, default 4) or `sculpt_bust_blank` (`scale`, `subdivisions: 1..=6`, default 4).
-2. **Global refinement (`subdivide_mesh`)**: 1-to-4 edge-midpoint watertight subdivision (`iterations: 1..=3`, `smooth_factor` Taubin volume-preserving smoothing in `[0.0, 1.0]`, default `0.12`).
-3. **Sculpt strokes (`sculpt_stroke`)**:
-   - Brushes: `"standard"`, `"clay_buildup"`, `"inflate"`, `"smooth"`, `"flatten"`, `"crease"`, `"move"`, `"snake_hook"`; `invert: true` carves (`ZSub`); `falloff: "smooth"|"linear"|"sharp"|"plateau"`.
+Flow: `create_part` → `add_feature_primitive` (`sculpt_clay_sphere` | `sculpt_bust_blank` | `curve_tube` / `hair_strand`) → (optional) `subdivide_mesh` / `remesh_mesh` → `raycast_surface` → `sculpt_stroke` (repeat as needed; use `manage_feature` to delete/suppress an errant stroke) → `validate_mesh` → `capture_viewport` (`layout: "multiview_2x2"`, optional `output_path`) → `export_stl` / `export_3mf` / `export_glb`.
+1. **Create clay blank**: `sculpt_clay_sphere` (`radius`, `subdivisions: 1..=6`, default 4), `sculpt_bust_blank` (`scale`, `subdivisions: 1..=6`, `include_shoulders` default `true`, Z-up face `-Y`), or `curve_tube` / `hair_strand` (`points`, `radius`/`radii`, `radius_end`, `profile_flatten`).
+2. **Global refinement & Voxel Remesh**: `subdivide_mesh` (1-to-4 edge-midpoint watertight subdivision, `iterations: 1..=3`, `smooth_factor`), `remesh_mesh` (Surface-Nets Voxel Remesher, `voxel_size`, `smooth_iterations`, `reproject_strength` — merges overlapping parts and eliminates slivers).
+3. **Surface query & Sculpt strokes (`raycast_surface`, `sculpt_stroke`)**:
+   - Query surface coordinates/normals before sculpting with `raycast_surface` (world `origin`/`direction`/`rays`, `closest_points`, or viewport `screen_points`/`pixels` with `camera_preset`/`camera_orbit`), or pass `project_to_surface: true` / `ray_direction: [dx,dy,dz]` directly to `sculpt_stroke`.
+   - Brushes: `"standard"`, `"clay_buildup"`, `"inflate"`, `"smooth"`, `"flatten"`, `"crease"`, `"pinch"`, `"move"` (`"grab"`), `"snake_hook"`; `invert: true` carves (`ZSub`); `falloff: "smooth"|"linear"|"sharp"|"plateau"`; `masks: [{type:"sphere"|"box", center|min|max, radius?, feather?, invert?}]`.
    - Symmetry: `symmetry_x`, `symmetry_y`, `symmetry_z`, `radial_count` (`1..=32`).
    - Dyntopo: `dyntopo_enabled: true` (default), `dyntopo_mode: "relative"|"constant"`, `dyntopo_detail_ratio` (default `0.22`) or `dyntopo_constant_detail` (`mm`, default `1.8`), `points: [{position, normal?, delta?}]`.
 ```json
@@ -220,7 +221,7 @@ Flow: `create_part` → `add_feature_primitive` (`sculpt_clay_sphere` | `sculpt_
 
 ## 4. 3D Primitives & Coordinate Bounds (`add_feature_primitive`)
 
-All 12 `primitive_type` options center at `[0, 0, 0]`. Pass `"position": [x, y, z]` (`mm`) and `"rotation_deg": [rx, ry, rz]` (Euler RPY `deg`) inside `params` (or top level).
+All 14 `primitive_type` options center at `[0, 0, 0]`. Pass `"position": [x, y, z]` (`mm`) and `"rotation_deg": [rx, ry, rz]` (Euler RPY `deg`) inside `params` (or top level).
 
 | `primitive_type` | `Z` Range | `XY` Cross-Section / Form | Required `params` | Optional `params` & Notes |
 |---|---|---|---|---|
@@ -235,7 +236,8 @@ All 12 `primitive_type` options center at `[0, 0, 0]`. Pass `"position": [x, y, 
 | `helix` | `[-height/2, +height/2]` | Circular wire (`wire_radius`) swept along `helix_radius` | `helix_radius` + `wire_radius` + any 2 of `pitch`, `height`, `turns` | `starts` (1), `is_right_hand` (`true`). Invariants: `wire_radius < helix_radius`, `pitch / starts > 2 * wire_radius`. Faces: `cap_bottom`, `cap_top`, `side`. |
 | `coil_spring` | `[-height/2, +height/2]` | Ergonomic alias for `helix` | Same as `helix` (`mean_diameter`/`wire_diameter`/`active_coils`/`free_length` aliases accepted) | Prefer `coil_spring` / `helix` or `apply_recipe("coil_spring")` instead of `cut_helical_groove`. |
 | `sculpt_clay_sphere` | `[-radius, +radius]` | Isotropic icosphere clay blank for sculpting | *(none; defaults `radius: 36 mm`, `subdivisions: 4`)* | `radius` / `diameter`, `subdivisions` (`1..=6`). |
-| `sculpt_bust_blank` | Scaled around `[0,0,0]` | Watertight head/bust clay blank for sculpting | *(none; defaults `scale: 36 mm`, `subdivisions: 4`)* | `scale` / `radius`, `subdivisions` (`1..=6`). |
+| `sculpt_bust_blank` | Z-up (`+Z` crown, `-Y` face) | Watertight Z-up head/bust clay blank for sculpting | *(none; defaults `scale: 36 mm`, `subdivisions: 4`, `include_shoulders: true`)* | `scale` / `radius`, `subdivisions` (`1..=6`), `include_shoulders` (`true` for neck+shoulders, `false` for head-only). |
+| `curve_tube` / `hair_strand` | Along spline `points` | Watertight Catmull-Rom swept tube / ribbon hair strand | `points` (`[[x,y,z], ...]`, `>=2`) | `radius` / `radii`, `radius_end`, `profile_flatten` (`0.15..=2.0`), `segments` (`6..=48`). |
 
 ---
 
@@ -279,7 +281,7 @@ Custom materials via `define_material`: required `id`, `young_modulus_gpa`, `poi
 
 ---
 
-## 7. Complete 63-Tool Index (Full Schemas in `tools/list`; filter via `--tool-profile`)
+## 7. Complete 65-Tool Index (Full Schemas in `tools/list`; filter via `--tool-profile`)
 
 - **Scene, Units & Projects (6)**: `get_scene_summary` (compact state/FEA/joints/requirements overview), `set_units` (`"mm"|"m"`), `clear_scene` (`clear_custom_materials`, `reset_units`), `save_project` (`schema_version: "1.0.0"`), `load_project` (transactional), `get_simulation_metrics_json` (full telemetry).
 - **Parts & Materials (6)**: `create_part` (`"ground"`/`"world"` forbidden), `list_parts`, `update_part` (swap `name`, `material`, `is_fixed` in 1 call), `clone_part` (deep copy + optional `translation`/`rotation_deg`/`copy_requirements`), `delete_part`, `define_material`.
@@ -288,8 +290,8 @@ Custom materials via `define_material`: required `id`, `young_modulus_gpa`, `poi
 - **Requirements Layer (2)**: `set_requirements` (`bbox_max`, `bbox_min`, `mass_max`, `mesh_valid`, `min_safety_factor`, `no_interference`, `mechanism_dof`; `auto_check: true`), `check_requirements` (`PASS|FAIL|STALE|NOT_AVAILABLE`).
 - **Kinematics & Dynamics (10)**: `create_joint` (`revolute|prismatic|spherical|fixed|gear`), `manage_joint` (`delete|modify`), `set_joint_motor` (`revolute`: `rad/s`, `N·m`; `prismatic`: `m/s`, `N`), `run_physics_simulation` (`duration_seconds`, `step_size_ms`, `gravity` Z-up default `[0,0,-9.81]`), `reset_physics_state` (resets poses/velocities/clock to $t=0$), `analyze_mechanism` (Grübler + Jacobian SVD `dof_numeric`), `check_interference`, `sweep_joint` (non-mutating loop solver), `check_gear_strength` (Lewis + Barth `Kv`, Hertz/AGMA/ISO 6336), `get_part_load_cases`.
 - **FEA & Coupled Dynamics (4)**: `run_fea_analysis` (`accuracy_mode: "standard"` + `element_order: 2` TET10 default; `1`/TET4 warns `TET4_SHEAR_LOCKING_RISK`; supports `part_ids` + `tied_contacts`, `convergence_study`), `run_fea_from_simulation` (3-2-1 inertial relief, default `element_order: 2`), `bake_coupled_simulation` (`action: "bake"|"status"|"cancel"`, `accuracy_level: "standard"|"high"|"ultra"`), `query_simulation_frame` (`include_mesh_fields`, `include_fragment_meshes`).
-- **Organic Sculpting (2)**: `sculpt_stroke` (`standard|clay_buildup|inflate|smooth|flatten|crease|move|snake_hook`, symmetry XYZ/radial, `dyntopo_enabled`), `subdivide_mesh` (1-to-4 watertight subdivision + Taubin smoothing).
-- **Visualization & CAD/Mesh I/O (8)**: `capture_viewport` (`camera_preset` 6 views + `isometric`, `camera_orbit`, `camera_eye`/`camera_target`, `layout: "single"|"multiview_2x2"`, `clip_plane`, `show_annotations`, `debug_mode`), `get_fea_heatmap_image` (same camera/layout/clip options + von Mises stress scale), `open_preview_window`, `export_stl` (`stl_unit: "mm"|"m"`, default `"mm"`, blocked if invalid mesh), `import_stl` (`stl_unit: "mm"|"m"|"auto"`, default `"mm"`), `export_step` (ISO 10303-21 AP214 B-Rep in `mm`), `export_3mf` (3MF container in `mm` with part names & material colors), `export_glb` (binary glTF 2.0 with PBR materials, `glb_unit: "m"|"mm"`).
+- **Organic Sculpting (4)**: `sculpt_stroke` (`standard|clay_buildup|inflate|smooth|flatten|crease|pinch|move|grab|snake_hook`, symmetry XYZ/radial, `dyntopo_enabled`, `project_to_surface`, `ray_direction`, `masks`), `subdivide_mesh` (1-to-4 watertight subdivision + Taubin smoothing), `remesh_mesh` (Surface-Nets Voxel Remesher), `raycast_surface` (world rays, closest points, viewport screen UV/pixel hits).
+- **Visualization & CAD/Mesh I/O (8)**: `capture_viewport` (`camera_preset` 6 views + `isometric`, `camera_orbit`, `camera_eye`/`camera_target`, `layout: "single"|"multiview_2x2"`, `clip_plane`, `show_annotations`, `debug_mode`; `output_path` is restricted to the workspace root or `MCP_CAD_ALLOWED_OUTPUT_DIRS`, omit `output_path` for inline Base64 PNG), `get_fea_heatmap_image` (same camera/layout/clip options + von Mises stress scale), `open_preview_window`, `export_stl` (`stl_unit: "mm"|"m"`, default `"mm"`, blocked if invalid mesh), `import_stl` (`stl_unit: "mm"|"m"|"auto"`, default `"mm"`), `export_step` (ISO 10303-21 AP214 B-Rep in `mm`; supports analytical primitives, `extrude_sketch`, `cut_hole`, `linear_pattern`/`circular_pattern`, `transform_part` — mesh ops like `boolean_difference` require `export_stl`/`export_3mf`), `export_3mf` (3MF container in `mm` with part names & material colors), `export_glb` (binary glTF 2.0 with PBR materials, `glb_unit: "m"|"mm"`).
 
 ---
 
@@ -301,6 +303,8 @@ Custom materials via `define_material`: required `id`, `young_modulus_gpa`, `poi
 - **Gravity axis**: `PhysicsWorld` is **Z-up** (`[0.0, 0.0, -9.81] m/s²`), matching CAD coordinates. Pass `gravity` to `run_physics_simulation` only when intentionally overriding it.
 - **TET4 shear locking**: Leave `element_order` at its default (`2` / TET10) and `accuracy_mode: "standard"` for bending/thin parts; setting `element_order: 1` triggers `TET4_SHEAR_LOCKING_RISK`.
 - **FEA visualization**: `capture_viewport` has no stress mode; always use `get_fea_heatmap_image`.
+- **Workspace output paths (`output_path`, `filepath`)**: File outputs are confined to the workspace root (`MCP_CAD_WORKSPACE_ROOT` / project root) unless extra directories are explicitly opted in via `MCP_CAD_ALLOWED_OUTPUT_DIRS`. For `capture_viewport`, omit `output_path` to receive inline Base64 PNG instead of writing to disk.
+- **`export_step` analytical B-Rep scope**: `export_step` evaluates analytical primitives, `extrude_sketch`, `cut_hole`, patterns, and transforms. Prefer unified `extrude_sketch` profiles for complex 2D contours with tangent arcs, and avoid mesh-snapshot ops (`boolean_difference`, `fillet_edges`, `sculpt_stroke`) when STEP export is required (or use `export_3mf` / `export_stl`).
 - **1-frame simulations or premature cancellation in `bake_coupled_simulation`**: Never run simulations 1 frame at a time in a loop; always set the full multi-frame `duration_s` / `duration_seconds` in one call. For `bake_coupled_simulation`, start with `"accuracy_level": "standard"` and `"wait_timeout_ms": 30000` (do not cancel when `frames_cached: 1, step_count: 0` — Frame 0 is the initial $t=0$ state while step 1 solves).
 
 ### Error Codes (`result.isError: true`)
@@ -310,6 +314,7 @@ Custom materials via `define_material`: required `id`, `young_modulus_gpa`, `poi
 | `UNKNOWN_MATERIAL` | Unregistered material | Pick from §6 (`error.details.builtin_materials`) or call `define_material`. |
 | `FACE_NOT_FOUND` / `AMBIGUOUS_FACE_SELECTOR` | Bad or non-unique face selector | Call `query_part_geometry` or use `name`/`face_id` from `error.details.available_faces`. |
 | `MESH_INVALID` | Topology/manifold failure | Call `validate_mesh`, fix overlaps/thin walls, or simplify via `revolve` / `optimize_feature_tree`. |
+| `BREP_BOOLEAN_ERROR` | B-Rep boolean failed during `export_step` | Inspect `error.details.feature_id`/`feature_type`; rebuild contour with `extrude_sketch`, ensure overlap, or use `export_3mf`/`export_stl`. |
 | `FEA_UNCONSTRAINED` / `FEA_NO_LOADS` / `FEA_NO_BOUNDARY_NODES` | Missing BCs/loads or empty node match | Bind `fixed`/`loads` to faces from `query_part_geometry`; raise `mesh_density` to `"medium"`/`"fine"` on thin parts. |
 | `CSG_BOOLEAN_ERROR` | Degenerate coplanar boolean contact | Offset tool `0.5–1 mm` past surface (use `cut_hole` with `"through": true` for bores). |
 | `INVALID_JOINT_CONFIGURATION` | Zero axis, `min > max`, or motor on non-1-DOF joint | Supply non-zero `axis`; attach `set_joint_motor` only to `revolute` or `prismatic`. |

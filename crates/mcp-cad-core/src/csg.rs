@@ -780,51 +780,169 @@ fn min_triangle_angle_rad(p0: Vector3<f64>, p1: Vector3<f64>, p2: Vector3<f64>) 
     max_cos.acos()
 }
 
-fn has_t_junction_on_segment(
-    pa: Vector3<f64>,
-    pb: Vector3<f64>,
-    ignore: &[u32],
-    active_verts: &[u32],
-    canon_pos: &[Vector3<f64>],
-    t_eps: f64,
-    t_eps_sq: f64,
-) -> bool {
-    let ab = pb - pa;
-    let ab_len_sq = ab.norm_squared();
-    if ab_len_sq <= 1e-24 {
-        return true;
-    }
-    let min_x = pa.x.min(pb.x) - t_eps;
-    let max_x = pa.x.max(pb.x) + t_eps;
-    let min_y = pa.y.min(pb.y) - t_eps;
-    let max_y = pa.y.max(pb.y) + t_eps;
-    let min_z = pa.z.min(pb.z) - t_eps;
-    let max_z = pa.z.max(pb.z) + t_eps;
+struct SpatialVertGrid {
+    cell_size: f64,
+    inv_cell: f64,
+    cells: HashMap<(i32, i32, i32), Vec<u32>>,
+}
 
-    for &v in active_verts {
-        if ignore.contains(&v) {
-            continue;
+impl SpatialVertGrid {
+    #[inline]
+    fn cell_coord(p: Vector3<f64>, inv_cell: f64) -> (i32, i32, i32) {
+        (
+            (p.x * inv_cell).floor().clamp(-1.0e8, 1.0e8) as i32,
+            (p.y * inv_cell).floor().clamp(-1.0e8, 1.0e8) as i32,
+            (p.z * inv_cell).floor().clamp(-1.0e8, 1.0e8) as i32,
+        )
+    }
+
+    fn new(
+        active_verts: &[u32],
+        canon_pos: &[Vector3<f64>],
+        diag: f64,
+        t_eps: f64,
+    ) -> Self {
+        let n_axis = (active_verts.len() as f64).cbrt().clamp(8.0, 48.0);
+        let cell_size = (diag / n_axis).max(t_eps * 4.0).max(1e-9);
+        let inv_cell = 1.0 / cell_size;
+        let mut cells: HashMap<(i32, i32, i32), Vec<u32>> =
+            HashMap::with_capacity(active_verts.len().min(32768));
+        for &v in active_verts {
+            let key = Self::cell_coord(canon_pos[v as usize], inv_cell);
+            cells.entry(key).or_default().push(v);
         }
-        let p = canon_pos[v as usize];
-        if p.x < min_x
-            || p.x > max_x
-            || p.y < min_y
-            || p.y > max_y
-            || p.z < min_z
-            || p.z > max_z
-        {
-            continue;
+        Self {
+            cell_size,
+            inv_cell,
+            cells,
         }
-        let ap = p - pa;
-        let t = ap.dot(&ab) / ab_len_sq;
-        if t > 0.04 && t < 0.96 {
-            let perp_sq = (ap - ab * t).norm_squared();
-            if perp_sq < t_eps_sq {
-                return true;
+    }
+
+    #[inline]
+    fn remove_vertex(&mut self, v: u32, pos: Vector3<f64>) {
+        let key = Self::cell_coord(pos, self.inv_cell);
+        if let Some(bucket) = self.cells.get_mut(&key) {
+            if let Some(idx) = bucket.iter().position(|&x| x == v) {
+                bucket.swap_remove(idx);
             }
         }
     }
-    false
+
+    #[inline]
+    fn update_vertex(&mut self, v: u32, old_pos: Vector3<f64>, new_pos: Vector3<f64>) {
+        let old_key = Self::cell_coord(old_pos, self.inv_cell);
+        let new_key = Self::cell_coord(new_pos, self.inv_cell);
+        if old_key != new_key {
+            if let Some(bucket) = self.cells.get_mut(&old_key) {
+                if let Some(idx) = bucket.iter().position(|&x| x == v) {
+                    bucket.swap_remove(idx);
+                }
+            }
+            self.cells.entry(new_key).or_default().push(v);
+        }
+    }
+
+    fn has_t_junction_on_segment(
+        &self,
+        pa: Vector3<f64>,
+        pb: Vector3<f64>,
+        ignore: &[u32],
+        canon_pos: &[Vector3<f64>],
+        t_eps: f64,
+        t_eps_sq: f64,
+    ) -> bool {
+        let ab = pb - pa;
+        let ab_len_sq = ab.norm_squared();
+        if ab_len_sq <= 1e-24 {
+            return true;
+        }
+        let min_x = pa.x.min(pb.x) - t_eps;
+        let max_x = pa.x.max(pb.x) + t_eps;
+        let min_y = pa.y.min(pb.y) - t_eps;
+        let max_y = pa.y.max(pb.y) + t_eps;
+        let min_z = pa.z.min(pb.z) - t_eps;
+        let max_z = pa.z.max(pb.z) + t_eps;
+
+        let (ix0, iy0, iz0) = Self::cell_coord(Vector3::new(min_x, min_y, min_z), self.inv_cell);
+        let (ix1, iy1, iz1) = Self::cell_coord(Vector3::new(max_x, max_y, max_z), self.inv_cell);
+
+        let check_bucket = |bucket: &[u32]| -> bool {
+            for &v in bucket {
+                if ignore.contains(&v) {
+                    continue;
+                }
+                let p = canon_pos[v as usize];
+                if p.x < min_x
+                    || p.x > max_x
+                    || p.y < min_y
+                    || p.y > max_y
+                    || p.z < min_z
+                    || p.z > max_z
+                {
+                    continue;
+                }
+                let ap = p - pa;
+                let t = ap.dot(&ab) / ab_len_sq;
+                if t > 0.04 && t < 0.96 {
+                    let perp_sq = (ap - ab * t).norm_squared();
+                    if perp_sq < t_eps_sq {
+                        return true;
+                    }
+                }
+            }
+            false
+        };
+
+        let box_cells = (i64::from(ix1) - i64::from(ix0) + 1).max(1)
+            * (i64::from(iy1) - i64::from(iy0) + 1).max(1)
+            * (i64::from(iz1) - i64::from(iz0) + 1).max(1);
+
+        if box_cells <= 64 {
+            for ix in ix0..=ix1 {
+                for iy in iy0..=iy1 {
+                    for iz in iz0..=iz1 {
+                        if let Some(bucket) = self.cells.get(&(ix, iy, iz)) {
+                            if check_bucket(bucket) {
+                                return true;
+                            }
+                        }
+                    }
+                }
+            }
+            return false;
+        }
+
+        // Long diagonal segment: march in <= 0.5*cell_size steps and visit only the 3x3x3
+        // neighborhood along the line (guaranteed to cover all points within t_eps <= 0.25*cell_size).
+        let steps = (ab_len_sq.sqrt() / (0.5 * self.cell_size))
+            .ceil()
+            .clamp(1.0, 2048.0) as usize;
+        let mut prev_cq: Option<(i32, i32, i32)> = None;
+        let mut visited: HashSet<(i32, i32, i32)> = HashSet::with_capacity(steps * 12);
+        for k in 0..=steps {
+            let s = (k as f64) / (steps as f64);
+            let q = pa + ab * s;
+            let cq = Self::cell_coord(q, self.inv_cell);
+            if prev_cq == Some(cq) {
+                continue;
+            }
+            prev_cq = Some(cq);
+            for ix in (cq.0 - 1).max(ix0)..=(cq.0 + 1).min(ix1) {
+                for iy in (cq.1 - 1).max(iy0)..=(cq.1 + 1).min(iy1) {
+                    for iz in (cq.2 - 1).max(iz0)..=(cq.2 + 1).min(iz1) {
+                        if visited.insert((ix, iy, iz)) {
+                            if let Some(bucket) = self.cells.get(&(ix, iy, iz)) {
+                                if check_bucket(bucket) {
+                                    return true;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        false
+    }
 }
 
 fn collect_active_verts(tris: &[([u32; 3], Vector3<f64>, u32)]) -> Vec<u32> {
@@ -912,6 +1030,7 @@ fn smooth_coplanar_interior_vertices(
     let t_eps = (diag * 1.2e-4).max(1.2e-7);
     let t_eps_sq = t_eps * t_eps;
     let active_verts = collect_active_verts(tris);
+    let mut vert_grid = SpatialVertGrid::new(&active_verts, canon_pos, diag, t_eps);
 
     let mut vert_tris: HashMap<u32, Vec<usize>> = HashMap::new();
     let mut edge_count: HashMap<(u32, u32), u8> = HashMap::with_capacity(n_tris * 2);
@@ -1043,11 +1162,10 @@ fn smooth_coplanar_interior_vertices(
                 let mut ok = true;
                 for &u in lk_v {
                     let pu = canon_pos[u as usize];
-                    if has_t_junction_on_segment(
+                    if vert_grid.has_t_junction_on_segment(
                         cand_proj,
                         pu,
                         &[v, u],
-                        &active_verts,
                         canon_pos,
                         t_eps,
                         t_eps_sq,
@@ -1063,6 +1181,7 @@ fn smooth_coplanar_interior_vertices(
             }
 
             if best_ang > cur_min_ang + 2e-4 {
+                vert_grid.update_vertex(v, cur_pos, best_pos);
                 canon_pos[v as usize] = best_pos;
                 moved_any = true;
             }
@@ -1088,6 +1207,7 @@ fn optimize_coplanar_delaunay_edges(
     let t_eps = (diag * 1.2e-4).max(1.2e-7);
     let t_eps_sq = t_eps * t_eps;
     let active_verts = collect_active_verts(tris);
+    let vert_grid = SpatialVertGrid::new(&active_verts, canon_pos, diag, t_eps);
 
     for _pass in 0..8 {
         let mut flipped_in_pass = 0usize;
@@ -1172,11 +1292,10 @@ fn optimize_coplanar_delaunay_edges(
                 };
 
                 if (min_after > min_before + 1e-4 || is_delaunay_flip)
-                    && !has_t_junction_on_segment(
+                    && !vert_grid.has_t_junction_on_segment(
                         pw,
                         px,
                         &[u, v, w, x],
-                        &active_verts,
                         canon_pos,
                         t_eps,
                         t_eps_sq,
@@ -1209,7 +1328,7 @@ fn ear_clip_planar_ring_maxmin(
     face_id: u32,
     canon_pos: &[Vector3<f64>],
     forbidden_undirected_edges: &HashSet<(u32, u32)>,
-    active_verts: &[u32],
+    vert_grid: &SpatialVertGrid,
     ignore_verts: &[u32],
     t_eps: f64,
     t_eps_sq: f64,
@@ -1270,11 +1389,10 @@ fn ear_clip_planar_ring_maxmin(
                 continue;
             }
 
-            if has_t_junction_on_segment(
+            if vert_grid.has_t_junction_on_segment(
                 p_prev,
                 p_next,
                 ignore_verts,
-                active_verts,
                 canon_pos,
                 t_eps,
                 t_eps_sq,
@@ -1317,7 +1435,7 @@ fn try_remove_vertex_ear_clip(
     tris: &[EarClippedTriangle],
     canon_pos: &[Vector3<f64>],
     edge_tris_map: &HashMap<(u32, u32), Vec<usize>>,
-    active_verts: &[u32],
+    vert_grid: &SpatialVertGrid,
     min_before: f64,
     sliver_count_before: usize,
     sliver_rad: f64,
@@ -1398,7 +1516,7 @@ fn try_remove_vertex_ear_clip(
             fid0,
             canon_pos,
             &forbidden_edges,
-            active_verts,
+            vert_grid,
             &ignore_verts,
             t_eps,
             t_eps_sq,
@@ -1528,11 +1646,10 @@ fn try_remove_vertex_ear_clip(
     if forbidden_edges.contains(&crease_key) {
         return None;
     }
-    if has_t_junction_on_segment(
+    if vert_grid.has_t_junction_on_segment(
         p_start,
         p_end,
         &[v, u_start, u_end],
-        active_verts,
         canon_pos,
         t_eps,
         t_eps_sq,
@@ -1546,7 +1663,7 @@ fn try_remove_vertex_ear_clip(
         fid0,
         canon_pos,
         &forbidden_edges,
-        active_verts,
+        vert_grid,
         &ignore_verts,
         t_eps,
         t_eps_sq,
@@ -1557,7 +1674,7 @@ fn try_remove_vertex_ear_clip(
         fid2,
         canon_pos,
         &forbidden_edges,
-        active_verts,
+        vert_grid,
         &ignore_verts,
         t_eps,
         t_eps_sq,
@@ -1610,7 +1727,7 @@ fn collapse_redundant_and_sliver_vertices(
         if n_tris < 4 {
             break;
         }
-        if outer >= 3 && !has_sliver_above_budget(tris, canon_pos) {
+        if outer >= 1 && !has_sliver_above_budget(tris, canon_pos) {
             break;
         }
 
@@ -1640,11 +1757,8 @@ fn collapse_redundant_and_sliver_vertices(
             nbrs.dedup();
         }
 
-        let active_verts: Vec<u32> = {
-            let mut v: Vec<u32> = vert_tris.keys().copied().collect();
-            v.sort_unstable();
-            v
-        };
+        let active_verts = collect_active_verts(tris);
+        let mut vert_grid = SpatialVertGrid::new(&active_verts, canon_pos, diag, t_eps);
 
         // Sort candidate vertices so those incident to the smallest angles are tried first
         let mut candidates: Vec<(f64, u32)> = Vec::with_capacity(active_verts.len());
@@ -1723,13 +1837,14 @@ fn collapse_redundant_and_sliver_vertices(
                 tris,
                 canon_pos,
                 &edge_tris_map,
-                &active_verts,
+                &vert_grid,
                 min_before,
                 sliver_count_before,
                 sliver_rad,
                 t_eps,
                 t_eps_sq,
             ) {
+                vert_grid.remove_vertex(v, pv);
                 locked_verts.insert(v);
                 for &w in lk_v {
                     locked_verts.insert(w);
@@ -1850,11 +1965,10 @@ fn collapse_redundant_and_sliver_vertices(
                         continue;
                     }
                     let pw = canon_pos[w as usize];
-                    if has_t_junction_on_segment(
+                    if vert_grid.has_t_junction_on_segment(
                         pu,
                         pw,
                         &[v, u, w],
-                        &active_verts,
                         canon_pos,
                         t_eps,
                         t_eps_sq,
@@ -1873,6 +1987,7 @@ fn collapse_redundant_and_sliver_vertices(
             }
 
             if let Some((u, _)) = best_target {
+                vert_grid.remove_vertex(v, pv);
                 locked_verts.insert(v);
                 locked_verts.insert(u);
                 for &w in lk_v {
@@ -1961,6 +2076,7 @@ fn refine_coplanar_sliver_fans_and_edges(
         };
 
         let active_verts = collect_active_verts(tris);
+        let vert_grid = SpatialVertGrid::new(&active_verts, canon_pos, diag, t_eps);
         let mut modified = false;
 
         // 1. Try Coplanar Apex-Fan Steiner Hub Insertion around the narrowest vertex of seed_idx
@@ -1981,11 +2097,6 @@ fn refine_coplanar_sliver_fans_and_edges(
         }
         let c_apex = seed_tri[apex_local];
         let p_c = canon_pos[c_apex as usize];
-        let plane_verts: Vec<u32> = active_verts
-            .iter()
-            .copied()
-            .filter(|&av| (canon_pos[av as usize] - p_c).dot(&seed_n).abs() <= t_eps * 2.5)
-            .collect();
 
         let mut fan_candidates: Vec<(usize, u32, u32)> = Vec::new();
         for (ti, &(t, nt, fid_t)) in tris.iter().enumerate() {
@@ -2107,11 +2218,10 @@ fn refine_coplanar_sliver_fans_and_edges(
 
                                 for &va in &loop_v {
                                     let pa = canon_pos[va as usize];
-                                    if has_t_junction_on_segment(
+                                    if vert_grid.has_t_junction_on_segment(
                                         s_pt,
                                         pa,
                                         &loop_v,
-                                        &plane_verts,
                                         canon_pos,
                                         t_eps,
                                         t_eps_sq,
@@ -2223,20 +2333,18 @@ fn refine_coplanar_sliver_fans_and_edges(
                 let a4 = min_triangle_angle_rad(pm, pu, px);
                 let new_min = a1.min(a2).min(a3).min(a4);
                 if new_min > old_pair_min + 2e-3
-                    && !has_t_junction_on_segment(
+                    && !vert_grid.has_t_junction_on_segment(
                         pm,
                         pw,
                         &[u, v, w, x],
-                        &active_verts,
                         canon_pos,
                         t_eps,
                         t_eps_sq,
                     )
-                    && !has_t_junction_on_segment(
+                    && !vert_grid.has_t_junction_on_segment(
                         pm,
                         px,
                         &[u, v, w, x],
-                        &active_verts,
                         canon_pos,
                         t_eps,
                         t_eps_sq,

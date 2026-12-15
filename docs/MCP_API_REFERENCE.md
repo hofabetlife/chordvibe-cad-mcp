@@ -1,6 +1,6 @@
 # MCP-CAD Server: Справочник инструментов API
 
-> Автогенерировано из `mcp-cad-server --dump-api-docs`. Всего инструментов: **63**.
+> Автогенерировано из `mcp-cad-server --dump-api-docs`. Всего инструментов: **65**.
 
 ### 1. `create_part`
 
@@ -83,6 +83,7 @@ Adds centered [-height/2, +height/2] primitive (auto csg_union; cone supports ra
 | `params.hub_bore_diameter` | `number` | Нет | mm |
 | `params.hub_diameter` | `number` | Нет | mm |
 | `params.hub_length` | `number` | Нет | mm |
+| `params.include_shoulders` | `boolean` | Нет |  |
 | `params.inner_radius` | `number` | Нет | mm |
 | `params.is_right_hand` | `boolean` | Нет |  |
 | `params.keyway_depth` | `number` | Нет | mm |
@@ -91,11 +92,15 @@ Adds centered [-height/2, +height/2] primitive (auto csg_union; cone supports ra
 | `params.offset_et` | `number` | Нет | mm |
 | `params.pcd_diameter` | `number` | Нет | mm |
 | `params.pitch` | `number` | Нет | mm |
+| `params.points` | `array` | Нет | mm |
 | `params.position` | `array` | Нет | mm |
 | `params.pressure_angle_deg` | `number` | Нет | deg |
 | `params.profile` | `array` | Нет | mm |
+| `params.profile_flatten` | `number` | Нет | mm |
+| `params.radii` | `array` | Нет | mm |
 | `params.radius` | `number` | Нет | mm |
 | `params.radius_bottom` | `number` | Нет | mm |
+| `params.radius_end` | `number` | Нет | mm |
 | `params.radius_top` | `number` | Нет | mm |
 | `params.rim_diameter` | `number` | Нет | mm |
 | `params.rim_width` | `number` | Нет | mm |
@@ -379,7 +384,7 @@ Renders an offscreen 3D view of the part colo.... Units: mm|m. Common errors: IN
 
 ### 15. `capture_viewport`
 
-Captures an offscreen 3D render of the curren.... Units: mm|m. Common errors: INVALID. Next step: validate_mesh. Example: {}.
+Captures offscreen PNG/Base64 viewport (output_path restricted to workspace root or MCP_CAD_ALLOWED_OUTPUT_DIRS; omit for Base64). Units: px (1..=4096). Common errors: PART_NOT_FOUND, INVALID_ARGUMENT, VIEWER_EMPTY_MESH. Next step: export_stl. Example: {}.
 
 #### Входные параметры
 
@@ -395,8 +400,10 @@ Captures an offscreen 3D render of the curren.... Units: mm|m. Common errors: IN
 | `clip_plane` | `any` | Нет |  |
 | `debug_mode` | `string` | Нет |  |
 | `height` | `integer` | Нет | px |
+| `include_base64` | `boolean` | Нет |  |
 | `layout` | `string` | Нет |  |
 | `length_unit` | `string` | Нет |  |
+| `output_path` | `string` | Нет | Optional PNG output path confined to workspace root (or `MCP_CAD_ALLOWED_OUTPUT_DIRS`); when set, `include_base64` defaults to false |
 | `part_id` | `string` | Нет |  |
 | `show_annotations` | `boolean` | Нет |  |
 | `width` | `integer` | Нет | px |
@@ -421,7 +428,7 @@ Exports a CAD part's surface mesh to an STL f.... Units: mm|m. Common errors: IN
 | `binary` | `boolean` | Нет |  |
 | `chord_tolerance` | `number` | Нет | mm |
 | `file_path` | `string` | Нет |  |
-| `filepath` | `string` | Да |  |
+| `filepath` | `string` | Да | Destination path within workspace sandbox (or `MCP_CAD_ALLOWED_OUTPUT_DIRS`) |
 | `length_unit` | `string` | Нет |  |
 | `max_edge_length` | `number` | Нет | mm |
 | `part_id` | `string` | Да |  |
@@ -719,12 +726,13 @@ Sets the active linear length unit ('mm' or '.... Units: mm|m. Common errors: IN
 
 ### 30. `save_project`
 
-Saves the complete CAD engine state (parts wi.... Units: mm|m. Common errors: INVALID. Next step: validate_mesh. Example: {}.
+Saves the complete CAD/CAE engine state (part.... Units: mm|m. Common errors: INVALID. Next step: validate_mesh. Example: {}.
 
 #### Входные параметры
 
 | Параметр | Тип | Обязателен | Описание |
 |---|---|---|---|
+| `include_simulation_data` | `boolean` | Нет |  |
 | `path` | `string` | Да |  |
 | `project_name` | `string` | Нет |  |
 
@@ -738,7 +746,7 @@ Saves the complete CAD engine state (parts wi.... Units: mm|m. Common errors: IN
 
 ### 31. `load_project`
 
-Atomically loads a CAD project from a version.... Units: mm|m. Common errors: INVALID. Next step: validate_mesh. Example: {}.
+Atomically loads a CAD/CAE project from a ver.... Units: mm|m. Common errors: INVALID. Next step: validate_mesh. Example: {}.
 
 #### Входные параметры
 
@@ -1124,10 +1132,13 @@ Applies an organic digital sculpting brush st.... Units: mm|m. Common errors: IN
 | `falloff` | `string` | Нет |  |
 | `invert` | `boolean` | Нет |  |
 | `length_unit` | `string` | Нет |  |
+| `masks` | `array` | Нет |  |
 | `part_id` | `string` | Да |  |
 | `points` | `array` | Нет |  |
+| `project_to_surface` | `boolean` | Нет |  |
 | `radial_count` | `integer` | Нет | mm |
 | `radius` | `number` | Нет | mm |
+| `ray_direction` | `array` | Нет | mm |
 | `strength` | `number` | Нет | dimensionless |
 | `symmetry_x` | `boolean` | Нет |  |
 | `symmetry_y` | `boolean` | Нет |  |
@@ -1162,7 +1173,61 @@ Applies global watertight 1-to-4 edge-midpoin.... Units: mm|m. Common errors: IN
 
 ---
 
-### 46. `manage_feature`
+### 46. `raycast_surface`
+
+Queries exact 3D surface positions and normal.... Units: mm|m. Common errors: INVALID. Next step: validate_mesh. Example: {}.
+
+#### Входные параметры
+
+| Параметр | Тип | Обязателен | Описание |
+|---|---|---|---|
+| `all_hits` | `boolean` | Нет |  |
+| `camera_orbit` | `object` | Нет |  |
+| `camera_preset` | `string` | Нет |  |
+| `closest_points` | `array` | Нет | mm |
+| `direction` | `array` | Нет | mm |
+| `height` | `integer` | Нет | mm |
+| `length_unit` | `string` | Нет |  |
+| `max_distance` | `number` | Нет | mm |
+| `origin` | `array` | Нет | mm |
+| `part_id` | `string` | Да |  |
+| `pixels` | `array` | Нет | mm |
+| `point` | `array` | Нет | mm |
+| `rays` | `array` | Нет |  |
+| `screen_points` | `array` | Нет | mm |
+| `width` | `integer` | Нет | mm |
+
+#### Пример запроса
+
+```json
+{"name": "raycast_surface", "arguments": {}}
+```
+
+---
+
+### 47. `remesh_mesh`
+
+Watertight Surface-Nets Voxel Remesher that m.... Units: mm|m. Common errors: INVALID. Next step: validate_mesh. Example: {}.
+
+#### Входные параметры
+
+| Параметр | Тип | Обязателен | Описание |
+|---|---|---|---|
+| `length_unit` | `string` | Нет |  |
+| `part_id` | `string` | Да |  |
+| `reproject_strength` | `number` | Нет | mm |
+| `smooth_iterations` | `integer` | Нет | dimensionless |
+| `voxel_size` | `number` | Нет | mm |
+
+#### Пример запроса
+
+```json
+{"name": "remesh_mesh", "arguments": {}}
+```
+
+---
+
+### 48. `manage_feature`
 
 Deletes, suppresses, or unsuppresses a node i.... Units: mm|m. Common errors: INVALID. Next step: validate_mesh. Example: {}.
 
@@ -1183,7 +1248,7 @@ Deletes, suppresses, or unsuppresses a node i.... Units: mm|m. Common errors: IN
 
 ---
 
-### 47. `update_part`
+### 49. `update_part`
 
 Updates a part's name, engineering material (.... Units: mm|m. Common errors: INVALID. Next step: validate_mesh. Example: {}.
 
@@ -1204,7 +1269,7 @@ Updates a part's name, engineering material (.... Units: mm|m. Common errors: IN
 
 ---
 
-### 48. `clone_part`
+### 50. `clone_part`
 
 Deeply clones an existing part (DAG, material.... Units: mm|m. Common errors: INVALID. Next step: validate_mesh. Example: {}.
 
@@ -1229,7 +1294,7 @@ Deeply clones an existing part (DAG, material.... Units: mm|m. Common errors: IN
 
 ---
 
-### 49. `manage_joint`
+### 51. `manage_joint`
 
 Deletes or modifies parameters (anchors, axes.... Units: mm|m. Common errors: INVALID. Next step: validate_mesh. Example: {}.
 
@@ -1250,7 +1315,7 @@ Deletes or modifies parameters (anchors, axes.... Units: mm|m. Common errors: IN
 
 ---
 
-### 50. `reset_physics_state`
+### 52. `reset_physics_state`
 
 Resets physics body poses, velocities, solver.... Units: mm|m. Common errors: INVALID. Next step: validate_mesh. Example: {}.
 
@@ -1267,7 +1332,7 @@ Resets physics body poses, velocities, solver.... Units: mm|m. Common errors: IN
 
 ---
 
-### 51. `clear_scene`
+### 53. `clear_scene`
 
 Clears all parts, joints, FEA results, couple.... Units: mm|m. Common errors: INVALID. Next step: validate_mesh. Example: {}.
 
@@ -1286,7 +1351,7 @@ Clears all parts, joints, FEA results, couple.... Units: mm|m. Common errors: IN
 
 ---
 
-### 52. `extrude_sketch`
+### 54. `extrude_sketch`
 
 Extrudes a closed 2D polygon profile with opt.... Units: mm|m. Common errors: INVALID. Next step: validate_mesh. Example: {}.
 
@@ -1313,7 +1378,7 @@ Extrudes a closed 2D polygon profile with opt.... Units: mm|m. Common errors: IN
 
 ---
 
-### 53. `linear_pattern`
+### 55. `linear_pattern`
 
 Creates a 1D or 2D linear pattern of a featur.... Units: mm|m. Common errors: INVALID. Next step: validate_mesh. Example: {}.
 
@@ -1339,7 +1404,7 @@ Creates a 1D or 2D linear pattern of a featur.... Units: mm|m. Common errors: IN
 
 ---
 
-### 54. `circular_pattern`
+### 56. `circular_pattern`
 
 Creates a circular array of a feature node or.... Units: mm|m. Common errors: INVALID. Next step: validate_mesh. Example: {}.
 
@@ -1363,7 +1428,7 @@ Creates a circular array of a feature node or.... Units: mm|m. Common errors: IN
 
 ---
 
-### 55. `mirror_part`
+### 57. `mirror_part`
 
 Mirrors a part across a coordinate or custom .... Units: mm|m. Common errors: INVALID. Next step: validate_mesh. Example: {}.
 
@@ -1385,7 +1450,7 @@ Mirrors a part across a coordinate or custom .... Units: mm|m. Common errors: IN
 
 ---
 
-### 56. `mate_parts`
+### 58. `mate_parts`
 
 Aligns two assembly parts face-to-face ('coin.... Units: mm|m. Common errors: INVALID. Next step: validate_mesh. Example: {}.
 
@@ -1411,7 +1476,7 @@ Aligns two assembly parts face-to-face ('coin.... Units: mm|m. Common errors: IN
 
 ---
 
-### 57. `measure_distance`
+### 59. `measure_distance`
 
 Measures exact minimum surface distance, cent.... Units: mm|m. Common errors: INVALID. Next step: validate_mesh. Example: {}.
 
@@ -1433,7 +1498,7 @@ Measures exact minimum surface distance, cent.... Units: mm|m. Common errors: IN
 
 ---
 
-### 58. `fillet_edges`
+### 60. `fillet_edges`
 
 Fillets sharp convex or concave edges on a pa.... Units: mm|m. Common errors: INVALID. Next step: validate_mesh. Example: {}.
 
@@ -1456,7 +1521,7 @@ Fillets sharp convex or concave edges on a pa.... Units: mm|m. Common errors: IN
 
 ---
 
-### 59. `chamfer_edges`
+### 61. `chamfer_edges`
 
 Chamfers sharp edges on a part (optionally fi.... Units: mm|m. Common errors: INVALID. Next step: validate_mesh. Example: {}.
 
@@ -1478,7 +1543,7 @@ Chamfers sharp edges on a part (optionally fi.... Units: mm|m. Common errors: IN
 
 ---
 
-### 60. `shell_part`
+### 62. `shell_part`
 
 Hollows out a solid part leaving uniform wall.... Units: mm|m. Common errors: INVALID. Next step: validate_mesh. Example: {}.
 
@@ -1499,7 +1564,7 @@ Hollows out a solid part leaving uniform wall.... Units: mm|m. Common errors: IN
 
 ---
 
-### 61. `export_step`
+### 63. `export_step`
 
 Exports analytical B-Rep CAD part(s) as ISO 1.... Units: mm|m. Common errors: INVALID. Next step: validate_mesh. Example: {}.
 
@@ -1507,7 +1572,7 @@ Exports analytical B-Rep CAD part(s) as ISO 1.... Units: mm|m. Common errors: IN
 
 | Параметр | Тип | Обязателен | Описание |
 |---|---|---|---|
-| `filepath` | `string` | Да |  |
+| `filepath` | `string` | Да | Destination path within workspace sandbox (or `MCP_CAD_ALLOWED_OUTPUT_DIRS`) |
 | `part_id` | `string` | Нет |  |
 | `part_ids` | `array` | Нет |  |
 
@@ -1519,7 +1584,7 @@ Exports analytical B-Rep CAD part(s) as ISO 1.... Units: mm|m. Common errors: IN
 
 ---
 
-### 62. `export_3mf`
+### 64. `export_3mf`
 
 Exports part(s) or full assembly as a 3MF con.... Units: mm|m. Common errors: INVALID. Next step: validate_mesh. Example: {}.
 
@@ -1527,7 +1592,7 @@ Exports part(s) or full assembly as a 3MF con.... Units: mm|m. Common errors: IN
 
 | Параметр | Тип | Обязателен | Описание |
 |---|---|---|---|
-| `filepath` | `string` | Да |  |
+| `filepath` | `string` | Да | Destination path within workspace sandbox (or `MCP_CAD_ALLOWED_OUTPUT_DIRS`) |
 | `part_id` | `string` | Нет |  |
 | `part_ids` | `array` | Нет |  |
 
@@ -1539,7 +1604,7 @@ Exports part(s) or full assembly as a 3MF con.... Units: mm|m. Common errors: IN
 
 ---
 
-### 63. `export_glb`
+### 65. `export_glb`
 
 Exports part(s) or full assembly as a binary .... Units: mm|m. Common errors: INVALID. Next step: validate_mesh. Example: {}.
 
@@ -1547,7 +1612,7 @@ Exports part(s) or full assembly as a binary .... Units: mm|m. Common errors: IN
 
 | Параметр | Тип | Обязателен | Описание |
 |---|---|---|---|
-| `filepath` | `string` | Да |  |
+| `filepath` | `string` | Да | Destination path within workspace sandbox (or `MCP_CAD_ALLOWED_OUTPUT_DIRS`) |
 | `glb_unit` | `string` | Нет |  |
 | `part_id` | `string` | Нет |  |
 | `part_ids` | `array` | Нет |  |

@@ -23,6 +23,53 @@ fn running_in_test_binary() -> bool {
             .unwrap_or(false)
 }
 
+/// Infers the MCP-CAD repository/workspace root by walking up from `current_exe()`
+/// (handles MCP hosts that launch `target/{release,debug}/mcp-cad-server.exe` with an unrelated CWD).
+pub fn infer_repo_root_from_exe() -> Option<PathBuf> {
+    let exe = std::env::current_exe().ok()?;
+    let mut cursor = exe.parent();
+    for _ in 0..6 {
+        let dir = cursor?;
+        if dir.join("Cargo.toml").exists()
+            && (dir.join("server.ts").exists() || dir.join("crates").join("mcp-cad-server").exists())
+        {
+            return Some(dir.to_path_buf());
+        }
+        cursor = dir.parent();
+    }
+    None
+}
+
+fn looks_like_project_dir(dir: &Path) -> bool {
+    dir.join("Cargo.toml").exists()
+        || dir.join("package.json").exists()
+        || dir.join("server.ts").exists()
+}
+
+fn is_bare_or_system_dir(dir: &Path) -> bool {
+    if dir.parent().is_none() {
+        return true;
+    }
+    let lower = dir.to_string_lossy().to_ascii_lowercase();
+    lower.contains("\\windows\\system32")
+        || lower.contains("\\program files")
+        || lower == "/usr"
+        || lower == "/bin"
+        || lower == "/etc"
+}
+
+/// Strips the Windows verbatim `\\?\` prefix for clean human/agent-facing path reporting.
+pub fn format_display_path(path: &Path) -> String {
+    let s = path.display().to_string();
+    #[cfg(windows)]
+    if let Some(stripped) = s.strip_prefix(r"\\?\UNC\") {
+        return format!(r"\\{stripped}");
+    } else if let Some(stripped) = s.strip_prefix(r"\\?\") {
+        return stripped.to_string();
+    }
+    s
+}
+
 /// Lexically normalizes a path without touching the filesystem, resolving `.` and `..`
 /// components while rejecting attempts to traverse above the root prefix.
 fn normalize_lexical(path: &Path) -> Option<PathBuf> {
@@ -73,11 +120,21 @@ fn canonicalize_with_nonexistent_tail(path: &Path) -> Result<PathBuf, ServerErro
 }
 
 /// Resolves a user-supplied file path strictly within the workspace boundary
-/// (`MCP_CAD_WORKSPACE_ROOT`, defaulting to the current working directory).
+/// (`MCP_CAD_WORKSPACE_ROOT`, defaulting to the current working directory) and any
+/// explicitly opted-in output directories (`MCP_CAD_ALLOWED_OUTPUT_DIRS`).
 ///
 /// Rejects empty paths, NUL bytes, `..` traversal outside the workspace, absolute paths
 /// outside allowed roots, and symlink escapes.
 pub fn resolve_workspace_path(raw_path: &str, param_name: &str) -> Result<PathBuf, ServerError> {
+    let extra_dirs = std::env::var("MCP_CAD_ALLOWED_OUTPUT_DIRS").ok();
+    resolve_workspace_path_with_extra_dirs(raw_path, param_name, extra_dirs.as_deref())
+}
+
+fn resolve_workspace_path_with_extra_dirs(
+    raw_path: &str,
+    param_name: &str,
+    extra_allowed_dirs: Option<&str>,
+) -> Result<PathBuf, ServerError> {
     let trimmed = raw_path.trim();
     if trimmed.is_empty() {
         return Err(ServerError::InvalidArgument(format!(
@@ -95,13 +152,55 @@ pub fn resolve_workspace_path(raw_path: &str, param_name: &str) -> Result<PathBu
         .map(|v| v.trim().to_string())
         .filter(|v| !v.is_empty());
 
-    let raw_workspace_root = match &explicit_root {
-        Some(dir) => PathBuf::from(dir),
-        None => std::env::current_dir()?,
+    let (workspace_root, mut allowed_roots) = if let Some(dir) = &explicit_root {
+        let raw = PathBuf::from(dir);
+        let canon = std::fs::canonicalize(&raw).unwrap_or(raw);
+        (canon.clone(), vec![canon])
+    } else {
+        let cwd = std::env::current_dir()?;
+        let repo_root = infer_repo_root_from_exe();
+        let raw_base = if looks_like_project_dir(&cwd) || repo_root.is_none() {
+            cwd.clone()
+        } else {
+            repo_root.clone().unwrap_or_else(|| cwd.clone())
+        };
+        let base = std::fs::canonicalize(&raw_base).unwrap_or(raw_base);
+        let mut roots = vec![base.clone()];
+        if let Some(repo) = repo_root {
+            let canon_repo = std::fs::canonicalize(&repo).unwrap_or(repo);
+            if !roots.iter().any(|r| r == &canon_repo) {
+                roots.push(canon_repo);
+            }
+        }
+        if !is_bare_or_system_dir(&cwd) {
+            let canon_cwd = std::fs::canonicalize(&cwd).unwrap_or(cwd);
+            if !roots.iter().any(|r| r == &canon_cwd) {
+                roots.push(canon_cwd);
+            }
+        }
+        (base, roots)
     };
-    let workspace_root = std::fs::canonicalize(&raw_workspace_root).unwrap_or(raw_workspace_root);
 
-    let mut allowed_roots = vec![workspace_root.clone()];
+    // Opt-in external output directories (e.g. agent artifact directories) via MCP_CAD_ALLOWED_OUTPUT_DIRS.
+    if let Some(extra) = extra_allowed_dirs {
+        for dir in std::env::split_paths(extra) {
+            if dir.as_os_str().is_empty() {
+                continue;
+            }
+            let abs_dir = if dir.is_absolute() {
+                dir
+            } else {
+                workspace_root.join(dir)
+            };
+            if let Some(norm) = normalize_lexical(&abs_dir) {
+                let canon = canonicalize_with_nonexistent_tail(&norm).unwrap_or(norm);
+                if !allowed_roots.iter().any(|r| r == &canon) {
+                    allowed_roots.push(canon);
+                }
+            }
+        }
+    }
+
     // Preserve compatibility with existing integration/unit tests that write temporary fixtures
     // under `std::env::temp_dir()` unless an explicit `MCP_CAD_WORKSPACE_ROOT` is configured.
     if explicit_root.is_none() && running_in_test_binary() {
@@ -112,8 +211,17 @@ pub fn resolve_workspace_path(raw_path: &str, param_name: &str) -> Result<PathBu
         }
     }
 
+    let format_allowed = |roots: &[PathBuf]| -> String {
+        roots
+            .iter()
+            .map(|r| format_display_path(r))
+            .collect::<Vec<_>>()
+            .join(", ")
+    };
+
     let input_path = Path::new(trimmed);
-    let candidate = if input_path.is_absolute() {
+    let is_abs = input_path.is_absolute();
+    let candidate = if is_abs {
         input_path.to_path_buf()
     } else {
         workspace_root.join(input_path)
@@ -121,15 +229,23 @@ pub fn resolve_workspace_path(raw_path: &str, param_name: &str) -> Result<PathBu
 
     let normalized = normalize_lexical(&candidate).ok_or_else(|| {
         ServerError::InvalidArgument(format!(
-            "Invalid '{param_name}': path '{raw_path}' escapes the allowed workspace directory"
+            "Invalid '{param_name}': path '{raw_path}' escapes the allowed workspace directory (workspace root: '{}')",
+            format_display_path(&workspace_root)
         ))
     })?;
 
     let resolved = canonicalize_with_nonexistent_tail(&normalized)?;
 
-    if !allowed_roots.iter().any(|root| resolved.starts_with(root)) {
+    let allowed = if is_abs {
+        allowed_roots.iter().any(|root| resolved.starts_with(root))
+    } else {
+        // Relative paths must never escape `workspace_root` via `..` traversal.
+        resolved.starts_with(&workspace_root)
+    };
+    if !allowed {
         return Err(ServerError::InvalidArgument(format!(
-            "Invalid '{param_name}': path '{raw_path}' is outside the allowed workspace directory"
+            "Invalid '{param_name}': path '{raw_path}' is outside the allowed workspace directory (allowed roots: [{}])",
+            format_allowed(&allowed_roots)
         )));
     }
 
@@ -188,6 +304,21 @@ mod tests {
 
         let nul = resolve_workspace_path("output/bad\0.stl", "filepath");
         assert!(nul.is_err(), "NUL byte in path must be rejected");
+
+        if let Some(repo) = infer_repo_root_from_exe() {
+            let abs = repo.join("output").join("blank.stl");
+            let abs_str = abs.to_string_lossy().to_string();
+            let resolved = resolve_workspace_path(&abs_str, "filepath")
+                .expect("absolute path inside inferred repo root must be allowed");
+            assert!(resolved.ends_with(Path::new("output").join("blank.stl")));
+            #[cfg(windows)]
+            {
+                let lower_drive = abs_str.replacen("C:\\", "c:\\", 1);
+                let resolved_lower = resolve_workspace_path(&lower_drive, "filepath")
+                    .expect("lowercase Windows drive letter inside repo root must be allowed");
+                assert_eq!(resolved_lower, resolved);
+            }
+        }
     }
 
     #[test]
@@ -214,5 +345,66 @@ mod tests {
         assert!(
             validate_render_dimensions(&json!({ "width": "800" }), 800, 600).is_err()
         );
+    }
+
+    #[test]
+    fn test_allowed_output_dirs_opt_in_and_error_includes_workspace_root() {
+        let custom_dir = std::env::temp_dir().join(format!(
+            "mcp_cad_optin_dir_{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        std::fs::create_dir_all(&custom_dir).unwrap();
+        let target_png = custom_dir.join("render.png");
+        let extra = custom_dir.to_string_lossy().to_string();
+
+        // Explicit opt-in directory must allow absolute output paths inside it
+        let resolved = resolve_workspace_path_with_extra_dirs(
+            &target_png.to_string_lossy(),
+            "output_path",
+            Some(&extra),
+        )
+        .expect("path inside MCP_CAD_ALLOWED_OUTPUT_DIRS must be allowed");
+        assert!(resolved.ends_with("render.png"));
+
+        // Relative traversal outside workspace must still be rejected even with opt-in dirs set
+        let rel_escape = resolve_workspace_path_with_extra_dirs(
+            "../../outside_rel.png",
+            "output_path",
+            Some(&extra),
+        )
+        .expect_err("relative traversal must never escape workspace_root");
+        assert!(
+            rel_escape.to_string().contains("outside the allowed workspace directory"),
+            "Expected workspace sandbox rejection, got: {rel_escape}"
+        );
+
+        let root_escape = resolve_workspace_path_with_extra_dirs(
+            "../../../../../../../../../../../../outside_root.png",
+            "output_path",
+            Some(&extra),
+        )
+        .expect_err("root-popping relative traversal must be rejected");
+        assert!(
+            root_escape.to_string().contains("outside the allowed workspace directory")
+                || root_escape.to_string().contains("workspace root:"),
+            "Expected sandbox error, got: {root_escape}"
+        );
+
+        // Unlisted external path error must report allowed roots
+        let unlisted = infer_repo_root_from_exe()
+            .and_then(|r| r.parent().map(|p| p.join("unlisted_external_dir").join("render.png")))
+            .unwrap_or_else(|| PathBuf::from(if cfg!(windows) { r"C:\unlisted_external_dir\render.png" } else { "/tmp/unlisted_external_dir/render.png" }));
+        let err = resolve_workspace_path_with_extra_dirs(
+            &unlisted.to_string_lossy(),
+            "output_path",
+            None,
+        )
+        .expect_err("unlisted external path must be rejected");
+        assert!(
+            err.to_string().contains("allowed roots:"),
+            "Expected allowed roots hint in error message, got: {err}"
+        );
+
+        let _ = std::fs::remove_dir_all(&custom_dir);
     }
 }

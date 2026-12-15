@@ -135,6 +135,17 @@ pub enum ServerError {
     #[error("Tool not found: {0}")]
     ToolNotFound(String),
 
+    #[error("B-Rep boolean {op_label} failed for part '{part_id}' on {feature_type}{}: {reason}", feature_id.as_deref().map(|id| format!(" (feature_id={id})")).unwrap_or_default())]
+    BrepBoolean {
+        part_id: String,
+        feature_id: Option<String>,
+        feature_type: String,
+        op_label: String,
+        reason: String,
+        coplanar_or_tangent: bool,
+        hint: String,
+    },
+
     #[error("Internal engine error: {0}")]
     Internal(String),
 }
@@ -225,6 +236,26 @@ impl ServerError {
             ServerError::Json(json_err) => ErrorBody::new("JSON_ERROR", self.to_string())
                 .with_hint("Verify JSON payload syntax and data types against schema.")
                 .with_details(json!({ "json_error": json_err.to_string() })),
+
+            ServerError::BrepBoolean {
+                part_id,
+                feature_id,
+                feature_type,
+                op_label,
+                reason,
+                coplanar_or_tangent,
+                hint,
+            } => ErrorBody::new("BREP_BOOLEAN_ERROR", self.to_string())
+                .with_param("part_id")
+                .with_hint(hint.clone())
+                .with_details(json!({
+                    "part_id": part_id,
+                    "feature_id": feature_id,
+                    "feature_type": feature_type,
+                    "operation": op_label,
+                    "reason": reason,
+                    "coplanar_or_tangent": coplanar_or_tangent
+                })),
 
             ServerError::Internal(msg) => {
                 if msg.contains("Tetrahedral meshing produced an empty mesh") {
@@ -509,6 +540,13 @@ fn map_invalid_argument_error(full_message: String, msg: &str) -> ErrorBody {
         return ErrorBody::new("FRAME_OUT_OF_RANGE", full_message)
             .with_param("frame_index")
             .with_hint("Provide a non-negative integer 'frame_index' within the cached frame range [0..total_frames - 1], or omit 'frame_index' to retrieve the latest solved frame.");
+    }
+
+    if msg.contains("allowed workspace directory") {
+        let param = extract_quoted_param(msg).unwrap_or_else(|| "filepath".to_string());
+        return ErrorBody::new("INVALID_ARGUMENT", full_message)
+            .with_param(param)
+            .with_hint("Use a relative path inside the allowed workspace root, configure MCP_CAD_ALLOWED_OUTPUT_DIRS for explicit extra output directories, or omit 'output_path' in capture_viewport to receive inline Base64 PNG.");
     }
 
     // 18. Missing required argument or requires '<name>'

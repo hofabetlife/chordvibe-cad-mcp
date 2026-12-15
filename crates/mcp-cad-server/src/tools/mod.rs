@@ -43,6 +43,7 @@ fn compact_tool_definitions(mut tools: Vec<ToolDefinition>) -> Vec<ToolDefinitio
             || raw_desc.contains("limits_unit")
             || (raw_desc.contains("aluminum_6061_t6") && raw_desc.contains("borosilicate_glass"))
             || prop_key == Some("force_curve")
+            || prop_key == Some("output_path")
     }
 
     fn detect_unit_keyword(desc: &str, prop_key: Option<&str>) -> &'static str {
@@ -224,6 +225,7 @@ fn compact_tool_definitions(mut tools: Vec<ToolDefinition>) -> Vec<ToolDefinitio
             "add_feature_primitive" => return "Adds centered [-height/2, +height/2] primitive (auto csg_union; cone supports radius_bottom). Units: mm|m, deg. Common errors: PART_NOT_FOUND. Next step: validate_mesh. Example: {}.".to_string(),
             "open_preview_window" => return "Opens 3D viewer window (spawns binary with --stl). Units: mm. Common errors: PART_NOT_FOUND. Next step: capture_viewport. Example: {}.".to_string(),
             "validate_mesh" => return "Checks manifoldness & quality (strict_slivers for sliver strictness). Units: mm|m. Common errors: PART_NOT_FOUND. Next step: run_fea_analysis. Example: {}.".to_string(),
+            "capture_viewport" => return "Captures offscreen PNG/Base64 viewport (output_path restricted to workspace root or MCP_CAD_ALLOWED_OUTPUT_DIRS; omit for Base64). Units: px (1..=4096). Common errors: PART_NOT_FOUND, INVALID_ARGUMENT, VIEWER_EMPTY_MESH. Next step: export_stl. Example: {}.".to_string(),
             _ => {}
         }
 
@@ -329,7 +331,7 @@ pub fn list_tools_for_profile(profile: ToolProfile) -> Vec<ToolDefinition> {
         ToolProfile::Full => all,
         ToolProfile::Engineering => all
             .into_iter()
-            .filter(|t| !matches!(t.name.as_str(), "sculpt_stroke" | "subdivide_mesh"))
+            .filter(|t| !matches!(t.name.as_str(), "sculpt_stroke" | "subdivide_mesh" | "remesh_mesh"))
             .collect(),
         ToolProfile::CadBasic => all
             .into_iter()
@@ -531,8 +533,8 @@ fn build_all_tools() -> Vec<ToolDefinition> {
                     },
                     "primitive_type": {
                         "type": "string",
-                        "enum": ["box", "cylinder", "sphere", "cone", "polygon_prism", "spur_gear", "revolve", "wheel_rim", "helix", "coil_spring", "sculpt_clay_sphere", "sculpt_bust_blank"],
-                        "description": "Type of 3D primitive ('coil_spring' is an ergonomic alias for 'helix'; 'sculpt_clay_sphere' and 'sculpt_bust_blank' generate watertight organic sculpting clay blanks)"
+                        "enum": ["box", "cylinder", "sphere", "cone", "polygon_prism", "spur_gear", "revolve", "wheel_rim", "helix", "coil_spring", "sculpt_clay_sphere", "sculpt_bust_blank", "curve_tube", "hair_strand"],
+                        "description": "Type of 3D primitive ('coil_spring' is an ergonomic alias for 'helix'; 'sculpt_clay_sphere' and 'sculpt_bust_blank' generate watertight organic sculpting clay blanks; 'curve_tube'/'hair_strand' sweeps a watertight spline tube)"
                     },
                     "length_unit": {
                         "type": "string",
@@ -602,6 +604,11 @@ fn build_all_tools() -> Vec<ToolDefinition> {
                             "stacks": { "type": "integer", "description": "Sphere stacks (dimensionless integer, default 16)" },
                             "scale": { "type": "number", "description": "Nominal radius/scale for sculpt_bust_blank in active length_unit (mm by default, e.g. 36.0, or m)" },
                             "subdivisions": { "type": "integer", "description": "Icosphere subdivision level for sculpt_clay_sphere and sculpt_bust_blank (dimensionless integer 1..=6, default 4)" },
+                            "include_shoulders": { "type": "boolean", "description": "Include neck and shoulders plinth in sculpt_bust_blank (default true)" },
+                            "points": { "type": "array", "items": { "type": "array", "items": { "type": "number" }, "minItems": 3, "maxItems": 3 }, "description": "3D spline control points [[x,y,z],...] for curve_tube/hair_strand in mm|m" },
+                            "radii": { "type": "array", "items": { "type": "number" }, "description": "Optional per-point radii for curve_tube/hair_strand in mm|m" },
+                            "radius_end": { "type": "number", "description": "Optional end tip radius for tapered curve_tube/hair_strand in mm|m" },
+                            "profile_flatten": { "type": "number", "description": "Cross-section flattening factor in [0.15, 2.0] for ribbon hair strands (default 1.0)" },
                             "position": {
                                 "type": "array",
                                 "items": { "type": "number" },
@@ -1174,7 +1181,7 @@ fn build_all_tools() -> Vec<ToolDefinition> {
         // 15. capture_viewport
         ToolDefinition {
             name: "capture_viewport".to_string(),
-            description: "Captures an offscreen 3D render of the current CAD assembly or a specific part into PNG/Base64. Units: width and height in pixels (px, 1..=4096, default 800x600). Example: {\"part_id\": \"bracket_1\", \"camera_preset\": \"isometric\", \"width\": 800, \"height\": 600, \"debug_mode\": \"none\"}. Common errors: PART_NOT_FOUND, VIEWER_EMPTY_MESH (no non-empty geometry to render), INVALID_DIMENSIONS. Next step: inspect visual output or call 'export_stl' / 'save_project'.".to_string(),
+            description: "Captures an offscreen 3D render of the current CAD assembly or a specific part into PNG/Base64. Optional 'output_path' is confined to the workspace sandbox (or MCP_CAD_ALLOWED_OUTPUT_DIRS); omit 'output_path' for inline Base64 PNG. Units: width and height in pixels (px, 1..=4096, default 800x600). Example: {\"part_id\": \"bracket_1\", \"camera_preset\": \"isometric\", \"width\": 800, \"height\": 600, \"debug_mode\": \"none\"}. Common errors: PART_NOT_FOUND, INVALID_ARGUMENT (output_path outside workspace sandbox), VIEWER_EMPTY_MESH (no non-empty geometry to render), INVALID_DIMENSIONS. Next step: inspect visual output or call 'export_stl' / 'save_project'.".to_string(),
             input_schema: json!({
                 "type": "object",
                 "properties": {
@@ -1215,8 +1222,16 @@ fn build_all_tools() -> Vec<ToolDefinition> {
                     },
                     "debug_mode": {
                         "type": "string",
-                        "enum": ["none", "wireframe", "normals", "backfaces", "boundary_edges", "flat_shading"],
+                        "enum": ["none", "wireframe", "shaded_wireframe", "normals", "backfaces", "boundary_edges", "flat_shading"],
                         "description": "Optional debug rendering mode for visual inspection and defect audit"
+                    },
+                    "output_path": {
+                        "type": "string",
+                        "description": "Optional PNG output path confined to workspace root (or MCP_CAD_ALLOWED_OUTPUT_DIRS); when set, include_base64 defaults to false"
+                    },
+                    "include_base64": {
+                        "type": "boolean",
+                        "description": "Include image_base64 in JSON response (default true, or false when output_path is set)"
                     }
                 }
             }),
@@ -2622,7 +2637,7 @@ fn build_all_tools() -> Vec<ToolDefinition> {
                     },
                     "brush": {
                         "type": "string",
-                        "enum": ["standard", "clay_buildup", "inflate", "smooth", "flatten", "crease", "move", "snake_hook"],
+                        "enum": ["standard", "clay_buildup", "inflate", "smooth", "flatten", "crease", "pinch", "move", "grab", "snake_hook"],
                         "description": "Organic sculpt brush mode (default 'standard')"
                     },
                     "radius": {
@@ -2728,6 +2743,22 @@ fn build_all_tools() -> Vec<ToolDefinition> {
                             "required": ["position"]
                         }
                     },
+                    "project_to_surface": {
+                        "type": "boolean",
+                        "description": "Snap stroke points onto closest mesh surface and auto-sample surface normals (default false)"
+                    },
+                    "ray_direction": {
+                        "type": "array",
+                        "items": { "type": "number" },
+                        "minItems": 3,
+                        "maxItems": 3,
+                        "description": "Optional projection ray direction [dx,dy,dz] (e.g. [0,1,0] from front view) to snap points onto first surface hit"
+                    },
+                    "masks": {
+                        "type": "array",
+                        "items": { "type": "object" },
+                        "description": "Optional mask shapes [{type:'sphere'|'box', center|min|max, radius?, feather?, invert?}]"
+                    },
                     "length_unit": {
                         "type": "string",
                         "enum": ["mm", "m"],
@@ -2763,6 +2794,48 @@ fn build_all_tools() -> Vec<ToolDefinition> {
                         "enum": ["mm", "m"],
                         "description": "Optional per-call length unit override for returned bounding_box and volume ('mm' or 'm'; defaults to session length_unit)"
                     }
+                },
+                "required": ["part_id"]
+            }),
+        },
+        // 64. raycast_surface
+        ToolDefinition {
+            name: "raycast_surface".to_string(),
+            description: "Queries exact 3D surface positions and normals via rays, closest points, or viewport screen UVs/pixels. Units: mm|m. Example: {}. Common errors: PART_NOT_FOUND. Next step: sculpt_stroke.".to_string(),
+            input_schema: json!({
+                "type": "object",
+                "properties": {
+                    "part_id": { "type": "string" },
+                    "origin": { "type": "array", "items": { "type": "number" }, "minItems": 3, "maxItems": 3 },
+                    "direction": { "type": "array", "items": { "type": "number" }, "minItems": 3, "maxItems": 3 },
+                    "rays": { "type": "array", "items": { "type": "object" } },
+                    "point": { "type": "array", "items": { "type": "number" }, "minItems": 3, "maxItems": 3 },
+                    "closest_points": { "type": "array", "items": { "type": "array", "items": { "type": "number" }, "minItems": 3, "maxItems": 3 } },
+                    "screen_points": { "type": "array", "items": { "type": "array", "items": { "type": "number" }, "minItems": 2, "maxItems": 2 } },
+                    "pixels": { "type": "array", "items": { "type": "array", "items": { "type": "number" }, "minItems": 2, "maxItems": 2 } },
+                    "camera_preset": { "type": "string", "enum": ["isometric", "iso", "front", "back", "left", "right", "top", "bottom"] },
+                    "camera_orbit": { "type": "object" },
+                    "width": { "type": "integer", "minimum": 1, "maximum": 4096 },
+                    "height": { "type": "integer", "minimum": 1, "maximum": 4096 },
+                    "all_hits": { "type": "boolean" },
+                    "max_distance": { "type": "number" },
+                    "length_unit": { "type": "string", "enum": ["mm", "m"] }
+                },
+                "required": ["part_id"]
+            }),
+        },
+        // 65. remesh_mesh
+        ToolDefinition {
+            name: "remesh_mesh".to_string(),
+            description: "Watertight Surface-Nets Voxel Remesher that merges overlapping solids and eliminates slivers. Units: mm|m. Example: {}. Common errors: PART_NOT_FOUND. Next step: validate_mesh.".to_string(),
+            input_schema: json!({
+                "type": "object",
+                "properties": {
+                    "part_id": { "type": "string" },
+                    "voxel_size": { "type": "number" },
+                    "smooth_iterations": { "type": "integer", "minimum": 0, "maximum": 20 },
+                    "reproject_strength": { "type": "number", "minimum": 0.0, "maximum": 1.0 },
+                    "length_unit": { "type": "string", "enum": ["mm", "m"] }
                 },
                 "required": ["part_id"]
             }),
@@ -3014,13 +3087,13 @@ fn build_all_tools() -> Vec<ToolDefinition> {
         // 61. export_step
         ToolDefinition {
             name: "export_step".to_string(),
-            description: "Exports analytical B-Rep CAD part(s) as ISO 10303-21 AP214 STEP in engineering millimeters.".to_string(),
+            description: "Exports analytical B-Rep CAD part(s) as ISO 10303-21 AP214 STEP in engineering millimeters. Common errors: BREP_BOOLEAN_ERROR, INVALID_ARGUMENT (filepath outside workspace sandbox or non-analytical mesh ops).".to_string(),
             input_schema: json!({
                 "type": "object",
                 "properties": {
                     "part_id": { "type": "string" },
                     "part_ids": { "type": "array", "items": { "type": "string" } },
-                    "filepath": { "type": "string" }
+                    "filepath": { "type": "string", "description": "Destination .step path within workspace sandbox (or MCP_CAD_ALLOWED_OUTPUT_DIRS)" }
                 },
                 "required": ["filepath"]
             }),
@@ -3034,7 +3107,7 @@ fn build_all_tools() -> Vec<ToolDefinition> {
                 "properties": {
                     "part_id": { "type": "string" },
                     "part_ids": { "type": "array", "items": { "type": "string" } },
-                    "filepath": { "type": "string" }
+                    "filepath": { "type": "string", "description": "Destination .3mf path within workspace sandbox (or MCP_CAD_ALLOWED_OUTPUT_DIRS)" }
                 },
                 "required": ["filepath"]
             }),
@@ -3048,7 +3121,7 @@ fn build_all_tools() -> Vec<ToolDefinition> {
                 "properties": {
                     "part_id": { "type": "string" },
                     "part_ids": { "type": "array", "items": { "type": "string" } },
-                    "filepath": { "type": "string" },
+                    "filepath": { "type": "string", "description": "Destination .glb path within workspace sandbox (or MCP_CAD_ALLOWED_OUTPUT_DIRS)" },
                     "glb_unit": { "type": "string", "enum": ["m", "mm"] }
                 },
                 "required": ["filepath"]
@@ -3275,6 +3348,14 @@ pub fn dispatch_tool(
         }
         "subdivide_mesh" => {
             let res = cad::subdivide_mesh(args, state)?;
+            ToolCallResult::json(&res).map_err(ServerError::Json)
+        }
+        "raycast_surface" => {
+            let res = cad::raycast_surface(args, state)?;
+            ToolCallResult::json(&res).map_err(ServerError::Json)
+        }
+        "remesh_mesh" => {
+            let res = cad::remesh_mesh(args, state)?;
             ToolCallResult::json(&res).map_err(ServerError::Json)
         }
         "manage_feature" => {

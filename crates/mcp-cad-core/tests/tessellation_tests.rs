@@ -262,3 +262,91 @@ fn test_export_part_stl_with_quality() {
     let metadata = std::fs::metadata(tmp_file.path()).unwrap();
     assert_eq!(metadata.len() as usize, bin_fine.len());
 }
+
+#[test]
+fn test_multi_quality_cache_and_fine_csg_performance() {
+    use std::time::Instant;
+
+    let registry = MaterialRegistry::new();
+    let steel = registry.get("steel_structural_aisi1020").unwrap().clone();
+    let mut part = Part::new("zf-perf", "Tangent Bracket", steel);
+
+    part.dag.add_feature(
+        FeatureOp::AddCylinder {
+            radius: 0.025,
+            height: 0.028,
+            segments: 64,
+            position: Some([0.0, 0.0, 0.014]),
+            rotation_deg: None,
+        },
+        Some("Cyl1".into()),
+    );
+    part.dag.add_feature(
+        FeatureOp::AddBox {
+            width: 0.066,
+            height: 0.050,
+            depth: 0.028,
+            position: Some([0.033, 0.0, 0.014]),
+            rotation_deg: None,
+        },
+        Some("Box1".into()),
+    );
+    part.dag.add_feature(
+        FeatureOp::AddCylinder {
+            radius: 0.025,
+            height: 0.076,
+            segments: 64,
+            position: Some([0.066, 0.0, 0.038]),
+            rotation_deg: None,
+        },
+        Some("Cyl2".into()),
+    );
+    part.dag.add_feature(
+        FeatureOp::CutHole {
+            center: [0.0, 0.0, 0.014],
+            normal: [0.0, 0.0, 1.0],
+            radius: 0.010,
+            depth: 0.060,
+            keyway_width: None,
+            keyway_depth: None,
+        },
+        Some("Hole1".into()),
+    );
+    part.dag.add_feature(
+        FeatureOp::CutHole {
+            center: [0.066, 0.0, 0.038],
+            normal: [0.0, 0.0, 1.0],
+            radius: 0.012,
+            depth: 0.090,
+            keyway_width: None,
+            keyway_depth: None,
+        },
+        Some("Hole2".into()),
+    );
+
+    part.rebuild().unwrap();
+    let rev = part.revision;
+
+    let t_fine_1 = Instant::now();
+    let fine_tris = part.tessellate_quality(TessellationQuality::Fine).unwrap().triangle_count();
+    let elapsed_fine_1 = t_fine_1.elapsed();
+    assert!(fine_tris > 1500, "expected fine mesh > 1500 tris, got {fine_tris}");
+    assert!(
+        elapsed_fine_1.as_secs_f64() < 10.0,
+        "Fine CSG tessellation took {:?} (expected << 10s after spatial grid optimization)",
+        elapsed_fine_1
+    );
+
+    // Switch to Coarse, then back to Fine — must hit per-revision cache nearly instantaneously
+    part.tessellate_quality(TessellationQuality::Coarse).unwrap();
+    let t_fine_cached = Instant::now();
+    let fine_tris_2 = part.tessellate_quality(TessellationQuality::Fine).unwrap().triangle_count();
+    let elapsed_fine_cached = t_fine_cached.elapsed();
+    assert_eq!(fine_tris_2, fine_tris);
+    assert_eq!(part.revision, rev);
+    assert!(
+        elapsed_fine_cached.as_millis() < 50,
+        "Cached Fine lookup took {:?}, expected < 50ms",
+        elapsed_fine_cached
+    );
+}
