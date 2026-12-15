@@ -16,6 +16,7 @@ import type {
   ProjectionMode,
   QualityPreset,
   RenderMode,
+  SectionPlaneConfig,
   SimulationSubMode,
   ViewportLayout,
 } from './cad';
@@ -39,6 +40,7 @@ export interface ViewportDisplayState {
   projectionMode: ProjectionMode;
   viewportLayout: ViewportLayout;
   quality?: QualityPreset;
+  sectionPlane?: SectionPlaneConfig;
 }
 
 export interface ViewportDisplayActions {
@@ -50,6 +52,11 @@ export interface ViewportDisplayActions {
   onToggleViewportLayout?: () => void;
   onFitCamera: () => void;
   onChangeQuality: (q: QualityPreset) => void;
+  onChangeSectionPlane?: (
+    next:
+      | SectionPlaneConfig
+      | ((prev: SectionPlaneConfig) => SectionPlaneConfig)
+  ) => void;
 }
 
 export interface PhysicsControlBundle {

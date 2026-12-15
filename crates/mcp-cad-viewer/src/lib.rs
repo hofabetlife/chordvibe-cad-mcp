@@ -1,6 +1,7 @@
 //! MCP-CAD Viewer: WGPU-based 3D viewport and offscreen headless renderer.
 
 pub mod camera;
+pub(crate) mod clip_cap;
 pub mod error;
 pub mod offscreen;
 pub mod shader;

@@ -355,6 +355,7 @@ export function App() {
         projectionMode={cadActions.projectionMode}
         viewportLayout={cadActions.viewportLayout}
         showCadEdges={cadActions.showCadEdges}
+        sectionPlane={cadActions.sectionPlane}
         quality={quality}
         isSimulatingPhysics={isSimulatingPhysics}
         hasCompiledStlMapping={hasCompiledStlMapping}
@@ -416,6 +417,7 @@ export function App() {
       showReferenceGrid={cadActions.showReferenceGrid}
       projectionMode={cadActions.projectionMode}
       viewportLayout={cadActions.viewportLayout}
+      sectionPlane={cadActions.sectionPlane}
       parts={parts}
       selectedPart={selectedPart}
       selectedPartId={selectedPartId}

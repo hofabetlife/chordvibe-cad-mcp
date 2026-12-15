@@ -15,6 +15,7 @@ import {
   Radio,
   RotateCcw,
   Save,
+  Scissors,
   SlidersHorizontal,
 } from 'lucide-react';
 import {
@@ -22,6 +23,7 @@ import {
   ProjectionMode,
   QualityPreset,
   RenderMode,
+  SectionPlaneConfig,
   ViewportLayout,
 } from '../types/cad';
 import type {
@@ -53,6 +55,7 @@ export interface PreviewWindowViewProps {
   projectionMode: ProjectionMode;
   viewportLayout: ViewportLayout;
   showCadEdges: boolean;
+  sectionPlane?: SectionPlaneConfig;
   quality: QualityPreset;
   isSimulatingPhysics: boolean;
   hasCompiledStlMapping: boolean;
@@ -122,6 +125,7 @@ export function PreviewWindowView({
   projectionMode,
   viewportLayout,
   showCadEdges,
+  sectionPlane,
   quality,
   isSimulatingPhysics,
   hasCompiledStlMapping,
@@ -316,6 +320,29 @@ export function PreviewWindowView({
               <RotateCcw className="w-3.5 h-3.5" />
             </button>
           </div>
+
+          {viewportDisplayActions.onChangeSectionPlane && (
+            <button
+              type="button"
+              data-testid="preview-section-toggle-btn"
+              aria-pressed={Boolean(sectionPlane?.enabled)}
+              onClick={() =>
+                viewportDisplayActions.onChangeSectionPlane?.((prev) => ({
+                  ...prev,
+                  enabled: !prev.enabled,
+                }))
+              }
+              title="Включить / выключить плоскость сечения (разрез детали)"
+              className={`px-2.5 py-1.5 rounded-lg border text-xs flex items-center gap-1.5 cursor-pointer transition-colors ${
+                sectionPlane?.enabled
+                  ? 'bg-orange-500/20 border-orange-400/50 text-orange-200'
+                  : 'bg-[#16181d] hover:bg-[#1c1f26] border-white/[0.08] text-zinc-300'
+              }`}
+            >
+              <Scissors className="w-3.5 h-3.5" />
+              <span>Разрез</span>
+            </button>
+          )}
 
           {/* View & Sync Settings Popover */}
           <div ref={previewSettingsRef} className="relative">
@@ -561,6 +588,7 @@ export function PreviewWindowView({
             projectionMode,
             viewportLayout,
             showReferenceGrid: false,
+            sectionPlane,
           }}
           displayActions={viewportDisplayActions}
           fea={feaBundle}

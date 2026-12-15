@@ -10,6 +10,7 @@ import {
   ProjectionMode,
   QualityPreset,
   RenderMode,
+  SectionPlaneConfig,
   ViewportLayout,
 } from '../types/cad';
 import type {
@@ -57,6 +58,7 @@ export interface StudioIdeViewProps {
   showReferenceGrid: boolean;
   projectionMode: ProjectionMode;
   viewportLayout: ViewportLayout;
+  sectionPlane?: SectionPlaneConfig;
   parts: CadPart[];
   selectedPart?: CadPart;
   selectedPartId: string;
@@ -179,6 +181,7 @@ export function StudioIdeView({
   showReferenceGrid,
   projectionMode,
   viewportLayout,
+  sectionPlane,
   parts,
   selectedPart,
   selectedPartId,
@@ -322,6 +325,7 @@ export function StudioIdeView({
           projectionMode,
           viewportLayout,
           quality,
+          sectionPlane,
         }}
         viewportActions={viewportDisplayActions}
         physics={physicsBundle}
@@ -412,6 +416,7 @@ export function StudioIdeView({
               projectionMode,
               viewportLayout,
               showReferenceGrid,
+              sectionPlane,
             }}
             displayActions={viewportDisplayActions}
             fea={feaBundle}

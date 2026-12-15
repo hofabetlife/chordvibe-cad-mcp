@@ -277,6 +277,19 @@ fn shade_cad_fragment(
         n = [-n[0], -n[1], -n[2]];
     }
 
+    // Debug mode 5: Cross-section interior cap shading (vivid colored fill from all angles)
+    if ctx.material.debug_mode == 5 {
+        let diff = dot3(n, ctx.light_dir1).max(0.0);
+        let gain = 0.74 + 0.26 * diff;
+        let base = ctx.material.color;
+        return [
+            to_u8(base[0] * gain),
+            to_u8(base[1] * gain),
+            to_u8(base[2] * gain),
+            to_u8(base[3]),
+        ];
+    }
+
     let diff1 = dot3(n, ctx.light_dir1).max(0.0);
     let half_dir1 = normalize3(add3(ctx.light_dir1, view_dir));
     let spec1 = dot3(n, half_dir1).max(0.0).powi(32);
@@ -584,19 +597,15 @@ fn rasterize_lines(
     }
 }
 
-/// Renders a CAD mesh (and optional wireframe/boundary overlay) on the CPU into PNG bytes.
-pub(crate) fn render_cad_mesh_png_cpu(
+fn rasterize_cad_mesh_into_fb(
+    fb: &mut Framebuffer,
     vertices: &[CadVertex],
     indices: &[[u32; 3]],
     camera: &CameraUniform,
     material: MaterialUniform,
-    line_overlay: Option<(&[u32], [f32; 4])>,
-    width: u32,
-    height: u32,
-) -> Result<Vec<u8>, ViewerError> {
-    let mut fb = Framebuffer::new(width, height)?;
-    let wf = width as f32;
-    let hf = height as f32;
+) {
+    let wf = fb.width as f32;
+    let hf = fb.height as f32;
     let shade_ctx = CadShadeContext {
         camera_pos: [camera.camera_pos[0], camera.camera_pos[1], camera.camera_pos[2]],
         material,
@@ -642,7 +651,7 @@ pub(crate) fn render_cad_mesh_png_cpu(
             let s0 = to_screen(v0, wf, hf);
             let s1 = to_screen(v1, wf, hf);
             let s2 = to_screen(v2, wf, hf);
-            rasterize_triangle(&mut fb, s0, s1, s2, |wp, wn, _sc, is_front| {
+            rasterize_triangle(fb, s0, s1, s2, |wp, wn, _sc, is_front| {
                 shade_cad_fragment(wp, wn, geo_normal, is_front, &shade_ctx)
             });
             continue;
@@ -663,9 +672,53 @@ pub(crate) fn render_cad_mesh_png_cpu(
         for i in 1..(poly_b.len() - 1) {
             let s1 = to_screen(poly_b[i], wf, hf);
             let s2 = to_screen(poly_b[i + 1], wf, hf);
-            rasterize_triangle(&mut fb, s0, s1, s2, |wp, wn, _sc, is_front| {
+            rasterize_triangle(fb, s0, s1, s2, |wp, wn, _sc, is_front| {
                 shade_cad_fragment(wp, wn, geo_normal, is_front, &shade_ctx)
             });
+        }
+    }
+}
+
+/// Renders a CAD mesh (with optional section cap and wireframe/boundary overlay) on the CPU into PNG bytes.
+pub(crate) fn render_cad_mesh_png_cpu(
+    vertices: &[CadVertex],
+    indices: &[[u32; 3]],
+    camera: &CameraUniform,
+    material: MaterialUniform,
+    line_overlay: Option<(&[u32], [f32; 4])>,
+    width: u32,
+    height: u32,
+) -> Result<Vec<u8>, ViewerError> {
+    render_cad_mesh_with_cap_png_cpu(
+        vertices,
+        indices,
+        None,
+        camera,
+        material,
+        line_overlay,
+        width,
+        height,
+    )
+}
+
+/// Renders a CAD mesh plus an optional colored cross-section cap on the CPU into PNG bytes.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn render_cad_mesh_with_cap_png_cpu(
+    vertices: &[CadVertex],
+    indices: &[[u32; 3]],
+    cap: Option<(&[CadVertex], &[[u32; 3]], MaterialUniform)>,
+    camera: &CameraUniform,
+    material: MaterialUniform,
+    line_overlay: Option<(&[u32], [f32; 4])>,
+    width: u32,
+    height: u32,
+) -> Result<Vec<u8>, ViewerError> {
+    let mut fb = Framebuffer::new(width, height)?;
+    rasterize_cad_mesh_into_fb(&mut fb, vertices, indices, camera, material);
+
+    if let Some((cap_verts, cap_tris, cap_mat)) = cap {
+        if !cap_verts.is_empty() && !cap_tris.is_empty() {
+            rasterize_cad_mesh_into_fb(&mut fb, cap_verts, cap_tris, camera, cap_mat);
         }
     }
 
@@ -678,10 +731,11 @@ pub(crate) fn render_cad_mesh_png_cpu(
     fb.encode_png()
 }
 
-/// Renders an FEA scalar heatmap mesh on the CPU into PNG bytes.
-pub(crate) fn render_fea_heatmap_png_cpu(
+/// Renders an FEA scalar heatmap mesh plus an optional solid cross-section cap on the CPU into PNG bytes.
+pub(crate) fn render_fea_heatmap_with_cap_png_cpu(
     vertices: &[FeaVertex],
     indices: &[[u32; 3]],
+    cap: Option<(&[CadVertex], &[[u32; 3]], MaterialUniform)>,
     camera: &CameraUniform,
     width: u32,
     height: u32,
@@ -747,6 +801,12 @@ pub(crate) fn render_fea_heatmap_png_cpu(
             rasterize_triangle(&mut fb, s0, s1, s2, |wp, wn, sc, _is_front| {
                 shade_fea_fragment(wp, wn, sc, camera_pos, light_dir)
             });
+        }
+    }
+
+    if let Some((cap_verts, cap_tris, cap_mat)) = cap {
+        if !cap_verts.is_empty() && !cap_tris.is_empty() {
+            rasterize_cad_mesh_into_fb(&mut fb, cap_verts, cap_tris, camera, cap_mat);
         }
     }
 

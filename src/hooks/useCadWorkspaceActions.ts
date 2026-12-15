@@ -15,8 +15,10 @@ import {
   ProjectionMode,
   QualityPreset,
   RenderMode,
+  SectionPlaneConfig,
   ViewportLayout,
 } from '../types/cad';
+import { DEFAULT_SECTION_PLANE } from '../cad/section_plane';
 import type {
   FeaBundle,
   PhysicsControlBundle,
@@ -292,6 +294,9 @@ export function useCadWorkspaceActions({
   );
   const [viewportLayout, setViewportLayout] = useState<ViewportLayout>(
     () => initialSession?.viewportLayout ?? 'single'
+  );
+  const [sectionPlane, setSectionPlane] = useState<SectionPlaneConfig>(
+    DEFAULT_SECTION_PLANE
   );
   const [deformScale, setDeformScale] = useState<number>(15);
   const [fps, setFps] = useState<number>(60);
@@ -1142,6 +1147,7 @@ export function useCadWorkspaceActions({
       setViewportLayout((v) => (v === 'single' ? 'quad' : 'single')),
     onFitCamera: () => setFitTrigger((c) => c + 1),
     onChangeQuality,
+    onChangeSectionPlane: setSectionPlane,
   };
 
   const viewportCallbacks = {
@@ -1496,6 +1502,8 @@ export function useCadWorkspaceActions({
     setProjectionMode,
     viewportLayout,
     setViewportLayout,
+    sectionPlane,
+    setSectionPlane,
     fps,
     captureFnRef,
     captureRichFnRef,

@@ -264,6 +264,7 @@ export const CadRibbonToolbar: React.FC<CadRibbonToolbarProps> = ({
     projectionMode,
     viewportLayout,
     quality,
+    sectionPlane,
   } = viewport;
   const {
     onChangeRenderMode,
@@ -273,6 +274,7 @@ export const CadRibbonToolbar: React.FC<CadRibbonToolbarProps> = ({
     onChangeViewportLayout,
     onFitCamera,
     onChangeQuality,
+    onChangeSectionPlane,
   } = viewportActions;
   const {
     isSimulating: isSimulatingPhysics,
@@ -1232,6 +1234,29 @@ export const CadRibbonToolbar: React.FC<CadRibbonToolbarProps> = ({
         >
           Рёбра
         </button>
+
+        {onChangeSectionPlane && (
+          <button
+            type="button"
+            data-testid="ribbon-section-toggle-btn"
+            aria-pressed={Boolean(sectionPlane?.enabled)}
+            onClick={() =>
+              onChangeSectionPlane((prev) => ({
+                ...prev,
+                enabled: !prev.enabled,
+              }))
+            }
+            title="Включить / выключить плоскость сечения (разрез с цветовой заливкой)"
+            className={`px-2.5 py-1.5 rounded-lg border text-xs font-medium flex items-center gap-1 transition-colors cursor-pointer whitespace-nowrap ${
+              sectionPlane?.enabled
+                ? 'bg-orange-500/20 border-orange-400/50 text-orange-200'
+                : 'bg-white/[0.03] border-white/[0.07] text-zinc-400 hover:text-zinc-100 hover:bg-white/[0.07]'
+            }`}
+          >
+            <Scissors className="w-3.5 h-3.5" />
+            <span>Разрез</span>
+          </button>
+        )}
 
         {onToggleReferenceGrid && (
           <button

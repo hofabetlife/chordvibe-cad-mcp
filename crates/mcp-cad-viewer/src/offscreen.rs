@@ -14,7 +14,10 @@ use crate::shader::{
     CadVertex, FeaVertex, MaterialUniform, WireframeUniform, CAD_SHADER_WGSL,
     FEA_HEATMAP_SHADER_WGSL, WIREFRAME_SHADER_WGSL,
 };
-use crate::software::{render_cad_mesh_png_cpu, render_fea_heatmap_png_cpu};
+use crate::clip_cap::build_clip_cap_geometry;
+use crate::software::{
+    render_cad_mesh_png_cpu, render_cad_mesh_with_cap_png_cpu, render_fea_heatmap_with_cap_png_cpu,
+};
 use crate::window::extract_wireframe_indices;
 
 /// Default width in pixels for offscreen rendering.
@@ -79,7 +82,7 @@ impl ClipPlane {
     }
 
     #[inline]
-    fn signed_distance(&self, p: [f64; 3]) -> f64 {
+    pub(crate) fn signed_distance(&self, p: [f64; 3]) -> f64 {
         (p[0] - self.origin[0]) * self.normal[0]
             + (p[1] - self.origin[1]) * self.normal[1]
             + (p[2] - self.origin[2]) * self.normal[2]
@@ -787,6 +790,7 @@ impl OffscreenRenderer {
         self.render_cad_buffers_png(
             &cad_vertices,
             &mesh.indices,
+            None,
             camera,
             material,
             line_overlay,
@@ -801,6 +805,7 @@ impl OffscreenRenderer {
         &self,
         cad_vertices: &[CadVertex],
         indices: &[[u32; 3]],
+        cap: Option<(&[CadVertex], &[[u32; 3]], MaterialUniform)>,
         camera: &OrbitCamera,
         material: MaterialUniform,
         line_overlay: Option<(&[u32], [f32; 4])>,
@@ -810,9 +815,10 @@ impl OffscreenRenderer {
         let camera_uniform = camera.build_uniform();
 
         match &self.backend {
-            OffscreenBackend::SoftwareCpu => render_cad_mesh_png_cpu(
+            OffscreenBackend::SoftwareCpu => render_cad_mesh_with_cap_png_cpu(
                 cad_vertices,
                 indices,
+                cap,
                 &camera_uniform,
                 material,
                 line_overlay.filter(|(l, _)| !l.is_empty()),
@@ -930,6 +936,57 @@ impl OffscreenRenderer {
                     None
                 };
 
+                let cap_gpu_data = if let Some((cap_verts, cap_tris, cap_mat)) = cap {
+                    if !cap_verts.is_empty() && !cap_tris.is_empty() {
+                        let cap_flat: Vec<u32> =
+                            cap_tris.iter().flat_map(|tri| tri.iter().copied()).collect();
+                        let cap_vb =
+                            gpu.device
+                                .create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                                    label: Some("CAD Cap Vertex Buffer"),
+                                    contents: bytemuck::cast_slice(cap_verts),
+                                    usage: wgpu::BufferUsages::VERTEX,
+                                });
+                        let cap_ib =
+                            gpu.device
+                                .create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                                    label: Some("CAD Cap Index Buffer"),
+                                    contents: bytemuck::cast_slice(&cap_flat),
+                                    usage: wgpu::BufferUsages::INDEX,
+                                });
+                        let cap_mat_buf =
+                            gpu.device
+                                .create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                                    label: Some("CAD Cap Material Uniform Buffer"),
+                                    contents: bytemuck::bytes_of(&cap_mat),
+                                    usage: wgpu::BufferUsages::UNIFORM,
+                                });
+                        let cap_bg = gpu.device.create_bind_group(&wgpu::BindGroupDescriptor {
+                            label: Some("CAD Cap Draw Bind Group"),
+                            layout: &gpu.cad_bind_group_layout,
+                            entries: &[
+                                wgpu::BindGroupEntry {
+                                    binding: 0,
+                                    resource: camera_buffer.as_entire_binding(),
+                                },
+                                wgpu::BindGroupEntry {
+                                    binding: 1,
+                                    resource: cap_mat_buf.as_entire_binding(),
+                                },
+                            ],
+                        });
+                        Some((cap_vb, cap_ib, cap_flat.len() as u32, cap_bg))
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                };
+
+                let cap_param = cap_gpu_data
+                    .as_ref()
+                    .map(|(vb, ib, count, bg)| (&gpu.cad_pipeline, bg, vb, ib, *count));
+
                 let line_param = line_overlay_data
                     .as_ref()
                     .map(|(bg, ib, count)| (&gpu.wireframe_pipeline, bg, None, ib, *count));
@@ -941,6 +998,7 @@ impl OffscreenRenderer {
                     &vertex_buffer,
                     &index_buffer,
                     flat_indices.len() as u32,
+                    cap_param,
                     line_param,
                     width,
                     height,
@@ -1237,6 +1295,7 @@ impl OffscreenRenderer {
                     &vertex_buffer,
                     &index_buffer,
                     flat_indices.len() as u32,
+                    None,
                     line_param,
                     width,
                     height,
@@ -1415,14 +1474,16 @@ impl OffscreenRenderer {
             })
             .collect();
 
-        self.render_fea_buffers_png(&fea_vertices, &mesh.indices, camera, None, width, height)
+        self.render_fea_buffers_png(&fea_vertices, &mesh.indices, None, camera, None, width, height)
     }
 
-    /// Internal FEA heatmap render helper with optional cut-plane silhouette lines.
+    /// Internal FEA heatmap render helper with optional section cap and cut-plane silhouette lines.
+    #[allow(clippy::too_many_arguments)]
     fn render_fea_buffers_png(
         &self,
         fea_vertices: &[FeaVertex],
         indices: &[[u32; 3]],
+        cap: Option<(&[CadVertex], &[[u32; 3]], MaterialUniform)>,
         camera: &OrbitCamera,
         cut_lines: Option<(&[CadVertex], &[u32], [f32; 4])>,
         width: u32,
@@ -1432,9 +1493,10 @@ impl OffscreenRenderer {
 
         match &self.backend {
             OffscreenBackend::SoftwareCpu => {
-                let png = render_fea_heatmap_png_cpu(
+                let png = render_fea_heatmap_with_cap_png_cpu(
                     fea_vertices,
                     indices,
+                    cap,
                     &camera_uniform,
                     width,
                     height,
@@ -1554,6 +1616,57 @@ impl OffscreenRenderer {
                     None
                 };
 
+                let cap_gpu_data = if let Some((cap_verts, cap_tris, cap_mat)) = cap {
+                    if !cap_verts.is_empty() && !cap_tris.is_empty() {
+                        let cap_flat: Vec<u32> =
+                            cap_tris.iter().flat_map(|tri| tri.iter().copied()).collect();
+                        let cap_vb =
+                            gpu.device
+                                .create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                                    label: Some("FEA Cap Vertex Buffer"),
+                                    contents: bytemuck::cast_slice(cap_verts),
+                                    usage: wgpu::BufferUsages::VERTEX,
+                                });
+                        let cap_ib =
+                            gpu.device
+                                .create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                                    label: Some("FEA Cap Index Buffer"),
+                                    contents: bytemuck::cast_slice(&cap_flat),
+                                    usage: wgpu::BufferUsages::INDEX,
+                                });
+                        let cap_mat_buf =
+                            gpu.device
+                                .create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                                    label: Some("FEA Cap Material Uniform Buffer"),
+                                    contents: bytemuck::bytes_of(&cap_mat),
+                                    usage: wgpu::BufferUsages::UNIFORM,
+                                });
+                        let cap_bg = gpu.device.create_bind_group(&wgpu::BindGroupDescriptor {
+                            label: Some("FEA Cap Draw Bind Group"),
+                            layout: &gpu.cad_bind_group_layout,
+                            entries: &[
+                                wgpu::BindGroupEntry {
+                                    binding: 0,
+                                    resource: camera_buffer.as_entire_binding(),
+                                },
+                                wgpu::BindGroupEntry {
+                                    binding: 1,
+                                    resource: cap_mat_buf.as_entire_binding(),
+                                },
+                            ],
+                        });
+                        Some((cap_vb, cap_ib, cap_flat.len() as u32, cap_bg))
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                };
+
+                let cap_param = cap_gpu_data
+                    .as_ref()
+                    .map(|(vb, ib, count, bg)| (&gpu.cad_pipeline, bg, vb, ib, *count));
+
                 let line_param = line_overlay_data
                     .as_ref()
                     .map(|(vb, bg, ib, count)| (&gpu.wireframe_pipeline, bg, Some(vb), ib, *count));
@@ -1565,6 +1678,7 @@ impl OffscreenRenderer {
                     &vertex_buffer,
                     &index_buffer,
                     flat_indices.len() as u32,
+                    cap_param,
                     line_param,
                     width,
                     height,
@@ -1779,6 +1893,24 @@ impl OffscreenRenderer {
         let png = if let Some(ref clip_in) = options.clip_plane {
             let plane = clip_in.resolve(bbox.min, bbox.max);
             let (cad_verts, clipped_tris, cut_lines) = clip_cad_mesh(mesh, &plane);
+            let (cap_verts, cap_tris) = build_clip_cap_geometry(mesh, &plane);
+            let cap_debug_mode = match options.debug_mode {
+                DebugRenderMode::Normals => 2,
+                DebugRenderMode::Backfaces => 3,
+                _ => 5,
+            };
+            let cap_material = MaterialUniform {
+                color: [0.96, 0.48, 0.16, 1.0],
+                debug_mode: cap_debug_mode,
+                _pad0: 0,
+                _pad1: 0,
+                _pad2: 0,
+            };
+            let cap_opt = if cap_verts.is_empty() || cap_tris.is_empty() {
+                None
+            } else {
+                Some((cap_verts.as_slice(), cap_tris.as_slice(), cap_material))
+            };
             let mut overlay_indices: Vec<u32> = Vec::new();
             let mut overlay_color = [0.2, 0.95, 1.0, 1.0];
 
@@ -1801,6 +1933,7 @@ impl OffscreenRenderer {
             self.render_cad_buffers_png(
                 &cad_verts,
                 &clipped_tris,
+                cap_opt,
                 camera,
                 material_base,
                 overlay_opt,
@@ -1846,6 +1979,19 @@ impl OffscreenRenderer {
             let plane = clip_in.resolve(bbox.min, bbox.max);
             let (fea_verts, clipped_tris, cut_verts, cut_lines) =
                 clip_fea_mesh(mesh, stress_scalars, &plane);
+            let (cap_verts, cap_tris) = build_clip_cap_geometry(mesh, &plane);
+            let cap_material = MaterialUniform {
+                color: [0.78, 0.56, 0.44, 1.0],
+                debug_mode: 5,
+                _pad0: 0,
+                _pad1: 0,
+                _pad2: 0,
+            };
+            let cap_opt = if cap_verts.is_empty() || cap_tris.is_empty() {
+                None
+            } else {
+                Some((cap_verts.as_slice(), cap_tris.as_slice(), cap_material))
+            };
             let cut_param = if cut_lines.is_empty() {
                 None
             } else {
@@ -1854,6 +2000,7 @@ impl OffscreenRenderer {
             self.render_fea_buffers_png(
                 &fea_verts,
                 &clipped_tris,
+                cap_opt,
                 camera,
                 cut_param,
                 width,
@@ -1889,6 +2036,13 @@ impl OffscreenRenderer {
         vertex_buffer: &wgpu::Buffer,
         index_buffer: &wgpu::Buffer,
         index_count: u32,
+        cap_pass: Option<(
+            &wgpu::RenderPipeline,
+            &wgpu::BindGroup,
+            &wgpu::Buffer,
+            &wgpu::Buffer,
+            u32,
+        )>,
         lines_overlay: Option<(
             &wgpu::RenderPipeline,
             &wgpu::BindGroup,
@@ -1988,6 +2142,16 @@ impl OffscreenRenderer {
                 render_pass.set_vertex_buffer(0, vertex_buffer.slice(..));
                 render_pass.set_index_buffer(index_buffer.slice(..), wgpu::IndexFormat::Uint32);
                 render_pass.draw_indexed(0..index_count, 0, 0..1);
+            }
+
+            if let Some((cap_pipe, cap_bg, cap_vb, cap_ib, cap_count)) = cap_pass {
+                if cap_count > 0 {
+                    render_pass.set_pipeline(cap_pipe);
+                    render_pass.set_bind_group(0, cap_bg, &[]);
+                    render_pass.set_vertex_buffer(0, cap_vb.slice(..));
+                    render_pass.set_index_buffer(cap_ib.slice(..), wgpu::IndexFormat::Uint32);
+                    render_pass.draw_indexed(0..cap_count, 0, 0..1);
+                }
             }
 
             if let Some((line_pipe, line_bg, line_vb_opt, line_ib, line_count)) = lines_overlay {

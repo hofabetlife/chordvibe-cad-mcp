@@ -75,6 +75,14 @@ fn fs_main(in: VertexOutput, @builtin(front_facing) is_front: bool) -> @location
         }
     }
 
+    // Debug mode 5: Cross-section interior cap shading (vivid colored fill from all angles)
+    if (material.debug_mode == 5u) {
+        let light_dir1 = normalize(vec3<f32>(0.5, -0.6, 0.8));
+        let diff = max(dot(n, light_dir1), 0.0);
+        let lit = material.color.rgb * (0.74 + 0.26 * diff);
+        return vec4<f32>(lit, material.color.a);
+    }
+
     // Directional Key Light (upper right front in Z-up: +X, -Y, +Z)
     let light_dir1 = normalize(vec3<f32>(0.5, -0.6, 0.8));
     let diff1 = max(dot(n, light_dir1), 0.0);

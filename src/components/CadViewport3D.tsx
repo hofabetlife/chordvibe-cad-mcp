@@ -63,6 +63,12 @@ import {
 } from '../cad/reference_views';
 import { CadReferenceViewsPanel } from './CadReferenceViewsPanel';
 import {
+  computePartsWorldBounds,
+  computeSectionWorldPlane,
+  DEFAULT_SECTION_PLANE,
+} from '../cad/section_plane';
+import { CadSectionControlHud } from './CadSectionControlHud';
+import {
   resolveSculptDyntopoConfig,
   SCULPT_BRUSH_CATALOG,
   SCULPT_MATCAP_CATALOG,
@@ -293,7 +299,7 @@ export interface CadViewport3DProps {
   display: ViewportDisplayState;
   displayActions?: Pick<
     ViewportDisplayActions,
-    'onChangeViewportLayout' | 'onToggleViewportLayout'
+    'onChangeViewportLayout' | 'onToggleViewportLayout' | 'onChangeSectionPlane'
   >;
   fea: Pick<FeaBundle, 'result' | 'deformScale' | 'onChangeDeformScale'>;
   destruction?: ViewportDestructionProps;
@@ -307,16 +313,23 @@ export interface CadViewport3DProps {
 
 function createWorldSpaceNormalMaterial(): THREE.ShaderMaterial {
   return new THREE.ShaderMaterial({
+    clipping: true,
     vertexShader: `
       varying vec3 vWorldNormal;
+      #include <clipping_planes_pars_vertex>
       void main() {
+        #include <begin_vertex>
         vWorldNormal = normalize(mat3(modelMatrix) * normal);
-        gl_Position = projectionMatrix * modelViewMatrix * vec4(position, 1.0);
+        vec4 mvPosition = modelViewMatrix * vec4(transformed, 1.0);
+        gl_Position = projectionMatrix * mvPosition;
+        #include <clipping_planes_vertex>
       }
     `,
     fragmentShader: `
       varying vec3 vWorldNormal;
+      #include <clipping_planes_pars_fragment>
       void main() {
+        #include <clipping_planes_fragment>
         vec3 n = normalize(vWorldNormal);
         gl_FragColor = vec4(n * 0.5 + 0.5, 1.0);
       }
@@ -361,9 +374,11 @@ export const CadViewport3D: React.FC<CadViewport3DProps> = ({
     projectionMode,
     viewportLayout,
     showReferenceGrid = false,
+    sectionPlane,
   } = display;
   const onChangeViewportLayout = displayActions?.onChangeViewportLayout;
   const onToggleViewportLayout = displayActions?.onToggleViewportLayout;
+  const onChangeSectionPlane = displayActions?.onChangeSectionPlane;
   const { result: feaResult, deformScale, onChangeDeformScale } = fea;
   const { onFpsUpdate, onRegisterCapture } = callbacks;
   const minimalistWindow = options?.minimalistWindow ?? false;
@@ -421,6 +436,13 @@ export const CadViewport3D: React.FC<CadViewport3DProps> = ({
   const loadedCacheIdRef = useRef<string | null>(null);
   const gridHelperRef = useRef<THREE.GridHelper | null>(null);
   const axesHelperRef = useRef<THREE.AxesHelper | null>(null);
+  const sectionPlaneObjRef = useRef<THREE.Plane>(
+    new THREE.Plane(new THREE.Vector3(-1, 0, 0), 0)
+  );
+  const sectionCapGroupRef = useRef<THREE.Group | null>(null);
+  const sectionCapGeomRef = useRef<THREE.PlaneGeometry | null>(null);
+  const sectionCapMatRef = useRef<THREE.MeshStandardMaterial | null>(null);
+  const sectionEnabledRef = useRef<boolean>(false);
 
   type CadViewportId = 'perspective' | 'top' | 'right' | 'front';
 
@@ -843,7 +865,9 @@ export const CadViewport3D: React.FC<CadViewport3DProps> = ({
       antialias: true,
       powerPreference: 'high-performance',
       preserveDrawingBuffer: true,
+      stencil: true,
     });
+    renderer.localClippingEnabled = true;
 
     const gl = renderer.getContext();
     const debugInfo = gl.getExtension('WEBGL_debug_renderer_info');
@@ -918,6 +942,28 @@ export const CadViewport3D: React.FC<CadViewport3DProps> = ({
     const partGroup = new THREE.Group();
     scene.add(partGroup);
     partGroupRef.current = partGroup;
+
+    const sectionCapGroup = new THREE.Group();
+    sectionCapGroup.visible = false;
+    scene.add(sectionCapGroup);
+    sectionCapGroupRef.current = sectionCapGroup;
+    const sectionCapGeom = new THREE.PlaneGeometry(1, 1);
+    sectionCapGeomRef.current = sectionCapGeom;
+    const sectionCapMat = new THREE.MeshStandardMaterial({
+      color: new THREE.Color('#f97316'),
+      emissive: new THREE.Color('#f97316'),
+      emissiveIntensity: 0.35,
+      roughness: 0.55,
+      metalness: 0.05,
+      side: THREE.FrontSide,
+      stencilWrite: true,
+      stencilRef: 0,
+      stencilFunc: THREE.NotEqualStencilFunc,
+      stencilFail: THREE.ZeroStencilOp,
+      stencilZFail: THREE.ZeroStencilOp,
+      stencilZPass: THREE.ZeroStencilOp,
+    });
+    sectionCapMatRef.current = sectionCapMat;
 
     const jointGroup = new THREE.Group();
     scene.add(jointGroup);
@@ -1218,6 +1264,10 @@ export const CadViewport3D: React.FC<CadViewport3DProps> = ({
       const isWireframeMode = renderModeRef.current === 'wireframe';
 
       const setC4dWireframeOnly = (wireframeOnly: boolean) => {
+        if (sectionCapGroupRef.current) {
+          sectionCapGroupRef.current.visible =
+            !wireframeOnly && sectionEnabledRef.current;
+        }
         if (!partGroupRef.current) return;
         partGroupRef.current.traverse((child) => {
           if (child instanceof THREE.Mesh && child.userData?.partId) {
@@ -1225,6 +1275,9 @@ export const CadViewport3D: React.FC<CadViewport3DProps> = ({
           }
           if (child.userData?.isC4dLines) {
             child.visible = wireframeOnly || isWireframeMode;
+          }
+          if (child.userData?.isSectionStencil) {
+            child.visible = !wireframeOnly && sectionEnabledRef.current;
           }
           if (
             child.userData?.isWfOverlay ||
@@ -1335,6 +1388,11 @@ export const CadViewport3D: React.FC<CadViewport3DProps> = ({
       resizeObserver.disconnect();
       container.removeEventListener('mousedown', handleNativeMiddleDown);
       container.removeEventListener('auxclick', handleNativeMiddleDown);
+      sectionCapGeom.dispose();
+      sectionCapMat.dispose();
+      sectionCapGeomRef.current = null;
+      sectionCapMatRef.current = null;
+      sectionCapGroupRef.current = null;
       pmremGenerator.dispose();
       renderer.dispose();
       renderer.forceContextLoss();
@@ -1355,6 +1413,15 @@ export const CadViewport3D: React.FC<CadViewport3DProps> = ({
 
     while (group.children.length > 0) {
       const child = group.children[0] as THREE.Mesh;
+      child.traverse((obj) => {
+        if (obj instanceof THREE.Mesh && obj.userData?.isSectionStencil) {
+          if (Array.isArray(obj.material)) {
+            obj.material.forEach((m) => m.dispose());
+          } else if (obj.material) {
+            obj.material.dispose();
+          }
+        }
+      });
       if (child.geometry) child.geometry.dispose();
       group.remove(child);
     }
@@ -1362,6 +1429,7 @@ export const CadViewport3D: React.FC<CadViewport3DProps> = ({
       jGroup.remove(jGroup.children[0]);
     }
 
+    let sectionPartIndex = 0;
     for (const part of parts) {
       if (!part.visible) continue;
 
@@ -1608,6 +1676,43 @@ export const CadViewport3D: React.FC<CadViewport3DProps> = ({
         meshObj.add(polyWfMesh);
       }
 
+      // Stencil back/front helper meshes for solid colored cross-section capping
+      const partStencilIdx = sectionPartIndex++;
+      meshObj.userData.sectionPartIndex = partStencilIdx;
+      const backStencilMat = new THREE.MeshBasicMaterial({
+        depthWrite: false,
+        depthTest: false,
+        colorWrite: false,
+        side: THREE.BackSide,
+        stencilWrite: true,
+        stencilFunc: THREE.AlwaysStencilFunc,
+        stencilFail: THREE.IncrementWrapStencilOp,
+        stencilZFail: THREE.IncrementWrapStencilOp,
+        stencilZPass: THREE.IncrementWrapStencilOp,
+      });
+      const backStencilMesh = new THREE.Mesh(geom, backStencilMat);
+      backStencilMesh.renderOrder = partStencilIdx * 3 + 1;
+      backStencilMesh.userData = { isSectionStencil: true };
+      backStencilMesh.visible = false;
+      meshObj.add(backStencilMesh);
+
+      const frontStencilMat = new THREE.MeshBasicMaterial({
+        depthWrite: false,
+        depthTest: false,
+        colorWrite: false,
+        side: THREE.FrontSide,
+        stencilWrite: true,
+        stencilFunc: THREE.AlwaysStencilFunc,
+        stencilFail: THREE.DecrementWrapStencilOp,
+        stencilZFail: THREE.DecrementWrapStencilOp,
+        stencilZPass: THREE.DecrementWrapStencilOp,
+      });
+      const frontStencilMesh = new THREE.Mesh(geom, frontStencilMat);
+      frontStencilMesh.renderOrder = partStencilIdx * 3 + 2;
+      frontStencilMesh.userData = { isSectionStencil: true };
+      frontStencilMesh.visible = false;
+      meshObj.add(frontStencilMesh);
+
       group.add(meshObj);
     }
 
@@ -1656,6 +1761,117 @@ export const CadViewport3D: React.FC<CadViewport3DProps> = ({
     activeWorkbench,
     sculpting?.config.clayMatcap,
     sculpting?.config.wireframeOverlay,
+  ]);
+
+  // Synchronize interactive cross-section clipping plane and stencil cap fill (60 FPS slider scrubbing)
+  useEffect(() => {
+    const enabled = Boolean(sectionPlane?.enabled);
+    sectionEnabledRef.current = enabled;
+    const activePlanes = enabled ? [sectionPlaneObjRef.current] : [];
+
+    const bounds = computePartsWorldBounds(parts);
+    const activeConfig = sectionPlane ?? DEFAULT_SECTION_PLANE;
+    const computed = computeSectionWorldPlane(bounds, activeConfig);
+
+    sectionPlaneObjRef.current.normal.set(
+      computed.normal[0],
+      computed.normal[1],
+      computed.normal[2]
+    );
+    sectionPlaneObjRef.current.constant = computed.constant;
+
+    const applyClipToMaterial = (mat: THREE.Material | THREE.Material[] | null | undefined) => {
+      if (!mat) return;
+      const list = Array.isArray(mat) ? mat : [mat];
+      for (const m of list) {
+        const hadClip = Boolean(m.clippingPlanes && m.clippingPlanes.length > 0);
+        m.clippingPlanes = activePlanes;
+        m.clipShadows = true;
+        if (hadClip !== enabled) {
+          m.needsUpdate = true;
+        }
+      }
+    };
+
+    let partCount = 0;
+    if (partGroupRef.current) {
+      partGroupRef.current.traverse((obj) => {
+        if (obj instanceof THREE.Mesh && obj.userData?.partId) {
+          partCount += 1;
+          applyClipToMaterial(obj.material);
+        } else if (obj instanceof THREE.Mesh && obj.userData?.isSectionStencil) {
+          obj.visible = enabled;
+          applyClipToMaterial(obj.material);
+        } else if (
+          (obj instanceof THREE.Mesh || obj instanceof THREE.LineSegments) &&
+          (obj.userData?.isCadEdgesOverlay ||
+            obj.userData?.isWfOverlay ||
+            obj.userData?.isC4dLines ||
+            obj.userData?.isBackfacesOverlay ||
+            obj.userData?.isBoundaryOverlay)
+        ) {
+          applyClipToMaterial(obj.material);
+        }
+      });
+    }
+
+    for (const femEntry of femSurfaceEntriesRef.current.values()) {
+      applyClipToMaterial(femEntry.material);
+    }
+    for (const shardEntry of shardEntriesRef.current) {
+      applyClipToMaterial(shardEntry.outerMat);
+      applyClipToMaterial(shardEntry.innerMat);
+    }
+
+    const capGroup = sectionCapGroupRef.current;
+    const capGeom = sectionCapGeomRef.current;
+    const capMat = sectionCapMatRef.current;
+    if (capGroup && capGeom && capMat) {
+      if (enabled && partCount > 0) {
+        capMat.color.set(activeConfig.capColorHex || '#f97316');
+        capMat.emissive.set(activeConfig.capColorHex || '#f97316');
+
+        while (capGroup.children.length > partCount) {
+          capGroup.remove(capGroup.children[capGroup.children.length - 1]);
+        }
+        while (capGroup.children.length < partCount) {
+          const idx = capGroup.children.length;
+          const capMesh = new THREE.Mesh(capGeom, capMat);
+          capMesh.renderOrder = idx * 3 + 3;
+          capMesh.castShadow = false;
+          capMesh.receiveShadow = false;
+          capGroup.add(capMesh);
+        }
+
+        const capSize = Math.max((bounds?.diag ?? 0.2) * 8, 4.0);
+        const targetX = computed.point[0] - computed.normal[0];
+        const targetY = computed.point[1] - computed.normal[1];
+        const targetZ = computed.point[2] - computed.normal[2];
+        for (const ch of capGroup.children) {
+          ch.position.set(
+            computed.point[0],
+            computed.point[1],
+            computed.point[2]
+          );
+          ch.scale.set(capSize, capSize, 1);
+          ch.lookAt(targetX, targetY, targetZ);
+        }
+        capGroup.visible = true;
+      } else {
+        capGroup.visible = false;
+      }
+    }
+
+    renderOnceRef.current?.();
+  }, [
+    sectionPlane,
+    parts,
+    renderMode,
+    showCadEdges,
+    activeWorkbench,
+    activeView,
+    viewportLayout,
+    destructionCache,
   ]);
 
   useEffect(() => {
@@ -3205,9 +3421,15 @@ export const CadViewport3D: React.FC<CadViewport3DProps> = ({
     );
   };
 
+  const computedSectionInfo = sectionPlane?.enabled
+    ? computeSectionWorldPlane(computePartsWorldBounds(parts), sectionPlane)
+    : null;
+
   return (
     <div
       data-testid="cad-viewport"
+      data-section-enabled={sectionPlane?.enabled ? 'true' : 'false'}
+      data-section-axis={sectionPlane?.axis ?? 'x'}
       data-camera-az={cameraHud.azDeg}
       data-camera-el={cameraHud.elDeg}
       data-camera-target={`${cameraHud.targetX},${cameraHud.targetY},${cameraHud.targetZ}`}
@@ -3958,6 +4180,18 @@ export const CadViewport3D: React.FC<CadViewport3DProps> = ({
             </div>
           </div>
         </div>
+      )}
+
+      {/* Interactive Cross-Section Slice Control Bar */}
+      {sectionPlane?.enabled && computedSectionInfo && onChangeSectionPlane && (
+        <CadSectionControlHud
+          config={sectionPlane}
+          coordMm={computedSectionInfo.coordMm}
+          minMm={computedSectionInfo.minMm}
+          maxMm={computedSectionInfo.maxMm}
+          hasBottomTimeline={Boolean(destructionCache)}
+          onChange={onChangeSectionPlane}
+        />
       )}
 
       {/* Bottom-Left Assembly Part Switcher */}

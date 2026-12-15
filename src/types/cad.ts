@@ -11,6 +11,16 @@ export type ProjectionMode = 'perspective' | 'orthographic';
 
 export type ViewportLayout = 'single' | 'quad';
 
+export type SectionAxis = 'x' | 'y' | 'z';
+
+export interface SectionPlaneConfig {
+  enabled: boolean;
+  axis: SectionAxis;
+  positionPct: number;
+  inverted: boolean;
+  capColorHex: string;
+}
+
 export type QualityPreset = 'draft' | 'standard' | 'high' | 'fine';
 
 export type EngineeringWorkbench =
