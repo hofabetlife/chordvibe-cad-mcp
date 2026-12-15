@@ -26,6 +26,7 @@ use crate::window_state::{
 pub enum GuiEvent {
     Show,
     UpdateMesh(TriangleMesh),
+    UpdateColoredMeshes(Vec<(TriangleMesh, [f32; 4])>),
     UpdatePart {
         part: Box<Part>,
         quality: TessellationQuality,
@@ -462,16 +463,18 @@ impl CadWindowApp {
         self.gpu = Some(gpu);
 
         // Upload initial mesh if already staged, or generate default CAD demo model if none
-        if let Some(mesh) = self.scene.mesh.clone() {
-            if self.scene.current_mode == RenderMode::Fea {
-                if let Some(stresses) = self.scene.stress_scalars.clone() {
-                    self.upload_fea_mesh(&mesh, &stresses);
-                } else {
-                    self.upload_cad_mesh(&mesh);
-                }
-            } else {
+        if self.scene.current_mode == RenderMode::Fea {
+            if let (Some(mesh), Some(stresses)) =
+                (self.scene.mesh.clone(), self.scene.stress_scalars.clone())
+            {
+                self.upload_fea_mesh(&mesh, &stresses);
+            } else if let Some(mesh) = self.scene.mesh.clone() {
                 self.upload_cad_mesh(&mesh);
             }
+        } else if let Some(colored) = self.scene.colored_meshes.clone() {
+            self.upload_colored_meshes(colored);
+        } else if let Some(mesh) = self.scene.mesh.clone() {
+            self.upload_cad_mesh(&mesh);
         } else {
             let demo_mesh = create_default_demo_mesh();
             self.upload_cad_mesh(&demo_mesh);
@@ -481,6 +484,7 @@ impl CadWindowApp {
     /// Uploads standard CAD mesh geometry into GPU buffers and fits all 4 cameras.
     pub fn upload_cad_mesh(&mut self, mesh: &TriangleMesh) {
         self.scene.mesh = Some(mesh.clone());
+        self.scene.colored_meshes = None;
         self.scene.stress_scalars = None;
         self.scene.current_mode = RenderMode::Cad;
 
@@ -496,7 +500,61 @@ impl CadWindowApp {
         self.update_camera_buffer();
 
         if let Some(gpu) = &mut self.gpu {
+            let default_mat = crate::shader::MaterialUniform::default();
+            gpu.surface.queue.write_buffer(
+                &gpu.buffers.material_buffer,
+                0,
+                bytemuck::bytes_of(&default_mat),
+            );
             gpu.buffers.mesh = GpuMeshBuffers::from_cad_mesh(&gpu.surface.device, mesh, "Window CAD");
+        }
+    }
+
+    /// Uploads multiple colored CAD meshes into GPU buffers and fits all 4 cameras.
+    pub fn upload_colored_meshes(&mut self, parts: Vec<(TriangleMesh, [f32; 4])>) {
+        let mut combined_verts = Vec::new();
+        let mut combined_indices = Vec::new();
+        for (m, _) in &parts {
+            if !m.vertices.is_empty() && !m.indices.is_empty() {
+                let offset = combined_verts.len() as u32;
+                combined_verts.extend_from_slice(&m.vertices);
+                for tri in &m.indices {
+                    combined_indices.push([tri[0] + offset, tri[1] + offset, tri[2] + offset]);
+                }
+            }
+        }
+        let combined = TriangleMesh::new(combined_verts, combined_indices);
+        let bbox = combined.bounding_box();
+        let min_f32 = [bbox.min[0] as f32, bbox.min[1] as f32, bbox.min[2] as f32];
+        let max_f32 = [bbox.max[0] as f32, bbox.max[1] as f32, bbox.max[2] as f32];
+
+        self.scene.mesh = Some(combined);
+        self.scene.colored_meshes = Some(parts.clone());
+        self.scene.stress_scalars = None;
+        self.scene.current_mode = RenderMode::Cad;
+        self.viewports.fit_bounding_box(min_f32, max_f32, true);
+
+        if let Some(gpu) = &self.gpu {
+            self.viewports
+                .update_aspects(gpu.surface.config.width, gpu.surface.config.height);
+        }
+        self.update_camera_buffer();
+
+        if let Some(gpu) = &mut self.gpu {
+            let vertex_color_mat = crate::shader::MaterialUniform {
+                color: [1.0, 1.0, 1.0, 1.0],
+                debug_mode: 0,
+                _pad0: 0,
+                _pad1: 0,
+                _pad2: 0,
+            };
+            gpu.surface.queue.write_buffer(
+                &gpu.buffers.material_buffer,
+                0,
+                bytemuck::bytes_of(&vertex_color_mat),
+            );
+            gpu.buffers.mesh =
+                GpuMeshBuffers::from_colored_meshes(&gpu.surface.device, &parts, "Window CAD");
         }
     }
 
@@ -507,9 +565,16 @@ impl CadWindowApp {
         }
 
         self.scene.mesh = Some(mesh.clone());
+        self.scene.colored_meshes = None;
         self.scene.current_mode = RenderMode::Cad;
 
         if let Some(gpu) = &mut self.gpu {
+            let default_mat = crate::shader::MaterialUniform::default();
+            gpu.surface.queue.write_buffer(
+                &gpu.buffers.material_buffer,
+                0,
+                bytemuck::bytes_of(&default_mat),
+            );
             gpu.buffers.mesh =
                 GpuMeshBuffers::from_cad_mesh(&gpu.surface.device, mesh, "Window Sim Frame");
         }
@@ -1011,6 +1076,11 @@ impl ApplicationHandler<GuiEvent> for CadWindowApp {
             GuiEvent::UpdateMesh(mesh) => {
                 self.ensure_window(event_loop);
                 self.upload_cad_mesh(&mesh);
+                self.focus_and_redraw();
+            }
+            GuiEvent::UpdateColoredMeshes(parts) => {
+                self.ensure_window(event_loop);
+                self.upload_colored_meshes(parts);
                 self.focus_and_redraw();
             }
             GuiEvent::UpdatePart { mut part, quality } => {

@@ -85,6 +85,8 @@ export interface LiveScenePart {
   name: string;
   revision: number;
   is_fixed: boolean;
+  color?: string | null;
+  effective_color?: string | null;
   material: LiveMaterialInfo;
   triangle_count: number;
   vertex_count: number;

@@ -206,7 +206,7 @@ export function useLiveSync({
       const snapshotKey = `${snapshot.source}:${snapshot.revision}:${snapshot.timestamp_ms}:${snapshot.parts
         .map(
           (p) =>
-            `${p.safe_id}@${p.revision}:${p.triangle_count}:${p.fea_file ? 'fea' : 'nofea'}:${
+            `${p.safe_id}@${p.revision}:${p.color ?? ''}:${p.triangle_count}:${p.fea_file ? 'fea' : 'nofea'}:${
               p.fea
                 ? `${p.fea.max_von_mises_mpa}:${p.fea.element_count}:${p.fea.is_stale}`
                 : ''
@@ -355,6 +355,7 @@ export function useLiveSync({
           id: livePart.id,
           name: livePart.name || livePart.id,
           materialId: mappedMat.materialId,
+          colorHex: livePart.color || undefined,
           dag: mappedDag,
           mesh,
           visible: true,

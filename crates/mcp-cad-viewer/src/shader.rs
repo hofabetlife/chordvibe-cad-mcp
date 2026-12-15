@@ -24,12 +24,14 @@ var<uniform> material: MaterialUniform;
 struct VertexInput {
     @location(0) position: vec3<f32>,
     @location(1) normal: vec3<f32>,
+    @location(2) color: vec4<f32>,
 };
 
 struct VertexOutput {
     @builtin(position) clip_position: vec4<f32>,
     @location(0) world_position: vec3<f32>,
     @location(1) world_normal: vec3<f32>,
+    @location(2) color: vec4<f32>,
 };
 
 @vertex
@@ -37,6 +39,7 @@ fn vs_main(in: VertexInput) -> VertexOutput {
     var out: VertexOutput;
     out.world_position = in.position;
     out.world_normal = in.normal;
+    out.color = in.color;
     out.clip_position = camera.view_proj * vec4<f32>(in.position, 1.0);
     return out;
 }
@@ -75,12 +78,14 @@ fn fs_main(in: VertexOutput, @builtin(front_facing) is_front: bool) -> @location
         }
     }
 
+    let base_rgba = vec4<f32>(material.color.rgb * in.color.rgb, material.color.a * in.color.a);
+
     // Debug mode 5: Cross-section interior cap shading (vivid colored fill from all angles)
     if (material.debug_mode == 5u) {
         let light_dir1 = normalize(vec3<f32>(0.5, -0.6, 0.8));
         let diff = max(dot(n, light_dir1), 0.0);
-        let lit = material.color.rgb * (0.74 + 0.26 * diff);
-        return vec4<f32>(lit, material.color.a);
+        let lit = base_rgba.rgb * (0.74 + 0.26 * diff);
+        return vec4<f32>(lit, base_rgba.a);
     }
 
     // Directional Key Light (upper right front in Z-up: +X, -Y, +Z)
@@ -93,13 +98,13 @@ fn fs_main(in: VertexOutput, @builtin(front_facing) is_front: bool) -> @location
     let light_dir2 = normalize(vec3<f32>(-0.4, 0.5, -0.3));
     let diff2 = max(dot(n, light_dir2), 0.0) * 0.35;
 
-    let base_color = material.color.rgb;
+    let base_color = base_rgba.rgb;
     let ambient = base_color * 0.25;
     let diffuse = base_color * (diff1 * 0.65 + diff2);
     let specular = vec3<f32>(1.0, 1.0, 1.0) * (spec1 * 0.30);
 
     let final_rgb = ambient + diffuse + specular;
-    return vec4<f32>(final_rgb, material.color.a);
+    return vec4<f32>(final_rgb, base_rgba.a);
 }
 "#;
 
@@ -182,9 +187,31 @@ pub struct CadVertex {
     pub position: [f32; 3],
     /// Unit surface normal [nx, ny, nz].
     pub normal: [f32; 3],
+    /// Per-vertex RGBA color multiplier (defaults to `[1.0, 1.0, 1.0, 1.0]`).
+    pub color: [f32; 4],
 }
 
 impl CadVertex {
+    /// Creates a `CadVertex` with neutral white vertex color (`[1.0, 1.0, 1.0, 1.0]`).
+    #[inline]
+    pub const fn new(position: [f32; 3], normal: [f32; 3]) -> Self {
+        Self {
+            position,
+            normal,
+            color: [1.0, 1.0, 1.0, 1.0],
+        }
+    }
+
+    /// Creates a `CadVertex` with explicit per-vertex RGBA color.
+    #[inline]
+    pub const fn with_color(position: [f32; 3], normal: [f32; 3], color: [f32; 4]) -> Self {
+        Self {
+            position,
+            normal,
+            color,
+        }
+    }
+
     /// Vertex buffer layout descriptor for WGPU render pipeline creation.
     pub const LAYOUT: wgpu::VertexBufferLayout<'static> = wgpu::VertexBufferLayout {
         array_stride: std::mem::size_of::<CadVertex>() as wgpu::BufferAddress,
@@ -199,6 +226,11 @@ impl CadVertex {
                 offset: 12,
                 shader_location: 1,
                 format: wgpu::VertexFormat::Float32x3,
+            },
+            wgpu::VertexAttribute {
+                offset: 24,
+                shader_location: 2,
+                format: wgpu::VertexFormat::Float32x4,
             },
         ],
     };

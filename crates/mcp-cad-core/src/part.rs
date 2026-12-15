@@ -44,6 +44,10 @@ pub struct Part {
     /// Indicates whether the part should be treated as fixed/static in physics simulations.
     #[serde(default)]
     pub is_fixed: bool,
+    /// Optional per-part visual color override (`#RRGGBB` or `#RRGGBBAA`, uppercase hex).
+    /// When `None`, renderers and exporters derive the visual color from `material`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub color: Option<String>,
     /// Monotonically increasing revision counter incremented on each DAG/geometry rebuild or transform.
     #[serde(default)]
     pub revision: u64,
@@ -62,6 +66,7 @@ impl Part {
             cached_settings: None,
             tessellation_cache: TessellationLruCache::default(),
             is_fixed: false,
+            color: None,
             revision: 0,
         }
     }
@@ -311,6 +316,182 @@ pub struct PartSummary {
     pub revision: u64,
 }
 
+/// Returns `true` if `raw` represents a keyword that clears a custom per-part color override.
+pub fn is_reset_color_keyword(raw: &str) -> bool {
+    matches!(
+        raw.trim().to_ascii_lowercase().as_str(),
+        "" | "default" | "none" | "reset" | "auto" | "material"
+    )
+}
+
+/// Parses a hex color (`#RGB`, `#RGBA`, `#RRGGBB`, `#RRGGBBAA`, with or without leading `#`)
+/// or common named color (`red`, `blue`, `gold`, etc.) into a canonical uppercase hex string
+/// (`#RRGGBB` when opaque, or `#RRGGBBAA` when `alpha < 255`).
+pub fn parse_part_color(raw: &str) -> Result<String, CadError> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err(CadError::InvalidParameter(
+            "Color string cannot be empty".to_string(),
+        ));
+    }
+
+    let named_rgb: Option<[u8; 3]> = match trimmed.to_ascii_lowercase().as_str() {
+        "red" => Some([0xE5, 0x39, 0x35]),
+        "crimson" => Some([0xDC, 0x14, 0x3C]),
+        "coral" => Some([0xFF, 0x6F, 0x61]),
+        "orange" => Some([0xF9, 0x73, 0x16]),
+        "amber" => Some([0xF5, 0x9E, 0x0B]),
+        "yellow" => Some([0xEA, 0xB3, 0x08]),
+        "gold" => Some([0xD4, 0xAF, 0x37]),
+        "lime" => Some([0x84, 0xCC, 0x16]),
+        "green" => Some([0x22, 0xC5, 0x5E]),
+        "emerald" => Some([0x10, 0xB9, 0x81]),
+        "teal" => Some([0x14, 0xB8, 0xA6]),
+        "cyan" | "aqua" => Some([0x06, 0xB6, 0xD4]),
+        "sky" => Some([0x38, 0xBD, 0xF8]),
+        "blue" => Some([0x3B, 0x82, 0xF6]),
+        "navy" => Some([0x1E, 0x3A, 0x8A]),
+        "indigo" => Some([0x63, 0x66, 0xF1]),
+        "purple" | "violet" => Some([0xA8, 0x55, 0xF7]),
+        "magenta" | "fuchsia" => Some([0xD9, 0x46, 0xEF]),
+        "pink" => Some([0xEC, 0x48, 0x99]),
+        "brown" => Some([0x8B, 0x5A, 0x2B]),
+        "bronze" => Some([0xCD, 0x7F, 0x32]),
+        "copper" => Some([0xD9, 0x73, 0x4D]),
+        "white" => Some([0xFF, 0xFF, 0xFF]),
+        "silver" => Some([0xC0, 0xC7, 0xD1]),
+        "gray" | "grey" => Some([0x80, 0x88, 0x94]),
+        "dark_gray" | "dark_grey" | "charcoal" => Some([0x3F, 0x46, 0x52]),
+        "black" => Some([0x18, 0x1A, 0x1F]),
+        _ => None,
+    };
+
+    if let Some([r, g, b]) = named_rgb {
+        return Ok(format!("#{r:02X}{g:02X}{b:02X}"));
+    }
+
+    let hex = trimmed.strip_prefix('#').unwrap_or(trimmed);
+    if !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Err(CadError::InvalidParameter(format!(
+            "Invalid color '{raw}': expected #RRGGBB, #RRGGBBAA, #RGB, a named color (e.g. 'red', 'blue', 'gold'), or [r, g, b] in [0, 1]"
+        )));
+    }
+
+    let (r, g, b, a) = match hex.len() {
+        3 => {
+            let b_bytes = hex.as_bytes();
+            let nibble = |c: u8| -> u8 {
+                let v = (c as char).to_digit(16).unwrap_or(0) as u8;
+                (v << 4) | v
+            };
+            (
+                nibble(b_bytes[0]),
+                nibble(b_bytes[1]),
+                nibble(b_bytes[2]),
+                255u8,
+            )
+        }
+        4 => {
+            let b_bytes = hex.as_bytes();
+            let nibble = |c: u8| -> u8 {
+                let v = (c as char).to_digit(16).unwrap_or(0) as u8;
+                (v << 4) | v
+            };
+            (
+                nibble(b_bytes[0]),
+                nibble(b_bytes[1]),
+                nibble(b_bytes[2]),
+                nibble(b_bytes[3]),
+            )
+        }
+        6 => (
+            u8::from_str_radix(&hex[0..2], 16).unwrap_or(0),
+            u8::from_str_radix(&hex[2..4], 16).unwrap_or(0),
+            u8::from_str_radix(&hex[4..6], 16).unwrap_or(0),
+            255u8,
+        ),
+        8 => (
+            u8::from_str_radix(&hex[0..2], 16).unwrap_or(0),
+            u8::from_str_radix(&hex[2..4], 16).unwrap_or(0),
+            u8::from_str_radix(&hex[4..6], 16).unwrap_or(0),
+            u8::from_str_radix(&hex[6..8], 16).unwrap_or(255),
+        ),
+        _ => {
+            return Err(CadError::InvalidParameter(format!(
+                "Invalid hex color '{raw}': expected 3, 4, 6, or 8 hex digits"
+            )));
+        }
+    };
+
+    if a == 255 {
+        Ok(format!("#{r:02X}{g:02X}{b:02X}"))
+    } else {
+        Ok(format!("#{r:02X}{g:02X}{b:02X}{a:02X}"))
+    }
+}
+
+/// Converts normalized `[r, g, b]` or `[r, g, b, a]` components in `[0.0, 1.0]` into `#RRGGBB` / `#RRGGBBAA`.
+pub fn parse_part_color_rgba_array(rgba: &[f64]) -> Result<String, CadError> {
+    if rgba.len() != 3 && rgba.len() != 4 {
+        return Err(CadError::InvalidParameter(
+            "Color array must have 3 ([r, g, b]) or 4 ([r, g, b, a]) components in [0.0, 1.0]"
+                .to_string(),
+        ));
+    }
+    for (idx, &v) in rgba.iter().enumerate() {
+        if !v.is_finite() || !(0.0..=1.0).contains(&v) {
+            return Err(CadError::InvalidParameter(format!(
+                "Color array component [{idx}] must be a finite number in [0.0, 1.0] (got {v})"
+            )));
+        }
+    }
+    let to_u8 = |v: f64| (v.clamp(0.0, 1.0) * 255.0).round() as u8;
+    let r = to_u8(rgba[0]);
+    let g = to_u8(rgba[1]);
+    let b = to_u8(rgba[2]);
+    let a = rgba.get(3).copied().map(to_u8).unwrap_or(255);
+    if a == 255 {
+        Ok(format!("#{r:02X}{g:02X}{b:02X}"))
+    } else {
+        Ok(format!("#{r:02X}{g:02X}{b:02X}{a:02X}"))
+    }
+}
+
+/// Decodes a canonical `#RRGGBB` or `#RRGGBBAA` hex string into linear-range `[r, g, b, a]` in `[0.0, 1.0]`.
+pub fn color_hex_to_rgba(hex_str: &str) -> Option<[f32; 4]> {
+    let hex = hex_str.trim().strip_prefix('#').unwrap_or(hex_str.trim());
+    match hex.len() {
+        6 => {
+            let r = u8::from_str_radix(&hex[0..2], 16).ok()? as f32 / 255.0;
+            let g = u8::from_str_radix(&hex[2..4], 16).ok()? as f32 / 255.0;
+            let b = u8::from_str_radix(&hex[4..6], 16).ok()? as f32 / 255.0;
+            Some([r, g, b, 1.0])
+        }
+        8 => {
+            let r = u8::from_str_radix(&hex[0..2], 16).ok()? as f32 / 255.0;
+            let g = u8::from_str_radix(&hex[2..4], 16).ok()? as f32 / 255.0;
+            let b = u8::from_str_radix(&hex[4..6], 16).ok()? as f32 / 255.0;
+            let a = u8::from_str_radix(&hex[6..8], 16).ok()? as f32 / 255.0;
+            Some([r, g, b, a])
+        }
+        _ => None,
+    }
+}
+
+/// Formats `[r, g, b, a]` in `[0.0, 1.0]` as `#RRGGBB` (when opaque) or `#RRGGBBAA`.
+pub fn rgba_to_color_hex(rgba: [f32; 4]) -> String {
+    let to_u8 = |c: f32| (c.clamp(0.0, 1.0) * 255.0).round() as u8;
+    let r = to_u8(rgba[0]);
+    let g = to_u8(rgba[1]);
+    let b = to_u8(rgba[2]);
+    let a = to_u8(rgba[3]);
+    if a == 255 {
+        format!("#{r:02X}{g:02X}{b:02X}")
+    } else {
+        format!("#{r:02X}{g:02X}{b:02X}{a:02X}")
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -527,5 +708,28 @@ mod tests {
         assert!(part.cached_mesh.is_none());
         assert!(part.cached_settings.is_none());
         assert!((part.center_of_mass()[2] - 0.30).abs() < 1e-12);
+    }
+
+    #[test]
+    fn test_part_color_parsing_and_conversion() {
+        assert_eq!(parse_part_color("#ff00aa").unwrap(), "#FF00AA");
+        assert_eq!(parse_part_color("0f8").unwrap(), "#00FF88");
+        assert_eq!(parse_part_color("#11223380").unwrap(), "#11223380");
+        assert_eq!(parse_part_color("red").unwrap(), "#E53935");
+        assert_eq!(parse_part_color("GOLD").unwrap(), "#D4AF37");
+        assert_eq!(
+            parse_part_color_rgba_array(&[1.0, 0.0, 0.5]).unwrap(),
+            "#FF0080"
+        );
+        assert_eq!(
+            parse_part_color_rgba_array(&[1.0, 0.0, 0.0, 0.5]).unwrap(),
+            "#FF000080"
+        );
+        assert_eq!(color_hex_to_rgba("#FF0000").unwrap(), [1.0, 0.0, 0.0, 1.0]);
+        assert!(parse_part_color("not_a_color").is_err());
+        assert!(parse_part_color_rgba_array(&[1.5, 0.0, 0.0]).is_err());
+        assert!(is_reset_color_keyword("default"));
+        assert!(is_reset_color_keyword("none"));
+        assert!(!is_reset_color_keyword("red"));
     }
 }

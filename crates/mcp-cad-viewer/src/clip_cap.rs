@@ -734,10 +734,7 @@ pub(crate) fn build_clip_cap_geometry(
     let verts: Vec<CadVertex> = welder
         .pts_3d
         .iter()
-        .map(|p| CadVertex {
-            position: [p[0] as f32, p[1] as f32, p[2] as f32],
-            normal: n_f32,
-        })
+        .map(|p| CadVertex::new([p[0] as f32, p[1] as f32, p[2] as f32], n_f32))
         .collect();
 
     (verts, all_tris)

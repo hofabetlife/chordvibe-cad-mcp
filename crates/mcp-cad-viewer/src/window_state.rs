@@ -27,6 +27,7 @@ use crate::window::{extract_wireframe_indices, RenderMode, ViewportId, ViewportL
 #[derive(Debug, Clone)]
 pub struct ViewerSceneState {
     pub mesh: Option<TriangleMesh>,
+    pub colored_meshes: Option<Vec<(TriangleMesh, [f32; 4])>>,
     pub part: Option<Part>,
     pub tessellation_quality: TessellationQuality,
     pub stress_scalars: Option<Vec<f32>>,
@@ -37,6 +38,7 @@ impl Default for ViewerSceneState {
     fn default() -> Self {
         Self {
             mesh: None,
+            colored_meshes: None,
             part: None,
             tessellation_quality: TessellationQuality::Medium,
             stress_scalars: None,
@@ -473,9 +475,11 @@ impl GpuMeshBuffers {
         let cad_verts: Vec<CadVertex> = mesh
             .vertices
             .iter()
-            .map(|v| CadVertex {
-                position: [v.position[0] as f32, v.position[1] as f32, v.position[2] as f32],
-                normal: [v.normal[0] as f32, v.normal[1] as f32, v.normal[2] as f32],
+            .map(|v| {
+                CadVertex::new(
+                    [v.position[0] as f32, v.position[1] as f32, v.position[2] as f32],
+                    [v.normal[0] as f32, v.normal[1] as f32, v.normal[2] as f32],
+                )
             })
             .collect();
 
@@ -489,6 +493,66 @@ impl GpuMeshBuffers {
         let vb_label = format!("{label_prefix} VB");
         let ib_label = format!("{label_prefix} IB");
         let wib_label = format!("{label_prefix} Wireframe IB");
+
+        Some(Self {
+            vertex_buffer: device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                label: Some(&vb_label),
+                contents: bytemuck::cast_slice(&cad_verts),
+                usage: wgpu::BufferUsages::VERTEX,
+            }),
+            index_buffer: device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                label: Some(&ib_label),
+                contents: bytemuck::cast_slice(&flat_indices),
+                usage: wgpu::BufferUsages::INDEX,
+            }),
+            wireframe_index_buffer: device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                label: Some(&wib_label),
+                contents: bytemuck::cast_slice(&line_indices),
+                usage: wgpu::BufferUsages::INDEX,
+            }),
+            index_count: flat_indices.len() as u32,
+            wireframe_index_count: line_indices.len() as u32,
+        })
+    }
+
+    /// Uploads multiple CAD part meshes with individual per-part RGBA vertex colors into GPU buffers.
+    pub fn from_colored_meshes(
+        device: &wgpu::Device,
+        parts: &[(TriangleMesh, [f32; 4])],
+        label_prefix: &str,
+    ) -> Option<Self> {
+        let mut cad_verts: Vec<CadVertex> = Vec::new();
+        let mut flat_indices: Vec<u32> = Vec::new();
+        let mut line_indices: Vec<u32> = Vec::new();
+
+        for (mesh, color) in parts {
+            if mesh.vertices.is_empty() || mesh.indices.is_empty() {
+                continue;
+            }
+            let offset = cad_verts.len() as u32;
+            cad_verts.extend(mesh.vertices.iter().map(|v| {
+                CadVertex::with_color(
+                    [v.position[0] as f32, v.position[1] as f32, v.position[2] as f32],
+                    [v.normal[0] as f32, v.normal[1] as f32, v.normal[2] as f32],
+                    *color,
+                )
+            }));
+            for tri in &mesh.indices {
+                flat_indices.push(tri[0] + offset);
+                flat_indices.push(tri[1] + offset);
+                flat_indices.push(tri[2] + offset);
+            }
+            let part_wire = extract_wireframe_indices(&mesh.indices);
+            line_indices.extend(part_wire.into_iter().map(|i| i + offset));
+        }
+
+        if cad_verts.is_empty() || flat_indices.is_empty() {
+            return None;
+        }
+
+        let vb_label = format!("{label_prefix} Colored VB");
+        let ib_label = format!("{label_prefix} Colored IB");
+        let wib_label = format!("{label_prefix} Colored Wireframe IB");
 
         Some(Self {
             vertex_buffer: device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
@@ -677,7 +741,7 @@ impl GpuContext {
         let material_buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
             label: Some("Window Material Buffer"),
             contents: bytemuck::bytes_of(&MaterialUniform::default()),
-            usage: wgpu::BufferUsages::UNIFORM,
+            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
         });
         let wireframe_uniform_buffer =
             device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
@@ -752,7 +816,7 @@ fn build_render_pipelines(
             entry_point: "fs_main",
             targets: &[Some(wgpu::ColorTargetState {
                 format: surface_format,
-                blend: Some(wgpu::BlendState::REPLACE),
+                blend: Some(wgpu::BlendState::ALPHA_BLENDING),
                 write_mask: wgpu::ColorWrites::ALL,
             })],
             compilation_options: Default::default(),
@@ -809,7 +873,7 @@ fn build_render_pipelines(
             entry_point: "fs_main",
             targets: &[Some(wgpu::ColorTargetState {
                 format: surface_format,
-                blend: Some(wgpu::BlendState::REPLACE),
+                blend: Some(wgpu::BlendState::ALPHA_BLENDING),
                 write_mask: wgpu::ColorWrites::ALL,
             })],
             compilation_options: Default::default(),

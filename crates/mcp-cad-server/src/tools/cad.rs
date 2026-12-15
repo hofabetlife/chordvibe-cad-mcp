@@ -224,6 +224,66 @@ fn parse_opt_vec3_strict(args: &Value, field: &str) -> Result<Option<[f64; 3]>, 
     Ok(Some(out))
 }
 
+/// Parses an optional `"color"` argument:
+/// - `None` (key omitted) => `Ok(None)` (leave unchanged)
+/// - `Some(Null)` or reset keyword (`""`, `"default"`, `"none"`, `"reset"`, `"auto"`, `"material"`) => `Ok(Some(None))`
+/// - `Some(String)` => hex (`#RGB`, `#RGBA`, `#RRGGBB`, `#RRGGBBAA`) or named color => `Ok(Some(Some(hex)))`
+/// - `Some(Array)` => `[r, g, b]` or `[r, g, b, a]` in `[0.0, 1.0]` => `Ok(Some(Some(hex)))`
+fn parse_optional_color_arg(args: &Value) -> Result<Option<Option<String>>, ServerError> {
+    let Some(val) = args.get("color") else {
+        return Ok(None);
+    };
+    if val.is_null() {
+        return Ok(Some(None));
+    }
+    if let Some(s) = val.as_str() {
+        if mcp_cad_core::part::is_reset_color_keyword(s) {
+            return Ok(Some(None));
+        }
+        let hex = mcp_cad_core::part::parse_part_color(s).map_err(|e| {
+            ServerError::InvalidArgument(format!("Invalid 'color': {e}"))
+        })?;
+        return Ok(Some(Some(hex)));
+    }
+    if let Some(arr) = val.as_array() {
+        let mut floats = Vec::with_capacity(arr.len());
+        for (idx, item) in arr.iter().enumerate() {
+            let f = item.as_f64().ok_or_else(|| {
+                ServerError::InvalidArgument(format!(
+                    "Invalid 'color': element [{idx}] must be a finite number in [0.0, 1.0]"
+                ))
+            })?;
+            floats.push(f);
+        }
+        let hex = mcp_cad_core::part::parse_part_color_rgba_array(&floats).map_err(|e| {
+            ServerError::InvalidArgument(format!("Invalid 'color': {e}"))
+        })?;
+        return Ok(Some(Some(hex)));
+    }
+    Err(ServerError::InvalidArgument(
+        "Invalid 'color': expected #RRGGBB/#RRGGBBAA string, named color (e.g. 'red', 'blue'), [r,g,b] array in [0,1], or null to reset"
+            .to_string(),
+    ))
+}
+
+/// Sends all non-empty scene parts with their effective RGBA colors to the active GUI preview window.
+fn send_gui_scene_colored(state: &EngineState) {
+    if state.gui_proxy.is_none() {
+        return;
+    }
+    let mut keys: Vec<&String> = state.parts.keys().collect();
+    keys.sort();
+    let colored: Vec<(mcp_cad_core::topology::TriangleMesh, [f32; 4])> = keys
+        .into_iter()
+        .filter_map(|k| state.parts.get(k))
+        .filter(|p| !p.mesh.vertices.is_empty() && !p.mesh.indices.is_empty())
+        .map(|p| (p.mesh.clone(), super::export_ops::part_effective_rgba(p)))
+        .collect();
+    if !colored.is_empty() {
+        state.send_gui_colored_meshes(colored);
+    }
+}
+
 /// Strictly parses optional `part_id` (and alias `id`), validating every supplied non-null alias
 /// against non-string, empty/whitespace-only, and reserved `"ground"`/`"world"` values.
 fn resolve_optional_part_id(args: &Value) -> Result<String, ServerError> {
@@ -816,12 +876,15 @@ pub(crate) fn part_summary_in_unit(part: &Part, unit: LengthUnit) -> Value {
     let aabb = part.bounding_box();
     let k_from_m = unit.from_meters_factor();
     let k_vol = k_from_m.powi(3);
+    let effective_color = super::export_ops::part_effective_color_hex(part);
     json!({
         "id": s.id,
         "part_id": s.id,
         "name": s.name,
         "material_name": s.material_name,
         "material": s.material_name,
+        "color": part.color,
+        "effective_color": effective_color,
         "bounding_box": {
             "min": scale_vec3(aabb.min, k_from_m),
             "max": scale_vec3(aabb.max, k_from_m),
@@ -912,8 +975,11 @@ pub fn create_part(args: &Value, state: &mut EngineState) -> Result<Value, Serve
     }
 
     let is_fixed = parse_opt_bool_strict(args, "is_fixed")?.unwrap_or(false);
+    let color = parse_optional_color_arg(args)?.flatten();
     let mut part = Part::new(&part_id, name, material);
     part.is_fixed = is_fixed;
+    part.color = color.clone();
+    let effective_color = super::export_ops::part_effective_color_hex(&part);
 
     state.parts.insert(part_id.clone(), part);
     let unit = state.length_unit;
@@ -921,6 +987,8 @@ pub fn create_part(args: &Value, state: &mut EngineState) -> Result<Value, Serve
     Ok(json!({
         "part_id": part_id,
         "is_fixed": is_fixed,
+        "color": color,
+        "effective_color": effective_color,
         "revision": 0,
         "length_unit": unit.as_str(),
         "units": unit.units_metadata(),
@@ -1019,10 +1087,16 @@ pub fn update_part(args: &Value, state: &mut EngineState) -> Result<Value, Serve
     };
 
     let new_is_fixed = parse_opt_bool_strict(args, "is_fixed")?;
+    let new_color = parse_optional_color_arg(args)?;
 
-    if new_name.is_none() && new_material.is_none() && new_is_fixed.is_none() {
+    if new_name.is_none()
+        && new_material.is_none()
+        && new_is_fixed.is_none()
+        && new_color.is_none()
+    {
         return Err(ServerError::InvalidArgument(
-            "At least one of 'name', 'material', or 'is_fixed' must be provided".to_string(),
+            "At least one of 'name', 'material', 'is_fixed', or 'color' must be provided"
+                .to_string(),
         ));
     }
 
@@ -1032,10 +1106,11 @@ pub fn update_part(args: &Value, state: &mut EngineState) -> Result<Value, Serve
         updated_name,
         updated_material_name,
         updated_is_fixed,
+        updated_color,
+        effective_color,
         mass_kg,
         volume_m3,
         part_rev,
-        mesh_clone,
         physics_resync,
     ) = {
         let part = state
@@ -1058,16 +1133,20 @@ pub fn update_part(args: &Value, state: &mut EngineState) -> Result<Value, Serve
         if let Some(fixed) = new_is_fixed {
             part.is_fixed = fixed;
         }
+        if let Some(col_opt) = new_color {
+            part.color = col_opt;
+        }
 
         let summary = part.summary();
         (
             part.name.clone(),
             part.material.name.clone(),
             part.is_fixed,
+            part.color.clone(),
+            super::export_ops::part_effective_color_hex(part),
             summary.mass,
             summary.volume,
             part.revision,
-            part.mesh.clone(),
             (material_changed || is_fixed_changed) && !part.mesh.vertices.is_empty(),
         )
     };
@@ -1077,9 +1156,7 @@ pub fn update_part(args: &Value, state: &mut EngineState) -> Result<Value, Serve
             let _ = state.physics_world.update_part_collider(part);
         }
     }
-    if !mesh_clone.vertices.is_empty() {
-        state.send_gui_mesh(&mesh_clone);
-    }
+    send_gui_scene_colored(state);
 
     let fea_status = state
         .fea
@@ -1091,6 +1168,8 @@ pub fn update_part(args: &Value, state: &mut EngineState) -> Result<Value, Serve
         "name": updated_name,
         "material": updated_material_name,
         "is_fixed": updated_is_fixed,
+        "color": updated_color,
+        "effective_color": effective_color,
         "mass_kg": mass_kg,
         "volume_m3": volume_m3,
         "revision": part_rev,
@@ -1173,6 +1252,7 @@ pub fn clone_part(args: &Value, state: &mut EngineState) -> Result<Value, Server
     let opt_translation_m = parse_opt_vec3_strict(args, "translation")?.map(|t| scale_vec3(t, k_to_m));
     let opt_rotation_deg = parse_opt_vec3_strict(args, "rotation_deg")?;
     let opt_is_fixed = parse_opt_bool_strict(args, "is_fixed")?;
+    let opt_color = parse_optional_color_arg(args)?;
     let copy_requirements = parse_opt_bool_strict(args, "copy_requirements")?.unwrap_or(false);
 
     let source_part = state
@@ -1185,6 +1265,9 @@ pub fn clone_part(args: &Value, state: &mut EngineState) -> Result<Value, Server
     cloned.name = opt_name.unwrap_or_else(|| format!("{} (Copy)", source_part.name));
     if let Some(fixed) = opt_is_fixed {
         cloned.is_fixed = fixed;
+    }
+    if let Some(col_opt) = opt_color {
+        cloned.color = col_opt;
     }
 
     if opt_translation_m.is_some() || opt_rotation_deg.is_some() {
@@ -1208,7 +1291,7 @@ pub fn clone_part(args: &Value, state: &mut EngineState) -> Result<Value, Server
             .map_err(ServerError::Physics)?;
     }
 
-    let mesh_clone = cloned.mesh.clone();
+    let has_mesh = !cloned.mesh.vertices.is_empty();
     let mut resp = part_summary_in_unit(&cloned, unit);
     if let Some(obj) = resp.as_object_mut() {
         let dims = cloned.bounding_box().dimensions();
@@ -1254,8 +1337,8 @@ pub fn clone_part(args: &Value, state: &mut EngineState) -> Result<Value, Server
         }
     }
 
-    if !mesh_clone.vertices.is_empty() {
-        state.send_gui_mesh(&mesh_clone);
+    if has_mesh {
+        send_gui_scene_colored(state);
     }
 
     super::requirements::attach_auto_check_if_enabled(state, Some(&new_part_id), &mut resp);
@@ -11449,5 +11532,219 @@ mod tests {
         assert_eq!(val["topology"]["non_manifold_edges_count"], 0);
         assert_eq!(val["geometry"]["lt_1_deg_count"], 0);
         assert_eq!(val["geometry"]["normals_vs_winding_mismatches"], 0);
+    }
+
+    #[test]
+    fn test_part_color_lifecycle_render_exports_and_project_persistence() {
+        use base64::Engine as _;
+
+        let mut state = EngineState::new().expect("EngineState init");
+
+        // 1. create_part with named color and hex color
+        let c_red = create_part(
+            &json!({
+                "part_id": "part_red",
+                "name": "Red Block",
+                "material": "aluminum_6061_t6",
+                "color": "red"
+            }),
+            &mut state,
+        )
+        .unwrap();
+        assert_eq!(c_red["color"], "#E53935");
+        assert_eq!(c_red["effective_color"], "#E53935");
+
+        add_feature_primitive(
+            &json!({
+                "part_id": "part_red",
+                "primitive_type": "box",
+                "params": { "width": 30.0, "height": 30.0, "depth": 30.0, "position": [-35.0, 0.0, 0.0] }
+            }),
+            &mut state,
+        )
+        .unwrap();
+
+        let c_blue = create_part(
+            &json!({
+                "part_id": "part_blue",
+                "name": "Blue Block",
+                "material": "aluminum_6061_t6",
+                "color": "#1D4ED8"
+            }),
+            &mut state,
+        )
+        .unwrap();
+        assert_eq!(c_blue["color"], "#1D4ED8");
+
+        add_feature_primitive(
+            &json!({
+                "part_id": "part_blue",
+                "primitive_type": "box",
+                "params": { "width": 30.0, "height": 30.0, "depth": 30.0, "position": [35.0, 0.0, 0.0] }
+            }),
+            &mut state,
+        )
+        .unwrap();
+
+        // 2. Run FEA on part_red, then update color -> FEA must remain FRESH and revision unchanged
+        crate::tools::fea::run_fea_analysis(
+            &json!({
+                "part_id": "part_red",
+                "mesh_density": "coarse",
+                "accuracy_mode": "fast",
+                "fixed": [{ "face": "left" }],
+                "loads": [{ "face": "right", "force": [0.0, 0.0, -50.0] }]
+            }),
+            &mut state,
+        )
+        .unwrap();
+        let rev_before = state.parts["part_red"].revision;
+
+        let upd = update_part(
+            &json!({
+                "part_id": "part_red",
+                "color": [1.0, 0.0, 0.0]
+            }),
+            &mut state,
+        )
+        .unwrap();
+        assert_eq!(upd["color"], "#FF0000");
+        assert_eq!(upd["effective_color"], "#FF0000");
+        assert_eq!(upd["revision"], rev_before);
+        assert_eq!(upd["fea_status"], "FRESH");
+
+        // 3. list_parts & get_scene_summary include color
+        let listed = list_parts(&json!({}), &state).unwrap();
+        assert_eq!(listed["parts"].as_array().unwrap().len(), 2);
+        let summary = crate::tools::metrics::get_scene_summary(&json!({}), &state).unwrap();
+        let red_summary = summary["parts"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|p| p["part_id"] == "part_red")
+            .unwrap();
+        assert_eq!(red_summary["color"], "#FF0000");
+        assert_eq!(red_summary["effective_color"], "#FF0000");
+
+        // 4. capture_viewport renders distinct red & blue pixels in one multi-part scene
+        let cap = crate::tools::render::capture_viewport(
+            &json!({ "camera_preset": "front", "width": 320, "height": 240 }),
+            &state,
+        )
+        .unwrap();
+        let png_bytes = base64::engine::general_purpose::STANDARD
+            .decode(cap["image_base64"].as_str().unwrap())
+            .unwrap();
+        let (_w, _h, rgba) = mcp_cad_viewer::offscreen::decode_png_rgba(&png_bytes).unwrap();
+        let red_px = rgba
+            .chunks_exact(4)
+            .filter(|p| p[0] > 140 && p[1] < 80 && p[2] < 80)
+            .count();
+        let blue_px = rgba
+            .chunks_exact(4)
+            .filter(|p| p[2] > 120 && p[0] < 80)
+            .count();
+        assert!(red_px > 400, "Expected red part pixels in capture_viewport, got {red_px}");
+        assert!(blue_px > 400, "Expected blue part pixels in capture_viewport, got {blue_px}");
+
+        // 5. export_3mf & export_glb preserve both parts' distinct colors even though both use aluminum_6061_t6
+        let tmp_dir = std::env::temp_dir().join(format!(
+            "mcpcad_color_test_{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        std::fs::create_dir_all(&tmp_dir).unwrap();
+        let threemf_path = tmp_dir.join("colored.3mf");
+        let glb_path = tmp_dir.join("colored.glb");
+        let proj_path = tmp_dir.join("colored.mcpcad.json");
+
+        crate::tools::export_ops::export_3mf(
+            &json!({ "filepath": threemf_path.to_str().unwrap() }),
+            &state,
+        )
+        .unwrap();
+        let threemf_bytes = std::fs::read(&threemf_path).unwrap();
+        let mut cursor = 0usize;
+        let mut model_xml = String::new();
+        while cursor + 30 <= threemf_bytes.len() {
+            let sig = u32::from_le_bytes(threemf_bytes[cursor..cursor + 4].try_into().unwrap());
+            if sig != 0x0403_4B50 {
+                break;
+            }
+            let method = u16::from_le_bytes(threemf_bytes[cursor + 8..cursor + 10].try_into().unwrap());
+            let comp_size =
+                u32::from_le_bytes(threemf_bytes[cursor + 18..cursor + 22].try_into().unwrap()) as usize;
+            let name_len =
+                u16::from_le_bytes(threemf_bytes[cursor + 26..cursor + 28].try_into().unwrap()) as usize;
+            let extra_len =
+                u16::from_le_bytes(threemf_bytes[cursor + 28..cursor + 30].try_into().unwrap()) as usize;
+            let name_start = cursor + 30;
+            let data_start = name_start + name_len + extra_len;
+            let entry_name =
+                String::from_utf8(threemf_bytes[name_start..name_start + name_len].to_vec()).unwrap();
+            let payload = &threemf_bytes[data_start..data_start + comp_size];
+            if entry_name == "3D/3dmodel.model" {
+                if method == 8 {
+                    let mut dec = flate2::read::DeflateDecoder::new(payload);
+                    std::io::Read::read_to_string(&mut dec, &mut model_xml).unwrap();
+                } else {
+                    model_xml = String::from_utf8(payload.to_vec()).unwrap();
+                }
+                break;
+            }
+            cursor = data_start + comp_size;
+        }
+        assert!(model_xml.contains("displaycolor=\"#FF0000FF\""));
+        assert!(model_xml.contains("displaycolor=\"#1D4ED8FF\""));
+
+        crate::tools::export_ops::export_glb(
+            &json!({ "filepath": glb_path.to_str().unwrap() }),
+            &state,
+        )
+        .unwrap();
+        let glb_bytes = std::fs::read(&glb_path).unwrap();
+        let json_len = u32::from_le_bytes(glb_bytes[12..16].try_into().unwrap()) as usize;
+        let gltf_json: Value = serde_json::from_slice(&glb_bytes[20..20 + json_len]).unwrap();
+        let mats = gltf_json["materials"].as_array().unwrap();
+        assert_eq!(mats.len(), 2, "GLB must emit 2 distinct materials for 2 colored parts");
+
+        // 6. save_project / load_project preserves colors; clone_part inherits/overrides; null resets
+        crate::tools::project::save_project(
+            &json!({ "path": proj_path.to_str().unwrap() }),
+            &mut state,
+        )
+        .unwrap();
+        state.parts.clear();
+        crate::tools::project::load_project(
+            &json!({ "path": proj_path.to_str().unwrap() }),
+            &mut state,
+        )
+        .unwrap();
+        assert_eq!(state.parts["part_red"].color.as_deref(), Some("#FF0000"));
+        assert_eq!(state.parts["part_blue"].color.as_deref(), Some("#1D4ED8"));
+
+        let cloned_inherit = clone_part(
+            &json!({ "source_part_id": "part_red", "new_part_id": "part_red_copy" }),
+            &mut state,
+        )
+        .unwrap();
+        assert_eq!(cloned_inherit["color"], "#FF0000");
+
+        let reset = update_part(
+            &json!({ "part_id": "part_red", "color": null }),
+            &mut state,
+        )
+        .unwrap();
+        assert!(reset["color"].is_null());
+        assert_ne!(reset["effective_color"], "#FF0000");
+
+        // Invalid color rejected cleanly
+        let bad = update_part(
+            &json!({ "part_id": "part_red", "color": "not_a_real_color" }),
+            &mut state,
+        )
+        .unwrap_err();
+        assert_eq!(bad.to_error_body().code, "INVALID_ARGUMENT");
+
+        let _ = std::fs::remove_dir_all(&tmp_dir);
     }
 }

@@ -160,6 +160,7 @@ export interface SceneBundle {
   selectedPartId: string;
   selectedPart?: CadPart;
   onSelectPart?: (id: string) => void;
+  onAssignPartColor?: (partId: string, colorHex: string | null) => void;
 }
 
 export interface FeaBundle {

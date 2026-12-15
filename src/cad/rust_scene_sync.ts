@@ -919,6 +919,7 @@ export function buildRustSceneSyncPlan(
         name: part.name || part.id,
         material: rustMatId,
         is_fixed: Boolean(part.isFixed),
+        ...(part.colorHex ? { color: part.colorHex } : {}),
       },
     });
     syncedPartIds.push(part.id);

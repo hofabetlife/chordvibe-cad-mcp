@@ -101,6 +101,10 @@ pub struct LiveScenePart {
     pub name: String,
     pub revision: u64,
     pub is_fixed: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub color: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub effective_color: Option<String>,
     pub material: LiveMaterialInfo,
     pub triangle_count: usize,
     pub vertex_count: usize,
@@ -1024,6 +1028,8 @@ pub fn build_live_snapshot(state: &EngineState, source: &str) -> LiveSceneSnapsh
                 name: p.name.clone(),
                 revision: p.revision,
                 is_fixed: p.is_fixed,
+                color: p.color.clone(),
+                effective_color: Some(crate::tools::export_ops::part_effective_color_hex(p)),
                 material: LiveMaterialInfo {
                     name: p.material.name.clone(),
                     youngs_modulus_gpa: p.material.youngs_modulus_gpa,

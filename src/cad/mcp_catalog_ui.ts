@@ -212,10 +212,11 @@ export const DEFAULT_MCP_TOOLS_CATALOG: McpToolUiMeta[] = [
   {
     name: 'update_part',
     category: 'Geometry & Mesh',
-    description: "Update a part's name, material, or fixed physics state",
+    description: "Update a part's name, material, fixed physics state, or display color",
     defaultParams: {
       part_id: 'active',
       material: 'steel_1045',
+      color: '#38BDF8',
       is_fixed: false,
     },
   },

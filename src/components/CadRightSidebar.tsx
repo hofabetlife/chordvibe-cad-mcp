@@ -906,6 +906,79 @@ export const CadRightSidebar: React.FC<CadRightSidebarProps> = ({
                 </p>
               </div>
 
+              {scene.onAssignPartColor && (
+                <div className="bg-white/[0.025] rounded-lg px-3 py-2 space-y-2">
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="text-[11px] text-zinc-400">Цвет детали</span>
+                    <div className="flex items-center gap-2">
+                      {selectedPart.colorHex && (
+                        <button
+                          type="button"
+                          onClick={() =>
+                            scene.onAssignPartColor?.(selectedPart.id, null)
+                          }
+                          className="text-[10px] text-zinc-400 hover:text-zinc-100 underline cursor-pointer"
+                          title="Сбросить цвет к цвету материала"
+                        >
+                          По материалу
+                        </button>
+                      )}
+                      <label className="flex items-center gap-1.5 cursor-pointer">
+                        <input
+                          type="color"
+                          aria-label="Цвет детали"
+                          value={(selectedPart.colorHex || matSpec.colorHex).slice(0, 7)}
+                          onChange={(e) =>
+                            scene.onAssignPartColor?.(
+                              selectedPart.id,
+                              e.target.value
+                            )
+                          }
+                          className="w-5 h-5 rounded border border-white/15 bg-transparent cursor-pointer p-0"
+                        />
+                        <span className="text-[11px] font-mono text-zinc-300 uppercase">
+                          {(selectedPart.colorHex || matSpec.colorHex).slice(0, 7)}
+                        </span>
+                      </label>
+                    </div>
+                  </div>
+                  <div className="flex items-center justify-between gap-1">
+                    {[
+                      '#E53935',
+                      '#F97316',
+                      '#EAB308',
+                      '#22C55E',
+                      '#06B6D4',
+                      '#3B82F6',
+                      '#A855F7',
+                      '#EC4899',
+                      '#FFFFFF',
+                      '#181A1F',
+                    ].map((swatch) => {
+                      const active =
+                        selectedPart.colorHex?.toUpperCase() === swatch;
+                      return (
+                        <button
+                          key={swatch}
+                          type="button"
+                          onClick={() =>
+                            scene.onAssignPartColor?.(selectedPart.id, swatch)
+                          }
+                          aria-label={`Цвет ${swatch}`}
+                          title={swatch}
+                          style={{ backgroundColor: swatch }}
+                          className={`w-4 h-4 rounded-full border transition-transform cursor-pointer ${
+                            active
+                              ? 'border-white scale-115 ring-1 ring-[#38bdf8]'
+                              : 'border-white/20 hover:scale-110'
+                          }`}
+                        />
+                      );
+                    })}
+                  </div>
+                </div>
+              )}
+
               <div className="grid grid-cols-2 gap-2.5 tabular-nums">
                 <div className="bg-white/[0.025] rounded-lg px-3 py-2">
                   <span className="text-[11px] text-zinc-500 block">Масса</span>

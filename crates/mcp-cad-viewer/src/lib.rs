@@ -12,8 +12,8 @@ pub mod window_state;
 pub use camera::{CameraPreset, CameraUniform, OrbitCamera, ProjectionMode};
 pub use error::ViewerError;
 pub use offscreen::{
-    extract_boundary_indices, DebugRenderMode, FeaColorbarLegend, OffscreenRenderer,
-    ViewportRenderOptions,
+    extract_boundary_indices, ColoredMeshPart, DebugRenderMode, FeaColorbarLegend,
+    OffscreenRenderer, ViewportRenderOptions,
 };
 pub use mcp_cad_core::tessellation::{TessellationQuality, TessellationSettings};
 pub use shader::{

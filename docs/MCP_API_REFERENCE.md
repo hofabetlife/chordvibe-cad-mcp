@@ -1,4 +1,4 @@
-# MCP-CAD Server: Справочник инструментов API
+﻿# MCP-CAD Server: Справочник инструментов API
 
 > Автогенерировано из `mcp-cad-server --dump-api-docs`. Всего инструментов: **65**.
 
@@ -10,6 +10,7 @@ Creates empty part. Materials: aluminum_6061_t6 (alu_6061, Al6061-T6), steel_str
 
 | Параметр | Тип | Обязателен | Описание |
 |---|---|---|---|
+| `color` | `any` | Нет |  |
 | `is_fixed` | `boolean` | Нет |  |
 | `material` | `string` | Да | Identifier of material from registry or common alias (e.g. aluminum_6061_t6, alu_6061, Al6061-T6, steel_structural_aisi1020, steel_1020, steel_carbon_aisi1045, steel_1045, steel_high_strength_4140, steel_4140, titanium_grade5_ti6al4v, ti_6al_4v, brass_c360, pla_filament_3dprint, petg_filament_3dprint, nylon_pa12, borosilicate_glass, pyrex, glass) |
 | `name` | `string` | Да |  |
@@ -403,7 +404,7 @@ Captures offscreen PNG/Base64 viewport (output_path restricted to workspace root
 | `include_base64` | `boolean` | Нет |  |
 | `layout` | `string` | Нет |  |
 | `length_unit` | `string` | Нет |  |
-| `output_path` | `string` | Нет | Optional PNG output path confined to workspace root (or `MCP_CAD_ALLOWED_OUTPUT_DIRS`); when set, `include_base64` defaults to false |
+| `output_path` | `string` | Нет | PNG output path confined to workspace root (or MCP_CAD_ALLOWED_OUTPUT_DIRS); when set, include_base64 defaults to false |
 | `part_id` | `string` | Нет |  |
 | `show_annotations` | `boolean` | Нет |  |
 | `width` | `integer` | Нет | px |
@@ -428,7 +429,7 @@ Exports a CAD part's surface mesh to an STL f.... Units: mm|m. Common errors: IN
 | `binary` | `boolean` | Нет |  |
 | `chord_tolerance` | `number` | Нет | mm |
 | `file_path` | `string` | Нет |  |
-| `filepath` | `string` | Да | Destination path within workspace sandbox (or `MCP_CAD_ALLOWED_OUTPUT_DIRS`) |
+| `filepath` | `string` | Да |  |
 | `length_unit` | `string` | Нет |  |
 | `max_edge_length` | `number` | Нет | mm |
 | `part_id` | `string` | Да |  |
@@ -1256,6 +1257,7 @@ Updates a part's name, engineering material (.... Units: mm|m. Common errors: IN
 
 | Параметр | Тип | Обязателен | Описание |
 |---|---|---|---|
+| `color` | `any` | Нет |  |
 | `is_fixed` | `boolean` | Нет |  |
 | `material` | `string` | Нет |  |
 | `name` | `string` | Нет |  |
@@ -1277,6 +1279,7 @@ Deeply clones an existing part (DAG, material.... Units: mm|m. Common errors: IN
 
 | Параметр | Тип | Обязателен | Описание |
 |---|---|---|---|
+| `color` | `any` | Нет |  |
 | `copy_requirements` | `boolean` | Нет |  |
 | `is_fixed` | `boolean` | Нет |  |
 | `length_unit` | `string` | Нет |  |
@@ -1572,7 +1575,7 @@ Exports analytical B-Rep CAD part(s) as ISO 1.... Units: mm|m. Common errors: IN
 
 | Параметр | Тип | Обязателен | Описание |
 |---|---|---|---|
-| `filepath` | `string` | Да | Destination path within workspace sandbox (or `MCP_CAD_ALLOWED_OUTPUT_DIRS`) |
+| `filepath` | `string` | Да |  |
 | `part_id` | `string` | Нет |  |
 | `part_ids` | `array` | Нет |  |
 
@@ -1592,7 +1595,7 @@ Exports part(s) or full assembly as a 3MF con.... Units: mm|m. Common errors: IN
 
 | Параметр | Тип | Обязателен | Описание |
 |---|---|---|---|
-| `filepath` | `string` | Да | Destination path within workspace sandbox (or `MCP_CAD_ALLOWED_OUTPUT_DIRS`) |
+| `filepath` | `string` | Да |  |
 | `part_id` | `string` | Нет |  |
 | `part_ids` | `array` | Нет |  |
 
@@ -1612,7 +1615,7 @@ Exports part(s) or full assembly as a binary .... Units: mm|m. Common errors: IN
 
 | Параметр | Тип | Обязателен | Описание |
 |---|---|---|---|
-| `filepath` | `string` | Да | Destination path within workspace sandbox (or `MCP_CAD_ALLOWED_OUTPUT_DIRS`) |
+| `filepath` | `string` | Да |  |
 | `glb_unit` | `string` | Нет |  |
 | `part_id` | `string` | Нет |  |
 | `part_ids` | `array` | Нет |  |

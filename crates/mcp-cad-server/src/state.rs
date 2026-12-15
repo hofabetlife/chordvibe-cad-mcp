@@ -446,6 +446,15 @@ impl EngineState {
         }
     }
 
+    /// Sends multi-part colored CAD meshes to the interactive GUI preview window if active.
+    pub fn send_gui_colored_meshes(&self, parts: Vec<(TriangleMesh, [f32; 4])>) {
+        if let Some(proxy) = &self.gui_proxy {
+            if !parts.is_empty() {
+                let _ = proxy.send_event(GuiEvent::UpdateColoredMeshes(parts));
+            }
+        }
+    }
+
     /// Sends FEA stress colormap data and surface mesh to the interactive GUI preview window if active.
     pub fn send_gui_fea(&self, mesh: &TriangleMesh, stresses: &[f32]) {
         if let Some(proxy) = &self.gui_proxy {

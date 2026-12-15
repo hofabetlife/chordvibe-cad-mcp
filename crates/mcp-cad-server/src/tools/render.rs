@@ -7,8 +7,8 @@ use mcp_cad_core::topology::TriangleMesh;
 use mcp_cad_physics::CadJointType;
 use mcp_cad_viewer::camera::CameraPreset;
 use mcp_cad_viewer::offscreen::{
-    ClipPlane, ClipPlaneInput, ClipPlanePreset, ViewportAnnotation, ViewportCameraSpec,
-    ViewportLayoutMode, ViewportRenderOptions,
+    ClipPlane, ClipPlaneInput, ClipPlanePreset, ColoredMeshPart, ViewportAnnotation,
+    ViewportCameraSpec, ViewportLayoutMode, ViewportRenderOptions,
 };
 
 use crate::error::ServerError;
@@ -460,37 +460,38 @@ pub fn capture_viewport(args: &Value, state: &EngineState) -> Result<Value, Serv
     let include_base64 = parse_opt_bool_strict(args, "include_base64")?
         .unwrap_or(resolved_output_path.is_none());
 
-    let target_mesh = if let Some(part_id) = part_id_opt {
+    let fallback_mesh = create_box(0.1, 0.1, 0.1);
+    let mut colored_entries: Vec<(&TriangleMesh, [f32; 4], bool, &str)> = Vec::new();
+    if let Some(part_id) = part_id_opt {
         let part = state
             .parts
             .get(part_id)
             .ok_or_else(|| ServerError::PartNotFound(part_id.to_string()))?;
-        if part.mesh.vertices.is_empty() {
-            create_box(0.1, 0.1, 0.1)
+        let rgba = super::export_ops::part_effective_rgba(part);
+        if part.mesh.vertices.is_empty() || part.mesh.indices.is_empty() {
+            colored_entries.push((&fallback_mesh, rgba, rgba[3] < 0.999, part.id.as_str()));
         } else {
-            part.mesh.clone()
+            colored_entries.push((&part.mesh, rgba, rgba[3] < 0.999, part.id.as_str()));
         }
     } else {
-        // Combine meshes of all parts
-        let mut combined_verts = Vec::new();
-        let mut combined_indices = Vec::new();
-
         for part in state.parts.values() {
-            if !part.mesh.vertices.is_empty() {
-                let offset = combined_verts.len() as u32;
-                combined_verts.extend_from_slice(&part.mesh.vertices);
-                for tri in &part.mesh.indices {
-                    combined_indices.push([tri[0] + offset, tri[1] + offset, tri[2] + offset]);
-                }
+            if !part.mesh.vertices.is_empty() && !part.mesh.indices.is_empty() {
+                let rgba = super::export_ops::part_effective_rgba(part);
+                colored_entries.push((&part.mesh, rgba, rgba[3] < 0.999, part.id.as_str()));
             }
         }
-
-        if combined_verts.is_empty() {
-            create_box(0.1, 0.1, 0.1)
+        if colored_entries.is_empty() {
+            colored_entries.push((&fallback_mesh, [0.72, 0.77, 0.84, 1.0], false, "__empty__"));
         } else {
-            TriangleMesh::new(combined_verts, combined_indices)
+            // Render opaque parts before translucent parts for clean alpha blending
+            colored_entries.sort_by(|a, b| a.2.cmp(&b.2).then_with(|| a.3.cmp(b.3)));
         }
-    };
+    }
+
+    let colored_parts: Vec<ColoredMeshPart<'_>> = colored_entries
+        .iter()
+        .map(|(mesh, rgba, _, _)| ColoredMeshPart { mesh, color: *rgba })
+        .collect();
 
     if options.show_annotations {
         options.annotations = collect_physics_annotations(state, part_id_opt);
@@ -507,7 +508,7 @@ pub fn capture_viewport(args: &Value, state: &EngineState) -> Result<Value, Serv
 
     let png_bytes = state
         .offscreen_renderer
-        .render_mesh_png_with_options(&target_mesh, &options, width, height)?;
+        .render_colored_meshes_png_with_options(&colored_parts, &options, width, height)?;
 
     if let Some(ref out_path) = resolved_output_path {
         if let Some(parent) = out_path.parent() {
@@ -580,7 +581,10 @@ pub fn open_preview_window(args: &Value, state: &EngineState) -> Result<Value, S
                     }));
                 }
             }
-            state.send_gui_mesh(&part.mesh);
+            state.send_gui_colored_meshes(vec![(
+                part.mesh.clone(),
+                super::export_ops::part_effective_rgba(part),
+            )]);
             Ok(json!({
                 "status": "opened",
                 "part_id": part_id,
@@ -603,22 +607,17 @@ pub fn open_preview_window(args: &Value, state: &EngineState) -> Result<Value, S
                 }))
             }
         } else {
-            let mut combined_verts = Vec::new();
-            let mut combined_indices = Vec::new();
+            let mut keys: Vec<&String> = state.parts.keys().collect();
+            keys.sort();
+            let colored_parts: Vec<(TriangleMesh, [f32; 4])> = keys
+                .into_iter()
+                .filter_map(|k| state.parts.get(k))
+                .filter(|p| !p.mesh.vertices.is_empty() && !p.mesh.indices.is_empty())
+                .map(|p| (p.mesh.clone(), super::export_ops::part_effective_rgba(p)))
+                .collect();
 
-            for part in state.parts.values() {
-                if !part.mesh.vertices.is_empty() {
-                    let offset = combined_verts.len() as u32;
-                    combined_verts.extend_from_slice(&part.mesh.vertices);
-                    for tri in &part.mesh.indices {
-                        combined_indices.push([tri[0] + offset, tri[1] + offset, tri[2] + offset]);
-                    }
-                }
-            }
-
-            if !combined_verts.is_empty() {
-                let mesh = TriangleMesh::new(combined_verts, combined_indices);
-                state.send_gui_mesh(&mesh);
+            if !colored_parts.is_empty() {
+                state.send_gui_colored_meshes(colored_parts);
             } else {
                 let _ = proxy.send_event(mcp_cad_viewer::window::GuiEvent::Show);
             }
@@ -629,22 +628,38 @@ pub fn open_preview_window(args: &Value, state: &EngineState) -> Result<Value, S
             }))
         }
     } else {
+        let mut color_slices: Vec<Value> = Vec::new();
         let target_mesh = if let Some(part_id) = part_id_opt {
             let part = state
                 .parts
                 .get(part_id)
                 .ok_or_else(|| ServerError::PartNotFound(part_id.to_string()))?;
+            if !part.mesh.indices.is_empty() {
+                color_slices.push(json!({
+                    "tris": part.mesh.indices.len(),
+                    "rgba": super::export_ops::part_effective_rgba(part),
+                }));
+            }
             part.mesh.clone()
         } else {
+            let mut keys: Vec<&String> = state.parts.keys().collect();
+            keys.sort();
             let mut combined_verts = Vec::new();
             let mut combined_indices = Vec::new();
-            for part in state.parts.values() {
-                if !part.mesh.vertices.is_empty() {
+            for key in keys {
+                let Some(part) = state.parts.get(key) else {
+                    continue;
+                };
+                if !part.mesh.vertices.is_empty() && !part.mesh.indices.is_empty() {
                     let offset = combined_verts.len() as u32;
                     combined_verts.extend_from_slice(&part.mesh.vertices);
                     for tri in &part.mesh.indices {
                         combined_indices.push([tri[0] + offset, tri[1] + offset, tri[2] + offset]);
                     }
+                    color_slices.push(json!({
+                        "tris": part.mesh.indices.len(),
+                        "rgba": super::export_ops::part_effective_rgba(part),
+                    }));
                 }
             }
             TriangleMesh::new(combined_verts, combined_indices)
@@ -690,6 +705,14 @@ pub fn open_preview_window(args: &Value, state: &EngineState) -> Result<Value, S
 
         if let Ok(mut f) = std::fs::File::create(&preview_stl_path) {
             let _ = mcp_cad_core::export_stl::export_stl_binary(&target_mesh, &mut f);
+        }
+        let colors_sidecar = preview_stl_path.with_extension("colors.json");
+        if !color_slices.is_empty() {
+            if let Ok(bytes) = serde_json::to_vec(&json!({ "parts": color_slices })) {
+                let _ = std::fs::write(&colors_sidecar, bytes);
+            }
+        } else {
+            let _ = std::fs::remove_file(&colors_sidecar);
         }
 
         // Also export a companion FEA surface + normalized scalar payload when fresh FEA exists

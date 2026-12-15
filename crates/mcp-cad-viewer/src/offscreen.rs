@@ -177,6 +177,13 @@ pub struct FeaColorbarLegend {
     pub safety_factor: Option<f64>,
 }
 
+/// A triangular CAD mesh paired with an RGBA display color for multi-part rendering.
+#[derive(Debug, Clone, Copy)]
+pub struct ColoredMeshPart<'a> {
+    pub mesh: &'a TriangleMesh,
+    pub color: [f32; 4],
+}
+
 /// Unified rendering options for `capture_viewport` and `get_fea_heatmap_image`.
 #[derive(Debug, Clone, Default)]
 pub struct ViewportRenderOptions {
@@ -519,7 +526,7 @@ impl OffscreenRenderer {
                 entry_point: "fs_main",
                 targets: &[Some(wgpu::ColorTargetState {
                     format: wgpu::TextureFormat::Rgba8Unorm,
-                    blend: Some(wgpu::BlendState::REPLACE),
+                    blend: Some(wgpu::BlendState::ALPHA_BLENDING),
                     write_mask: wgpu::ColorWrites::ALL,
                 })],
                 compilation_options: Default::default(),
@@ -586,7 +593,7 @@ impl OffscreenRenderer {
                 entry_point: "fs_main",
                 targets: &[Some(wgpu::ColorTargetState {
                     format: wgpu::TextureFormat::Rgba8Unorm,
-                    blend: Some(wgpu::BlendState::REPLACE),
+                    blend: Some(wgpu::BlendState::ALPHA_BLENDING),
                     write_mask: wgpu::ColorWrites::ALL,
                 })],
                 compilation_options: Default::default(),
@@ -781,9 +788,11 @@ impl OffscreenRenderer {
         let cad_vertices: Vec<CadVertex> = mesh
             .vertices
             .iter()
-            .map(|v| CadVertex {
-                position: [v.position[0] as f32, v.position[1] as f32, v.position[2] as f32],
-                normal: [v.normal[0] as f32, v.normal[1] as f32, v.normal[2] as f32],
+            .map(|v| {
+                CadVertex::new(
+                    [v.position[0] as f32, v.position[1] as f32, v.position[2] as f32],
+                    [v.normal[0] as f32, v.normal[1] as f32, v.normal[2] as f32],
+                )
             })
             .collect();
 
@@ -830,10 +839,7 @@ impl OffscreenRenderer {
                     indices.iter().flat_map(|tri| tri.iter().copied()).collect();
 
                 let vertex_buffer = if cad_vertices.is_empty() {
-                    let dummy = [CadVertex {
-                        position: [0.0; 3],
-                        normal: [0.0, 1.0, 0.0],
-                    }];
+                    let dummy = [CadVertex::new([0.0; 3], [0.0, 1.0, 0.0])];
                     gpu.device
                         .create_buffer_init(&wgpu::util::BufferInitDescriptor {
                             label: Some("CAD Empty Vertex Buffer"),
@@ -1100,9 +1106,11 @@ impl OffscreenRenderer {
         let cad_vertices: Vec<CadVertex> = mesh
             .vertices
             .iter()
-            .map(|v| CadVertex {
-                position: [v.position[0] as f32, v.position[1] as f32, v.position[2] as f32],
-                normal: [v.normal[0] as f32, v.normal[1] as f32, v.normal[2] as f32],
+            .map(|v| {
+                CadVertex::new(
+                    [v.position[0] as f32, v.position[1] as f32, v.position[2] as f32],
+                    [v.normal[0] as f32, v.normal[1] as f32, v.normal[2] as f32],
+                )
             })
             .collect();
 
@@ -1708,6 +1716,288 @@ impl OffscreenRenderer {
 
         let camera = Self::resolve_camera_for_mesh(&options.camera, mesh, width, height);
         self.render_single_cad_with_camera(mesh, options, &camera, width, height)
+    }
+
+    /// Renders multiple CAD parts with individual per-part RGBA colors and full [`ViewportRenderOptions`].
+    pub fn render_colored_meshes_png_with_options(
+        &self,
+        parts: &[ColoredMeshPart<'_>],
+        options: &ViewportRenderOptions,
+        width: u32,
+        height: u32,
+    ) -> Result<Vec<u8>, ViewerError> {
+        if width == 0 || height == 0 {
+            return Err(ViewerError::InvalidDimensions { width, height });
+        }
+        let non_empty: Vec<ColoredMeshPart<'_>> = parts
+            .iter()
+            .copied()
+            .filter(|p| !p.mesh.vertices.is_empty() && !p.mesh.indices.is_empty())
+            .collect();
+        if non_empty.is_empty() {
+            return Err(ViewerError::EmptyMesh);
+        }
+        if options.layout == ViewportLayoutMode::Multiview2x2 {
+            return self.render_colored_multiview_2x2_png(&non_empty, options, width, height);
+        }
+
+        let (min_f64, max_f64) = combined_bbox_for_colored_parts(&non_empty);
+        let camera = Self::resolve_camera_for_bbox(
+            &options.camera,
+            [min_f64[0] as f32, min_f64[1] as f32, min_f64[2] as f32],
+            [max_f64[0] as f32, max_f64[1] as f32, max_f64[2] as f32],
+            width,
+            height,
+        );
+        self.render_colored_single_with_camera(&non_empty, options, &camera, width, height)
+    }
+
+    fn render_colored_multiview_2x2_png(
+        &self,
+        parts: &[ColoredMeshPart<'_>],
+        options: &ViewportRenderOptions,
+        width: u32,
+        height: u32,
+    ) -> Result<Vec<u8>, ViewerError> {
+        if width < 2 || height < 2 {
+            return Err(ViewerError::InvalidDimensions { width, height });
+        }
+
+        let left_w = width / 2;
+        let right_w = width - left_w;
+        let top_h = height / 2;
+        let bottom_h = height - top_h;
+
+        let quadrants: [(CameraPreset, &str, u32, u32, u32, u32); 4] = [
+            (CameraPreset::Isometric, "ISO", 0, 0, left_w, top_h),
+            (CameraPreset::Front, "FRONT", left_w, 0, right_w, top_h),
+            (CameraPreset::Top, "TOP", 0, top_h, left_w, bottom_h),
+            (CameraPreset::Right, "RIGHT", left_w, top_h, right_w, bottom_h),
+        ];
+
+        let (min_f64, max_f64) = combined_bbox_for_colored_parts(parts);
+        let min_f32 = [min_f64[0] as f32, min_f64[1] as f32, min_f64[2] as f32];
+        let max_f32 = [max_f64[0] as f32, max_f64[1] as f32, max_f64[2] as f32];
+
+        let mut canvas = image::RgbaImage::from_pixel(width, height, image::Rgba([38, 43, 51, 255]));
+        let mut right_cam_opt: Option<OrbitCamera> = None;
+
+        for (preset, label, ox, oy, qw, qh) in quadrants {
+            let cam = Self::resolve_camera_for_bbox(
+                &ViewportCameraSpec::Preset(preset),
+                min_f32,
+                max_f32,
+                qw,
+                qh,
+            );
+            if preset == CameraPreset::Right {
+                right_cam_opt = Some(cam.clone());
+            }
+            let q_png = self.render_colored_single_with_camera(parts, options, &cam, qw, qh)?;
+            let q_img = image::load_from_memory(&q_png)?.to_rgba8();
+            image::imageops::replace(&mut canvas, &q_img, i64::from(ox), i64::from(oy));
+            draw_text_pill(
+                &mut canvas,
+                ox as i32 + 6,
+                oy as i32 + 6,
+                label,
+                [235, 242, 252, 255],
+                Some([16, 20, 28, 200]),
+            );
+        }
+
+        let divider = image::Rgba([95, 110, 132, 255]);
+        for y in 0..height {
+            canvas.put_pixel(left_w.min(width - 1), y, divider);
+        }
+        for x in 0..width {
+            canvas.put_pixel(x, top_h.min(height - 1), divider);
+        }
+
+        if let Some(ref right_cam) = right_cam_opt {
+            draw_scale_bar(
+                &mut canvas,
+                left_w,
+                top_h,
+                right_w,
+                bottom_h,
+                right_cam,
+            );
+        }
+
+        encode_rgba_png(&canvas)
+    }
+
+    fn render_colored_single_with_camera(
+        &self,
+        parts: &[ColoredMeshPart<'_>],
+        options: &ViewportRenderOptions,
+        camera: &OrbitCamera,
+        width: u32,
+        height: u32,
+    ) -> Result<Vec<u8>, ViewerError> {
+        let (mut material_base, wants_wire, wants_boundary) = cad_debug_params(options.debug_mode);
+        let use_part_colors = !matches!(
+            options.debug_mode,
+            DebugRenderMode::Normals | DebugRenderMode::BoundaryEdges
+        );
+        if use_part_colors {
+            material_base.color = [1.0, 1.0, 1.0, 1.0];
+        }
+
+        let (bbox_min, bbox_max) = combined_bbox_for_colored_parts(parts);
+        let scene_diag = bbox_diagonal(bbox_min, bbox_max);
+
+        let png = if let Some(ref clip_in) = options.clip_plane {
+            let plane = clip_in.resolve(bbox_min, bbox_max);
+            let mut combined_verts: Vec<CadVertex> = Vec::new();
+            let mut combined_tris: Vec<[u32; 3]> = Vec::new();
+            let mut combined_cut_lines: Vec<u32> = Vec::new();
+            let mut combined_cap_verts: Vec<CadVertex> = Vec::new();
+            let mut combined_cap_tris: Vec<[u32; 3]> = Vec::new();
+
+            for part in parts {
+                let v_color = if use_part_colors {
+                    part.color
+                } else {
+                    [1.0, 1.0, 1.0, 1.0]
+                };
+                let (p_verts, p_tris, p_cut_lines) =
+                    clip_cad_mesh_with_color(part.mesh, &plane, v_color);
+                let v_off = combined_verts.len() as u32;
+                combined_verts.extend(p_verts);
+                combined_tris.extend(
+                    p_tris
+                        .into_iter()
+                        .map(|t| [t[0] + v_off, t[1] + v_off, t[2] + v_off]),
+                );
+                combined_cut_lines.extend(p_cut_lines.into_iter().map(|i| i + v_off));
+
+                let (c_verts, c_tris) = build_clip_cap_geometry(part.mesh, &plane);
+                if !c_verts.is_empty() && !c_tris.is_empty() {
+                    let c_off = combined_cap_verts.len() as u32;
+                    combined_cap_verts.extend(c_verts);
+                    combined_cap_tris.extend(
+                        c_tris
+                            .into_iter()
+                            .map(|t| [t[0] + c_off, t[1] + c_off, t[2] + c_off]),
+                    );
+                }
+            }
+
+            let cap_debug_mode = match options.debug_mode {
+                DebugRenderMode::Normals => 2,
+                DebugRenderMode::Backfaces => 3,
+                _ => 5,
+            };
+            let cap_material = MaterialUniform {
+                color: [0.96, 0.48, 0.16, 1.0],
+                debug_mode: cap_debug_mode,
+                _pad0: 0,
+                _pad1: 0,
+                _pad2: 0,
+            };
+            let cap_opt = if combined_cap_verts.is_empty() || combined_cap_tris.is_empty() {
+                None
+            } else {
+                Some((
+                    combined_cap_verts.as_slice(),
+                    combined_cap_tris.as_slice(),
+                    cap_material,
+                ))
+            };
+
+            let mut overlay_indices: Vec<u32> = Vec::new();
+            let mut overlay_color = [0.2, 0.95, 1.0, 1.0];
+            if wants_wire {
+                overlay_indices = extract_wireframe_indices(&combined_tris);
+                overlay_color = [0.05, 0.08, 0.12, 1.0];
+            } else if wants_boundary {
+                let tmp_mesh = cad_buffers_to_mesh(&combined_verts, &combined_tris);
+                overlay_indices = extract_boundary_indices(&tmp_mesh);
+                overlay_color = [1.0, 0.85, 0.0, 1.0];
+            } else if !combined_cut_lines.is_empty() {
+                overlay_indices = combined_cut_lines;
+            }
+            let overlay_opt = if overlay_indices.is_empty() {
+                None
+            } else {
+                Some((overlay_indices.as_slice(), overlay_color))
+            };
+
+            self.render_cad_buffers_png(
+                &combined_verts,
+                &combined_tris,
+                cap_opt,
+                camera,
+                material_base,
+                overlay_opt,
+                width,
+                height,
+            )?
+        } else {
+            let mut combined_verts: Vec<CadVertex> = Vec::new();
+            let mut combined_tris: Vec<[u32; 3]> = Vec::new();
+            let mut boundary_indices: Vec<u32> = Vec::new();
+
+            for part in parts {
+                let v_color = if use_part_colors {
+                    part.color
+                } else {
+                    [1.0, 1.0, 1.0, 1.0]
+                };
+                let v_off = combined_verts.len() as u32;
+                combined_verts.extend(part.mesh.vertices.iter().map(|v| {
+                    CadVertex::with_color(
+                        [v.position[0] as f32, v.position[1] as f32, v.position[2] as f32],
+                        [v.normal[0] as f32, v.normal[1] as f32, v.normal[2] as f32],
+                        v_color,
+                    )
+                }));
+                combined_tris.extend(
+                    part.mesh
+                        .indices
+                        .iter()
+                        .map(|t| [t[0] + v_off, t[1] + v_off, t[2] + v_off]),
+                );
+                if wants_boundary {
+                    boundary_indices.extend(
+                        extract_boundary_indices(part.mesh)
+                            .into_iter()
+                            .map(|idx| idx + v_off),
+                    );
+                }
+            }
+
+            let overlay_opt = if wants_wire {
+                Some((extract_wireframe_indices(&combined_tris), [0.05, 0.08, 0.12, 1.0]))
+            } else if wants_boundary {
+                Some((boundary_indices, [1.0, 0.85, 0.0, 1.0]))
+            } else {
+                None
+            };
+            let line_ref = overlay_opt
+                .as_ref()
+                .map(|(idx, col)| (idx.as_slice(), *col));
+
+            self.render_cad_buffers_png(
+                &combined_verts,
+                &combined_tris,
+                None,
+                camera,
+                material_base,
+                line_ref,
+                width,
+                height,
+            )?
+        };
+
+        if options.show_annotations && !options.annotations.is_empty() {
+            let mut img = image::load_from_memory(&png)?.to_rgba8();
+            draw_annotations_onto_rgba(&mut img, &options.annotations, camera, scene_diag);
+            return encode_rgba_png(&img);
+        }
+        Ok(png)
     }
 
     /// Renders a CAD solid mesh with full [`ViewportRenderOptions`] into Base64 PNG.
@@ -2523,14 +2813,42 @@ fn clip_mesh_against_plane<V>(
     (out_verts, out_tris, cut_verts, cut_lines)
 }
 
+fn combined_bbox_for_colored_parts(parts: &[ColoredMeshPart<'_>]) -> ([f64; 3], [f64; 3]) {
+    let mut min_pt = [f64::INFINITY; 3];
+    let mut max_pt = [f64::NEG_INFINITY; 3];
+    for p in parts {
+        let bb = p.mesh.bounding_box();
+        for axis in 0..3 {
+            min_pt[axis] = min_pt[axis].min(bb.min[axis]);
+            max_pt[axis] = max_pt[axis].max(bb.max[axis]);
+        }
+    }
+    if !min_pt[0].is_finite() {
+        return ([0.0; 3], [0.0; 3]);
+    }
+    (min_pt, max_pt)
+}
+
 /// Clips a CAD mesh against `plane` and returns `(cad_verts, clipped_tris, cut_line_indices)`.
 fn clip_cad_mesh(
     mesh: &TriangleMesh,
     plane: &ClipPlane,
 ) -> (Vec<CadVertex>, Vec<[u32; 3]>, Vec<u32>) {
-    let to_cad = |v: &ClipPolyVert| CadVertex {
-        position: [v.pos[0] as f32, v.pos[1] as f32, v.pos[2] as f32],
-        normal: [v.normal[0] as f32, v.normal[1] as f32, v.normal[2] as f32],
+    clip_cad_mesh_with_color(mesh, plane, [1.0, 1.0, 1.0, 1.0])
+}
+
+/// Clips a CAD mesh with a uniform per-part RGBA vertex color against `plane`.
+fn clip_cad_mesh_with_color(
+    mesh: &TriangleMesh,
+    plane: &ClipPlane,
+    color: [f32; 4],
+) -> (Vec<CadVertex>, Vec<[u32; 3]>, Vec<u32>) {
+    let to_cad = |v: &ClipPolyVert| {
+        CadVertex::with_color(
+            [v.pos[0] as f32, v.pos[1] as f32, v.pos[2] as f32],
+            [v.normal[0] as f32, v.normal[1] as f32, v.normal[2] as f32],
+            color,
+        )
     };
     let (mut verts, tris, cut_verts, cut_lines_rel) =
         clip_mesh_against_plane(mesh, None, plane, to_cad, to_cad);
@@ -2557,9 +2875,11 @@ fn clip_fea_mesh(
             normal: [v.normal[0] as f32, v.normal[1] as f32, v.normal[2] as f32],
             scalar: v.scalar,
         },
-        |v| CadVertex {
-            position: [v.pos[0] as f32, v.pos[1] as f32, v.pos[2] as f32],
-            normal: [v.normal[0] as f32, v.normal[1] as f32, v.normal[2] as f32],
+        |v| {
+            CadVertex::new(
+                [v.pos[0] as f32, v.pos[1] as f32, v.pos[2] as f32],
+                [v.normal[0] as f32, v.normal[1] as f32, v.normal[2] as f32],
+            )
         },
     )
 }
@@ -3658,6 +3978,61 @@ mod tests {
         let mv_png = renderer
             .render_fea_heatmap_png_with_options(&mesh, &scalars, &mv_opts, 640, 480)
             .unwrap();
+        assert_eq!(&mv_png[0..8], &PNG_MAGIC);
+    }
+
+    #[test]
+    fn test_colored_meshes_render_distinct_part_colors_cpu_and_clipped_multiview() {
+        let renderer = OffscreenRenderer::new_software_cpu();
+        let mut left_box = create_box(0.05, 0.05, 0.05);
+        for v in &mut left_box.vertices {
+            v.position[0] -= 0.05;
+        }
+        let mut right_box = create_box(0.05, 0.05, 0.05);
+        for v in &mut right_box.vertices {
+            v.position[0] += 0.05;
+        }
+
+        let parts = [
+            ColoredMeshPart {
+                mesh: &left_box,
+                color: [1.0, 0.1, 0.1, 1.0],
+            },
+            ColoredMeshPart {
+                mesh: &right_box,
+                color: [0.1, 0.2, 1.0, 1.0],
+            },
+        ];
+
+        let opts = ViewportRenderOptions {
+            camera: ViewportCameraSpec::Preset(CameraPreset::Front),
+            ..Default::default()
+        };
+        let png = renderer
+            .render_colored_meshes_png_with_options(&parts, &opts, 320, 240)
+            .expect("Colored meshes render must succeed");
+        assert_eq!(&png[0..8], &PNG_MAGIC);
+
+        let img = image::load_from_memory(&png).unwrap().to_rgba8();
+        let red_px = img
+            .pixels()
+            .filter(|p| p.0[0] > 140 && p.0[2] < 90)
+            .count();
+        let blue_px = img
+            .pixels()
+            .filter(|p| p.0[2] > 140 && p.0[0] < 90)
+            .count();
+        assert!(red_px > 500, "Expected red part pixels, got {red_px}");
+        assert!(blue_px > 500, "Expected blue part pixels, got {blue_px}");
+
+        let mv_clip_opts = ViewportRenderOptions {
+            layout: ViewportLayoutMode::Multiview2x2,
+            clip_plane: Some(ClipPlaneInput::Preset(ClipPlanePreset::MidZ)),
+            ..Default::default()
+        };
+        let mv_png = renderer
+            .render_colored_meshes_png_with_options(&parts, &mv_clip_opts, 400, 300)
+            .expect("Clipped multiview colored meshes render must succeed");
         assert_eq!(&mv_png[0..8], &PNG_MAGIC);
     }
 }

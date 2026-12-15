@@ -332,6 +332,7 @@ export function buildFallbackProjectFileFromStudio(params: {
         })),
       },
       is_fixed: Boolean(p.isFixed),
+      ...(p.colorHex ? { color: p.colorHex } : {}),
       revision: 1,
     };
   });

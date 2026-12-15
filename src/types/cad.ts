@@ -213,6 +213,8 @@ export interface CadPart {
   id: string;
   name: string;
   materialId: string;
+  /** Optional per-part visual color override (`#RRGGBB` or `#RRGGBBAA`). */
+  colorHex?: string;
   dag: DagNode[];
   featureIdMap?: Record<string, string>;
   mesh: MeshGeometryData;

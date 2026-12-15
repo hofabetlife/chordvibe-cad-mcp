@@ -1459,6 +1459,7 @@ export const CadViewport3D: React.FC<CadViewport3DProps> = ({
       geom.setIndex(new THREE.BufferAttribute(renderSource.indices, 1));
 
       const matSpec = getMaterialById(part.materialId, materials);
+      const effectiveColorHex = part.colorHex || matSpec.colorHex;
       const isSelected = part.id === selectedPartId;
 
       let material: THREE.Material;
@@ -1469,7 +1470,7 @@ export const CadViewport3D: React.FC<CadViewport3DProps> = ({
       } else if (renderMode === 'backfaces') {
         // Matches WGPU Backfaces shader: normal metallic shaded front-faces, bright #ff007f magenta on back-faces
         material = new THREE.MeshStandardMaterial({
-          color: new THREE.Color(matSpec.colorHex),
+          color: new THREE.Color(effectiveColorHex),
           roughness: matSpec.roughness,
           metalness: matSpec.metalness,
           side: THREE.FrontSide,
@@ -1477,14 +1478,14 @@ export const CadViewport3D: React.FC<CadViewport3DProps> = ({
       } else if (renderMode === 'boundary_edges') {
         // Matches WGPU Boundary Edges mode: slate body so #ffd700 yellow open boundary edges stand out
         material = new THREE.MeshStandardMaterial({
-          color: new THREE.Color(matSpec.colorHex),
+          color: new THREE.Color(effectiveColorHex),
           roughness: matSpec.roughness,
           metalness: matSpec.metalness,
         });
       } else if (renderMode === 'wireframe') {
         // WGPU Wireframe mode: shaded steel solid + crisp dark triangulation lines
         material = new THREE.MeshStandardMaterial({
-          color: new THREE.Color(matSpec.colorHex),
+          color: new THREE.Color(effectiveColorHex),
           roughness: matSpec.roughness,
           metalness: matSpec.metalness,
           polygonOffset: true,
@@ -1538,7 +1539,7 @@ export const CadViewport3D: React.FC<CadViewport3DProps> = ({
         } else {
           material = new THREE.MeshStandardMaterial({
             color: new THREE.Color(
-              matcapPreset ? matcapPreset.colorHex : matSpec.colorHex
+              matcapPreset ? matcapPreset.colorHex : effectiveColorHex
             ),
             roughness: matcapPreset ? matcapPreset.roughness : matSpec.roughness,
             metalness: matcapPreset ? matcapPreset.metalness : matSpec.metalness,
@@ -1566,7 +1567,7 @@ export const CadViewport3D: React.FC<CadViewport3DProps> = ({
         partId: part.id,
         basePositions: new Float32Array(renderSource.vertices),
         baseNormals: new Float32Array(renderSource.normals),
-        baseColorHex: matSpec.colorHex,
+        baseColorHex: effectiveColorHex,
         baseRoughness: matSpec.roughness,
         baseMetalness: matSpec.metalness,
         vertexCount: renderSource.vertexCount,
@@ -2062,7 +2063,7 @@ export const CadViewport3D: React.FC<CadViewport3DProps> = ({
       const matSpec = partObj
         ? getMaterialById(partObj.materialId, materials)
         : undefined;
-      const baseColorHex = matSpec?.colorHex ?? '#94a3b8';
+      const baseColorHex = partObj?.colorHex || matSpec?.colorHex || '#94a3b8';
       const baseRoughness = matSpec?.roughness ?? 0.35;
       const baseMetalness = matSpec?.metalness ?? 0.7;
 

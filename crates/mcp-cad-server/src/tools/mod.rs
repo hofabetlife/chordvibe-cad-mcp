@@ -485,6 +485,10 @@ fn build_all_tools() -> Vec<ToolDefinition> {
                     "is_fixed": {
                         "type": "boolean",
                         "description": "If true, fixes the part in 3D space during physics simulations (default: false; non-boolean values are rejected with INVALID_ARGUMENT)"
+                    },
+                    "color": {
+                        "type": ["string", "array", "null"],
+                        "description": "Optional visual display color override for rendering and 3MF/GLB exports (#RRGGBB, #RRGGBBAA, #RGB, named color like 'red'/'blue'/'gold', or normalized [r, g, b] / [r, g, b, a] in [0, 1]; omit or null to use the material default color)"
                     }
                 },
                 "required": ["name", "material"]
@@ -2858,14 +2862,18 @@ fn build_all_tools() -> Vec<ToolDefinition> {
         // 47. update_part
         ToolDefinition {
             name: "update_part".to_string(),
-            description: "Updates a part's name, engineering material (bumping revision and syncing mass/inertia), or fixed state in 1 call.".to_string(),
+            description: "Updates a part's name, engineering material (bumping revision and syncing mass/inertia), fixed state, or visual display color in 1 call (updating color does not invalidate FEA). Units: none for name/color/is_fixed; material properties in registry units (kg/m^3, GPa, MPa). Example: {\"part_id\": \"bracket_1\", \"color\": \"#E53935\"}. Common errors: PART_NOT_FOUND, UNKNOWN_MATERIAL, INVALID_ARGUMENT. Next step: call 'capture_viewport' or 'export_3mf'/'export_glb' to inspect or export colored parts.".to_string(),
             input_schema: json!({
                 "type": "object",
                 "properties": {
                     "part_id": { "type": "string", "description": "Target part ID" },
                     "name": { "type": "string", "description": "Optional new non-empty label" },
                     "material": { "type": "string", "description": "Optional material ID or alias from registry" },
-                    "is_fixed": { "type": "boolean", "description": "Optional static fixation state in physics" }
+                    "is_fixed": { "type": "boolean", "description": "Optional static fixation state in physics" },
+                    "color": {
+                        "type": ["string", "array", "null"],
+                        "description": "Optional visual color override (#RRGGBB, #RRGGBBAA, #RGB, named color like 'red'/'blue'/'gold', or [r,g,b]/[r,g,b,a] in [0,1]); pass null, '', 'default', or 'reset' to clear back to the material default color"
+                    }
                 },
                 "required": ["part_id"]
             }),
@@ -2873,7 +2881,7 @@ fn build_all_tools() -> Vec<ToolDefinition> {
         // 48. clone_part
         ToolDefinition {
             name: "clone_part".to_string(),
-            description: "Deeply clones an existing part (DAG, material, mesh) with optional translation, rotation, fixed flag, and requirements copy.".to_string(),
+            description: "Deeply clones an existing part (DAG, material, color, mesh) with optional translation, rotation, fixed flag, color override, and requirements copy.".to_string(),
             input_schema: json!({
                 "type": "object",
                 "properties": {
@@ -2883,6 +2891,7 @@ fn build_all_tools() -> Vec<ToolDefinition> {
                     "translation": { "type": "array", "items": { "type": "number" }, "minItems": 3, "maxItems": 3, "description": "Optional [x,y,z] offset in active length_unit" },
                     "rotation_deg": { "type": "array", "items": { "type": "number" }, "minItems": 3, "maxItems": 3, "description": "Optional [rx,ry,rz] rotation in degrees" },
                     "is_fixed": { "type": "boolean", "description": "Optional override for is_fixed" },
+                    "color": { "type": ["string", "array", "null"], "description": "Optional visual color override for the cloned part (inherits source part color if omitted; pass null/'reset' to clear)" },
                     "copy_requirements": { "type": "boolean", "description": "Copy per-part design requirements (default false)" },
                     "length_unit": { "type": "string", "enum": ["mm", "m"], "description": "Optional length unit override" }
                 },

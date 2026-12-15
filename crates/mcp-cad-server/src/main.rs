@@ -55,7 +55,9 @@ struct Args {
     dump_api_docs: bool,
 }
 
-fn maybe_restore_saved_session(engine: &mcp_cad_server::state::SharedState) -> Option<mcp_cad_core::topology::TriangleMesh> {
+fn maybe_restore_saved_session(
+    engine: &mcp_cad_server::state::SharedState,
+) -> Option<Vec<(mcp_cad_core::topology::TriangleMesh, [f32; 4])>> {
     if std::env::var("MCP_CAD_DISABLE_AUTO_RESUME").as_deref() == Ok("1") {
         return None;
     }
@@ -77,11 +79,26 @@ fn maybe_restore_saved_session(engine: &mcp_cad_server::state::SharedState) -> O
                 0.0,
                 "auto_resume",
             );
-            guard
-                .parts
-                .values()
-                .find(|p| !p.mesh.vertices.is_empty())
-                .map(|p| p.mesh.clone())
+            let mut keys: Vec<&String> = guard.parts.keys().collect();
+            keys.sort();
+            let colored: Vec<(mcp_cad_core::topology::TriangleMesh, [f32; 4])> = keys
+                .into_iter()
+                .filter_map(|k| guard.parts.get(k))
+                .filter(|p| !p.mesh.vertices.is_empty() && !p.mesh.indices.is_empty())
+                .map(|p| {
+                    let rgba = p
+                        .color
+                        .as_deref()
+                        .and_then(mcp_cad_core::part::color_hex_to_rgba)
+                        .unwrap_or([0.72, 0.77, 0.84, 1.0]);
+                    (p.mesh.clone(), rgba)
+                })
+                .collect();
+            if colored.is_empty() {
+                None
+            } else {
+                Some(colored)
+            }
         }
         Ok(false) => None,
         Err(e) => {
@@ -182,8 +199,8 @@ fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
             exit_on_close: true,
             ..Default::default()
         };
-        if let Some(mesh) = restored_gui_mesh {
-            app.scene.mesh = Some(mesh);
+        if let Some(colored) = restored_gui_mesh {
+            app.scene.colored_meshes = Some(colored);
         }
 
         let mut loaded_fea = false;
@@ -243,7 +260,55 @@ fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
             if !loaded_fea {
                 match mcp_cad_core::import_stl_file(stl_path) {
                     Ok(mesh) => {
-                        app.scene.mesh = Some(mesh);
+                        let colors_sidecar = stl_path.with_extension("colors.json");
+                        let colored_opt = std::fs::read_to_string(&colors_sidecar)
+                            .ok()
+                            .and_then(|raw| serde_json::from_str::<serde_json::Value>(&raw).ok())
+                            .and_then(|val| val.get("parts").and_then(|v| v.as_array()).cloned())
+                            .and_then(|slices| {
+                                let mut out = Vec::with_capacity(slices.len());
+                                let mut tri_cursor = 0usize;
+                                for s in slices {
+                                    let tris_count = s.get("tris").and_then(|v| v.as_u64())? as usize;
+                                    let rgba_arr = s.get("rgba").and_then(|v| v.as_array())?;
+                                    if rgba_arr.len() != 4 {
+                                        return None;
+                                    }
+                                    let rgba = [
+                                        rgba_arr[0].as_f64()? as f32,
+                                        rgba_arr[1].as_f64()? as f32,
+                                        rgba_arr[2].as_f64()? as f32,
+                                        rgba_arr[3].as_f64()? as f32,
+                                    ];
+                                    let end = tri_cursor.saturating_add(tris_count);
+                                    if end > mesh.indices.len() {
+                                        return None;
+                                    }
+                                    let mut sub_verts = Vec::new();
+                                    let mut sub_indices = Vec::with_capacity(tris_count);
+                                    for tri in &mesh.indices[tri_cursor..end] {
+                                        let base = sub_verts.len() as u32;
+                                        sub_verts.push(mesh.vertices[tri[0] as usize]);
+                                        sub_verts.push(mesh.vertices[tri[1] as usize]);
+                                        sub_verts.push(mesh.vertices[tri[2] as usize]);
+                                        sub_indices.push([base, base + 1, base + 2]);
+                                    }
+                                    if !sub_verts.is_empty() {
+                                        out.push((
+                                            mcp_cad_core::topology::TriangleMesh::new(sub_verts, sub_indices),
+                                            rgba,
+                                        ));
+                                    }
+                                    tri_cursor = end;
+                                }
+                                if out.is_empty() { None } else { Some(out) }
+                            });
+
+                        if let Some(colored) = colored_opt {
+                            app.scene.colored_meshes = Some(colored);
+                        } else {
+                            app.scene.mesh = Some(mesh);
+                        }
                         tracing::info!("Loaded startup STL file: {:?}", stl_path);
                     }
                     Err(e) => {

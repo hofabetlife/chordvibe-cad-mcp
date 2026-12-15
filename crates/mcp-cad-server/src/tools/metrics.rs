@@ -193,8 +193,14 @@ pub fn get_scene_summary(args: &Value, state: &EngineState) -> Result<Value, Ser
             (Value::Null, "FEA(none)".to_string())
         };
 
+        let effective_color = super::export_ops::part_effective_color_hex(part);
+        let color_note = match &part.color {
+            Some(c) => format!(", color={c}"),
+            None => String::new(),
+        };
+
         text_lines.push(format!(
-            "  - {} ('{}', mat={}, rev={}, fixed={}): bbox=[{:.2}, {:.2}, {:.2}] {u_str}, vol={:.2} {vol_u_str}, mass={:.4} kg, mesh={} (valid={}, tris={}), {}",
+            "  - {} ('{}', mat={}{color_note}, rev={}, fixed={}): bbox=[{:.2}, {:.2}, {:.2}] {u_str}, vol={:.2} {vol_u_str}, mass={:.4} kg, mesh={} (valid={}, tris={}), {}",
             part.id,
             part.name,
             part.material.name,
@@ -215,6 +221,8 @@ pub fn get_scene_summary(args: &Value, state: &EngineState) -> Result<Value, Ser
             "part_id": part.id,
             "name": part.name,
             "material": part.material.name,
+            "color": part.color,
+            "effective_color": effective_color,
             "is_fixed": part.is_fixed,
             "revision": part.revision,
             "features_count": part.dag.nodes.len(),

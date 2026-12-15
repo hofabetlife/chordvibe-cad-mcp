@@ -19,6 +19,7 @@ struct ClipVertex {
     clip: [f32; 4],
     world_pos: [f32; 3],
     world_normal: [f32; 3],
+    color: [f32; 4],
     scalar: f32,
 }
 
@@ -30,6 +31,7 @@ struct ScreenVertex {
     inv_w: f32,
     world_pos: [f32; 3],
     world_normal: [f32; 3],
+    color: [f32; 4],
     scalar: f32,
 }
 
@@ -138,6 +140,12 @@ fn lerp_clip_vertex(a: ClipVertex, b: ClipVertex, t: f32) -> ClipVertex {
             a.world_normal[1] + (b.world_normal[1] - a.world_normal[1]) * t,
             a.world_normal[2] + (b.world_normal[2] - a.world_normal[2]) * t,
         ],
+        color: [
+            a.color[0] + (b.color[0] - a.color[0]) * t,
+            a.color[1] + (b.color[1] - a.color[1]) * t,
+            a.color[2] + (b.color[2] - a.color[2]) * t,
+            a.color[3] + (b.color[3] - a.color[3]) * t,
+        ],
         scalar: a.scalar + (b.scalar - a.scalar) * t,
     }
 }
@@ -199,6 +207,7 @@ fn to_screen(v: ClipVertex, wf: f32, hf: f32) -> ScreenVertex {
         inv_w,
         world_pos: v.world_pos,
         world_normal: v.world_normal,
+        color: v.color,
         scalar: v.scalar,
     }
 }
@@ -243,6 +252,7 @@ struct CadShadeContext {
 fn shade_cad_fragment(
     world_pos: [f32; 3],
     world_normal: [f32; 3],
+    vertex_color: [f32; 4],
     geo_normal: [f32; 3],
     is_front: bool,
     ctx: &CadShadeContext,
@@ -277,11 +287,17 @@ fn shade_cad_fragment(
         n = [-n[0], -n[1], -n[2]];
     }
 
+    let base = [
+        ctx.material.color[0] * vertex_color[0],
+        ctx.material.color[1] * vertex_color[1],
+        ctx.material.color[2] * vertex_color[2],
+        ctx.material.color[3] * vertex_color[3],
+    ];
+
     // Debug mode 5: Cross-section interior cap shading (vivid colored fill from all angles)
     if ctx.material.debug_mode == 5 {
         let diff = dot3(n, ctx.light_dir1).max(0.0);
         let gain = 0.74 + 0.26 * diff;
-        let base = ctx.material.color;
         return [
             to_u8(base[0] * gain),
             to_u8(base[1] * gain),
@@ -296,7 +312,6 @@ fn shade_cad_fragment(
 
     let diff2 = dot3(n, ctx.light_dir2).max(0.0) * 0.35;
 
-    let base = ctx.material.color;
     let diffuse_gain = 0.25 + diff1 * 0.65 + diff2;
     let spec_add = spec1 * 0.30;
 
@@ -339,7 +354,7 @@ fn rasterize_triangle<F>(
     v2: ScreenVertex,
     mut shade: F,
 ) where
-    F: FnMut([f32; 3], [f32; 3], f32, bool) -> [u8; 4],
+    F: FnMut([f32; 3], [f32; 3], [f32; 4], f32, bool) -> [u8; 4],
 {
     let raw_area = edge_fn(v0.sx, v0.sy, v1.sx, v1.sy, v2.sx, v2.sy);
     if !raw_area.is_finite() || raw_area.abs() < 1e-6 {
@@ -425,12 +440,29 @@ fn rasterize_triangle<F>(
                 (pa * a.world_normal[1] + pb * b.world_normal[1] + pc * c.world_normal[1]) * inv_p,
                 (pa * a.world_normal[2] + pb * b.world_normal[2] + pc * c.world_normal[2]) * inv_p,
             ];
+            let vertex_color = [
+                (pa * a.color[0] + pb * b.color[0] + pc * c.color[0]) * inv_p,
+                (pa * a.color[1] + pb * b.color[1] + pc * c.color[1]) * inv_p,
+                (pa * a.color[2] + pb * b.color[2] + pc * c.color[2]) * inv_p,
+                (pa * a.color[3] + pb * b.color[3] + pc * c.color[3]) * inv_p,
+            ];
             let scalar = (pa * a.scalar + pb * b.scalar + pc * c.scalar) * inv_p;
 
-            fb.depth[idx] = depth;
-            let rgba = shade(world_pos, world_normal, scalar, is_front);
+            let rgba = shade(world_pos, world_normal, vertex_color, scalar, is_front);
             let c_off = idx * 4;
-            fb.color[c_off..c_off + 4].copy_from_slice(&rgba);
+            if rgba[3] == 255 {
+                fb.depth[idx] = depth;
+                fb.color[c_off..c_off + 4].copy_from_slice(&rgba);
+            } else if rgba[3] > 0 {
+                let src_a = rgba[3] as f32 / 255.0;
+                let inv_a = 1.0 - src_a;
+                fb.color[c_off] = (rgba[0] as f32 * src_a + fb.color[c_off] as f32 * inv_a).round() as u8;
+                fb.color[c_off + 1] =
+                    (rgba[1] as f32 * src_a + fb.color[c_off + 1] as f32 * inv_a).round() as u8;
+                fb.color[c_off + 2] =
+                    (rgba[2] as f32 * src_a + fb.color[c_off + 2] as f32 * inv_a).round() as u8;
+                fb.color[c_off + 3] = 255;
+            }
         }
     }
 }
@@ -619,6 +651,7 @@ fn rasterize_cad_mesh_into_fb(
             clip: mul_mat4_point(&camera.view_proj, v.position),
             world_pos: v.position,
             world_normal: v.normal,
+            color: v.color,
             scalar: 0.0,
         })
         .collect();
@@ -651,8 +684,8 @@ fn rasterize_cad_mesh_into_fb(
             let s0 = to_screen(v0, wf, hf);
             let s1 = to_screen(v1, wf, hf);
             let s2 = to_screen(v2, wf, hf);
-            rasterize_triangle(fb, s0, s1, s2, |wp, wn, _sc, is_front| {
-                shade_cad_fragment(wp, wn, geo_normal, is_front, &shade_ctx)
+            rasterize_triangle(fb, s0, s1, s2, |wp, wn, vc, _sc, is_front| {
+                shade_cad_fragment(wp, wn, vc, geo_normal, is_front, &shade_ctx)
             });
             continue;
         }
@@ -672,8 +705,8 @@ fn rasterize_cad_mesh_into_fb(
         for i in 1..(poly_b.len() - 1) {
             let s1 = to_screen(poly_b[i], wf, hf);
             let s2 = to_screen(poly_b[i + 1], wf, hf);
-            rasterize_triangle(fb, s0, s1, s2, |wp, wn, _sc, is_front| {
-                shade_cad_fragment(wp, wn, geo_normal, is_front, &shade_ctx)
+            rasterize_triangle(fb, s0, s1, s2, |wp, wn, vc, _sc, is_front| {
+                shade_cad_fragment(wp, wn, vc, geo_normal, is_front, &shade_ctx)
             });
         }
     }
@@ -752,6 +785,7 @@ pub(crate) fn render_fea_heatmap_with_cap_png_cpu(
             clip: mul_mat4_point(&camera.view_proj, v.position),
             world_pos: v.position,
             world_normal: v.normal,
+            color: [1.0, 1.0, 1.0, 1.0],
             scalar: v.scalar,
         })
         .collect();
@@ -778,7 +812,7 @@ pub(crate) fn render_fea_heatmap_with_cap_png_cpu(
             let s0 = to_screen(v0, wf, hf);
             let s1 = to_screen(v1, wf, hf);
             let s2 = to_screen(v2, wf, hf);
-            rasterize_triangle(&mut fb, s0, s1, s2, |wp, wn, sc, _is_front| {
+            rasterize_triangle(&mut fb, s0, s1, s2, |wp, wn, _vc, sc, _is_front| {
                 shade_fea_fragment(wp, wn, sc, camera_pos, light_dir)
             });
             continue;
@@ -798,7 +832,7 @@ pub(crate) fn render_fea_heatmap_with_cap_png_cpu(
         for i in 1..(poly_b.len() - 1) {
             let s1 = to_screen(poly_b[i], wf, hf);
             let s2 = to_screen(poly_b[i + 1], wf, hf);
-            rasterize_triangle(&mut fb, s0, s1, s2, |wp, wn, sc, _is_front| {
+            rasterize_triangle(&mut fb, s0, s1, s2, |wp, wn, _vc, sc, _is_front| {
                 shade_fea_fragment(wp, wn, sc, camera_pos, light_dir)
             });
         }

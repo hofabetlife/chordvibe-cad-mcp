@@ -31,14 +31,14 @@ description: >-
    - First `add_feature_primitive` (or `extrude_sketch`) creates the base solid; every subsequent `add_feature_primitive` or `extrude_sketch` on the same `part_id` **auto-unions (`csg_union`)** rather than overwriting.
    - `cut_hole` and `cut_helical_groove` **auto-subtract (`csg_difference`)**.
    - Across two distinct parts, use `boolean_union`, `boolean_difference`, or `boolean_intersection` (mutates `target_part_id` in place unless `new_part_id` is given; `keep_tool` defaults to `true`).
-   - Fix mistakes in 1 call instead of rebuilding: `manage_feature` (`delete` | `suppress` | `unsuppress`), `modify_feature`, `update_part` (swap `material`, `name`, `is_fixed`), `clone_part`, `manage_joint` (`delete` | `modify`), `reset_physics_state`, `clear_scene`.
+   - Fix mistakes in 1 call instead of rebuilding: `manage_feature` (`delete` | `suppress` | `unsuppress`), `modify_feature`, `update_part` (swap `material`, `name`, `is_fixed`, `color`), `clone_part`, `manage_joint` (`delete` | `modify`), `reset_physics_state`, `clear_scene`.
 4. **Use named faces, not raw coordinates**:
    - Call `query_part_geometry` before FEA, mating, or edge finishing to get `faces` (`"left"`, `"right"`, `"cap_top"`, `"cap_bottom"`, `"side"`, `"hole_wall:feat_N"`, `face_id`), then bind constraints, loads, `mate_parts`, `fillet_edges`/`chamfer_edges`, or `shell_part` by name or `where` filter.
 5. **Mesh quality gate**:
    - Always call `validate_mesh` after booleans, `cut_hole`, `cut_helical_groove`, `fillet_edges`, `chamfer_edges`, `shell_part`, or `sculpt_stroke`. Run `run_fea_analysis` and `export_stl` only when `status == "PASS"` (`is_valid_solid: true`, `fea_ready: true`).
 6. **FEA defaults & staleness (`STALE`)**:
    - `run_fea_analysis` defaults to `accuracy_mode: "standard"` + `element_order: 2` (**TET10**). Passing `element_order: 1` (or `accuracy_mode: "fast"`, linear **TET4**) emits warning `TET4_SHEAR_LOCKING_RISK`. Supports single-part (`part_id`) and multi-part assembly FEA (`part_ids` + optional `tied_contacts`).
-   - Any geometry or material edit (`add_feature_primitive`, `extrude_sketch`, `cut_hole`, `modify_feature`, `manage_feature`, `update_part`, `transform_part`, `mate_parts`, `fillet_edges`, `chamfer_edges`, `shell_part`, `boolean_*`, `sculpt_stroke`, `subdivide_mesh`) increments `part.revision` and marks prior FEA results `STALE`—re-run FEA. `tessellate_part` updates surface mesh density only and does **not** invalidate `revision` or FEA.
+   - Any geometry or material edit (`add_feature_primitive`, `extrude_sketch`, `cut_hole`, `modify_feature`, `manage_feature`, `update_part` on `material`, `transform_part`, `mate_parts`, `fillet_edges`, `chamfer_edges`, `shell_part`, `boolean_*`, `sculpt_stroke`, `subdivide_mesh`) increments `part.revision` and marks prior FEA results `STALE`—re-run FEA. `tessellate_part` and cosmetic `update_part` (`color`, `name`) updates do **not** invalidate `revision` or FEA.
 7. **Tool profiles & Error recovery (`isError: true`)**:
    - Server supports `--tool-profile <full|engineering|cad_basic>` (`full`: all 65 tools; `engineering`: 62 tools excluding `sculpt_stroke`/`subdivide_mesh`/`remesh_mesh`; `cad_basic`: 36 core modeling, assembly, validation, export, and project tools).
    - On `isError: true`, `result.content[0].text` contains `{"error": {"code", "message", "param", "hint", "retryable", "details"}}`. Fix `error.param` using `error.hint` and `error.details` instead of retrying blindly.
@@ -58,7 +58,8 @@ description: >-
 | Assembly alignment & clearance | `mate_parts` (`coincident` \| `concentric`) → `measure_distance` / `check_interference` |
 | Build a part atomically | `batch_cad_operations` (`create_part` → `set_requirements` → `add_feature_primitive` / `extrude_sketch` → `cut_hole`) |
 | Axisymmetric part (shaft, flange, bowl) | `add_feature_primitive` with `primitive_type: "revolve"` (cleaner than stacking cylinders) |
-| Undo / swap material / fix DAG | `manage_feature` (`delete` \| `suppress` \| `unsuppress`), `modify_feature`, `update_part` |
+| Undo / swap material / paint / fix DAG | `manage_feature` (`delete` \| `suppress` \| `unsuppress`), `modify_feature`, `update_part` (`material`, `color`, `name`, `is_fixed`) |
+| Paint individual parts | `create_part` / `update_part` / `clone_part` with `color` (`"#RRGGBB"`, `"#RRGGBBAA"`, `"red"`, `[r,g,b]`; `null`/`"default"` resets) |
 | Check mesh & simplify long DAG | `validate_mesh` → `optimize_feature_tree` (`apply: true`) → `validate_mesh` |
 | Static structural FEA (single or assembly) | `validate_mesh` → `query_part_geometry` → `run_fea_analysis` (`part_id` or `part_ids` + `tied_contacts`) → `get_fea_heatmap_image` |
 | Analytical spur gear tooth strength | `check_gear_strength` (via `part_id` or `module`, `teeth`, `face_width`, `torque`) |
@@ -260,7 +261,7 @@ All 14 `primitive_type` options center at `[0, 0, 0]`. Pass `"position": [x, y, 
 
 ---
 
-## 6. Materials (`create_part`, `update_part`, `define_material`)
+## 6. Materials & Part Colors (`create_part`, `update_part`, `clone_part`, `define_material`)
 
 Built-in presets (10):
 
@@ -279,12 +280,20 @@ Built-in presets (10):
 
 Custom materials via `define_material`: required `id`, `young_modulus_gpa`, `poisson_ratio` in `(0, 0.5)`, `yield_strength_mpa`, `density_kg_m3`; optional nonlinear `ultimate_strength_mpa`, `hardening_modulus_gpa`, `fracture_strain`, `fracture_energy_j_m2`, `friction_coeff`, `failure_mode` (`"ductile"|"brittle"`).
 
+**Per-part colors (`color` parameter in `create_part`, `update_part`, `clone_part`)**:
+- Each part can be painted independently without changing its physical material or invalidating FEA (`revision` stays unchanged):
+  - **Hex**: `"#FF5733"`, `"#F00"`, `"#11223380"` (`#RRGGBBAA` with alpha).
+  - **Named colors**: `"red"`, `"crimson"`, `"coral"`, `"orange"`, `"amber"`, `"yellow"`, `"gold"`, `"lime"`, `"green"`, `"emerald"`, `"teal"`, `"cyan"`, `"sky"`, `"blue"`, `"navy"`, `"indigo"`, `"purple"`, `"magenta"`, `"pink"`, `"brown"`, `"bronze"`, `"copper"`, `"white"`, `"silver"`, `"gray"`, `"charcoal"`, `"black"`.
+  - **Normalized array**: `[r, g, b]` or `[r, g, b, a]` in `[0.0, 1.0]`.
+  - **Reset to material color**: pass `"color": null`, `""`, `"default"`, `"none"`, or `"reset"` in `update_part` / `clone_part`.
+- Rendered in `capture_viewport`, `open_preview_window`, Web Studio Live Sync, and exported in `export_3mf` / `export_glb` (plus persisted in `save_project` / `load_project`).
+
 ---
 
 ## 7. Complete 65-Tool Index (Full Schemas in `tools/list`; filter via `--tool-profile`)
 
 - **Scene, Units & Projects (6)**: `get_scene_summary` (compact state/FEA/joints/requirements overview), `set_units` (`"mm"|"m"`), `clear_scene` (`clear_custom_materials`, `reset_units`), `save_project` (`schema_version: "1.0.0"`), `load_project` (transactional), `get_simulation_metrics_json` (full telemetry).
-- **Parts & Materials (6)**: `create_part` (`"ground"`/`"world"` forbidden), `list_parts`, `update_part` (swap `name`, `material`, `is_fixed` in 1 call), `clone_part` (deep copy + optional `translation`/`rotation_deg`/`copy_requirements`), `delete_part`, `define_material`.
+- **Parts & Materials (6)**: `create_part` (`"ground"`/`"world"` forbidden; optional `color`), `list_parts`, `update_part` (swap `name`, `material`, `is_fixed`, `color` in 1 call), `clone_part` (deep copy + optional `translation`/`rotation_deg`/`color`/`copy_requirements`), `delete_part`, `define_material`.
 - **Parametric Modeling, Sketching, Patterns & Finishing (19)**: `add_feature_primitive` (1st=base, next=auto `csg_union`; 12 primitive types), `extrude_sketch` (2D `profile` + `holes` + `corner_fillet_radius` on `xy|xz|yz`), `cut_hole` (`through: true` or `depth`; optional DIN 6885 `keyway_width`/`keyway_depth`), `cut_helical_groove` (`profile_type: "circular"|"metric_60"`; `start_z` defaults to `bounding_box.min[2]`; `starts` defaults: 2 circular / 1 metric_60), `modify_feature` (bumps `revision`), `manage_feature` (`delete|suppress|unsuppress`), `get_feature_tree`, `linear_pattern` (1D/2D feature or part array), `circular_pattern` (polar feature or part array), `mirror_part` (`xy|xz|yz` or `{origin, normal}`), `fillet_edges` (edge rounding with optional `face_a`/`face_b`), `chamfer_edges` (edge bevels with optional `face_a`/`face_b`), `shell_part` (hollow solid with `wall_thickness` and `open_faces`), `transform_part` (`translation`, `rotation_deg`, `scale`, `pivot_face`, `align_face`), `boolean_difference`, `boolean_union`, `boolean_intersection` (`keep_tool`, optional `new_part_id`), `batch_cad_operations` (atomic), `apply_recipe` (`flanged_bushing` | `stepped_shaft` | `gear_transmission` | `coil_spring`).
 - **Assembly, Topology, Tessellation & Optimization (6)**: `mate_parts` (`coincident|concentric`, `flush`, `offset`, `axial_offset`), `measure_distance` (exact surface/centroid distance, normal angle, coaxiality), `validate_mesh` (`strict_slivers: false` default reports flute/thread micro-slivers as warnings with `PASS`), `query_part_geometry` (AABB, volume, CoM, `faces`), `tessellate_part` (`coarse|medium|fine` or tolerances; keeps `revision`), `optimize_feature_tree` (CBO rules R1–R5, dead-op culling, coaxial revolve merge, `<= 1%` volume guard).
 - **Requirements Layer (2)**: `set_requirements` (`bbox_max`, `bbox_min`, `mass_max`, `mesh_valid`, `min_safety_factor`, `no_interference`, `mechanism_dof`; `auto_check: true`), `check_requirements` (`PASS|FAIL|STALE|NOT_AVAILABLE`).

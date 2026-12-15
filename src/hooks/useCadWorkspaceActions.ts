@@ -1125,6 +1125,24 @@ export function useCadWorkspaceActions({
     },
   };
 
+  const handleAssignPartColor = useCallback(
+    (partId: string, colorHex: string | null) => {
+      const normalized = colorHex ? colorHex.trim().toUpperCase() : undefined;
+      setParts((prev) =>
+        prev.map((p) =>
+          p.id === partId ? { ...p, colorHex: normalized } : p
+        )
+      );
+      if (typeof fetch !== 'function') return;
+      void executeRemoteWindowsMcpTool(
+        bridgeStatus.endpointUrl,
+        'update_part',
+        { part_id: partId, color: normalized ?? null }
+      ).catch(() => null);
+    },
+    [bridgeStatus.endpointUrl, setParts]
+  );
+
   const sceneBundle: SceneBundle & { onSelectPart: (id: string) => void } = {
     parts,
     joints,
@@ -1132,6 +1150,7 @@ export function useCadWorkspaceActions({
     selectedPartId,
     selectedPart,
     onSelectPart: setSelectedPartId,
+    onAssignPartColor: handleAssignPartColor,
   };
 
   const viewportDisplayActions: ViewportDisplayActions = {
@@ -1526,6 +1545,7 @@ export function useCadWorkspaceActions({
     handleStepPhysics,
     handleTogglePartVisibility,
     handleAssignMaterial,
+    handleAssignPartColor,
     handleDefineMaterial,
     handleUpdateJointMotor,
     handleAddJoint,

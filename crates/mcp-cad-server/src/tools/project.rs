@@ -65,6 +65,9 @@ pub struct ProjectPart {
     /// Whether the part is fixed in 3D space during physics simulations.
     #[serde(default)]
     pub is_fixed: bool,
+    /// Optional per-part visual color override (`#RRGGBB` or `#RRGGBBAA`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub color: Option<String>,
     /// Monotonically increasing geometry/DAG revision counter.
     #[serde(default)]
     pub revision: u64,
@@ -276,6 +279,7 @@ pub fn build_project_file(
                 dag: p.dag.clone(),
                 mesh,
                 is_fixed: p.is_fixed,
+                color: p.color.clone(),
                 revision: p.revision,
             }
         })
@@ -497,6 +501,7 @@ pub fn apply_project_file(
             cached_settings: None,
             tessellation_cache: Default::default(),
             is_fixed: p_proj.is_fixed,
+            color: p_proj.color,
             revision: saved_revision,
         };
 

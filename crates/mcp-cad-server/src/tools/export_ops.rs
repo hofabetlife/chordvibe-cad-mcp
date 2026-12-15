@@ -201,14 +201,14 @@ fn ensure_parent_dir(path: &Path) -> Result<(), ServerError> {
 // ============================================================================
 
 #[derive(Debug, Clone, Copy)]
-struct MaterialPbrStyle {
-    rgba: [f32; 4],
-    metallic: f32,
-    roughness: f32,
+pub(crate) struct MaterialPbrStyle {
+    pub(crate) rgba: [f32; 4],
+    pub(crate) metallic: f32,
+    pub(crate) roughness: f32,
 }
 
 /// Maps a material identifier or description to realistic PBR appearance properties.
-fn material_pbr_style(material_name: &str) -> MaterialPbrStyle {
+pub(crate) fn material_pbr_style(material_name: &str) -> MaterialPbrStyle {
     let lower = material_name.trim().to_ascii_lowercase();
     if lower.contains("aluminum") || lower.contains("aluminium") || lower.contains("alu_") || lower.contains("6061") {
         MaterialPbrStyle {
@@ -283,6 +283,31 @@ fn rgba_to_3mf_hex(rgba: [f32; 4]) -> String {
         to_u8(rgba[2]),
         to_u8(rgba[3])
     )
+}
+
+/// Resolves the effective PBR style for `part`, applying any per-part `part.color` override
+/// on top of its material's metallic/roughness properties.
+pub(crate) fn part_effective_pbr_style(part: &Part) -> MaterialPbrStyle {
+    let mut style = material_pbr_style(&part.material.name);
+    if let Some(ref hex) = part.color {
+        if let Some(rgba) = mcp_cad_core::part::color_hex_to_rgba(hex) {
+            style.rgba = rgba;
+        }
+    }
+    style
+}
+
+/// Resolves the effective `[r, g, b, a]` display color for `part`.
+pub(crate) fn part_effective_rgba(part: &Part) -> [f32; 4] {
+    part_effective_pbr_style(part).rgba
+}
+
+/// Resolves the canonical `#RRGGBB` / `#RRGGBBAA` display color hex for `part`.
+pub(crate) fn part_effective_color_hex(part: &Part) -> String {
+    if let Some(ref hex) = part.color {
+        return hex.clone();
+    }
+    mcp_cad_core::part::rgba_to_color_hex(material_pbr_style(&part.material.name).rgba)
 }
 
 // ============================================================================
@@ -2317,19 +2342,20 @@ pub fn export_3mf(args: &Value, state: &EngineState) -> Result<Value, ServerErro
         meshes.push(resolve_part_mesh(part)?);
     }
 
-    // Deduplicate base materials by material name
-    let mut mat_indices: HashMap<&str, usize> = HashMap::new();
+    // Deduplicate base materials by (material name, 3MF displaycolor)
+    let mut mat_indices: HashMap<(&str, String), usize> = HashMap::new();
     let mut mat_entries: Vec<(&str, String)> = Vec::new();
     let mut part_mat_idx = Vec::with_capacity(parts.len());
     for part in &parts {
         let mname = part.material.name.as_str();
-        let idx = if let Some(&existing) = mat_indices.get(mname) {
+        let hex = rgba_to_3mf_hex(part_effective_rgba(part));
+        let key = (mname, hex.clone());
+        let idx = if let Some(&existing) = mat_indices.get(&key) {
             existing
         } else {
             let new_idx = mat_entries.len();
-            let hex = rgba_to_3mf_hex(material_pbr_style(mname).rgba);
             mat_entries.push((mname, hex));
-            mat_indices.insert(mname, new_idx);
+            mat_indices.insert(key, new_idx);
             new_idx
         };
         part_mat_idx.push(idx);
@@ -2459,19 +2485,26 @@ pub fn export_glb(args: &Value, state: &EngineState) -> Result<Value, ServerErro
     let mut gltf_meshes = Vec::new();
     let mut gltf_nodes = Vec::new();
     let mut gltf_materials = Vec::new();
-    let mut mat_map: HashMap<&str, usize> = HashMap::new();
+    let mut mat_map: HashMap<(&str, String), usize> = HashMap::new();
     let mut total_triangles = 0usize;
 
     for (idx, (part, mesh)) in parts.iter().zip(meshes.iter()).enumerate() {
-        // Material (deduplicated by material name)
+        // Material (deduplicated by material name + effective display color)
         let mname = part.material.name.as_str();
-        let mat_idx = if let Some(&existing) = mat_map.get(mname) {
+        let style = part_effective_pbr_style(part);
+        let color_key = part_effective_color_hex(part);
+        let mat_key = (mname, color_key);
+        let mat_idx = if let Some(&existing) = mat_map.get(&mat_key) {
             existing
         } else {
             let new_idx = gltf_materials.len();
-            let style = material_pbr_style(mname);
+            let mat_display_name = if part.color.is_some() {
+                format!("{mname} ({})", mat_key.1)
+            } else {
+                mname.to_string()
+            };
             let mut mat_obj = json!({
-                "name": mname,
+                "name": mat_display_name,
                 "pbrMetallicRoughness": {
                     "baseColorFactor": style.rgba,
                     "metallicFactor": style.metallic,
@@ -2484,7 +2517,7 @@ pub fn export_glb(args: &Value, state: &EngineState) -> Result<Value, ServerErro
                 }
             }
             gltf_materials.push(mat_obj);
-            mat_map.insert(mname, new_idx);
+            mat_map.insert(mat_key, new_idx);
             new_idx
         };
 

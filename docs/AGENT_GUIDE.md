@@ -22,7 +22,7 @@
 - `fillet_edges`, `chamfer_edges` (опц. `face_a`/`face_b`), `shell_part` (`wall_thickness`, `open_faces`) → проверяйте сетку `validate_mesh`.
 - `mate_parts` (`coincident`: `flush`/`offset`; `concentric`: `axial_offset`) и `measure_distance` (мин. зазор, центроиды, угол нормалей).
 - DAG: 1-й `add_feature_primitive`/`extrude_sketch` — база, следующие — авто-`csg_union`; `cut_hole`/`cut_helical_groove` — авто-`csg_difference`. Для отдельных деталей — `boolean_union`/`boolean_difference`/`boolean_intersection` (`keep_tool`).
-- CRUD: `manage_feature` (`delete|suppress|unsuppress`), `modify_feature`, `update_part`, `clone_part`, `manage_joint` (`delete|modify`), `reset_physics_state` ($t=0$), `clear_scene`.
+- CRUD: `manage_feature` (`delete|suppress|unsuppress`), `modify_feature`, `update_part` (`name`, `material`, `is_fixed`, `color`: `#RRGGBB`, `"red"`, `[r,g,b]`, `null` для сброса; не сбрасывает МКЭ), `clone_part`, `manage_joint` (`delete|modify`), `reset_physics_state` ($t=0$), `clear_scene`.
 
 ### 1.3. Вьюпорт и GUI (`capture_viewport`, `get_fea_heatmap_image`, `open_preview_window`)
 - Виды: `camera_preset` (`isometric|front|back|left|right|top|bottom`), `camera_orbit` (`azimuth_deg`, `elevation_deg`, `zoom`), `camera_eye`/`camera_target`.

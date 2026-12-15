@@ -590,6 +590,8 @@ export const CadLeftSidebar: React.FC<CadLeftSidebarProps> = ({
       <div className="space-y-1">
         {parts.map((part) => {
           const isSelected = part.id === selectedPartId;
+          const partMat = getMaterialById(part.materialId, materials);
+          const partSwatch = part.colorHex || partMat.colorHex;
           return (
             <div
               key={part.id}
@@ -600,7 +602,13 @@ export const CadLeftSidebar: React.FC<CadLeftSidebarProps> = ({
                   : 'text-zinc-400 hover:bg-white/[0.04] hover:text-zinc-200'
               }`}
             >
-              <span className="truncate font-medium pr-2">{part.name}</span>
+              <span className="flex items-center gap-2 min-w-0 pr-2">
+                <span
+                  className="w-2.5 h-2.5 rounded-full shrink-0 border border-white/20"
+                  style={{ backgroundColor: partSwatch }}
+                />
+                <span className="truncate font-medium">{part.name}</span>
+              </span>
 
               <div className="flex items-center gap-1 shrink-0">
                 <button
