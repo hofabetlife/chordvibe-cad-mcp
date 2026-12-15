@@ -214,11 +214,13 @@ impl MultiViewCameras {
     pub fn handle_left_drag(&mut self, dx: f32, dy: f32) {
         match self.drag_target() {
             ViewportId::Perspective => {
-                self.perspective.yaw += dx * 0.01;
-                self.perspective.pitch = (self.perspective.pitch - dy * 0.01).clamp(
-                    -std::f32::consts::FRAC_PI_2 + 0.01,
-                    std::f32::consts::FRAC_PI_2 - 0.01,
-                );
+                let yaw_sign = if self.perspective.pitch.cos() < 0.0 {
+                    -1.0
+                } else {
+                    1.0
+                };
+                self.perspective.yaw += yaw_sign * dx * 0.01;
+                self.perspective.pitch -= dy * 0.01;
             }
             id => {
                 self.camera_mut(id).pan(dx, dy);

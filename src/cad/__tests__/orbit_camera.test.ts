@@ -9,6 +9,7 @@ import {
   createOrbitDragAnchor,
   OrbitCameraPose,
   resolveOrbitPivot,
+  stepOrbitAngles,
   Vec3Tuple,
 } from '../orbit_camera';
 
@@ -107,7 +108,21 @@ test('panning matches cursor direction across all azimuth and elevation angles w
   const initialTarget: Vec3Tuple = [0.01, -0.02, 0.03];
   const radius = 0.18;
 
-  const phis = [0.15, Math.PI / 6, Math.PI / 3, Math.PI / 2, (2 * Math.PI) / 3, Math.PI - 0.15];
+  const phis = [
+    -Math.PI,
+    -Math.PI / 2,
+    -0.15,
+    0,
+    0.15,
+    Math.PI / 6,
+    Math.PI / 3,
+    Math.PI / 2,
+    (2 * Math.PI) / 3,
+    Math.PI - 0.15,
+    Math.PI,
+    Math.PI + 0.4,
+    (3 * Math.PI) / 2,
+  ];
   for (const phi of phis) {
     for (let deg = 0; deg < 360; deg += 15) {
       const theta = (deg * Math.PI) / 180;
@@ -327,13 +342,14 @@ test('orbiting when center ray misses all objects pivots around world origin (0,
   );
   assert.ok(dist(eyeAtStart, eyeBefore) < 1e-12);
 
-  // Orbit across multiple angles including 180deg and pole-clamped elevation
+  // Orbit across multiple angles including 180deg and over-the-pole vertical angles
   const testAngles: [number, number][] = [
     [startPose.theta + 0.75, startPose.phi],
     [startPose.theta + Math.PI, startPose.phi],
     [startPose.theta + 1.8, startPose.phi - 0.45],
     [startPose.theta - 2.1, startPose.phi + 0.5],
-    [startPose.theta + 0.3, 0.01], // clamped to minPhi
+    [startPose.theta + 0.3, -0.5],
+    [startPose.theta + 0.3, Math.PI + 0.5],
     [startPose.theta + 2 * Math.PI, startPose.phi], // full 360deg returns to start
   ];
 
@@ -418,4 +434,42 @@ test('orbit pivot indicator is visible only while actively orbiting an object su
     computeOrbitPivotIndicatorState(true, 'object', 'quad'),
     { visible: true, xPct: 25, yPct: 25 }
   );
+});
+
+test('vertical orbit is unconstrained past poles without basis flip and preserves drag direction', () => {
+  const startPose: OrbitCameraPose = {
+    target: [0, 0, 0],
+    radius: 0.25,
+    theta: Math.PI / 2,
+    phi: Math.PI / 2,
+  };
+  const { anchor } = createOrbitDragAnchor(startPose, null);
+
+  // Drag continuously past top pole (phi < 0) and past bottom pole (phi > Math.PI)
+  let theta = startPose.theta;
+  let phi = startPose.phi;
+  for (let i = 0; i < 400; i++) {
+    const next = stepOrbitAngles(theta, phi, 0, 4); // drag down -> phi decreases below 0 and -2*PI
+    theta = next.theta;
+    phi = next.phi;
+  }
+  assert.ok(phi < -Math.PI, 'phi should freely pass below -PI without clamping');
+
+  const rotatedOver = applyOrbitRotationFromAnchor(anchor, theta, phi);
+  assert.equal(rotatedOver.phi, phi);
+
+  // Verify continuous camera basis across phi = 0 and phi = Math.PI (no 180-deg right-axis flip)
+  const basisAbove = computeOrbitCameraBasis(Math.PI / 4, 0.01);
+  const basisBelow = computeOrbitCameraBasis(Math.PI / 4, -0.01);
+  assert.ok(dot(basisAbove.right, basisBelow.right) > 0.9999);
+  assert.ok(dot(basisAbove.up, basisBelow.up) > 0.999);
+
+  // Upside-down horizontal drag (sin(phi) < 0) still rotates model rightward on dx > 0
+  const upsideDownPhi = -Math.PI / 2;
+  const upsideDownTheta = Math.PI / 2;
+  const nextUpsideDown = stepOrbitAngles(upsideDownTheta, upsideDownPhi, 25, 0);
+  const pointFront: Vec3Tuple = [0, 0, -0.05];
+  const before = projectIntoCameraSpace(pointFront, [0, 0, 0], 0.25, upsideDownTheta, upsideDownPhi);
+  const after = projectIntoCameraSpace(pointFront, [0, 0, 0], 0.25, nextUpsideDown.theta, nextUpsideDown.phi);
+  assert.ok(after[0] > before[0], 'dragging right while upside down must move front point right on screen');
 });

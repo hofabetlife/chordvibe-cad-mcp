@@ -18,11 +18,13 @@ import { getMaterialById } from '../cad/materials';
 import { computeOrthoCameraPose, OrthoViewId } from '../cad/ortho_views';
 import {
   applyOrbitRotationFromAnchor,
+  computeOrbitCameraBasis,
   computeOrbitPanDelta,
   computeOrbitPivotIndicatorState,
   createOrbitDragAnchor,
   OrbitDragAnchor,
   OrbitPivotSource,
+  stepOrbitAngles,
   Vec3Tuple,
 } from '../cad/orbit_camera';
 import {
@@ -594,6 +596,7 @@ export const CadViewport3D: React.FC<CadViewport3DProps> = ({
     const tz = Number.isFinite(target.z) ? target.z : 0;
     const safeAspect = Number.isFinite(aspect) && aspect > 0 ? aspect : 1;
 
+    const { up } = computeOrbitCameraBasis(safeTheta, safePhi);
     const dirX = Math.sin(safePhi) * Math.cos(safeTheta);
     const dirY = Math.cos(safePhi);
     const dirZ = Math.sin(safePhi) * Math.sin(safeTheta);
@@ -604,6 +607,7 @@ export const CadViewport3D: React.FC<CadViewport3DProps> = ({
 
     if (perspCameraRef.current) {
       perspCameraRef.current.position.set(px, py, pz);
+      perspCameraRef.current.up.set(up[0], up[1], up[2]);
       perspCameraRef.current.lookAt(tx, ty, tz);
       perspCameraRef.current.aspect = safeAspect;
       perspCameraRef.current.updateProjectionMatrix();
@@ -625,6 +629,7 @@ export const CadViewport3D: React.FC<CadViewport3DProps> = ({
         ty + dirY * orthoDist,
         tz + dirZ * orthoDist
       );
+      orthoCameraRef.current.up.set(up[0], up[1], up[2]);
       orthoCameraRef.current.lookAt(tx, ty, tz);
       orthoCameraRef.current.updateProjectionMatrix();
       orthoCameraRef.current.updateMatrixWorld(true);
@@ -1048,12 +1053,13 @@ export const CadViewport3D: React.FC<CadViewport3DProps> = ({
         } else {
           const theta = vPersp.theta ?? WGPU_ISO_THETA;
           const phi = vPersp.phi ?? WGPU_ISO_PHI;
+          const { up } = computeOrbitCameraBasis(theta, phi);
           perspCameraRef.current.position.set(
             target.x + dist * Math.sin(phi) * Math.cos(theta),
             target.y + dist * Math.cos(phi),
             target.z + dist * Math.sin(phi) * Math.sin(theta)
           );
-          perspCameraRef.current.up.set(0, 1, 0);
+          perspCameraRef.current.up.set(up[0], up[1], up[2]);
         }
 
         perspCameraRef.current.lookAt(target);
@@ -2935,10 +2941,11 @@ export const CadViewport3D: React.FC<CadViewport3DProps> = ({
           orbitRef.current.radius = cam.radius;
         }
 
-        const nextTheta = (cam.theta ?? WGPU_ISO_THETA) + dx * 0.008;
-        const nextPhi = Math.max(
-          0.12,
-          Math.min(Math.PI - 0.12, (cam.phi ?? WGPU_ISO_PHI) - dy * 0.008)
+        const { theta: nextTheta, phi: nextPhi } = stepOrbitAngles(
+          cam.theta ?? WGPU_ISO_THETA,
+          cam.phi ?? WGPU_ISO_PHI,
+          dx,
+          dy
         );
         const rotated = applyOrbitRotationFromAnchor(
           orbitRef.current.dragAnchor,

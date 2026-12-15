@@ -46,21 +46,14 @@ export function computeOrbitCameraBasis(
   const zy = cosPhi;
   const zz = sinPhi * sinTheta;
 
-  // xAxis = normalize(worldUp × zAxis), where worldUp = (0, 1, 0)
-  let rx = zz;
-  let ry = 0;
-  let rz = -zx;
-  const rLen = Math.hypot(rx, ry, rz);
-  if (rLen > 1e-9) {
-    rx /= rLen;
-    rz /= rLen;
-  } else {
-    // Polar fallback when sin(phi) == 0
-    rx = sinTheta;
-    rz = -cosTheta;
-  }
+  // Continuous horizontal right axis: xAxis = (sin(theta), 0, -cos(theta)).
+  // Keeping right independent of sign(sin(phi)) prevents a 180-degree roll flip
+  // when orbiting vertically past the poles (phi = 0 or phi = pi).
+  const rx = sinTheta;
+  const ry = 0;
+  const rz = -cosTheta;
 
-  // yAxis = zAxis × xAxis
+  // yAxis = zAxis × xAxis = (-cos(phi)*cos(theta), sin(phi), -cos(phi)*sin(theta))
   const ux = zy * rz - zz * ry;
   const uy = zz * rx - zx * rz;
   const uz = zx * ry - zy * rx;
@@ -259,6 +252,26 @@ export function createOrbitDragAnchor(
 }
 
 /**
+ * Advances spherical orbit angles `(theta, phi)` from screen-space drag deltas.
+ * Vertical orbit (`phi`) is unconstrained so the model can rotate 360°+ vertically,
+ * and horizontal drag reverses yaw sign while upside down (`sin(phi) < 0`) so
+ * dragging right continues to rotate the model rightward on screen.
+ */
+export function stepOrbitAngles(
+  theta: number,
+  phi: number,
+  dx: number,
+  dy: number,
+  sensitivity = 0.008
+): { theta: number; phi: number } {
+  const yawSign = Math.sin(phi) < 0 ? -1 : 1;
+  return {
+    theta: theta + yawSign * dx * sensitivity,
+    phi: phi - dy * sensitivity,
+  };
+}
+
+/**
  * Rotates the camera rig rigidly around `anchor.pivot` to `(nextTheta, nextPhi)`.
  * Preserves the exact Euclidean distance from `eye` to `anchor.pivot` and keeps
  * `anchor.pivot` pinned at its exact camera-space (screen) coordinates with zero
@@ -268,8 +281,8 @@ export function applyOrbitRotationFromAnchor(
   anchor: OrbitDragAnchor,
   nextTheta: number,
   nextPhi: number,
-  minPhi = 0.12,
-  maxPhi = Math.PI - 0.12
+  minPhi = -Infinity,
+  maxPhi = Infinity
 ): OrbitCameraPose {
   const phi = Math.max(minPhi, Math.min(maxPhi, nextPhi));
   const { right, up, forward } = computeOrbitCameraBasis(nextTheta, phi);

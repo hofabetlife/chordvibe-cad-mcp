@@ -229,15 +229,13 @@ impl OrbitCamera {
     }
 
     /// Computes the camera Up vector in 3D Z-up world space.
+    /// Continuous across all pitch angles so vertical orbit can pass smoothly over the poles.
     pub fn up_vector(&self) -> Vector3<f32> {
-        // If looking almost straight down or up along the Z axis, orient Up in the XY plane
-        if self.pitch >= (PI / 2.0 - 1e-4) {
-            Vector3::new(-self.yaw.sin(), self.yaw.cos(), 0.0)
-        } else if self.pitch <= (-PI / 2.0 + 1e-4) {
-            Vector3::new(self.yaw.sin(), -self.yaw.cos(), 0.0)
-        } else {
-            Vector3::new(0.0, 0.0, 1.0)
-        }
+        let cos_p = self.pitch.cos();
+        let sin_p = self.pitch.sin();
+        let cos_y = self.yaw.cos();
+        let sin_y = self.yaw.sin();
+        Vector3::new(-sin_p * sin_y, sin_p * cos_y, cos_p)
     }
 
     /// Computes the 4x4 View matrix.

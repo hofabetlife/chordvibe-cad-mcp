@@ -467,5 +467,39 @@ fn test_decomposed_multi_view_cameras_and_playback_state() {
     let app = CadWindowApp::new("Refactored Test").with_exit_on_close(true);
     assert!(app.gpu.is_none());
     assert!(app.exit_on_close);
+
+    // Verify vertical orbit has no 180-deg pitch clamp and maintains proper view matrix across poles
+    let mut orbit_cams = MultiViewCameras::default();
+    let initial_pitch = orbit_cams.perspective.pitch;
+    for _ in 0..400 {
+        orbit_cams.handle_left_drag(0.0, -2.0);
+    }
+    assert!(
+        orbit_cams.perspective.pitch > initial_pitch + std::f32::consts::PI,
+        "vertical pitch must orbit past +PI/2 and +PI without clamping, got {}",
+        orbit_cams.perspective.pitch
+    );
+    for _ in 0..800 {
+        orbit_cams.handle_left_drag(0.0, 2.0);
+    }
+    assert!(
+        orbit_cams.perspective.pitch < -std::f32::consts::PI,
+        "vertical pitch must orbit past -PI/2 and -PI without clamping, got {}",
+        orbit_cams.perspective.pitch
+    );
+
+    // Verify view matrix remains orthogonal with det == +1 across a full 360-deg vertical sweep
+    let mut cam = OrbitCamera::default();
+    for deg in (-360..=360).step_by(15) {
+        cam.pitch = (deg as f32).to_radians();
+        let view = cam.view_matrix();
+        let rot: Matrix3<f32> = view.fixed_view::<3, 3>(0, 0).into();
+        let err = (rot * rot.transpose() - Matrix3::identity()).abs().max();
+        assert!(err < 1e-4, "view matrix must remain orthogonal at pitch={deg} deg, err={err}");
+        assert!(
+            (rot.determinant() - 1.0).abs() < 1e-4,
+            "view matrix det must be +1 at pitch={deg} deg"
+        );
+    }
 }
 
