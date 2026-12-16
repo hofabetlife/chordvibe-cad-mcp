@@ -1169,7 +1169,7 @@ mod step_brep {
     /// Builds a closed 3D `Wire` on `plane` at height `w_val` from a 2D polygon with optional corner fillets.
     fn build_sketch_wire_3d(
         poly_mm: &[[f64; 2]],
-        plane: SketchPlane,
+        plane: &SketchPlane,
         w_val: f64,
         corner_fillet_r_mm: f64,
     ) -> Result<mt::Wire, ServerError> {
@@ -1348,12 +1348,12 @@ mod step_brep {
         let mut wires = Vec::with_capacity(1 + holes_m.len());
         wires.push(build_sketch_wire_3d(
             &scale_poly(profile_m),
-            plane,
+            &plane,
             w_bot,
             fillet_mm,
         )?);
         for hole in holes_m {
-            wires.push(build_sketch_wire_3d(&scale_poly(hole), plane, w_bot, 0.0)?);
+            wires.push(build_sketch_wire_3d(&scale_poly(hole), &plane, w_bot, 0.0)?);
         }
 
         let [dx, dy, dz] = plane.map_dir(0.0, 0.0, depth_mm);
@@ -1438,8 +1438,12 @@ mod step_brep {
                 angle_deg,
                 position,
                 rotation_deg,
+                operation,
                 ..
             } => {
+                if *operation != mcp_cad_core::SketchBooleanOp::Add {
+                    return Err(non_brep_err(part_id, None, "AddRevolve(cut/intersect)"));
+                }
                 let prof_mm: Vec<[f64; 2]> = profile
                     .iter()
                     .map(|p| [p[0] * MM_PER_M, p[1] * MM_PER_M])
@@ -1449,19 +1453,40 @@ mod step_brep {
             }
             FeatureOp::ExtrudeSketch {
                 profile,
+                segments,
                 holes,
+                hole_segments,
                 depth,
                 plane,
                 corner_fillet_radius,
+                vertex_fillets,
                 centered,
                 position,
                 rotation_deg,
+                operation,
+                draft_angle_deg,
+                twist_deg,
+                ..
             } => {
+                if !segments.is_empty()
+                    || !hole_segments.is_empty()
+                    || !vertex_fillets.is_empty()
+                    || *operation != mcp_cad_core::SketchBooleanOp::Add
+                    || draft_angle_deg.abs() > 1e-9
+                    || twist_deg.abs() > 1e-9
+                    || !matches!(plane, SketchPlane::Xy | SketchPlane::Xz | SketchPlane::Yz)
+                {
+                    return Err(non_brep_err(
+                        part_id,
+                        None,
+                        "ExtrudeSketch (curves/cut/draft/twist/datum)",
+                    ));
+                }
                 let s = make_brep_extrude_sketch(
                     profile,
                     holes,
                     *depth,
-                    *plane,
+                    plane.clone(),
                     *corner_fillet_radius,
                     *centered,
                 )?;
@@ -2861,13 +2886,20 @@ mod tests {
         part.dag.add_feature(
             FeatureOp::ExtrudeSketch {
                 profile: vec![[-0.02, -0.02], [0.02, -0.02], [0.02, 0.02], [-0.02, 0.02]],
+                segments: vec![],
                 holes: vec![vec![[-0.005, -0.005], [0.005, -0.005], [0.005, 0.005], [-0.005, 0.005]]],
+                hole_segments: vec![],
                 depth: 0.01,
                 plane: SketchPlane::Xy,
                 corner_fillet_radius: 0.003,
+                vertex_fillets: vec![],
                 centered: true,
                 position: None,
                 rotation_deg: None,
+                operation: mcp_cad_core::SketchBooleanOp::Add,
+                draft_angle_deg: 0.0,
+                twist_deg: 0.0,
+                through_all: false,
             },
             Some("Filleted Sketch".into()),
         );
@@ -2949,6 +2981,7 @@ mod tests {
                 segments: 24,
                 position: None,
                 rotation_deg: None,
+                operation: mcp_cad_core::SketchBooleanOp::Add,
             },
             Some("Bushing".into()),
         );
@@ -3199,13 +3232,20 @@ mod tests {
                     [0.020, 0.020],
                     [-0.020, 0.020],
                 ],
+                segments: vec![],
                 holes: vec![],
+                hole_segments: vec![],
                 depth: 0.010,
                 plane: SketchPlane::Xy,
                 corner_fillet_radius: 0.004,
+                vertex_fillets: vec![],
                 centered: false,
                 position: Some([0.0, 0.0, 0.025]),
                 rotation_deg: None,
+                operation: mcp_cad_core::SketchBooleanOp::Add,
+                draft_angle_deg: 0.0,
+                twist_deg: 0.0,
+                through_all: false,
             },
             Some("Flange".into()),
         );

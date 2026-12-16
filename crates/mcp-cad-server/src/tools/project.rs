@@ -12,6 +12,7 @@ use serde_json::{json, Value};
 use mcp_cad_core::dag::FeatureTree;
 use mcp_cad_core::material::{Material, MaterialRegistry};
 use mcp_cad_core::part::Part;
+use mcp_cad_core::sketch::{DatumAxis, DatumPlane};
 use mcp_cad_core::topology::TriangleMesh;
 use mcp_cad_fea::result::FeaReport;
 use mcp_cad_fea::tetra_mesh::TetrahedralMesh;
@@ -71,6 +72,12 @@ pub struct ProjectPart {
     /// Monotonically increasing geometry/DAG revision counter.
     #[serde(default)]
     pub revision: u64,
+    /// Named 3D datum planes stored on the part (`CAD-02`).
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub datum_planes: std::collections::BTreeMap<String, DatumPlane>,
+    /// Named 3D datum axes stored on the part (`CAD-02`).
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub datum_axes: std::collections::BTreeMap<String, DatumAxis>,
 }
 
 fn default_joint_enabled() -> bool {
@@ -289,6 +296,8 @@ pub fn build_project_file(
                 is_fixed: p.is_fixed,
                 color: p.color.clone(),
                 revision: p.revision,
+                datum_planes: p.datum_planes.clone(),
+                datum_axes: p.datum_axes.clone(),
             }
         })
         .collect();
@@ -511,6 +520,8 @@ pub fn apply_project_file(
             is_fixed: p_proj.is_fixed,
             color: p_proj.color,
             revision: saved_revision,
+            datum_planes: p_proj.datum_planes,
+            datum_axes: p_proj.datum_axes,
         };
 
         if !part.dag.nodes.is_empty() {

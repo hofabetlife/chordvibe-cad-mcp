@@ -1,9 +1,11 @@
 //! Part representation: combines geometry, parametric DAG history, and physical material.
 
+use std::collections::BTreeMap;
 use serde::{Deserialize, Serialize};
 use crate::dag::FeatureTree;
 use crate::error::CadError;
 use crate::material::Material;
+use crate::sketch::{DatumAxis, DatumPlane};
 use crate::tessellation::{TessellationQuality, TessellationSettings};
 use crate::topology::{BoundingBox, GeometryInspection, TriangleMesh};
 
@@ -51,6 +53,12 @@ pub struct Part {
     /// Monotonically increasing revision counter incremented on each DAG/geometry rebuild or transform.
     #[serde(default)]
     pub revision: u64,
+    /// Named 3D datum planes stored on this part for inclined/offset sketching (`CAD-02`).
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub datum_planes: BTreeMap<String, DatumPlane>,
+    /// Named 3D datum axes stored on this part (`CAD-02`).
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub datum_axes: BTreeMap<String, DatumAxis>,
 }
 
 impl Part {
@@ -68,6 +76,8 @@ impl Part {
             is_fixed: false,
             color: None,
             revision: 0,
+            datum_planes: BTreeMap::new(),
+            datum_axes: BTreeMap::new(),
         }
     }
 
@@ -141,7 +151,9 @@ impl Part {
             return Ok(&self.mesh);
         }
 
-        let evaluated = self.dag.evaluate_with_settings(settings)?;
+        let evaluated = self
+            .dag
+            .evaluate_with_context(settings, Some(&self.datum_planes))?;
         self.mesh = evaluated.clone();
         self.cached_mesh = Some(evaluated.clone());
         self.cached_settings = Some(settings.clone());
@@ -160,7 +172,9 @@ impl Part {
     pub fn rebuild(&mut self) -> Result<(), CadError> {
         self.ensure_imported_mesh_in_dag();
         let settings = self.cached_settings.clone().unwrap_or_default();
-        let evaluated = self.dag.evaluate_with_settings(&settings)?;
+        let evaluated = self
+            .dag
+            .evaluate_with_context(&settings, Some(&self.datum_planes))?;
         self.mesh = evaluated.clone();
         self.cached_mesh = Some(evaluated.clone());
         self.cached_settings = Some(settings.clone());

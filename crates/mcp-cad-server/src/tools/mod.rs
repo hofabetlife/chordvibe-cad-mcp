@@ -91,6 +91,8 @@ fn compact_tool_definitions(mut tools: Vec<ToolDefinition>) -> Vec<ToolDefinitio
             || k.contains("stack")
             || k.contains("count")
             || k.contains("step")
+            || k.contains("sample")
+            || k.contains("substep")
             || k.contains("iter")
             || k.contains("ratio")
             || k.contains("scale")
@@ -190,6 +192,9 @@ fn compact_tool_definitions(mut tools: Vec<ToolDefinition>) -> Vec<ToolDefinitio
                     let _ = has_enum;
                     map.remove("description");
                 }
+                map.remove("minItems");
+                map.remove("maxItems");
+                map.remove("exclusiveMinimum");
 
                 // Recurse into properties cleanly passing each property key
                 let keys: Vec<String> = map.keys().cloned().collect();
@@ -246,19 +251,17 @@ fn compact_tool_definitions(mut tools: Vec<ToolDefinition>) -> Vec<ToolDefinitio
             .unwrap_or(&cleaned)
             .trim()
             .trim_end_matches('.');
-        let short_core = if core.len() > 48 {
+        let short_core = if core.len() > 28 {
             let cut = core
                 .char_indices()
-                .nth(45)
+                .nth(25)
                 .map(|(i, _)| i)
                 .unwrap_or(core.len());
             format!("{}...", &core[..cut])
         } else {
             core.to_string()
         };
-        format!(
-            "{short_core}. Units: mm|m. Common errors: INVALID. Next step: validate_mesh. Example: {{}}."
-        )
+        format!("{short_core}. Units: mm|m. Common errors: -. Next step: -. Example: {{}}.")
     }
 
     for tool in &mut tools {
@@ -346,6 +349,10 @@ pub fn list_tools_for_profile(profile: ToolProfile) -> Vec<ToolDefinition> {
                         | "clone_part"
                         | "add_feature_primitive"
                         | "extrude_sketch"
+                        | "define_datum"
+                        | "loft_profiles"
+                        | "sweep_profile"
+                        | "modify_body_shape"
                         | "cut_hole"
                         | "cut_helical_groove"
                         | "modify_feature"
@@ -583,6 +590,7 @@ fn build_all_tools() -> Vec<ToolDefinition> {
                             },
                             "inner_radius": { "type": "number", "description": "Optional inner bore radius for revolve when profile specifies a 2-point outer generating line [[r0, z0], [r1, z1]] in active length_unit (mm by default, or m)" },
                             "angle_deg": { "type": "number", "description": "Revolution sweep angle in degrees (deg, default 360.0)" },
+                            "operation": { "type": "string", "enum": ["add", "cut", "intersect"], "description": "Boolean op for revolve ('add'|'cut'|'intersect', default 'add')" },
                             "rim_diameter": { "type": "number", "description": "Nominal wheel rim bead seat diameter in active length_unit (mm by default, e.g. 457.2 for 18-inch rim, or m)" },
                             "rim_width": { "type": "number", "description": "Wheel rim width in active length_unit (mm by default, e.g. 203.2 for 8-inch rim, or m)" },
                             "flange_diameter": { "type": "number", "description": "Optional outer rim flange diameter in active length_unit (mm by default, or m)" },
@@ -2986,22 +2994,138 @@ fn build_all_tools() -> Vec<ToolDefinition> {
         // 52. extrude_sketch
         ToolDefinition {
             name: "extrude_sketch".to_string(),
-            description: "Extrudes a closed 2D polygon profile with optional holes and 2D corner fillets along 'xy'|'xz'|'yz' into a watertight solid.".to_string(),
+            description: "Extrudes (add, cut, or intersect) a 2D polygon or curve profile with optional holes, per-vertex fillets, draft, twist, or through_all on a principal, datum, or face plane.".to_string(),
             input_schema: json!({
                 "type": "object",
                 "properties": {
                     "part_id": { "type": "string" },
                     "profile": { "type": "array", "items": { "type": "array", "items": { "type": "number" }, "minItems": 2, "maxItems": 2 }, "minItems": 3 },
+                    "segments": { "type": "array", "items": { "type": "object" } },
                     "holes": { "type": "array", "items": { "type": "array", "items": { "type": "array", "items": { "type": "number" }, "minItems": 2, "maxItems": 2 }, "minItems": 3 } },
+                    "hole_segments": { "type": "array", "items": { "type": "array", "items": { "type": "object" } } },
                     "depth": { "type": "number", "exclusiveMinimum": 0.0 },
-                    "plane": { "type": "string", "enum": ["xy", "xz", "yz"] },
+                    "plane": { "description": "'xy'|'xz'|'yz' or {kind:'offset_principal'|'custom'|'datum_ref'|'face_ref', ...}" },
+                    "operation": { "type": "string", "enum": ["add", "cut", "intersect"] },
+                    "through_all": { "type": "boolean" },
+                    "draft_angle_deg": { "type": "number" },
+                    "twist_deg": { "type": "number" },
                     "corner_fillet_radius": { "type": "number", "minimum": 0.0 },
+                    "vertex_fillets": { "type": "array", "items": { "type": "object" } },
                     "centered": { "type": "boolean" },
                     "position": { "type": "array", "items": { "type": "number" }, "minItems": 3, "maxItems": 3 },
                     "rotation_deg": { "type": "array", "items": { "type": "number" }, "minItems": 3, "maxItems": 3 },
                     "length_unit": { "type": "string", "enum": ["mm", "m"] }
                 },
-                "required": ["part_id", "profile", "depth"]
+                "required": ["part_id"]
+            }),
+        },
+        // 52b. define_datum
+        ToolDefinition {
+            name: "define_datum".to_string(),
+            description: "Creates or updates a named 3D datum plane or axis (offset_principal, three_points, from_face, from_datum/angled, origin_normal) for sketch planes.".to_string(),
+            input_schema: json!({
+                "type": "object",
+                "properties": {
+                    "part_id": { "type": "string" },
+                    "name": { "type": "string" },
+                    "kind": { "type": "string", "enum": ["plane", "axis"] },
+                    "method": { "type": "string", "enum": ["auto", "offset_principal", "three_points", "from_face", "from_datum", "angled", "origin_normal"] },
+                    "base": { "type": "string", "enum": ["xy", "xz", "yz"] },
+                    "source_datum": { "type": "string" },
+                    "face": { "type": "string" },
+                    "offset": { "type": "number" },
+                    "angle_deg": { "type": "number" },
+                    "datum_axis": { "type": "string" },
+                    "axis_origin": { "type": "array" },
+                    "axis_direction": { "type": "array" },
+                    "origin": { "type": "array" },
+                    "normal": { "type": "array" },
+                    "direction": { "type": "array" },
+                    "u_axis": { "type": "array" },
+                    "points": { "type": "array" },
+                    "length_unit": { "type": "string", "enum": ["mm", "m"] }
+                },
+                "required": ["part_id", "name"]
+            }),
+        },
+        // 52c. loft_profiles
+        ToolDefinition {
+            name: "loft_profiles".to_string(),
+            description: "Lofts 2+ planar 2D sections into a 3D solid with spline interpolation, seam alignment, guide curves, or hollow wall_thickness.".to_string(),
+            input_schema: json!({
+                "type": "object",
+                "properties": {
+                    "part_id": { "type": "string" },
+                    "sections": { "type": "array", "items": { "type": "object" }, "minItems": 2 },
+                    "guide_curves": { "type": "array", "items": { "type": "array" } },
+                    "interpolation": { "type": "string", "enum": ["linear", "smooth_spline"] },
+                    "seam_alignment": { "type": "string", "enum": ["auto_min_twist", "fixed_index"] },
+                    "wall_thickness": { "type": "number", "minimum": 0.0 },
+                    "u_samples": { "type": "integer", "minimum": 8 },
+                    "v_substeps": { "type": "integer", "minimum": 1 },
+                    "operation": { "type": "string", "enum": ["add", "cut", "intersect"] },
+                    "position": { "type": "array", "items": { "type": "number" }, "minItems": 3, "maxItems": 3 },
+                    "rotation_deg": { "type": "array", "items": { "type": "number" }, "minItems": 3, "maxItems": 3 },
+                    "length_unit": { "type": "string", "enum": ["mm", "m"] }
+                },
+                "required": ["part_id", "sections"]
+            }),
+        },
+        // 52d. sweep_profile
+        ToolDefinition {
+            name: "sweep_profile".to_string(),
+            description: "Sweeps a closed 2D profile (+ optional holes) along a 3D spline, polyline, or helix using RMF/Frenet/fixed_up orientation with twist and taper.".to_string(),
+            input_schema: json!({
+                "type": "object",
+                "properties": {
+                    "part_id": { "type": "string" },
+                    "profile": { "type": "array" },
+                    "segments": { "type": "array", "items": { "type": "object" } },
+                    "holes": { "type": "array" },
+                    "hole_segments": { "type": "array" },
+                    "corner_fillet_radius": { "type": "number", "minimum": 0.0 },
+                    "vertex_fillets": { "type": "array", "items": { "type": "object" } },
+                    "path": { "type": "object" },
+                    "orientation": { "description": "'rmf'|'frenet'|{kind:'fixed_up',up:[x,y,z]}" },
+                    "twist_deg": { "type": "number" },
+                    "scale_end": { "type": "number", "exclusiveMinimum": 0.0 },
+                    "path_segments": { "type": "integer", "minimum": 4 },
+                    "operation": { "type": "string", "enum": ["add", "cut", "intersect"] },
+                    "position": { "type": "array", "items": { "type": "number" }, "minItems": 3, "maxItems": 3 },
+                    "rotation_deg": { "type": "array", "items": { "type": "number" }, "minItems": 3, "maxItems": 3 },
+                    "length_unit": { "type": "string", "enum": ["mm", "m"] }
+                },
+                "required": ["part_id", "path"]
+            }),
+        },
+        // 52e. modify_body_shape
+        ToolDefinition {
+            name: "modify_body_shape".to_string(),
+            description: "Applies mold draft ('draft'), structural rib ('rib'), parametric surface thicken ('thicken'), or half-space plane cut ('split_body').".to_string(),
+            input_schema: json!({
+                "type": "object",
+                "properties": {
+                    "part_id": { "type": "string" },
+                    "action": { "type": "string", "enum": ["draft", "rib", "thicken", "split_body"] },
+                    "faces": { "type": "array", "items": { "type": "string" } },
+                    "angle_deg": { "type": "number" },
+                    "neutral_origin": { "type": "array" },
+                    "pull_direction": { "type": "array" },
+                    "path_2d": { "type": "array" },
+                    "plane": { "description": "'xy'|'xz'|'yz'|obj" },
+                    "thickness": { "type": "number" },
+                    "depth": { "type": "number" },
+                    "draft_angle_deg": { "type": "number" },
+                    "points_grid": { "type": "array" },
+                    "thickness_grid": { "type": "array" },
+                    "symmetric": { "type": "boolean" },
+                    "plane_origin": { "type": "array" },
+                    "plane_normal": { "type": "array" },
+                    "keep": { "type": "string", "enum": ["positive", "negative"] },
+                    "operation": { "type": "string", "enum": ["add", "cut", "intersect"] },
+                    "length_unit": { "type": "string", "enum": ["mm", "m"] }
+                },
+                "required": ["part_id", "action"]
             }),
         },
         // 53. linear_pattern
@@ -3102,13 +3226,16 @@ fn build_all_tools() -> Vec<ToolDefinition> {
                 "type": "object",
                 "properties": {
                     "part_id": { "type": "string" },
-                    "radius": { "type": "number", "exclusiveMinimum": 0.0 },
-                    "face_a": { "type": "string", "description": "Optional face filter A" },
-                    "face_b": { "type": "string", "description": "Optional face filter B" },
-                    "segments": { "type": "integer", "minimum": 1 },
+                    "radius": { "type": "number" },
+                    "radius_start": { "type": "number" },
+                    "radius_end": { "type": "number" },
+                    "radius_points": { "type": "array" },
+                    "face_a": { "type": "string" },
+                    "face_b": { "type": "string" },
+                    "segments": { "type": "integer", "minimum": 2 },
                     "length_unit": { "type": "string", "enum": ["mm", "m"] }
                 },
-                "required": ["part_id", "radius"]
+                "required": ["part_id"]
             }),
         },
         // 59. chamfer_edges
@@ -3439,6 +3566,22 @@ pub fn dispatch_tool(
         }
         "extrude_sketch" => {
             let res = modeling::extrude_sketch(args, state)?;
+            ToolCallResult::json(&res).map_err(ServerError::Json)
+        }
+        "define_datum" => {
+            let res = modeling::define_datum(args, state)?;
+            ToolCallResult::json(&res).map_err(ServerError::Json)
+        }
+        "loft_profiles" => {
+            let res = modeling::loft_profiles(args, state)?;
+            ToolCallResult::json(&res).map_err(ServerError::Json)
+        }
+        "sweep_profile" => {
+            let res = modeling::sweep_profile(args, state)?;
+            ToolCallResult::json(&res).map_err(ServerError::Json)
+        }
+        "modify_body_shape" => {
+            let res = modeling::modify_body_shape(args, state)?;
             ToolCallResult::json(&res).map_err(ServerError::Json)
         }
         "linear_pattern" => {

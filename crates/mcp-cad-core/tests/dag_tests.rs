@@ -894,6 +894,7 @@ fn test_dag_revolve_model() {
             segments: 32,
             position: None,
             rotation_deg: None,
+            operation: mcp_cad_core::SketchBooleanOp::Add,
         },
         Some("Revolved Cylinder".to_string()),
     );
@@ -912,6 +913,7 @@ fn test_dag_revolve_model() {
             segments: 32,
             position: None,
             rotation_deg: None,
+            operation: mcp_cad_core::SketchBooleanOp::Add,
         },
     ).expect("Modify revolve failed");
 

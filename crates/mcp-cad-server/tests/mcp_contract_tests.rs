@@ -141,8 +141,8 @@ async fn test_mcp_tools_list() {
         .as_array()
         .expect("tools must be an array");
 
-    // Must declare all 63 tools
-    assert_eq!(tools.len(), 65, "Server must expose exactly 65 MCP tools");
+    // Must declare all 69 tools
+    assert_eq!(tools.len(), 69, "Server must expose exactly 69 MCP tools");
 
     let expected_tools = [
         "create_part",
@@ -2940,7 +2940,7 @@ async fn test_bug015_create_joint_and_create_part_schema_contract() {
     })).await;
 
     let tools = list_resp["result"]["tools"].as_array().unwrap();
-    assert_eq!(tools.len(), 65, "tools/list must expose all 65 MCP tools");
+    assert_eq!(tools.len(), 69, "tools/list must expose all 69 MCP tools");
 
     let create_part_tool = tools.iter().find(|t| t["name"] == "create_part").unwrap();
     assert!(
@@ -4943,6 +4943,7 @@ fn assert_numeric_schema_fields_have_units(tool_name: &str, path: &str, schema: 
         "watt",
         "kw",
         "rpm",
+        "hz",
         "j/m²",
         "j/m^2",
         "dimensionless",
@@ -5101,7 +5102,7 @@ async fn test_mcp_p2_t10_initialize_instructions_and_tool_descriptions_contract(
     let tools = list_resp["result"]["tools"]
         .as_array()
         .expect("tools must be an array");
-    assert_eq!(tools.len(), 65);
+    assert_eq!(tools.len(), 69);
 
     for tool in tools {
         let name = tool["name"].as_str().unwrap();
@@ -15616,7 +15617,7 @@ async fn test_opt01_skill_and_docs_match_tools_list() {
     let tools = list_resp["result"]["tools"]
         .as_array()
         .expect("tools/list must return an array");
-    assert_eq!(tools.len(), 65, "Server must expose 65 tools");
+    assert_eq!(tools.len(), 69, "Server must expose 69 tools");
 
     let repo_root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
         .parent()
@@ -15631,8 +15632,8 @@ async fn test_opt01_skill_and_docs_match_tools_list() {
         .expect("README.md must exist at repo root");
 
     assert!(
-        skill_md.contains("65 tools"),
-        "SKILL.md must declare 65 tools"
+        skill_md.contains("69 tools"),
+        "SKILL.md must declare 69 tools"
     );
 
     for tool in tools {
@@ -15978,4 +15979,199 @@ async fn test_waves_1_to_4_new_tools_jsonrpc_contract() {
     assert_eq!(cleared["status"], "cleared");
     let listed = call("list_parts", json!({})).await;
     assert_eq!(listed["parts"].as_array().unwrap().len(), 0);
+}
+
+#[tokio::test]
+async fn test_cad_impeller_e2e_benchmark() {
+    let state = EngineState::new()
+        .expect("EngineState initialization failed")
+        .into_shared();
+
+    let call = |name: &'static str, arguments: Value| {
+        let state = &state;
+        async move {
+            let resp = rpc_call(
+                state,
+                json!({
+                    "jsonrpc": "2.0",
+                    "id": 9101,
+                    "method": "tools/call",
+                    "params": {
+                        "name": name,
+                        "arguments": arguments
+                    }
+                }),
+            )
+            .await;
+            assert!(
+                resp["error"].is_null(),
+                "RPC error calling {name}: {resp}"
+            );
+            assert_ne!(
+                resp["result"]["isError"],
+                json!(true),
+                "Tool {name} returned isError: {resp}"
+            );
+            let txt = resp["result"]["content"][0]["text"]
+                .as_str()
+                .expect("tool content text");
+            serde_json::from_str::<Value>(txt).expect("valid JSON tool payload")
+        }
+    };
+
+    // 1. Create Ti-6Al-4V impeller part
+    call(
+        "create_part",
+        json!({
+            "part_id": "impeller",
+            "name": "Axial-Centrifugal Impeller",
+            "material": "titanium_ti6al4v"
+        }),
+    )
+    .await;
+
+    // 2. Revolved contoured conical hub with 16 mm bore (r in [8, 28 -> 15] mm, z in [-12, 16] mm)
+    call(
+        "add_feature_primitive",
+        json!({
+            "part_id": "impeller",
+            "primitive_type": "revolve",
+            "params": {
+                "profile": [[8.0, -12.0], [28.0, -12.0], [27.0, -9.0], [15.0, 16.0], [8.0, 16.0]],
+                "angle_deg": 360.0,
+                "segments": 48
+            }
+        }),
+    )
+    .await;
+
+    // 3. 3D twisted NACA 2412 blade lofted radially from r=14mm (inside hub) to r=46mm
+    let loft_res = call(
+        "loft_profiles",
+        json!({
+            "part_id": "impeller",
+            "interpolation": "smooth_spline",
+            "seam_alignment": "auto_min_twist",
+            "v_substeps": 4,
+            "sections": [
+                {
+                    "segments": [{
+                        "type": "naca_airfoil",
+                        "code": "2412",
+                        "chord": 22.0,
+                        "origin": [-11.0, 0.0],
+                        "angle_deg": -22.0,
+                        "points": 16
+                    }],
+                    "plane": { "kind": "offset_principal", "base": "yz", "offset": 14.0 },
+                    "twist_deg": 0.0,
+                    "scale": 1.0
+                },
+                {
+                    "segments": [{
+                        "type": "naca_airfoil",
+                        "code": "2412",
+                        "chord": 18.0,
+                        "origin": [-9.0, 0.0],
+                        "angle_deg": -22.0,
+                        "points": 16
+                    }],
+                    "plane": { "kind": "offset_principal", "base": "yz", "offset": 30.0 },
+                    "twist_deg": 14.0,
+                    "scale": 1.0
+                },
+                {
+                    "segments": [{
+                        "type": "naca_airfoil",
+                        "code": "2412",
+                        "chord": 14.0,
+                        "origin": [-7.0, 0.0],
+                        "angle_deg": -22.0,
+                        "points": 16
+                    }],
+                    "plane": { "kind": "offset_principal", "base": "yz", "offset": 46.0 },
+                    "twist_deg": 28.0,
+                    "scale": 1.0
+                }
+            ]
+        }),
+    )
+    .await;
+    let blade_feat_id = loft_res["feature_id"]
+        .as_str()
+        .expect("loft feature_id")
+        .to_string();
+
+    // 4. Pattern 7 blades around Z axis
+    call(
+        "circular_pattern",
+        json!({
+            "part_id": "impeller",
+            "feature_id": blade_feat_id,
+            "axis_origin": [0.0, 0.0, 0.0],
+            "axis_direction": [0.0, 0.0, 1.0],
+            "count": 7,
+            "total_angle_deg": 360.0
+        }),
+    )
+    .await;
+
+    // 5. Through-all keyway cut along shaft bore (x in [6.5, 10.5] mm, y in [-2.0, 2.0] mm)
+    call(
+        "extrude_sketch",
+        json!({
+            "part_id": "impeller",
+            "plane": "xy",
+            "operation": "cut",
+            "through_all": true,
+            "profile": [[6.5, -1.56], [10.5, -1.56], [10.5, 1.56], [6.5, 1.56]]
+        }),
+    )
+    .await;
+
+    // 6. Validate strict mesh quality invariants
+    let val = call(
+        "validate_mesh",
+        json!({ "part_id": "impeller", "expected_genus": 1 }),
+    )
+    .await;
+    assert_eq!(val["status"], "PASS", "Impeller validation failed: {val}");
+    assert_eq!(val["topology"]["boundary_edges_count"], 0);
+    assert_eq!(val["topology"]["non_manifold_edges_count"], 0);
+    assert_eq!(val["geometry"]["self_intersections_count"], 0);
+    let lt_1_count = val["geometry"]["lt_1_deg_count"]
+        .as_u64()
+        .unwrap_or(u64::MAX);
+    assert!(
+        lt_1_count <= 4,
+        "Expected near-zero lt_1_deg_count at CSG blade-hub seams, got {lt_1_count}"
+    );
+    let lt_5_ratio = val["geometry"]["lt_5_deg_ratio"]
+        .as_f64()
+        .unwrap_or(1.0);
+    assert!(
+        lt_5_ratio <= 0.01,
+        "Expected lt_5_deg_ratio <= 0.01, got {lt_5_ratio}"
+    );
+
+    // 7. Export STL & 3MF cleanly
+    let tmp_dir = std::env::temp_dir().join(format!("mcpcad_impeller_{}", uuid::Uuid::new_v4().simple()));
+    std::fs::create_dir_all(&tmp_dir).unwrap();
+    let stl_path = tmp_dir.join("impeller.stl");
+    let mf_path = tmp_dir.join("impeller.3mf");
+    let stl_res = call(
+        "export_stl",
+        json!({ "part_id": "impeller", "filepath": stl_path.to_str().unwrap() }),
+    )
+    .await;
+    assert!(stl_res["filepath"].is_string() || stl_res["file_path"].is_string(), "export_stl response: {stl_res}");
+    assert!(stl_path.exists() && std::fs::metadata(&stl_path).unwrap().len() > 1000);
+    let mf_res = call(
+        "export_3mf",
+        json!({ "part_id": "impeller", "filepath": mf_path.to_str().unwrap() }),
+    )
+    .await;
+    assert_eq!(mf_res["status"], "exported");
+    assert!(mf_path.exists() && std::fs::metadata(&mf_path).unwrap().len() > 1000);
+    let _ = std::fs::remove_dir_all(&tmp_dir);
 }

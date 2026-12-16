@@ -525,6 +525,7 @@ fn scale_feature_op_from_meters(op: &FeatureOp, k_from_m: f64) -> FeatureOp {
             segments,
             position,
             rotation_deg,
+            operation,
         } => FeatureOp::AddRevolve {
             profile: profile
                 .iter()
@@ -534,6 +535,7 @@ fn scale_feature_op_from_meters(op: &FeatureOp, k_from_m: f64) -> FeatureOp {
             segments: *segments,
             position: position.map(|p| scale_vec3(p, k_from_m)),
             rotation_deg: *rotation_deg,
+            operation: *operation,
         },
         FeatureOp::AddWheelRim {
             rim_diameter,
@@ -773,18 +775,26 @@ fn scale_feature_op_from_meters(op: &FeatureOp, k_from_m: f64) -> FeatureOp {
         },
         FeatureOp::ExtrudeSketch {
             profile,
+            segments,
             holes,
+            hole_segments,
             depth,
             plane,
             corner_fillet_radius,
+            vertex_fillets,
             centered,
             position,
             rotation_deg,
+            operation,
+            draft_angle_deg,
+            twist_deg,
+            through_all,
         } => FeatureOp::ExtrudeSketch {
             profile: profile
                 .iter()
                 .map(|pt| [pt[0] * k_from_m, pt[1] * k_from_m])
                 .collect(),
+            segments: segments.iter().map(|s| s.scaled(k_from_m)).collect(),
             holes: holes
                 .iter()
                 .map(|loop_pts| {
@@ -794,12 +804,27 @@ fn scale_feature_op_from_meters(op: &FeatureOp, k_from_m: f64) -> FeatureOp {
                         .collect()
                 })
                 .collect(),
+            hole_segments: hole_segments
+                .iter()
+                .map(|seg_loop| seg_loop.iter().map(|s| s.scaled(k_from_m)).collect())
+                .collect(),
             depth: depth * k_from_m,
-            plane: *plane,
+            plane: plane.scaled(k_from_m),
             corner_fillet_radius: corner_fillet_radius * k_from_m,
+            vertex_fillets: vertex_fillets
+                .iter()
+                .map(|vf| mcp_cad_core::VertexFillet {
+                    vertex_index: vf.vertex_index,
+                    radius: vf.radius * k_from_m,
+                })
+                .collect(),
             centered: *centered,
             position: position.map(|p| scale_vec3(p, k_from_m)),
             rotation_deg: *rotation_deg,
+            operation: *operation,
+            draft_angle_deg: *draft_angle_deg,
+            twist_deg: *twist_deg,
+            through_all: *through_all,
         },
         FeatureOp::LinearPattern {
             direction,
@@ -844,11 +869,18 @@ fn scale_feature_op_from_meters(op: &FeatureOp, k_from_m: f64) -> FeatureOp {
             face_a,
             face_b,
             radius,
+            radius_end,
+            radius_points,
             segments,
         } => FeatureOp::FilletEdges {
             face_a: face_a.clone(),
             face_b: face_b.clone(),
             radius: radius * k_from_m,
+            radius_end: radius_end.map(|r| r * k_from_m),
+            radius_points: radius_points
+                .iter()
+                .map(|&[s, r]| [s, r * k_from_m])
+                .collect(),
             segments: *segments,
         },
         FeatureOp::ChamferEdges {
@@ -866,6 +898,160 @@ fn scale_feature_op_from_meters(op: &FeatureOp, k_from_m: f64) -> FeatureOp {
         } => FeatureOp::ShellPart {
             open_faces: open_faces.clone(),
             wall_thickness: wall_thickness * k_from_m,
+        },
+        FeatureOp::Loft {
+            params,
+            operation,
+            position,
+            rotation_deg,
+        } => {
+            let mut p = params.clone();
+            p.wall_thickness *= k_from_m;
+            for sec in &mut p.sections {
+                for pt in &mut sec.profile {
+                    *pt = [pt[0] * k_from_m, pt[1] * k_from_m];
+                }
+                sec.segments = sec.segments.iter().map(|s| s.scaled(k_from_m)).collect();
+                for h in &mut sec.holes {
+                    for pt in h {
+                        *pt = [pt[0] * k_from_m, pt[1] * k_from_m];
+                    }
+                }
+                sec.hole_segments = sec
+                    .hole_segments
+                    .iter()
+                    .map(|hs| hs.iter().map(|s| s.scaled(k_from_m)).collect())
+                    .collect();
+                sec.plane = sec.plane.scaled(k_from_m);
+                sec.corner_fillet_radius *= k_from_m;
+                for vf in &mut sec.vertex_fillets {
+                    vf.radius *= k_from_m;
+                }
+                sec.pivot = sec.pivot.map(|pv| [pv[0] * k_from_m, pv[1] * k_from_m]);
+            }
+            for gc in &mut p.guide_curves {
+                for pt in gc {
+                    *pt = scale_vec3(*pt, k_from_m);
+                }
+            }
+            FeatureOp::Loft {
+                params: p,
+                operation: *operation,
+                position: position.map(|v| scale_vec3(v, k_from_m)),
+                rotation_deg: *rotation_deg,
+            }
+        }
+        FeatureOp::Sweep {
+            params,
+            operation,
+            position,
+            rotation_deg,
+        } => {
+            let mut p = params.clone();
+            for pt in &mut p.profile {
+                *pt = [pt[0] * k_from_m, pt[1] * k_from_m];
+            }
+            p.segments = p.segments.iter().map(|s| s.scaled(k_from_m)).collect();
+            for h in &mut p.holes {
+                for pt in h {
+                    *pt = [pt[0] * k_from_m, pt[1] * k_from_m];
+                }
+            }
+            p.hole_segments = p
+                .hole_segments
+                .iter()
+                .map(|hs| hs.iter().map(|s| s.scaled(k_from_m)).collect())
+                .collect();
+            p.corner_fillet_radius *= k_from_m;
+            for vf in &mut p.vertex_fillets {
+                vf.radius *= k_from_m;
+            }
+            match &mut p.path {
+                mcp_cad_core::SweepPath::Polyline { points }
+                | mcp_cad_core::SweepPath::Spline { points } => {
+                    for pt in points {
+                        *pt = scale_vec3(*pt, k_from_m);
+                    }
+                }
+                mcp_cad_core::SweepPath::Helix {
+                    radius,
+                    pitch,
+                    center,
+                    ..
+                } => {
+                    *radius *= k_from_m;
+                    *pitch *= k_from_m;
+                    *center = scale_vec3(*center, k_from_m);
+                }
+            }
+            FeatureOp::Sweep {
+                params: p,
+                operation: *operation,
+                position: position.map(|v| scale_vec3(v, k_from_m)),
+                rotation_deg: *rotation_deg,
+            }
+        }
+        FeatureOp::ThickenSurface {
+            points_grid,
+            thickness,
+            thickness_grid,
+            symmetric,
+            operation,
+            position,
+            rotation_deg,
+        } => FeatureOp::ThickenSurface {
+            points_grid: points_grid
+                .iter()
+                .map(|r| r.iter().map(|&p| scale_vec3(p, k_from_m)).collect())
+                .collect(),
+            thickness: thickness * k_from_m,
+            thickness_grid: thickness_grid.as_ref().map(|g| {
+                g.iter()
+                    .map(|r| r.iter().map(|&t| t * k_from_m).collect())
+                    .collect()
+            }),
+            symmetric: *symmetric,
+            operation: *operation,
+            position: position.map(|v| scale_vec3(v, k_from_m)),
+            rotation_deg: *rotation_deg,
+        },
+        FeatureOp::DraftFaces {
+            face_selectors,
+            angle_deg,
+            neutral_origin,
+            pull_direction,
+        } => FeatureOp::DraftFaces {
+            face_selectors: face_selectors.clone(),
+            angle_deg: *angle_deg,
+            neutral_origin: scale_vec3(*neutral_origin, k_from_m),
+            pull_direction: *pull_direction,
+        },
+        FeatureOp::AddRib {
+            path_2d,
+            plane,
+            thickness,
+            depth,
+            draft_angle_deg,
+            centered,
+        } => FeatureOp::AddRib {
+            path_2d: path_2d
+                .iter()
+                .map(|&p| [p[0] * k_from_m, p[1] * k_from_m])
+                .collect(),
+            plane: plane.scaled(k_from_m),
+            thickness: thickness * k_from_m,
+            depth: depth * k_from_m,
+            draft_angle_deg: *draft_angle_deg,
+            centered: *centered,
+        },
+        FeatureOp::SplitBody {
+            plane_origin,
+            plane_normal,
+            keep,
+        } => FeatureOp::SplitBody {
+            plane_origin: scale_vec3(*plane_origin, k_from_m),
+            plane_normal: *plane_normal,
+            keep: *keep,
         },
     }
 }
@@ -1667,12 +1853,19 @@ pub fn add_feature_primitive(args: &Value, state: &mut EngineState) -> Result<Va
                 ));
             }
 
+            let operation = match parse_opt_str_strict(params, "operation")? {
+                Some(op_str) => mcp_cad_core::SketchBooleanOp::from_str_ignore_case(op_str)
+                    .map_err(ServerError::Cad)?,
+                None => mcp_cad_core::SketchBooleanOp::Add,
+            };
+
             FeatureOp::AddRevolve {
                 profile,
                 angle_deg,
                 segments,
                 position,
                 rotation_deg,
+                operation,
             }
         }
         "wheel_rim" => {
@@ -2543,7 +2736,7 @@ pub fn modify_feature(args: &Value, state: &mut EngineState) -> Result<Value, Se
                     &mut extra_dims_m,
                 )?
             }
-            FeatureOp::AddRevolve { profile, angle_deg, segments, position, rotation_deg } => {
+            FeatureOp::AddRevolve { profile, angle_deg, segments, position, rotation_deg, operation } => {
                 let inner_r_opt = params.get("inner_radius").and_then(|v| v.as_f64());
                 let new_profile = if let Some(arr) = params.get("profile").and_then(|v| v.as_array()) {
                     let mut p = Vec::with_capacity(arr.len());
@@ -2628,12 +2821,18 @@ pub fn modify_feature(args: &Value, state: &mut EngineState) -> Result<Value, Se
                 let rot = parse_vec3(params, "rotation_deg")
                     .or_else(|| parse_vec3(params, "rotation_rpy_deg"))
                     .or(*rotation_deg);
+                let new_op_mode = match parse_opt_str_strict(params, "operation")? {
+                    Some(op_str) => mcp_cad_core::SketchBooleanOp::from_str_ignore_case(op_str)
+                        .map_err(ServerError::Cad)?,
+                    None => *operation,
+                };
                 FeatureOp::AddRevolve {
                     profile: new_profile,
                     angle_deg: new_angle,
                     segments: new_segs,
                     position: pos,
                     rotation_deg: rot,
+                    operation: new_op_mode,
                 }
             }
             FeatureOp::AddWheelRim {
@@ -3242,13 +3441,20 @@ pub fn modify_feature(args: &Value, state: &mut EngineState) -> Result<Value, Se
             }
             FeatureOp::ExtrudeSketch {
                 profile,
+                segments,
                 holes,
+                hole_segments,
                 depth,
                 plane,
                 corner_fillet_radius,
+                vertex_fillets,
                 centered,
                 position,
                 rotation_deg,
+                operation,
+                draft_angle_deg,
+                twist_deg,
+                through_all,
             } => {
                 let parse_2d_loop = |arr: &[Value], label: &str| -> Result<Vec<[f64; 2]>, ServerError> {
                     let mut out = Vec::with_capacity(arr.len());
@@ -3279,6 +3485,11 @@ pub fn modify_feature(args: &Value, state: &mut EngineState) -> Result<Value, Se
                 } else {
                     profile.clone()
                 };
+                let new_segments = if let Some(v) = params.get("segments").filter(|v| !v.is_null()) {
+                    super::modeling::parse_sketch_segments_value(v, "segments", k_to_m)?
+                } else {
+                    segments.clone()
+                };
                 let new_holes = if let Some(v) = params.get("holes").filter(|v| !v.is_null()) {
                     let arr = v.as_array().ok_or_else(|| {
                         ServerError::InvalidArgument("Invalid 'holes': must be an array of 2D loops".to_string())
@@ -3294,31 +3505,67 @@ pub fn modify_feature(args: &Value, state: &mut EngineState) -> Result<Value, Se
                 } else {
                     holes.clone()
                 };
+                let new_hole_segments = if let Some(v) = params.get("hole_segments").filter(|v| !v.is_null()) {
+                    let arr = v.as_array().ok_or_else(|| {
+                        ServerError::InvalidArgument("Invalid 'hole_segments': must be an array of segment arrays".to_string())
+                    })?;
+                    let mut out_hs = Vec::with_capacity(arr.len());
+                    for (h_idx, h_val) in arr.iter().enumerate() {
+                        out_hs.push(super::modeling::parse_sketch_segments_value(
+                            h_val,
+                            &format!("hole_segments[{h_idx}]"),
+                            k_to_m,
+                        )?);
+                    }
+                    out_hs
+                } else {
+                    hole_segments.clone()
+                };
                 let new_depth = parse_opt_f64_strict(params, "depth")?
                     .map(|d| d * k_to_m)
                     .unwrap_or(*depth);
-                let new_plane = parse_opt_str_strict(params, "plane")?
-                    .map(|s| mcp_cad_core::SketchPlane::from_str_ignore_case(s).map_err(ServerError::Cad))
-                    .transpose()?
-                    .unwrap_or(*plane);
+                let new_plane = match params.get("plane").filter(|v| !v.is_null()) {
+                    Some(v) => super::modeling::parse_sketch_plane_value(v, k_to_m)?,
+                    None => plane.clone(),
+                };
                 let new_fillet = parse_opt_nonneg_f64_strict(params, "corner_fillet_radius")?
                     .map(|r| r * k_to_m)
                     .unwrap_or(*corner_fillet_radius);
+                let new_vertex_fillets = if let Some(v) = params.get("vertex_fillets").filter(|v| !v.is_null()) {
+                    super::modeling::parse_vertex_fillets_value(v, k_to_m)?
+                } else {
+                    vertex_fillets.clone()
+                };
                 let new_centered = parse_opt_bool_strict(params, "centered")?.unwrap_or(*centered);
                 let new_pos = parse_opt_vec3_strict(params, "position")?
                     .map(|p| scale_vec3(p, k_to_m))
                     .or(*position);
                 let new_rot = parse_opt_vec3_strict(params, "rotation_deg")?.or(*rotation_deg);
+                let new_op = match parse_opt_str_strict(params, "operation")? {
+                    Some(op_str) => mcp_cad_core::SketchBooleanOp::from_str_ignore_case(op_str)
+                        .map_err(ServerError::Cad)?,
+                    None => *operation,
+                };
+                let new_draft = parse_opt_f64_strict(params, "draft_angle_deg")?.unwrap_or(*draft_angle_deg);
+                let new_twist = parse_opt_f64_strict(params, "twist_deg")?.unwrap_or(*twist_deg);
+                let new_through_all = parse_opt_bool_strict(params, "through_all")?.unwrap_or(*through_all);
                 extra_dims_m.push(new_depth);
                 FeatureOp::ExtrudeSketch {
                     profile: new_profile,
+                    segments: new_segments,
                     holes: new_holes,
+                    hole_segments: new_hole_segments,
                     depth: new_depth,
                     plane: new_plane,
                     corner_fillet_radius: new_fillet,
+                    vertex_fillets: new_vertex_fillets,
                     centered: new_centered,
                     position: new_pos,
                     rotation_deg: new_rot,
+                    operation: new_op,
+                    draft_angle_deg: new_draft,
+                    twist_deg: new_twist,
+                    through_all: new_through_all,
                 }
             }
             FeatureOp::LinearPattern {
@@ -3397,9 +3644,12 @@ pub fn modify_feature(args: &Value, state: &mut EngineState) -> Result<Value, Se
                 face_a,
                 face_b,
                 radius,
+                radius_end,
+                radius_points,
                 segments,
             } => {
                 let new_radius = parse_opt_f64_strict(params, "radius")?
+                    .or(parse_opt_f64_strict(params, "radius_start")?)
                     .map(|r| r * k_to_m)
                     .unwrap_or(*radius);
                 if new_radius <= 0.0 {
@@ -3407,6 +3657,11 @@ pub fn modify_feature(args: &Value, state: &mut EngineState) -> Result<Value, Se
                         "Argument 'radius' must be finite and > 0".to_string(),
                     ));
                 }
+                let new_radius_end = match params.get("radius_end") {
+                    Some(v) if v.is_null() => None,
+                    Some(_) => parse_opt_f64_strict(params, "radius_end")?.map(|r| r * k_to_m),
+                    None => *radius_end,
+                };
                 let new_segments = match parse_opt_u64_strict(params, "segments")? {
                     Some(s) if s < 2 => {
                         return Err(ServerError::InvalidArgument(format!(
@@ -3431,6 +3686,8 @@ pub fn modify_feature(args: &Value, state: &mut EngineState) -> Result<Value, Se
                     face_a: new_face_a,
                     face_b: new_face_b,
                     radius: new_radius,
+                    radius_end: new_radius_end,
+                    radius_points: radius_points.clone(),
                     segments: new_segments,
                 }
             }
@@ -3505,6 +3762,65 @@ pub fn modify_feature(args: &Value, state: &mut EngineState) -> Result<Value, Se
                     open_faces: new_open_faces,
                     wall_thickness: new_wall,
                 }
+            }
+            FeatureOp::DraftFaces {
+                face_selectors,
+                angle_deg,
+                neutral_origin,
+                pull_direction,
+            } => {
+                let new_angle = parse_opt_f64_strict(params, "angle_deg")?.unwrap_or(*angle_deg);
+                FeatureOp::DraftFaces {
+                    face_selectors: face_selectors.clone(),
+                    angle_deg: new_angle,
+                    neutral_origin: *neutral_origin,
+                    pull_direction: *pull_direction,
+                }
+            }
+            FeatureOp::AddRib {
+                path_2d,
+                plane,
+                thickness,
+                depth,
+                draft_angle_deg,
+                centered,
+            } => {
+                let new_t = parse_opt_f64_strict(params, "thickness")?
+                    .map(|v| v * k_to_m)
+                    .unwrap_or(*thickness);
+                let new_d = parse_opt_f64_strict(params, "depth")?
+                    .map(|v| v * k_to_m)
+                    .unwrap_or(*depth);
+                let new_draft =
+                    parse_opt_f64_strict(params, "draft_angle_deg")?.unwrap_or(*draft_angle_deg);
+                extra_dims_m.push(new_t);
+                extra_dims_m.push(new_d);
+                FeatureOp::AddRib {
+                    path_2d: path_2d.clone(),
+                    plane: plane.clone(),
+                    thickness: new_t,
+                    depth: new_d,
+                    draft_angle_deg: new_draft,
+                    centered: *centered,
+                }
+            }
+            FeatureOp::SplitBody {
+                plane_origin,
+                plane_normal,
+                keep,
+            } => FeatureOp::SplitBody {
+                plane_origin: parse_opt_vec3_strict(params, "plane_origin")?
+                    .map(|p| scale_vec3(p, k_to_m))
+                    .unwrap_or(*plane_origin),
+                plane_normal: parse_opt_vec3_strict(params, "plane_normal")?.unwrap_or(*plane_normal),
+                keep: *keep,
+            },
+            FeatureOp::Loft { .. }
+            | FeatureOp::Sweep { .. }
+            | FeatureOp::ThickenSurface { .. } => {
+                return Err(ServerError::InvalidArgument(
+                    "In-place modify_feature is not yet supported for Loft/Sweep/ThickenSurface; remove and re-add the feature node instead.".to_string(),
+                ));
             }
         };
 

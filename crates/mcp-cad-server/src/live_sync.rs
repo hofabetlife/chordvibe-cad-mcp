@@ -576,6 +576,7 @@ fn serialize_live_dag_node(node: &FeatureNode) -> LiveDagNode {
             segments,
             position,
             rotation_deg,
+            operation,
         } => (
             "revolve",
             json!({
@@ -584,6 +585,7 @@ fn serialize_live_dag_node(node: &FeatureNode) -> LiveDagNode {
                 "segments": segments,
                 "position": position,
                 "rotation_deg": rotation_deg,
+                "operation": operation,
             }),
         ),
         FeatureOp::AddWheelRim {
@@ -830,24 +832,38 @@ fn serialize_live_dag_node(node: &FeatureNode) -> LiveDagNode {
         ),
         FeatureOp::ExtrudeSketch {
             profile,
+            segments,
             holes,
+            hole_segments,
             depth,
             plane,
             corner_fillet_radius,
+            vertex_fillets,
             centered,
             position,
             rotation_deg,
+            operation,
+            draft_angle_deg,
+            twist_deg,
+            through_all,
         } => (
             "extrude_sketch",
             json!({
                 "profile": profile,
+                "segments": segments,
                 "holes": holes,
+                "hole_segments": hole_segments,
                 "depth": depth,
                 "plane": plane,
                 "corner_fillet_radius": corner_fillet_radius,
+                "vertex_fillets": vertex_fillets,
                 "centered": centered,
                 "position": position,
                 "rotation_deg": rotation_deg,
+                "operation": operation,
+                "draft_angle_deg": draft_angle_deg,
+                "twist_deg": twist_deg,
+                "through_all": through_all,
             }),
         ),
         FeatureOp::LinearPattern {
@@ -902,6 +918,8 @@ fn serialize_live_dag_node(node: &FeatureNode) -> LiveDagNode {
             face_a,
             face_b,
             radius,
+            radius_end,
+            radius_points,
             segments,
         } => (
             "fillet_edges",
@@ -909,6 +927,8 @@ fn serialize_live_dag_node(node: &FeatureNode) -> LiveDagNode {
                 "face_a": face_a,
                 "face_b": face_b,
                 "radius": radius,
+                "radius_end": radius_end,
+                "radius_points": radius_points,
                 "segments": segments,
             }),
         ),
@@ -932,6 +952,96 @@ fn serialize_live_dag_node(node: &FeatureNode) -> LiveDagNode {
             json!({
                 "open_faces": open_faces,
                 "wall_thickness": wall_thickness,
+            }),
+        ),
+        FeatureOp::Loft {
+            params,
+            operation,
+            position,
+            rotation_deg,
+        } => (
+            "loft",
+            json!({
+                "sections_count": params.sections.len(),
+                "interpolation": params.interpolation,
+                "seam_alignment": params.seam_alignment,
+                "wall_thickness": params.wall_thickness,
+                "operation": operation.as_str(),
+                "position": position,
+                "rotation_deg": rotation_deg,
+            }),
+        ),
+        FeatureOp::Sweep {
+            params,
+            operation,
+            position,
+            rotation_deg,
+        } => (
+            "sweep",
+            json!({
+                "path_segments": params.path_segments,
+                "twist_deg": params.twist_deg,
+                "scale_end": params.scale_end,
+                "operation": operation.as_str(),
+                "position": position,
+                "rotation_deg": rotation_deg,
+            }),
+        ),
+        FeatureOp::ThickenSurface {
+            points_grid,
+            thickness,
+            symmetric,
+            operation,
+            ..
+        } => (
+            "thicken_surface",
+            json!({
+                "rows": points_grid.len(),
+                "cols": points_grid.first().map(|r| r.len()).unwrap_or(0),
+                "thickness": thickness,
+                "symmetric": symmetric,
+                "operation": operation.as_str(),
+            }),
+        ),
+        FeatureOp::DraftFaces {
+            face_selectors,
+            angle_deg,
+            neutral_origin,
+            pull_direction,
+        } => (
+            "draft_faces",
+            json!({
+                "faces": face_selectors,
+                "angle_deg": angle_deg,
+                "neutral_origin": neutral_origin,
+                "pull_direction": pull_direction,
+            }),
+        ),
+        FeatureOp::AddRib {
+            path_2d,
+            thickness,
+            depth,
+            draft_angle_deg,
+            ..
+        } => (
+            "add_rib",
+            json!({
+                "points_count": path_2d.len(),
+                "thickness": thickness,
+                "depth": depth,
+                "draft_angle_deg": draft_angle_deg,
+            }),
+        ),
+        FeatureOp::SplitBody {
+            plane_origin,
+            plane_normal,
+            keep,
+        } => (
+            "split_body",
+            json!({
+                "plane_origin": plane_origin,
+                "plane_normal": plane_normal,
+                "keep": keep,
             }),
         ),
     };

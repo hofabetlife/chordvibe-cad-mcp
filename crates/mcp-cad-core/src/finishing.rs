@@ -3,21 +3,186 @@
 //! - `chamfer_mesh_edges`: symmetric planar edge beveling (convex & concave)
 //! - `shell_mesh_part`: uniform-thickness hollow shelling with open face selection
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::f64::consts::PI;
 
 use nalgebra::{Matrix3, Vector3};
+use serde::{Deserialize, Serialize};
 
-use crate::csg::csg_difference;
-#[cfg(not(feature = "kernel_manifold"))]
-use crate::csg::csg_union;
+use crate::csg::{csg_difference, csg_intersection, csg_union};
 use crate::diagnostics::validate_mesh;
 use crate::error::CadError;
+use crate::primitives::push_quad_shortest_diag;
+use crate::sketch::{
+    create_extrude_sketch_resolved, signed_area_2d, DatumPlane, ExtrudeSketchParams, SketchPlane,
+};
+use crate::tessellation::TessellationSettings;
 use crate::topology::{FaceInfo, FaceKind, TriangleMesh, Vertex};
 
 const SHARP_DIHEDRAL_COS_THRESHOLD: f64 = 0.906_307_787_036_649_9; // cos(25 deg)
 const EXPLICIT_FACE_PAIR_COS_THRESHOLD: f64 = 0.996_194_698_091_745_5; // cos(5 deg)
-const CHAIN_ANGLE_TOL_DEG: f64 = 5.0;
+const CHAIN_ANGLE_TOL_DEG: f64 = 25.0;
+const EXPLICIT_CHAIN_ANGLE_TOL_DEG: f64 = 45.0;
+const CURVE_CHAIN_MIN_NORMAL_DOT: f64 = 0.65; // ~49.5 deg per facet for curvilinear chains
+
+/// Constant or variable fillet radius profile parameterized over normalized chain arc length `s in [0.0, 1.0]` (`CAD-08`).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum FilletRadiusProfile {
+    Constant {
+        radius: f64,
+    },
+    Variable {
+        radius_start: f64,
+        radius_end: f64,
+        #[serde(default)]
+        points: Vec<[f64; 2]>,
+    },
+}
+
+impl FilletRadiusProfile {
+    pub fn from_params(
+        radius: f64,
+        radius_end: Option<f64>,
+        points: &[[f64; 2]],
+    ) -> Self {
+        if !points.is_empty() {
+            Self::Variable {
+                radius_start: radius,
+                radius_end: radius_end.unwrap_or(radius),
+                points: points.to_vec(),
+            }
+        } else if let Some(end_r) = radius_end {
+            if (end_r - radius).abs() > 1e-12 {
+                Self::Variable {
+                    radius_start: radius,
+                    radius_end: end_r,
+                    points: Vec::new(),
+                }
+            } else {
+                Self::Constant { radius }
+            }
+        } else {
+            Self::Constant { radius }
+        }
+    }
+
+    pub fn is_constant(&self) -> bool {
+        match self {
+            Self::Constant { .. } => true,
+            Self::Variable {
+                radius_start,
+                radius_end,
+                points,
+            } => points.is_empty() && (radius_end - radius_start).abs() <= 1e-12,
+        }
+    }
+
+    pub fn nominal_radius(&self) -> f64 {
+        match self {
+            Self::Constant { radius } => *radius,
+            Self::Variable {
+                radius_start,
+                radius_end,
+                points,
+            } => {
+                if points.is_empty() {
+                    0.5 * (radius_start + radius_end)
+                } else {
+                    points.iter().map(|p| p[1]).sum::<f64>() / (points.len() as f64)
+                }
+            }
+        }
+    }
+
+    pub fn max_radius(&self) -> f64 {
+        match self {
+            Self::Constant { radius } => *radius,
+            Self::Variable {
+                radius_start,
+                radius_end,
+                points,
+            } => {
+                let mut m = radius_start.max(*radius_end);
+                for p in points {
+                    m = m.max(p[1]);
+                }
+                m
+            }
+        }
+    }
+
+    pub fn sample(&self, s: f64) -> f64 {
+        let t = s.clamp(0.0, 1.0);
+        match self {
+            Self::Constant { radius } => *radius,
+            Self::Variable {
+                radius_start,
+                radius_end,
+                points,
+            } => {
+                if points.is_empty() {
+                    radius_start + (radius_end - radius_start) * t
+                } else {
+                    let mut sorted = points.clone();
+                    sorted.sort_by(|a, b| a[0].partial_cmp(&b[0]).unwrap_or(std::cmp::Ordering::Equal));
+                    if t <= sorted[0][0] {
+                        return sorted[0][1];
+                    }
+                    let last = sorted.len() - 1;
+                    if t >= sorted[last][0] {
+                        return sorted[last][1];
+                    }
+                    for w in sorted.windows(2) {
+                        if t >= w[0][0] && t <= w[1][0] {
+                            let span = (w[1][0] - w[0][0]).max(1e-12);
+                            let u = (t - w[0][0]) / span;
+                            return w[0][1] + (w[1][1] - w[0][1]) * u;
+                        }
+                    }
+                    *radius_end
+                }
+            }
+        }
+    }
+
+    pub fn validate(&self, max_allowed_m: f64, op_name: &str) -> Result<(), CadError> {
+        let check_r = |r: f64, label: &str| -> Result<(), CadError> {
+            if !r.is_finite() || r <= 0.0 {
+                return Err(CadError::InvalidParameter(format!(
+                    "{op_name} {label} must be finite and > 0, got {r}"
+                )));
+            }
+            if r >= max_allowed_m {
+                return Err(CadError::InvalidParameter(format!(
+                    "{op_name} {label} ({r:.6} m) exceeds max_safe_radius (~{:.3} mm)",
+                    max_allowed_m * 1000.0
+                )));
+            }
+            Ok(())
+        };
+        match self {
+            Self::Constant { radius } => check_r(*radius, "size")?,
+            Self::Variable {
+                radius_start,
+                radius_end,
+                points,
+            } => {
+                check_r(*radius_start, "radius_start")?;
+                check_r(*radius_end, "radius_end")?;
+                for (i, &[s, r]) in points.iter().enumerate() {
+                    if !s.is_finite() || !(0.0..=1.0).contains(&s) {
+                        return Err(CadError::InvalidParameter(format!(
+                            "{op_name} radius_points[{i}] position s={s} must be in [0.0, 1.0]"
+                        )));
+                    }
+                    check_r(r, &format!("radius_points[{i}]"))?;
+                }
+            }
+        }
+        Ok(())
+    }
+}
 
 const ROLE_FINISHING_ACTIVE: &str = "__finishing_active__";
 const ROLE_FINISHING_BACK: &str = "__finishing_back__";
@@ -812,11 +977,20 @@ struct EdgeChain {
     closed: bool,
 }
 
-fn align_edge_sides(prev: &EdgeHalfData, next: &EdgeHalfData) -> Option<EdgeHalfData> {
+fn align_edge_sides(
+    prev: &EdgeHalfData,
+    next: &EdgeHalfData,
+    explicit_pair: bool,
+) -> Option<EdgeHalfData> {
     if prev.is_convex != next.is_convex {
         return None;
     }
-    if (prev.theta - next.theta).to_degrees().abs() > CHAIN_ANGLE_TOL_DEG {
+    let ang_tol = if explicit_pair {
+        EXPLICIT_CHAIN_ANGLE_TOL_DEG
+    } else {
+        CHAIN_ANGLE_TOL_DEG
+    };
+    if (prev.theta - next.theta).to_degrees().abs() > ang_tol {
         return None;
     }
 
@@ -836,19 +1010,20 @@ fn align_edge_sides(prev: &EdgeHalfData, next: &EdgeHalfData) -> Option<EdgeHalf
         *next
     };
 
-    // Keep side 0 on the same smooth/planar surface (`n0` within ~15 deg) so miter vectors
-    // lie cleanly in the shared tangent plane, and avoid sharp hairpin reversals.
-    if prev.n0.dot(&candidate.n0) < 0.965 {
+    // Allow smooth curvilinear normal rotation (cylinders, cones, NACA airfoils)
+    // while preventing sharp hairpin reversals.
+    let min_dot = if explicit_pair { 0.50 } else { CURVE_CHAIN_MIN_NORMAL_DOT };
+    if prev.n0.dot(&candidate.n0) < min_dot || prev.n1.dot(&candidate.n1) < min_dot {
         return None;
     }
-    if prev.d0.dot(&candidate.d0) < -0.5 {
+    if prev.d0.dot(&candidate.d0) < -0.55 {
         return None;
     }
 
     Some(candidate)
 }
 
-fn group_edges_into_chains(edges: &[SelectedEdge]) -> Vec<EdgeChain> {
+fn group_edges_into_chains(edges: &[SelectedEdge], explicit_pair: bool) -> Vec<EdgeChain> {
     let mut vert_degree: HashMap<u32, usize> = HashMap::new();
     let mut vert_edges: HashMap<u32, Vec<usize>> = HashMap::new();
     for (idx, e) in edges.iter().enumerate() {
@@ -887,7 +1062,9 @@ fn group_edges_into_chains(edges: &[SelectedEdge]) -> Vec<EdgeChain> {
                     } else {
                         cand.flipped()
                     };
-                    if let Some(aligned_data) = align_edge_sides(&tail.data, &oriented.data) {
+                    if let Some(aligned_data) =
+                        align_edge_sides(&tail.data, &oriented.data, explicit_pair)
+                    {
                         next_found = Some((
                             e_idx,
                             SelectedEdge {
@@ -938,8 +1115,12 @@ fn group_edges_into_chains(edges: &[SelectedEdge]) -> Vec<EdgeChain> {
         let mut forward = extend_forward(start_idx, edges[start_idx].clone(), &mut used);
         let closed = forward.len() >= 3
             && forward.first().unwrap().u == forward.last().unwrap().v
-            && align_edge_sides(&forward.last().unwrap().data, &forward.first().unwrap().data)
-                .is_some();
+            && align_edge_sides(
+                &forward.last().unwrap().data,
+                &forward.first().unwrap().data,
+                explicit_pair,
+            )
+            .is_some();
 
         if !closed {
             // Try extending backwards from `forward[0].u` in case the cycle broke at `start_idx`
@@ -962,7 +1143,9 @@ fn group_edges_into_chains(edges: &[SelectedEdge]) -> Vec<EdgeChain> {
                         } else {
                             cand.flipped()
                         };
-                        if let Some(aligned_data) = align_edge_sides(&head.data, &oriented.data) {
+                        if let Some(aligned_data) =
+                            align_edge_sides(&head.data, &oriented.data, explicit_pair)
+                        {
                             prev_found = Some((
                                 e_idx,
                                 SelectedEdge {
@@ -991,8 +1174,12 @@ fn group_edges_into_chains(edges: &[SelectedEdge]) -> Vec<EdgeChain> {
 
         let is_closed = forward.len() >= 3
             && forward.first().unwrap().u == forward.last().unwrap().v
-            && align_edge_sides(&forward.last().unwrap().data, &forward.first().unwrap().data)
-                .is_some();
+            && align_edge_sides(
+                &forward.last().unwrap().data,
+                &forward.first().unwrap().data,
+                explicit_pair,
+            )
+            .is_some();
         chains.push(EdgeChain {
             edges: forward,
             closed: is_closed,
@@ -1183,7 +1370,7 @@ fn build_chain_tool_mesh(
     vert_to_tris: &[Vec<usize>],
     chain: &EdgeChain,
     is_fillet: bool,
-    radius_or_dist: f64,
+    profile: &FilletRadiusProfile,
     segments: usize,
 ) -> Result<(TriangleMesh, bool), CadError> {
     let mut edges = chain.edges.clone();
@@ -1192,7 +1379,6 @@ fn build_chain_tool_mesh(
     }
 
     let is_convex = edges[0].data.is_convex;
-    let avg_theta: f64 = edges.iter().map(|e| e.data.theta).sum::<f64>() / (edges.len() as f64);
 
     // Ensure right-handed frame `(u_axis, v_axis, t_dir)` so CCW 2D polygon produces outward normals.
     let e0 = &edges[0];
@@ -1206,20 +1392,52 @@ fn build_chain_tool_mesh(
         }
     }
 
-    let ext = if is_convex {
-        (radius_or_dist * 0.18).max(solid.weld_eps * 32.0)
-    } else {
-        (radius_or_dist * 0.08).max(solid.weld_eps * 32.0)
-    };
-
-    let (poly_2d, active_start, active_end) =
-        build_cross_section_2d(is_fillet, radius_or_dist, avg_theta, segments, ext);
-    let m_poly = poly_2d.len();
-
     let n_edges = edges.len();
     let n_sections = if chain.closed { n_edges } else { n_edges + 1 };
 
+    // Normalized arc-length position `s in [0, 1]` and local dihedral angle per station.
+    let mut edge_lens = Vec::with_capacity(n_edges);
+    let mut total_chain_len = 0.0_f64;
+    for e in &edges {
+        let l = (solid.positions[e.v as usize] - solid.positions[e.u as usize]).norm();
+        edge_lens.push(l);
+        total_chain_len += l;
+    }
+    let total_chain_len = total_chain_len.max(1e-12);
+    let mut station_s = Vec::with_capacity(n_sections);
+    let mut accum_len = 0.0_f64;
+    station_s.push(0.0_f64);
+    for &len in &edge_lens {
+        accum_len += len;
+        if station_s.len() < n_sections {
+            station_s.push((accum_len / total_chain_len).clamp(0.0, 1.0));
+        }
+    }
+
+    let mut station_thetas = Vec::with_capacity(n_sections);
+    if chain.closed {
+        for k in 0..n_edges {
+            let e_prev = &edges[(k + n_edges - 1) % n_edges];
+            let e_curr = &edges[k];
+            station_thetas.push(0.5 * (e_prev.data.theta + e_curr.data.theta));
+        }
+    } else {
+        for k in 0..n_sections {
+            let th = if k == 0 {
+                edges[0].data.theta
+            } else if k == n_edges {
+                edges[n_edges - 1].data.theta
+            } else {
+                0.5 * (edges[k - 1].data.theta + edges[k].data.theta)
+            };
+            station_thetas.push(th);
+        }
+    }
+
     let mut frames: Vec<(Vector3<f64>, Vector3<f64>, Vector3<f64>)> = Vec::with_capacity(n_sections);
+    let mut station_polys = Vec::with_capacity(n_sections);
+    let mut active_bounds = (2usize, 4usize);
+
     if chain.closed {
         for k in 0..n_edges {
             let e_prev = &edges[(k + n_edges - 1) % n_edges];
@@ -1233,12 +1451,18 @@ fn build_chain_tool_mesh(
         }
     } else {
         for k in 0..n_sections {
+            let r_k = profile.sample(station_s[k]);
+            let ext_k = if is_convex {
+                (r_k * 0.18).max(solid.weld_eps * 32.0)
+            } else {
+                (r_k * 0.12).max(solid.weld_eps * 32.0)
+            };
             let (pos, u_axis, v_axis) = if k == 0 {
                 let e = &edges[0];
                 let mut p = solid.positions[e.u as usize];
                 let out_dir = (p - solid.positions[e.v as usize]).normalize();
                 if is_convex && endpoint_is_free_air(solid, vert_to_tris, e.u, out_dir) {
-                    p += out_dir * ext;
+                    p += out_dir * ext_k;
                 }
                 let v_ax = if is_convex { -e.data.n0 } else { e.data.n0 };
                 (p, e.data.d0, v_ax)
@@ -1247,7 +1471,7 @@ fn build_chain_tool_mesh(
                 let mut p = solid.positions[e.v as usize];
                 let out_dir = (p - solid.positions[e.u as usize]).normalize();
                 if is_convex && endpoint_is_free_air(solid, vert_to_tris, e.v, out_dir) {
-                    p += out_dir * ext;
+                    p += out_dir * ext_k;
                 }
                 let v_ax = if is_convex { -e.data.n0 } else { e.data.n0 };
                 (p, e.data.d0, v_ax)
@@ -1265,25 +1489,41 @@ fn build_chain_tool_mesh(
         }
     }
 
-    // Compute minimum polygon edge length so swept strips avoid high-aspect-ratio sliver triangles
-    // that would otherwise trigger post-boolean sliver vertex collapse.
+    for k in 0..n_sections {
+        let r_k = profile.sample(station_s[k]);
+        let ext_k = if is_convex {
+            (r_k * 0.18).max(solid.weld_eps * 32.0)
+        } else {
+            (r_k * 0.12).max(solid.weld_eps * 32.0)
+        };
+        let (poly_2d, active_start, active_end) =
+            build_cross_section_2d(is_fillet, r_k, station_thetas[k], segments, ext_k);
+        active_bounds = (active_start, active_end);
+        station_polys.push(poly_2d);
+    }
+
+    let (active_start, active_end) = active_bounds;
+    let m_poly = station_polys[0].len();
+    let nom_r = profile.nominal_radius();
+
+    // Compute minimum polygon edge length so swept strips avoid high-aspect-ratio sliver triangles.
     let mut min_poly_step = f64::INFINITY;
     for j in 0..m_poly {
-        let a = poly_2d[j];
-        let b = poly_2d[(j + 1) % m_poly];
+        let a = station_polys[0][j];
+        let b = station_polys[0][(j + 1) % m_poly];
         let len = ((b[0] - a[0]).powi(2) + (b[1] - a[1]).powi(2)).sqrt();
         if len > 1e-12 && len < min_poly_step {
             min_poly_step = len;
         }
     }
-    let ref_cross_len = min_poly_step.max(radius_or_dist * 0.05).max(1e-6);
+    let ref_cross_len = min_poly_step.max(nom_r * 0.05).max(1e-6);
 
     let seg_count = if chain.closed { n_edges } else { n_sections - 1 };
     let mut vertices: Vec<Vertex> = Vec::with_capacity(n_sections * m_poly);
     let mut base_ring_verts: Vec<Vec<Vector3<f64>>> = Vec::with_capacity(n_sections);
-    for (origin, u_ax, v_ax) in &frames {
+    for (k, (origin, u_ax, v_ax)) in frames.iter().enumerate() {
         let mut ring = Vec::with_capacity(m_poly);
-        for &[pu, pv] in &poly_2d {
+        for &[pu, pv] in &station_polys[k] {
             ring.push(origin + u_ax * pu + v_ax * pv);
         }
         base_ring_verts.push(ring);
@@ -1299,23 +1539,57 @@ fn build_chain_tool_mesh(
 
     let mut indices: Vec<[u32; 3]> = Vec::new();
     let mut face_ids: Vec<u32> = Vec::new();
+    let variable_r = !profile.is_constant();
 
     for s in 0..seg_count {
         let s_next = if chain.closed { (s + 1) % n_sections } else { s + 1 };
         let seg_len = (frames[s_next].0 - frames[s].0).norm();
-        let sub_steps = ((seg_len / (ref_cross_len * 4.0)).ceil() as usize).clamp(1, 32);
+        let mut sub_steps = ((seg_len / (ref_cross_len * 4.0)).ceil() as usize).clamp(1, 32);
+        if variable_r && !chain.closed {
+            sub_steps = sub_steps.max(8);
+        }
 
         let mut step_bases: Vec<u32> = Vec::with_capacity(sub_steps + 1);
         step_bases.push(base_ring_idx[s]);
         if sub_steps > 1 {
+            let s_a = station_s[s];
+            let s_b = if chain.closed && s_next == 0 {
+                1.0
+            } else {
+                station_s[s_next]
+            };
+            let th_a = station_thetas[s];
+            let th_b = station_thetas[s_next];
+            let (orig_a, ua, va) = frames[s];
+            let (orig_b, ub, vb) = frames[s_next];
             let ring_a = &base_ring_verts[s];
             let ring_b = &base_ring_verts[s_next];
             for k in 1..sub_steps {
                 let t = (k as f64) / (sub_steps as f64);
                 step_bases.push(vertices.len() as u32);
-                for j in 0..m_poly {
-                    let pt = ring_a[j] + (ring_b[j] - ring_a[j]) * t;
-                    vertices.push(Vertex::from_position([pt.x, pt.y, pt.z]));
+                if variable_r {
+                    let s_t = s_a + (s_b - s_a) * t;
+                    let r_t = profile.sample(s_t);
+                    let th_t = th_a + (th_b - th_a) * t;
+                    let ext_t = if is_convex {
+                        (r_t * 0.18).max(solid.weld_eps * 32.0)
+                    } else {
+                        (r_t * 0.12).max(solid.weld_eps * 32.0)
+                    };
+                    let (p2_t, _, _) =
+                        build_cross_section_2d(is_fillet, r_t, th_t, segments, ext_t);
+                    let orig_t = orig_a + (orig_b - orig_a) * t;
+                    let u_t = ua + (ub - ua) * t;
+                    let v_t = va + (vb - va) * t;
+                    for &[pu, pv] in &p2_t {
+                        let pt = orig_t + u_t * pu + v_t * pv;
+                        vertices.push(Vertex::from_position([pt.x, pt.y, pt.z]));
+                    }
+                } else {
+                    for j in 0..m_poly {
+                        let pt = ring_a[j] + (ring_b[j] - ring_a[j]) * t;
+                        vertices.push(Vertex::from_position([pt.x, pt.y, pt.z]));
+                    }
                 }
             }
         }
@@ -1343,18 +1617,19 @@ fn build_chain_tool_mesh(
     }
 
     if !chain.closed {
-        let cap_tris = ear_clip_2d(&poly_2d);
+        let cap_start_tris = ear_clip_2d(&station_polys[0]);
         let start_base = base_ring_idx[0];
-        let end_base = base_ring_idx[n_sections - 1];
-        for &[i0, i1, i2] in &cap_tris {
-            // Start cap faces `-t_dir`
+        for &[i0, i1, i2] in &cap_start_tris {
             indices.push([
                 start_base + i0 as u32,
                 start_base + i2 as u32,
                 start_base + i1 as u32,
             ]);
             face_ids.push(3);
-            // End cap faces `+t_dir`
+        }
+        let cap_end_tris = ear_clip_2d(&station_polys[n_sections - 1]);
+        let end_base = base_ring_idx[n_sections - 1];
+        for &[i0, i1, i2] in &cap_end_tris {
             indices.push([
                 end_base + i0 as u32,
                 end_base + i1 as u32,
@@ -1375,7 +1650,14 @@ fn build_chain_tool_mesh(
     };
 
     let faces = vec![
-        FaceInfo::new_descriptor(1, ROLE_FINISHING_ACTIVE, vec![], active_kind, [0.0, 0.0, 1.0], is_fillet.then_some(radius_or_dist)),
+        FaceInfo::new_descriptor(
+            1,
+            ROLE_FINISHING_ACTIVE,
+            vec![],
+            active_kind,
+            [0.0, 0.0, 1.0],
+            is_fillet.then_some(nom_r),
+        ),
         FaceInfo::new_descriptor(2, ROLE_FINISHING_BACK, vec![], FaceKind::Other, [0.0, 0.0, 1.0], None),
         FaceInfo::new_descriptor(3, ROLE_FINISHING_CAP, vec![], FaceKind::Plane, [0.0, 0.0, 1.0], None),
     ];
@@ -1483,20 +1765,30 @@ fn finalize_finishing_faces(
     out.recompute_face_registry();
 }
 
+fn estimate_max_safe_radius(solid: &WeldedSolid, chains: &[EdgeChain]) -> f64 {
+    let mut min_span = solid.diag * 0.45;
+    for ch in chains {
+        let chain_len: f64 = ch
+            .edges
+            .iter()
+            .map(|e| (solid.positions[e.v as usize] - solid.positions[e.u as usize]).norm())
+            .sum();
+        if !ch.closed && chain_len > 1e-6 {
+            min_span = min_span.min(chain_len * 0.45);
+        }
+    }
+    min_span.max(1e-5)
+}
+
 fn apply_edge_finishing(
     mesh: &TriangleMesh,
     is_fillet: bool,
-    radius_or_dist: f64,
+    profile: &FilletRadiusProfile,
     segments: usize,
     face_a: Option<&str>,
     face_b: Option<&str>,
 ) -> Result<TriangleMesh, CadError> {
     let op_name = if is_fillet { "fillet" } else { "chamfer" };
-    if !radius_or_dist.is_finite() || radius_or_dist <= 0.0 {
-        return Err(CadError::InvalidParameter(format!(
-            "{op_name} size must be finite and > 0, got {radius_or_dist}"
-        )));
-    }
     if is_fillet && segments < 2 {
         return Err(CadError::InvalidParameter(format!(
             "Fillet segments must be >= 2, got {segments}"
@@ -1504,19 +1796,20 @@ fn apply_edge_finishing(
     }
 
     let solid = weld_solid_mesh(mesh)?;
-    if radius_or_dist >= solid.diag * 0.5 {
-        return Err(CadError::InvalidParameter(format!(
-            "{op_name} size ({radius_or_dist} m) exceeds half the bounding-box diagonal ({:.6} m)",
-            solid.diag * 0.5
-        )));
-    }
-
     let (selected_edges, vert_to_tris) =
         collect_selected_edges(mesh, &solid, face_a, face_b)?;
-    let mut chains = group_edges_into_chains(&selected_edges);
-    for ch in &mut chains {
-        simplify_collinear_chain(&solid, ch);
+    let explicit_pair =
+        face_a.map(str::trim).is_some_and(|s| !s.is_empty())
+            && face_b.map(str::trim).is_some_and(|s| !s.is_empty());
+    let mut chains = group_edges_into_chains(&selected_edges, explicit_pair);
+    if profile.is_constant() {
+        for ch in &mut chains {
+            simplify_collinear_chain(&solid, ch);
+        }
     }
+
+    let safe_max = estimate_max_safe_radius(&solid, &chains).min(solid.diag * 0.49);
+    profile.validate(solid.diag * 0.5, op_name)?;
 
     let mut tools: Vec<(TriangleMesh, bool)> = Vec::with_capacity(chains.len());
     for ch in &chains {
@@ -1525,12 +1818,14 @@ fn apply_edge_finishing(
             &vert_to_tris,
             ch,
             is_fillet,
-            radius_or_dist,
+            profile,
             segments,
         )?;
         tools.push((tool, is_convex));
     }
 
+    let nom_r = profile.nominal_radius();
+    let max_r = profile.max_radius();
     let mut current = mesh.clone();
     for (tool, is_convex) in &tools {
         #[cfg(feature = "kernel_manifold")]
@@ -1547,19 +1842,22 @@ fn apply_edge_finishing(
         }
         if current.is_empty() || current.signed_volume() <= 1e-18 {
             return Err(CadError::InvalidParameter(format!(
-                "{op_name} size ({radius_or_dist} m) is too large and consumed or inverted the solid"
+                "{op_name} size ({max_r:.6} m) consumed or inverted the solid; max_safe_radius ≈ {:.3} mm",
+                safe_max * 1000.0
             )));
         }
     }
 
     let prefix = if is_fillet { "fillet" } else { "chamfer" };
-    finalize_finishing_faces(&mut current, &mesh.faces, prefix, radius_or_dist, is_fillet);
+    finalize_finishing_faces(&mut current, &mesh.faces, prefix, nom_r, is_fillet);
 
     let rep = validate_mesh(&current, None);
     if !rep.topology.is_watertight || !rep.geometry.is_positive_volume {
         return Err(CadError::CsgError(format!(
-            "{op_name} produced invalid mesh topology (watertight={}, issues={:?})",
-            rep.topology.is_watertight, rep.issues
+            "{op_name} produced invalid mesh topology (max_safe_radius ≈ {:.3} mm, watertight={}, issues={:?})",
+            safe_max * 1000.0,
+            rep.topology.is_watertight,
+            rep.issues
         )));
     }
 
@@ -1575,7 +1873,25 @@ pub fn fillet_mesh_edges(
     face_a: Option<&str>,
     face_b: Option<&str>,
 ) -> Result<TriangleMesh, CadError> {
-    apply_edge_finishing(mesh, true, radius_m, segments, face_a, face_b)
+    apply_edge_finishing(
+        mesh,
+        true,
+        &FilletRadiusProfile::Constant { radius: radius_m },
+        segments,
+        face_a,
+        face_b,
+    )
+}
+
+/// Fillets (rounds) sharp, curvilinear, or variable-angle edge chains using a constant or variable [`FilletRadiusProfile`] (`CAD-08`).
+pub fn fillet_mesh_edges_advanced(
+    mesh: &TriangleMesh,
+    profile: &FilletRadiusProfile,
+    segments: usize,
+    face_a: Option<&str>,
+    face_b: Option<&str>,
+) -> Result<TriangleMesh, CadError> {
+    apply_edge_finishing(mesh, true, profile, segments, face_a, face_b)
 }
 
 /// Chamfers (bevels) sharp or face-pair-selected edges of a watertight `TriangleMesh` with
@@ -1586,7 +1902,14 @@ pub fn chamfer_mesh_edges(
     face_a: Option<&str>,
     face_b: Option<&str>,
 ) -> Result<TriangleMesh, CadError> {
-    apply_edge_finishing(mesh, false, distance_m, 2, face_a, face_b)
+    apply_edge_finishing(
+        mesh,
+        false,
+        &FilletRadiusProfile::Constant { radius: distance_m },
+        2,
+        face_a,
+        face_b,
+    )
 }
 
 /// Solves the minimum-norm / least-squares vertex offset `Δp` satisfying `n_k · Δp = off_k`
@@ -1788,6 +2111,450 @@ pub fn shell_mesh_part(
     Ok(out)
 }
 
+/// Which half-space side to retain when splitting a solid body by a plane (`CAD-06`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SplitKeepMode {
+    /// Keep region `(p - plane_origin) · plane_normal >= 0`.
+    Positive,
+    /// Keep region `(p - plane_origin) · plane_normal <= 0`.
+    #[default]
+    Negative,
+}
+
+impl SplitKeepMode {
+    pub fn from_str_ignore_case(s: &str) -> Result<Self, CadError> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "positive" | "above" | "+n" => Ok(Self::Positive),
+            "negative" | "below" | "-n" => Ok(Self::Negative),
+            other => Err(CadError::InvalidParameter(format!(
+                "Unsupported split keep mode '{other}'. Expected 'positive' or 'negative'"
+            ))),
+        }
+    }
+}
+
+/// Applies mold-release / conical draft to selected faces relative to a neutral plane and pull direction (`CAD-06`).
+///
+/// Positive `angle_deg` moves selected faces along their lateral outward normal proportionally to
+/// `(p - neutral_origin) · pull_direction`; negative `angle_deg` tapers them inward.
+pub fn draft_mesh_faces(
+    mesh: &TriangleMesh,
+    face_selectors: &[String],
+    angle_deg: f64,
+    neutral_origin: [f64; 3],
+    pull_direction: [f64; 3],
+) -> Result<TriangleMesh, CadError> {
+    if mesh.is_empty() {
+        return Err(CadError::InvalidParameter(
+            "Cannot apply draft to an empty mesh".to_string(),
+        ));
+    }
+    if face_selectors.is_empty() {
+        return Err(CadError::InvalidParameter(
+            "draft_mesh_faces requires at least one face selector".to_string(),
+        ));
+    }
+    if !angle_deg.is_finite() || angle_deg.abs() <= 1e-6 || angle_deg.abs() >= 60.0 {
+        return Err(CadError::InvalidParameter(format!(
+            "draft angle_deg must be finite, non-zero, and within (-60, 60) deg (got {angle_deg})"
+        )));
+    }
+    let d_raw = Vector3::new(pull_direction[0], pull_direction[1], pull_direction[2]);
+    if !d_raw.x.is_finite() || !d_raw.y.is_finite() || !d_raw.z.is_finite() || d_raw.norm_squared() <= 1e-14 {
+        return Err(CadError::InvalidParameter(
+            "draft pull_direction must be a finite non-zero 3D vector".to_string(),
+        ));
+    }
+    if !neutral_origin.iter().all(|v| v.is_finite()) {
+        return Err(CadError::InvalidParameter(
+            "draft neutral_origin must be finite".to_string(),
+        ));
+    }
+    let pull_dir = d_raw.normalize();
+    let neutral = Vector3::new(neutral_origin[0], neutral_origin[1], neutral_origin[2]);
+
+    let mut target_face_ids = HashSet::new();
+    for sel in face_selectors {
+        let matched = resolve_matching_face_ids(mesh, sel)?;
+        target_face_ids.extend(matched);
+    }
+    if target_face_ids.is_empty() {
+        return Err(CadError::InvalidParameter(
+            "No faces matched the provided draft selectors".to_string(),
+        ));
+    }
+
+    let tmp_up = if pull_dir.z.abs() < 0.9 {
+        Vector3::new(0.0, 0.0, 1.0)
+    } else {
+        Vector3::new(1.0, 0.0, 0.0)
+    };
+    let u_ax = pull_dir.cross(&tmp_up).normalize();
+    let v_ax = pull_dir.cross(&u_ax).normalize();
+
+    let mut welded = weld_solid_mesh(mesh)?;
+    let n_welded = welded.positions.len();
+    let mut vertex_dirs: Vec<Vec<Vector3<f64>>> = vec![Vec::new(); n_welded];
+    let mut selected_tri_count = 0usize;
+
+    for (t_idx, w_tri) in welded.tris.iter().enumerate() {
+        let fid = mesh.face_ids.get(t_idx).copied().unwrap_or(0);
+        if !target_face_ids.contains(&fid) {
+            continue;
+        }
+        selected_tri_count += 1;
+        let p0 = welded.positions[w_tri[0] as usize];
+        let p1 = welded.positions[w_tri[1] as usize];
+        let p2 = welded.positions[w_tri[2] as usize];
+        let cr = (p1 - p0).cross(&(p2 - p0));
+        if cr.norm_squared() <= 1e-24 {
+            continue;
+        }
+        let fnrm = cr.normalize();
+        let lat = fnrm - pull_dir * fnrm.dot(&pull_dir);
+        let lat_len = lat.norm();
+        if lat_len < 1e-4 {
+            return Err(CadError::InvalidParameter(format!(
+                "Selected face id {fid} is nearly perpendicular to pull_direction and cannot be drafted"
+            )));
+        }
+        let lat_u = lat / lat_len;
+        for &wi in w_tri {
+            let list = &mut vertex_dirs[wi as usize];
+            if !list.iter().any(|existing| existing.dot(&lat_u) > 0.999) {
+                list.push(lat_u);
+            }
+        }
+    }
+
+    if selected_tri_count == 0 {
+        return Err(CadError::InvalidParameter(
+            "Selected face ids contain no triangles".to_string(),
+        ));
+    }
+
+    let tan_a = angle_deg.to_radians().tan();
+    for (wi, dirs) in vertex_dirs.iter().enumerate() {
+        if dirs.is_empty() {
+            continue;
+        }
+        let m_lat = if dirs.len() == 1 {
+            dirs[0]
+        } else {
+            // Solve 2x2 least-squares normal offset (A^T A) x = A^T 1 in (u_ax, v_ax) plane orthogonal to pull_dir
+            let mut a00 = 0.0_f64;
+            let mut a01 = 0.0_f64;
+            let mut a11 = 0.0_f64;
+            let mut b0 = 0.0_f64;
+            let mut b1 = 0.0_f64;
+            for d in dirs {
+                let x = d.dot(&u_ax);
+                let y = d.dot(&v_ax);
+                a00 += x * x;
+                a01 += x * y;
+                a11 += y * y;
+                b0 += x;
+                b1 += y;
+            }
+            let det = a00 * a11 - a01 * a01;
+            let cand = if det.abs() > 1e-8 {
+                let su = (a11 * b0 - a01 * b1) / det;
+                let sv = (-a01 * b0 + a00 * b1) / det;
+                u_ax * su + v_ax * sv
+            } else {
+                let sum: Vector3<f64> = dirs.iter().copied().sum();
+                let sl = sum.norm();
+                if sl > 1e-12 { sum / sl } else { dirs[0] }
+            };
+            let clen = cand.norm();
+            if clen > 3.0 {
+                cand * (3.0 / clen)
+            } else {
+                cand
+            }
+        };
+        let h = (welded.positions[wi] - neutral).dot(&pull_dir);
+        welded.positions[wi] += m_lat * (h * tan_a);
+    }
+
+    // Reconstruct watertight mesh preserving sharp face-group boundaries and smooth within curved faces.
+    let n_tris = welded.tris.len();
+    let mut face_vert_accum: HashMap<(u32, u32), Vector3<f64>> = HashMap::new();
+    let mut raw_tri_normals = Vec::with_capacity(n_tris);
+    for (t_idx, w_tri) in welded.tris.iter().enumerate() {
+        let p0 = welded.positions[w_tri[0] as usize];
+        let p1 = welded.positions[w_tri[1] as usize];
+        let p2 = welded.positions[w_tri[2] as usize];
+        let cr = (p1 - p0).cross(&(p2 - p0));
+        let n = if cr.norm_squared() > 1e-24 {
+            cr.normalize()
+        } else {
+            Vector3::new(0.0, 0.0, 1.0)
+        };
+        raw_tri_normals.push(n);
+        let fid = welded.tri_face_ids[t_idx];
+        for &wi in w_tri {
+            *face_vert_accum
+                .entry((wi, fid))
+                .or_insert_with(Vector3::zeros) += cr;
+        }
+    }
+
+    let mut vert_cache: HashMap<(u32, u32), u32> = HashMap::new();
+    let mut out_verts = Vec::with_capacity(mesh.vertices.len());
+    let mut out_tris = Vec::with_capacity(n_tris);
+    let mut out_fids = Vec::with_capacity(n_tris);
+
+    for (t_idx, w_tri) in welded.tris.iter().enumerate() {
+        let fid = welded.tri_face_ids[t_idx];
+        let mut tri_idx = [0u32; 3];
+        for (slot, &wi) in w_tri.iter().enumerate() {
+            let idx = *vert_cache.entry((wi, fid)).or_insert_with(|| {
+                let p = welded.positions[wi as usize];
+                let n = face_vert_accum
+                    .get(&(wi, fid))
+                    .filter(|v| v.norm_squared() > 1e-24)
+                    .map(|v| v.normalize())
+                    .unwrap_or(raw_tri_normals[t_idx]);
+                let id = out_verts.len() as u32;
+                out_verts.push(Vertex::new([p.x, p.y, p.z], [n.x, n.y, n.z]));
+                id
+            });
+            tri_idx[slot] = idx;
+        }
+        out_tris.push(tri_idx);
+        out_fids.push(fid);
+    }
+
+    let out = TriangleMesh::with_faces(out_verts, out_tris, out_fids, mesh.faces.clone());
+
+    let rep = validate_mesh(&out, None);
+    if !rep.topology.is_watertight
+        || rep.topology.boundary_edges_count > 0
+        || rep.topology.non_manifold_edges_count > 0
+        || !rep.geometry.is_positive_volume
+        || rep.geometry.self_intersections_count > 0
+    {
+        return Err(CadError::InvalidParameter(format!(
+            "draft angle_deg={angle_deg} produced invalid/self-intersecting mesh: {:?}",
+            rep.issues
+        )));
+    }
+    Ok(out)
+}
+
+/// Generates a structural rib along an open 2D polyline spine (`path_2d`) on `plane` and unions it onto `mesh` (`CAD-06`).
+#[allow(clippy::too_many_arguments)]
+pub fn add_rib_to_mesh(
+    mesh: &TriangleMesh,
+    path_2d: &[[f64; 2]],
+    plane: &SketchPlane,
+    thickness: f64,
+    depth: f64,
+    draft_angle_deg: f64,
+    centered: bool,
+    datums: Option<&BTreeMap<String, DatumPlane>>,
+    settings: &TessellationSettings,
+) -> Result<TriangleMesh, CadError> {
+    if mesh.is_empty() {
+        return Err(CadError::InvalidParameter(
+            "Cannot add rib to an empty mesh".to_string(),
+        ));
+    }
+    if path_2d.len() < 2 {
+        return Err(CadError::InvalidParameter(
+            "Rib path_2d requires at least 2 points".to_string(),
+        ));
+    }
+    if !thickness.is_finite() || thickness <= 0.0 {
+        return Err(CadError::InvalidParameter(
+            "Rib thickness must be finite and > 0".to_string(),
+        ));
+    }
+    if !depth.is_finite() || depth <= 0.0 {
+        return Err(CadError::InvalidParameter(
+            "Rib depth must be finite and > 0".to_string(),
+        ));
+    }
+    for (i, p) in path_2d.iter().enumerate() {
+        if !p[0].is_finite() || !p[1].is_finite() {
+            return Err(CadError::InvalidParameter(format!(
+                "Rib path_2d[{i}] must be finite"
+            )));
+        }
+    }
+
+    let n = path_2d.len();
+    let half_t = 0.5 * thickness;
+    let mut seg_normals: Vec<[f64; 2]> = Vec::with_capacity(n - 1);
+    for i in 0..(n - 1) {
+        let dx = path_2d[i + 1][0] - path_2d[i][0];
+        let dy = path_2d[i + 1][1] - path_2d[i][1];
+        let len = (dx * dx + dy * dy).sqrt();
+        if len <= 1e-9 {
+            return Err(CadError::InvalidParameter(format!(
+                "Duplicate consecutive rib path points at index {i}"
+            )));
+        }
+        // Left-hand normal (-dy, dx) / len
+        seg_normals.push([-dy / len, dx / len]);
+    }
+
+    let mut left_rail = Vec::with_capacity(n);
+    let mut right_rail = Vec::with_capacity(n);
+    for i in 0..n {
+        let off = if i == 0 {
+            [seg_normals[0][0] * half_t, seg_normals[0][1] * half_t]
+        } else if i + 1 == n {
+            [
+                seg_normals[n - 2][0] * half_t,
+                seg_normals[n - 2][1] * half_t,
+            ]
+        } else {
+            let n0 = seg_normals[i - 1];
+            let n1 = seg_normals[i];
+            let sx = n0[0] + n1[0];
+            let sy = n0[1] + n1[1];
+            let denom = (1.0 + n0[0] * n1[0] + n0[1] * n1[1]).max(0.25);
+            [sx * (half_t / denom), sy * (half_t / denom)]
+        };
+        left_rail.push([path_2d[i][0] + off[0], path_2d[i][1] + off[1]]);
+        right_rail.push([path_2d[i][0] - off[0], path_2d[i][1] - off[1]]);
+    }
+
+    // Assemble closed loop: right_rail forward -> left_rail reversed => CCW loop.
+    let mut loop_2d = Vec::with_capacity(2 * n);
+    loop_2d.extend_from_slice(&right_rail);
+    for &p in left_rail.iter().rev() {
+        loop_2d.push(p);
+    }
+    if signed_area_2d(&loop_2d) < 0.0 {
+        loop_2d.reverse();
+    }
+
+    let resolved = plane.resolve(datums, Some(mesh))?;
+    let rib_mesh = create_extrude_sketch_resolved(
+        &ExtrudeSketchParams {
+            profile: &loop_2d,
+            segments: &[],
+            holes: &[],
+            hole_segments: &[],
+            depth,
+            resolved_plane: resolved,
+            corner_fillet_radius: 0.0,
+            vertex_fillets: &[],
+            centered,
+            draft_angle_deg,
+            twist_deg: 0.0,
+        },
+        settings,
+    )?;
+
+    Ok(csg_union(mesh, &rib_mesh))
+}
+
+/// Splits `mesh` by a plane (`plane_origin`, `plane_normal`) and returns the retained half-space solid (`CAD-06`).
+pub fn split_mesh_by_plane(
+    mesh: &TriangleMesh,
+    plane_origin: [f64; 3],
+    plane_normal: [f64; 3],
+    keep: SplitKeepMode,
+) -> Result<TriangleMesh, CadError> {
+    if mesh.is_empty() {
+        return Err(CadError::InvalidParameter(
+            "Cannot split an empty mesh".to_string(),
+        ));
+    }
+    if !plane_origin.iter().all(|v| v.is_finite()) {
+        return Err(CadError::InvalidParameter(
+            "split plane_origin must be finite".to_string(),
+        ));
+    }
+    let n_raw = Vector3::new(plane_normal[0], plane_normal[1], plane_normal[2]);
+    if !n_raw.x.is_finite() || !n_raw.y.is_finite() || !n_raw.z.is_finite() || n_raw.norm_squared() <= 1e-14 {
+        return Err(CadError::InvalidParameter(
+            "split plane_normal must be a finite non-zero vector".to_string(),
+        ));
+    }
+    let n = match keep {
+        SplitKeepMode::Positive => n_raw.normalize(),
+        SplitKeepMode::Negative => -n_raw.normalize(),
+    };
+    let o = Vector3::new(plane_origin[0], plane_origin[1], plane_origin[2]);
+
+    let bbox = mesh.bounding_box();
+    let diag = Vector3::new(
+        bbox.max[0] - bbox.min[0],
+        bbox.max[1] - bbox.min[1],
+        bbox.max[2] - bbox.min[2],
+    )
+    .norm();
+    let max_dist_from_origin = mesh
+        .vertices
+        .iter()
+        .map(|v| (v.pos_vec() - o).norm())
+        .fold(diag, f64::max);
+    let half_s = (max_dist_from_origin * 2.5).max(1.0);
+
+    let tmp = if n.z.abs() < 0.9 {
+        Vector3::new(0.0, 0.0, 1.0)
+    } else {
+        Vector3::new(1.0, 0.0, 0.0)
+    };
+    let u = n.cross(&tmp).normalize();
+    let v = n.cross(&u).normalize();
+
+    let pt = |su: f64, sv: f64, sw: f64| -> [f64; 3] {
+        let p = o + u * su + v * sv + n * sw;
+        [p.x, p.y, p.z]
+    };
+
+    // Oriented half-space box: u,v in [-half_s, +half_s], w in [0, half_s]
+    let c000 = pt(-half_s, -half_s, 0.0);
+    let c100 = pt(half_s, -half_s, 0.0);
+    let c110 = pt(half_s, half_s, 0.0);
+    let c010 = pt(-half_s, half_s, 0.0);
+    let c001 = pt(-half_s, -half_s, half_s);
+    let c101 = pt(half_s, -half_s, half_s);
+    let c111 = pt(half_s, half_s, half_s);
+    let c011 = pt(-half_s, half_s, half_s);
+
+    let mut verts = Vec::with_capacity(24);
+    let mut tris = Vec::with_capacity(12);
+    let mut fids = Vec::with_capacity(12);
+    let mut emit_face = |a: [f64; 3], b: [f64; 3], c: [f64; 3], d: [f64; 3], nrm: Vector3<f64>, fid: u32| {
+        push_quad_shortest_diag(&mut verts, &mut tris, a, b, c, d, [nrm.x, nrm.y, nrm.z]);
+        fids.push(fid);
+        fids.push(fid);
+    };
+    // Bottom w = 0 is the actual split cut plane (-n outward)
+    emit_face(c000, c010, c110, c100, -n, 1);
+    emit_face(c001, c101, c111, c011, n, 2);
+    emit_face(c000, c100, c101, c001, -v, 3);
+    emit_face(c010, c011, c111, c110, v, 4);
+    emit_face(c000, c001, c011, c010, -u, 5);
+    emit_face(c100, c110, c111, c101, u, 6);
+
+    let cut_faces = vec![FaceInfo::new_descriptor(
+        1,
+        "split_cap",
+        vec!["split_cap".into()],
+        FaceKind::Plane,
+        [-n.x, -n.y, -n.z],
+        None,
+    )];
+    let half_box = TriangleMesh::with_faces(verts, tris, fids, cut_faces);
+
+    let out = csg_intersection(mesh, &half_box);
+    if out.is_empty() || out.volume() <= 1e-18 {
+        return Err(CadError::InvalidParameter(
+            "split_body produced an empty half-space (plane does not intersect solid)".to_string(),
+        ));
+    }
+    Ok(out)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1973,5 +2740,106 @@ mod tests {
         assert!(chamfer_mesh_edges(&box_mesh, -0.001, None, None).is_err());
         assert!(shell_mesh_part(&box_mesh, &["top".to_string()], 0.015).is_err());
         assert!(shell_mesh_part(&box_mesh, &["missing".to_string()], 0.002).is_err());
+    }
+
+    #[test]
+    fn test_cad06_draft_rib_and_split_body() {
+        let mut box_mesh = create_box(0.04, 0.04, 0.02);
+        // 1. Draft the 4 lateral box faces by +10 deg outward from z=-0.01 bottom plane
+        let drafted = draft_mesh_faces(
+            &box_mesh,
+            &["left".into(), "right".into(), "front".into(), "back".into()],
+            10.0,
+            [0.0, 0.0, -0.01],
+            [0.0, 0.0, 1.0],
+        )
+        .expect("Box draft should succeed");
+        let rep_d = validate_mesh(&drafted, Some(0));
+        assert_eq!(rep_d.status, "PASS", "draft issues: {:?}", rep_d.issues);
+        assert!(drafted.volume() > box_mesh.volume());
+
+        // 2. Add structural rib across top of base box
+        let ribbed = add_rib_to_mesh(
+            &box_mesh,
+            &[[-0.015, 0.0], [0.015, 0.0]],
+            &SketchPlane::OffsetPrincipal {
+                base: crate::sketch::PrincipalPlane::Xy,
+                offset: 0.010,
+            },
+            0.004,
+            0.012,
+            3.0,
+            false,
+            None,
+            &crate::tessellation::TessellationSettings::default(),
+        )
+        .expect("Add rib should succeed");
+        let rep_r = validate_mesh(&ribbed, Some(0));
+        assert_eq!(rep_r.status, "PASS", "rib issues: {:?}", rep_r.issues);
+        assert!(ribbed.volume() > box_mesh.volume());
+
+        // 3. Split body in half by Z=0 plane
+        box_mesh.recompute_face_registry();
+        let half = split_mesh_by_plane(&box_mesh, [0.0, 0.0, 0.0], [0.0, 0.0, 1.0], SplitKeepMode::Negative)
+            .expect("Split body should succeed");
+        let rep_s = validate_mesh(&half, Some(0));
+        assert_eq!(rep_s.status, "PASS", "split issues: {:?}", rep_s.issues);
+        assert!((half.volume() - 0.5 * box_mesh.volume()).abs() < 1e-8);
+    }
+
+    #[test]
+    fn test_cad08_curvilinear_blade_root_and_variable_radius_fillet() {
+        use crate::primitives::create_cone;
+
+        // 1. Variable-radius linear taper fillet along box top-front edge (1.5mm -> 4.5mm)
+        let box_mesh = create_box(0.06, 0.04, 0.03);
+        let var_filleted = fillet_mesh_edges_advanced(
+            &box_mesh,
+            &FilletRadiusProfile::Variable {
+                radius_start: 0.0015,
+                radius_end: 0.0045,
+                points: vec![],
+            },
+            6,
+            Some("top"),
+            Some("front"),
+        )
+        .expect("Variable-radius box edge fillet should succeed");
+        let rep_v = validate_mesh(&var_filleted, Some(0));
+        assert_eq!(rep_v.status, "PASS", "variable fillet issues: {:?}", rep_v.issues);
+        assert!(var_filleted.volume() < box_mesh.volume());
+
+        // 2. Curvilinear concave root fillet where NACA/blade boss meets a conical hub (varying dihedral & normals!)
+        let mut hub = create_cone(0.028, 0.018, 0.030, 32);
+        for f in &mut hub.faces {
+            f.name = format!("hub:{}", f.name);
+        }
+        let mut blade = create_box(0.050, 0.006, 0.022);
+        blade.translate([0.025, 0.0, 0.0]);
+        for f in &mut blade.faces {
+            f.name = format!("blade:{}", f.name);
+        }
+        let mut combined = csg_union(&hub, &blade);
+        combined.recompute_face_registry();
+        let filleted_root = fillet_mesh_edges_advanced(
+            &combined,
+            &FilletRadiusProfile::Constant { radius: 0.0020 },
+            4,
+            Some("blade:front"),
+            Some("hub:side"),
+        )
+        .expect("Curvilinear conical hub-to-blade root fillet should succeed");
+        let rep_c = validate_mesh(&filleted_root, Some(0));
+        assert_eq!(rep_c.status, "PASS", "curvilinear root fillet issues: {:?}", rep_c.issues);
+        assert!(filleted_root.volume() > combined.volume());
+
+        // 3. Oversized radius reports helpful max_safe_radius hint
+        let err_msg = fillet_mesh_edges(&box_mesh, 0.25, 4, Some("top"), Some("front"))
+            .expect_err("Oversized fillet must error")
+            .to_string();
+        assert!(
+            err_msg.contains("max_safe_radius"),
+            "expected max_safe_radius hint in '{err_msg}'"
+        );
     }
 }

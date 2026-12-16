@@ -176,7 +176,7 @@ MCP-CAD Guide (docs/AGENT_GUIDE.md, SKILL.md): DO NOT read crates/ — contracts
 - box: X[-w/2,+w/2], Y[-h/2,+h/2], Z[-d/2,+d/2]
 - cylinder: r, Z[-h/2,+h/2]; cone: radius_bottom(-h/2)..radius_top(+h/2)
 - sphere, revolve([[r,z]]/Z), polygon_prism, spur_gear, wheel_rim, helix/coil_spring, sculpt_clay_sphere/sculpt_bust_blank
-- extrude_sketch: 2D profile+holes+corner_fillet_radius (xy|xz|yz); linear_pattern/circular_pattern/mirror_part; fillet_edges/chamfer_edges/shell_part
+- extrude_sketch, define_datum, loft_profiles, sweep_profile, modify_body_shape; linear/circular_pattern, mirror_part, fillet/chamfer_edges, shell_part
 2. DAG & ASSEMBLY:
 - 1st add_feature_primitive=base; next=auto csg_union; cut_hole/cut_helical_groove=auto csg_difference.
 - CRUD: manage_feature(delete|suppress|unsuppress), update_part, clone_part, manage_joint, clear_scene.
@@ -186,7 +186,7 @@ MCP-CAD Guide (docs/AGENT_GUIDE.md, SKILL.md): DO NOT read crates/ — contracts
 - Physics gravity=[0,0,-9.81] m/s^2; FEA defaults to standard TET10 (part_id or part_ids+tied_contacts).
 - capture_viewport/get_fea_heatmap_image: 6 views+iso, camera_orbit, multiview_2x2, clip_plane, show_annotations; open_preview_window(--stl).
 - Cycle: get_scene_summary -> set_requirements(auto_check:true) -> batch_cad_operations(as/$ref/vars/response_mode/post_check) -> validate_mesh -> query_part_geometry -> run_fea_analysis -> save_project.
-- Edit bumps revision (FEA STALE); run_physics_simulation/bake_coupled_simulation run full duration; errors: isError=true JSON.";
+- Edit bumps revision (FEA STALE); run_physics_simulation/bake_coupled_simulation run full duration; isError=true.";
 
 /// Dispatches an MCP request and returns the optional JSON-RPC response.
 pub async fn handle_request(req: JsonRpcRequest, state: &SharedState) -> Option<JsonRpcResponse> {

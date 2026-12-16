@@ -20,6 +20,7 @@ pub mod sculpt;
 pub mod sculpt_dyntopo;
 pub mod remesh;
 pub mod sketch;
+pub mod loft_sweep;
 pub mod pattern;
 pub mod finishing;
 
@@ -68,11 +69,21 @@ pub use remesh::{
     voxel_remesh_mesh, MeshBvh, SurfaceHit,
 };
 pub use sketch::{
-    create_extrude_sketch, create_extrude_sketch_with_settings, signed_area_2d, SketchPlane,
+    create_extrude_sketch, create_extrude_sketch_resolved, create_extrude_sketch_with_settings,
+    resolve_single_face_on_mesh, signed_area_2d, DatumAxis, DatumPlane, ExtrudeSketchParams,
+    PrincipalPlane, ResolvedSketchPlane, SketchBooleanOp, SketchPlane, SketchSegment, VertexFillet,
 };
 pub use pattern::{
     apply_circular_pattern_to_mesh, apply_linear_pattern_to_mesh,
     combine_meshes_disjoint_or_union, mirror_mesh_across_plane, normalize_dir3,
     rotate_point_and_dir_around_axis,
 };
-pub use finishing::{chamfer_mesh_edges, fillet_mesh_edges, shell_mesh_part};
+pub use finishing::{
+    add_rib_to_mesh, chamfer_mesh_edges, draft_mesh_faces, fillet_mesh_edges,
+    fillet_mesh_edges_advanced, shell_mesh_part, split_mesh_by_plane, FilletRadiusProfile,
+    SplitKeepMode,
+};
+pub use loft_sweep::{
+    create_loft_mesh, create_sweep_mesh, create_thicken_surface_mesh, LoftInterpolation,
+    LoftParams, LoftSection, SeamAlignment, SweepOrientation, SweepParams, SweepPath,
+};

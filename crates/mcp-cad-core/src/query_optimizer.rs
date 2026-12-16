@@ -422,14 +422,28 @@ fn estimate_primitive_aabb(op: &FeatureOp) -> Option<BoundingBox> {
         }
         FeatureOp::ExtrudeSketch {
             profile,
+            segments,
             depth,
             plane,
             centered,
             position,
             rotation_deg,
+            operation,
+            draft_angle_deg,
             ..
         } => {
-            if profile.is_empty() || !depth.is_finite() || *depth <= 0.0 {
+            if profile.is_empty()
+                || !segments.is_empty()
+                || !depth.is_finite()
+                || *depth <= 0.0
+                || *operation != crate::sketch::SketchBooleanOp::Add
+                || draft_angle_deg.abs() > 1e-9
+                || matches!(
+                    plane,
+                    crate::sketch::SketchPlane::DatumRef { .. }
+                        | crate::sketch::SketchPlane::FaceRef { .. }
+                )
+            {
                 return None;
             }
             let (mut min_u, mut max_u) = (f64::INFINITY, f64::NEG_INFINITY);
@@ -927,6 +941,7 @@ pub fn estimate_dag_cost(
             }
             FeatureOp::ExtrudeSketch {
                 profile,
+                segments,
                 holes,
                 corner_fillet_radius,
                 ..
@@ -937,7 +952,7 @@ pub fn estimate_dag_cost(
                 } else {
                     0
                 };
-                let boundary_pts = (profile.len() + fillet_pts + hole_pts).max(3);
+                let boundary_pts = (profile.len() + segments.len() * 8 + fillet_pts + hole_pts).max(3);
                 let prim_tris = boundary_pts * 4;
                 if current_tris == 0 {
                     current_tris = prim_tris;
@@ -1031,6 +1046,54 @@ pub fn estimate_dag_cost(
                 sliver_risk += 5.0;
                 op_desc = format!("ShellPart(open={}, tris={current_tris})", open_faces.len());
             }
+            FeatureOp::Loft { params, .. } => {
+                let est = params.sections.len().saturating_mul(160).max(120);
+                bsp_depth += usize::from(current_tris > 0);
+                full_mesh_passes += 2;
+                current_tris = (current_tris + est).min(200_000);
+                node_cost_ms = 1.8 + (est as f64) * 0.002;
+                sliver_risk += 3.0;
+                op_desc = format!("Loft(sections={}, tris={current_tris})", params.sections.len());
+            }
+            FeatureOp::Sweep { params, .. } => {
+                let est = params.path_segments.saturating_mul(24).max(160);
+                bsp_depth += usize::from(current_tris > 0);
+                full_mesh_passes += 2;
+                current_tris = (current_tris + est).min(200_000);
+                node_cost_ms = 1.6 + (est as f64) * 0.002;
+                sliver_risk += 3.0;
+                op_desc = format!("Sweep(segs={}, tris={current_tris})", params.path_segments);
+            }
+            FeatureOp::ThickenSurface { points_grid, .. } => {
+                let rows = points_grid.len();
+                let cols = points_grid.first().map(|r| r.len()).unwrap_or(0);
+                let est = (rows * cols * 4).max(48);
+                bsp_depth += usize::from(current_tris > 0);
+                full_mesh_passes += 2;
+                current_tris = (current_tris + est).min(200_000);
+                node_cost_ms = 1.2 + (est as f64) * 0.002;
+                sliver_risk += 2.0;
+                op_desc = format!("ThickenSurface({rows}x{cols}, tris={current_tris})");
+            }
+            FeatureOp::DraftFaces { face_selectors, .. } => {
+                full_mesh_passes += 1;
+                node_cost_ms = 0.8 + (current_tris as f64) * 0.0012;
+                op_desc = format!("DraftFaces(faces={})", face_selectors.len());
+            }
+            FeatureOp::AddRib { .. } => {
+                bsp_depth += 1;
+                full_mesh_passes += 2;
+                current_tris = (current_tris + 48).min(200_000);
+                node_cost_ms = 1.4 + (current_tris as f64) * 0.0015;
+                sliver_risk += 3.0;
+                op_desc = format!("AddRib(tris={current_tris})");
+            }
+            FeatureOp::SplitBody { .. } => {
+                bsp_depth += 1;
+                full_mesh_passes += 2;
+                node_cost_ms = 1.3 + (current_tris as f64) * 0.0015;
+                op_desc = format!("SplitBody(tris={current_tris})");
+            }
         }
 
         total_time_ms += node_cost_ms;
@@ -1106,7 +1169,13 @@ fn apply_rule_r2_aabb_dead_op_culling(
                 | FeatureOp::Mirror { .. }
                 | FeatureOp::FilletEdges { .. }
                 | FeatureOp::ChamferEdges { .. }
-                | FeatureOp::ShellPart { .. } => {
+                | FeatureOp::ShellPart { .. }
+                | FeatureOp::Loft { .. }
+                | FeatureOp::Sweep { .. }
+                | FeatureOp::ThickenSurface { .. }
+                | FeatureOp::DraftFaces { .. }
+                | FeatureOp::AddRib { .. }
+                | FeatureOp::SplitBody { .. } => {
                     base_aabb = None;
                     seen_holes.clear();
                 }
@@ -1285,13 +1354,35 @@ fn apply_rule_r1_transform_fusion(
                         | FeatureOp::AddSphere { position, .. }
                         | FeatureOp::AddCone { position, .. }
                         | FeatureOp::AddSpurGear { position, .. }
-                        | FeatureOp::AddRevolve { position, .. }
                         | FeatureOp::AddWheelRim { position, .. }
                         | FeatureOp::AddHelix { position, .. }
                         | FeatureOp::AddSculptClaySphere { position, .. }
                         | FeatureOp::AddSculptBustBlank { position, .. }
-                        | FeatureOp::AddCurveTube { position, .. }
-                        | FeatureOp::ExtrudeSketch { position, .. } => {
+                        | FeatureOp::AddCurveTube { position, .. } => {
+                            let p = position.unwrap_or([0.0, 0.0, 0.0]);
+                            *position = Some([p[0] + t2[0], p[1] + t2[1], p[2] + t2[2]]);
+                            true
+                        }
+                        FeatureOp::AddRevolve {
+                            position,
+                            operation,
+                            ..
+                        } if *operation == crate::sketch::SketchBooleanOp::Add => {
+                            let p = position.unwrap_or([0.0, 0.0, 0.0]);
+                            *position = Some([p[0] + t2[0], p[1] + t2[1], p[2] + t2[2]]);
+                            true
+                        }
+                        FeatureOp::ExtrudeSketch {
+                            position,
+                            plane,
+                            operation,
+                            ..
+                        } if *operation == crate::sketch::SketchBooleanOp::Add
+                            && !matches!(
+                                plane,
+                                crate::sketch::SketchPlane::FaceRef { .. }
+                                    | crate::sketch::SketchPlane::DatumRef { .. }
+                            ) => {
                             let p = position.unwrap_or([0.0, 0.0, 0.0]);
                             *position = Some([p[0] + t2[0], p[1] + t2[1], p[2] + t2[2]]);
                             true
@@ -1379,6 +1470,12 @@ fn apply_rule_r3_demorgan_csg_batch(
                 | FeatureOp::FilletEdges { .. }
                 | FeatureOp::ChamferEdges { .. }
                 | FeatureOp::ShellPart { .. }
+                | FeatureOp::Loft { .. }
+                | FeatureOp::Sweep { .. }
+                | FeatureOp::ThickenSurface { .. }
+                | FeatureOp::DraftFaces { .. }
+                | FeatureOp::AddRib { .. }
+                | FeatureOp::SplitBody { .. }
         );
         if is_barrier {
             if !current_segment.is_empty() {
@@ -1453,6 +1550,12 @@ fn apply_rule_r3_demorgan_csg_batch(
                                 | FeatureOp::FilletEdges { .. }
                                 | FeatureOp::ChamferEdges { .. }
                                 | FeatureOp::ShellPart { .. }
+                                | FeatureOp::Loft { .. }
+                                | FeatureOp::Sweep { .. }
+                                | FeatureOp::ThickenSurface { .. }
+                                | FeatureOp::DraftFaces { .. }
+                                | FeatureOp::AddRib { .. }
+                                | FeatureOp::SplitBody { .. }
                         )
                 });
                 if has_intervening_barrier {
@@ -1618,6 +1721,12 @@ fn apply_rule_r4_coaxial_revolve_reduction(
                 | FeatureOp::FilletEdges { .. }
                 | FeatureOp::ChamferEdges { .. }
                 | FeatureOp::ShellPart { .. }
+                | FeatureOp::Loft { .. }
+                | FeatureOp::Sweep { .. }
+                | FeatureOp::ThickenSurface { .. }
+                | FeatureOp::DraftFaces { .. }
+                | FeatureOp::AddRib { .. }
+                | FeatureOp::SplitBody { .. }
         ) {
             break;
         }
@@ -1689,6 +1798,7 @@ fn apply_rule_r4_coaxial_revolve_reduction(
         segments: cyl_segments,
         position: cyl_pos,
         rotation_deg: cyl_rot,
+        operation: crate::sketch::SketchBooleanOp::Add,
     };
 
     let mut out = Vec::with_capacity(nodes.len() - 1);
@@ -1802,6 +1912,12 @@ fn check_rule_r5_prism_thread_fusion(
                 | FeatureOp::FilletEdges { .. }
                 | FeatureOp::ChamferEdges { .. }
                 | FeatureOp::ShellPart { .. }
+                | FeatureOp::Loft { .. }
+                | FeatureOp::Sweep { .. }
+                | FeatureOp::ThickenSurface { .. }
+                | FeatureOp::DraftFaces { .. }
+                | FeatureOp::AddRib { .. }
+                | FeatureOp::SplitBody { .. }
         ) {
             break;
         }
@@ -2598,6 +2714,7 @@ mod tests {
                 segments: 12,
                 position: None,
                 rotation_deg: None,
+                operation: crate::sketch::SketchBooleanOp::Add,
             },
             Some("Revolve 12".into()),
         );
@@ -2609,6 +2726,7 @@ mod tests {
                 segments: 48,
                 position: None,
                 rotation_deg: None,
+                operation: crate::sketch::SketchBooleanOp::Add,
             },
             Some("Revolve 48".into()),
         );
@@ -2629,6 +2747,7 @@ mod tests {
                 segments: 0,
                 position: None,
                 rotation_deg: None,
+                operation: crate::sketch::SketchBooleanOp::Add,
             },
             Some("Revolve 90 deg".into()),
         );
@@ -2640,6 +2759,7 @@ mod tests {
                 segments: 0,
                 position: None,
                 rotation_deg: None,
+                operation: crate::sketch::SketchBooleanOp::Add,
             },
             Some("Revolve 360 deg".into()),
         );
@@ -2768,6 +2888,7 @@ mod tests {
                 segments: 24,
                 position: None,
                 rotation_deg: rot_x90,
+                operation: crate::sketch::SketchBooleanOp::Add,
             },
         ];
 

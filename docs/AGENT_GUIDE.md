@@ -1,6 +1,6 @@
 # Руководство для ИИ-агента по работе с MCP-CAD (`AGENT_GUIDE`)
 
-Руководство определяет правила параметрического 3D-моделирования, скульптинга, топологической верификации, сборки и расчётов (МКЭ и динамики) для **65 инструментов** MCP-CAD Engine. Схемы: [`docs/MCP_API_REFERENCE.md`](MCP_API_REFERENCE.md) (`--dump-api-docs`), единицы: [`docs/UNITS.md`](UNITS.md).
+Руководство определяет правила параметрического 3D-моделирования, скульптинга, топологической верификации, сборки и расчётов (МКЭ и динамики) для **69 инструментов** MCP-CAD Engine. Схемы: [`docs/MCP_API_REFERENCE.md`](MCP_API_REFERENCE.md) (`--dump-api-docs`), единицы: [`docs/UNITS.md`](UNITS.md).
 
 > **ДИРЕКТИВА АГЕНТУ**: **НЕ ЧИТАЙТЕ `crates/**/*.rs`!** Все системы координат, привязки примитивов, семантика DAG и контракты инструментов зафиксированы здесь и в [`SKILL.md`](../SKILL.md).
 
@@ -35,7 +35,7 @@
 3. **Контекст и ТЗ**: начинайте с `get_scene_summary`; задавайте ограничения (`set_requirements` с `auto_check: true`), используйте `batch_cad_operations` (поддерживает `as`, `$alias.field`/`$prev`/`$g.faces[role=top].name`, `vars`, `response_mode: "summary"|"last_only"`, `post_check`) и `apply_recipe` (`flanged_bushing|stepped_shaft|gear_transmission|coil_spring`).
 4. **МКЭ (`run_fea_analysis`) и `STALE`**: после `boolean_*`/`cut_*`/`fillet_edges`/`sculpt_stroke` вызывайте `validate_mesh` (`status == "PASS"`). По умолчанию `run_fea_analysis` использует **`accuracy_mode: "standard"`** и **`element_order: 2` (`TET10`)** (`order=1` даёт предупреждение `TET4_SHEAR_LOCKING_RISK`). Поддерживаются сборки `part_ids` + `tied_contacts` и грани из `query_part_geometry`. Изменение модели/материала ставит `STALE`; `tessellate_part` сохраняет актуальность МКЭ.
 5. **Симуляции**: никогда не шагайте в цикле по 1 шагу — задавайте полную длительность (`duration_seconds` / `duration_s`). В `bake_coupled_simulation` используйте `"accuracy_level": "standard"`, `"wait_timeout_ms": 30000` (не отменяйте при `frames_cached: 1, step_count: 0`).
-6. **Профили и ошибки**: `--tool-profile <full|engineering|cad_basic>` (`65` / `62` / `36` инструментов). Ошибка (`isError: true`) возвращает JSON `{code, param, hint, retryable, details}`.
+6. **Профили и ошибки**: `--tool-profile <full|engineering|cad_basic>` (`69` / `66` / `40` инструментов). Ошибка (`isError: true`) возвращает JSON `{code, param, hint, retryable, details}`.
 
 ## 3. Типовой цикл: «Построить → Проверить → Посчитать → Итерация»
 1. `get_scene_summary` → `create_part` → `set_requirements(auto_check:true)`.
