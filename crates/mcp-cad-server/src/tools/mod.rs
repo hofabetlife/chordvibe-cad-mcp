@@ -1,6 +1,7 @@
 //! MCP tool registry, JSON schemas, and execution dispatcher.
 
 pub mod assembly;
+pub mod batch;
 pub mod cad;
 pub mod coupled_sim;
 pub mod export_ops;
@@ -1632,7 +1633,7 @@ fn build_all_tools() -> Vec<ToolDefinition> {
         // 26. batch_cad_operations
         ToolDefinition {
             name: "batch_cad_operations".to_string(),
-            description: "Executes a sequence of MCP CAD operations atomically in a single transaction; if any step fails, rolls back the scene state. Units: each sub-operation uses the session length_unit ('mm' by default, or 'm') and standard physical units (N, MPa, GPa, kg, deg). Example: {\"operations\": [{\"tool\": \"create_part\", \"params\": {\"part_id\": \"p1\", \"name\": \"Pin\", \"material\": \"steel_structural_aisi1020\"}}, {\"tool\": \"add_feature_primitive\", \"params\": {\"part_id\": \"p1\", \"primitive_type\": \"cylinder\", \"params\": {\"radius\": 5.0, \"height\": 40.0}}}]}. Common errors: INVALID_ARGUMENT (nested batch_cad_operations or failure in step i). Next step: call 'validate_mesh' and 'get_scene_summary' to inspect the resulting assembly.".to_string(),
+            description: "Executes a pipeline of MCP CAD operations atomically (rolls back on error). Supports step aliases ('as'), '$alias.field' / '$prev.field' / '$0.field' / '$alias.faces[role=top].name' / '${alias.id}_v2' refs, 'vars', 'response_mode' ('full'|'summary'|'last_only'), and 'post_check' (validate_mesh, query_geometry, check_requirements, scene_summary, capture_viewport). Example: {\"vars\":{\"w\":100},\"operations\":[{\"as\":\"p\",\"tool\":\"create_part\",\"params\":{\"part_id\":\"b1\",\"name\":\"B\",\"material\":\"aluminum_6061_t6\"}},{\"tool\":\"add_feature_primitive\",\"params\":{\"part_id\":\"$p.part_id\",\"primitive_type\":\"box\",\"width\":\"$w\",\"height\":20,\"depth\":20}}],\"response_mode\":\"summary\",\"post_check\":{\"validate_mesh\":true}}.".to_string(),
             input_schema: json!({
                 "type": "object",
                 "properties": {
@@ -1643,16 +1644,41 @@ fn build_all_tools() -> Vec<ToolDefinition> {
                             "properties": {
                                 "tool": {
                                     "type": "string",
-                                    "description": "Name of the MCP tool to execute"
+                                    "description": "MCP tool name"
                                 },
                                 "params": {
                                     "type": "object",
-                                    "description": "Parameters payload passed to the tool"
+                                    "description": "Tool arguments (supports $ref and ${...} substitution)"
+                                },
+                                "as": {
+                                    "type": "string",
+                                    "description": "Bind step result as $<alias> for later steps"
                                 }
                             },
                             "required": ["tool", "params"]
                         },
-                        "description": "List of MCP CAD tool operations to execute sequentially"
+                        "description": "Sequential pipeline operations"
+                    },
+                    "vars": {
+                        "type": "object",
+                        "description": "Initial variables ($vars.<k> or $<k>)"
+                    },
+                    "response_mode": {
+                        "type": "string",
+                        "enum": ["full", "summary", "last_only"],
+                        "description": "Output verbosity (default 'full')"
+                    },
+                    "post_check": {
+                        "type": "object",
+                        "properties": {
+                            "part_ids": { "type": "array", "items": { "type": "string" } },
+                            "validate_mesh": { "type": "boolean" },
+                            "query_geometry": { "type": ["boolean", "object"] },
+                            "check_requirements": { "type": "boolean" },
+                            "scene_summary": { "type": "boolean" },
+                            "capture_viewport": { "type": ["boolean", "object"] }
+                        },
+                        "description": "Auto-inspect/render touched parts after operations"
                     }
                 },
                 "required": ["operations"]
@@ -3291,10 +3317,7 @@ pub fn dispatch_tool(
             let res = cad::define_material(args, state)?;
             ToolCallResult::json(&res).map_err(ServerError::Json)
         }
-        "batch_cad_operations" => {
-            let res = cad::batch_cad_operations(args, state)?;
-            ToolCallResult::json(&res).map_err(ServerError::Json)
-        }
+        "batch_cad_operations" => batch::batch_cad_operations_tool(args, state),
         "validate_mesh" => {
             let res = cad::validate_mesh_tool(args, state)?;
             ToolCallResult::json(&res).map_err(ServerError::Json)

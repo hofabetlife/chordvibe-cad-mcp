@@ -5444,68 +5444,9 @@ pub fn define_material(args: &Value, state: &mut EngineState) -> Result<Value, S
     }))
 }
 
-/// 26. `batch_cad_operations`: Sequentially executes a batch of MCP CAD operations.
+/// 26. `batch_cad_operations`: Sequentially executes a pipeline of MCP CAD operations with `$ref` bindings.
 pub fn batch_cad_operations(args: &Value, state: &mut EngineState) -> Result<Value, ServerError> {
-    let operations = args
-        .get("operations")
-        .and_then(|v| v.as_array())
-        .ok_or_else(|| ServerError::InvalidArgument("Missing required array 'operations'".to_string()))?;
-
-    let prev_snapshot = state.capture_snapshot();
-
-    let mut results = Vec::with_capacity(operations.len());
-
-    for (idx, op) in operations.iter().enumerate() {
-        let tool_name = match op.get("tool").or_else(|| op.get("name")).and_then(|v| v.as_str()) {
-            Some(name) => name,
-            None => {
-                state.restore_snapshot(prev_snapshot);
-                return Err(ServerError::InvalidArgument(format!("Operation at index {idx} missing 'tool' field")));
-            }
-        };
-
-        if tool_name == "batch_cad_operations" {
-            state.restore_snapshot(prev_snapshot);
-            return Err(ServerError::InvalidParameter(format!(
-                "Nested 'batch_cad_operations' is not permitted (at index {idx})"
-            )));
-        }
-
-        let empty_params = json!({});
-        let params = op
-            .get("params")
-            .or_else(|| op.get("args"))
-            .unwrap_or(&empty_params);
-
-        match super::dispatch_tool(tool_name, params, state) {
-            Ok(call_result) => {
-                let val = if let Some(crate::protocol::ToolContent::Text { text }) = call_result.content.first() {
-                    serde_json::from_str::<Value>(text).unwrap_or_else(|_| json!(text))
-                } else {
-                    serde_json::to_value(&call_result).unwrap_or(json!({}))
-                };
-                results.push(val);
-            }
-            Err(err) => {
-                state.restore_snapshot(prev_snapshot);
-                return Err(ServerError::InvalidArgument(format!(
-                    "Batch operation at index {idx} ('{tool_name}') failed: {err}"
-                )));
-            }
-        }
-    }
-
-    let unit = state.length_unit;
-
-    let mut resp = json!({
-        "success": true,
-        "count": operations.len(),
-        "completed_steps": operations.len(),
-        "results": results,
-        "length_unit": unit.as_str(),
-        "units": unit.units_metadata(),
-    });
-    super::requirements::attach_auto_check_if_enabled(state, None, &mut resp);
+    let (resp, _) = super::batch::execute_batch_with_images(args, state)?;
     Ok(resp)
 }
 

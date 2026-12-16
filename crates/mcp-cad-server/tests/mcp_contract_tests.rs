@@ -2541,6 +2541,177 @@ async fn test_mcp_batch_cad_operations() {
 }
 
 #[tokio::test]
+async fn test_mcp_batch_pipeline_refs_response_modes_and_post_check() {
+    let state = EngineState::new()
+        .expect("EngineState initialization failed")
+        .into_shared();
+
+    // 1. Pipeline with `vars`, `as`, `$ref` (`$p.part_id`, `$g.faces[role=...].face_id`,
+    //    `$prev.feature_id`, `${...}`), `response_mode: "summary"`, and `post_check`
+    //    (validate_mesh + query_geometry + capture_viewport).
+    let resp = rpc_call(&state, json!({
+        "jsonrpc": "2.0",
+        "id": 860,
+        "method": "tools/call",
+        "params": {
+            "name": "batch_cad_operations",
+            "arguments": {
+                "vars": {
+                    "box_w": 60.0,
+                    "box_h": 20.0,
+                    "box_d": 20.0,
+                    "hole_r": 4.0
+                },
+                "operations": [
+                    {
+                        "as": "p",
+                        "tool": "create_part",
+                        "params": {
+                            "part_id": "pipe_bracket",
+                            "name": "Pipeline Bracket",
+                            "material": "aluminum_6061_t6"
+                        }
+                    },
+                    {
+                        "tool": "add_feature_primitive",
+                        "params": {
+                            "part_id": "$p.part_id",
+                            "primitive_type": "box",
+                            "width": "$box_w",
+                            "height": "$vars.box_h",
+                            "depth": "$box_d"
+                        }
+                    },
+                    {
+                        "as": "hole",
+                        "tool": "cut_hole",
+                        "params": {
+                            "part_id": "$p.part_id",
+                            "position": [0.0, 0.0, 0.0],
+                            "normal": [0.0, 0.0, 1.0],
+                            "radius": "$hole_r",
+                            "through": true
+                        }
+                    },
+                    {
+                        "as": "g",
+                        "tool": "query_part_geometry",
+                        "params": {
+                            "part_id": "$0.part_id"
+                        }
+                    },
+                    {
+                        "tool": "update_part",
+                        "params": {
+                            "part_id": "$p.part_id",
+                            "name": "${p.part_id}_${hole.feature_id}"
+                        }
+                    }
+                ],
+                "response_mode": "summary",
+                "post_check": {
+                    "validate_mesh": true,
+                    "query_geometry": { "where": { "kind": "plane" } },
+                    "scene_summary": true,
+                    "capture_viewport": true
+                }
+            }
+        }
+    })).await;
+
+    assert!(resp["error"].is_null(), "unexpected JSON-RPC error: {resp}");
+    assert_ne!(resp["result"]["isError"], json!(true), "unexpected tool error: {resp}");
+
+    let content = resp["result"]["content"].as_array().unwrap();
+    assert_eq!(content.len(), 2, "expected text payload + attached PNG image");
+    assert_eq!(content[1]["type"], "image");
+    assert_eq!(content[1]["mimeType"], "image/png");
+    assert!(!content[1]["data"].as_str().unwrap().is_empty());
+
+    let payload: Value = serde_json::from_str(content[0]["text"].as_str().unwrap()).unwrap();
+    assert_eq!(payload["success"], true);
+    assert_eq!(payload["response_mode"], "summary");
+    assert_eq!(payload["count"], 5);
+    let results = payload["results"].as_array().unwrap();
+    assert_eq!(results.len(), 5);
+    assert_eq!(results[0]["as"], "p");
+    assert_eq!(results[3]["as"], "g");
+    assert!(results[3]["detected_planar_faces"].is_null(), "summary mode strips heavy geometry blobs");
+    assert!(results[4]["name"].as_str().unwrap().starts_with("pipe_bracket_"));
+
+    let pc = &payload["post_check"];
+    assert_eq!(pc["validation"]["pipe_bracket"]["status"], "PASS");
+    assert!(pc["geometry"]["pipe_bracket"]["faces"].as_array().unwrap().len() >= 2);
+    assert!(pc["scene_summary"]["parts_count"].as_u64().unwrap() >= 1);
+    assert_eq!(pc["viewport"]["image_attached"], true);
+    assert!(pc["viewport"]["image_base64"].is_null(), "base64 must not be duplicated in JSON text");
+
+    // 2. Test `response_mode: "last_only"` and `$g.faces[role=top].face_id` / `$prev` resolution
+    let resp2 = rpc_call(&state, json!({
+        "jsonrpc": "2.0",
+        "id": 861,
+        "method": "tools/call",
+        "params": {
+            "name": "batch_cad_operations",
+            "arguments": {
+                "operations": [
+                    {
+                        "as": "geom",
+                        "tool": "query_part_geometry",
+                        "params": { "part_id": "pipe_bracket" }
+                    },
+                    {
+                        "tool": "run_fea_analysis",
+                        "params": {
+                            "part_id": "pipe_bracket",
+                            "accuracy_mode": "fast",
+                            "element_order": 1,
+                            "fixed": [{ "face": "$prev.faces[role=left].name" }],
+                            "loads": [{ "face": "$geom.faces[role=right].name", "force": [0.0, 0.0, -100.0] }]
+                        }
+                    }
+                ],
+                "response_mode": "last_only"
+            }
+        }
+    })).await;
+    assert_ne!(resp2["result"]["isError"], json!(true), "FEA pipeline failed: {resp2}");
+    let p2: Value = serde_json::from_str(resp2["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+    assert_eq!(p2["response_mode"], "last_only");
+    assert!(p2.get("results").is_none());
+    assert!(p2["last_result"]["safety_factor"].as_f64().is_some());
+
+    // 3. Broken `$ref` triggers full rollback
+    let resp3 = rpc_call(&state, json!({
+        "jsonrpc": "2.0",
+        "id": 862,
+        "method": "tools/call",
+        "params": {
+            "name": "batch_cad_operations",
+            "arguments": {
+                "operations": [
+                    {
+                        "tool": "create_part",
+                        "params": {
+                            "part_id": "should_rollback",
+                            "name": "Rollback",
+                            "material": "aluminum_6061_t6"
+                        }
+                    },
+                    {
+                        "tool": "query_part_geometry",
+                        "params": { "part_id": "$missing_alias.part_id" }
+                    }
+                ]
+            }
+        }
+    })).await;
+    let err_msg = assert_tool_error(&resp3);
+    assert!(err_msg.contains("reference error"));
+    assert!(!state.read().parts.contains_key("should_rollback"));
+}
+
+#[tokio::test]
 async fn test_mcp_validate_mesh_and_debug_viewport_modes() {
     let state = EngineState::new()
         .expect("EngineState initialization failed")

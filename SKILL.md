@@ -78,13 +78,16 @@ description: >-
 ### A. Parametric Part, Sketching, Finishing & Static FEA
 Flow: `get_scene_summary` → `batch_cad_operations` (or `extrude_sketch` + `linear_pattern` / `circular_pattern` / `fillet_edges` / `chamfer_edges` / `shell_part`) → `validate_mesh` → `query_part_geometry` → `run_fea_analysis` → `check_requirements` → (on `FAIL`: `modify_feature` / `manage_feature` / `update_part` → repeat) → `get_fea_heatmap_image` → `export_step` / `export_3mf` / `export_stl` / `save_project`.
 
-1. **Atomic create + requirements + geometry (`batch_cad_operations`)** (no nested batches; rolls back fully on error):
+1. **Atomic pipeline with `$ref`, `vars`, `response_mode`, and `post_check` (`batch_cad_operations`)** (no nested batches; rolls back fully on error):
+   - Bind step outputs with `"as": "alias"` and reference them via `$alias.field`, `$prev.field`, `$0.field`, `$vars.k` / `$k`, array filters `$g.faces[role=left].name` (or `.id`), wildcard projections `$g.faces[kind=plane]*.name`, or string interpolation `"${p.part_id}_v2"`.
+   - Use `"response_mode": "summary" | "last_only"` to shrink reply size, and `"post_check": { "validate_mesh": true, "query_geometry": true, "check_requirements": true, "scene_summary": true, "capture_viewport": true }` to verify and render in the same call.
 ```json
 {
+  "vars": { "w": 100.0, "hole_r": 5.0 },
   "operations": [
-    { "tool": "create_part", "params": { "part_id": "bracket", "name": "Support Bracket", "material": "aluminum_6061_t6" } },
+    { "as": "p", "tool": "create_part", "params": { "part_id": "bracket", "name": "Support Bracket", "material": "aluminum_6061_t6" } },
     { "tool": "set_requirements", "params": {
-        "part_id": "bracket", "auto_check": true,
+        "part_id": "$p.part_id", "auto_check": true,
         "requirements": [
           { "id": "req_bbox", "type": "bbox_max", "dims": [120.0, 40.0, 30.0] },
           { "id": "req_mass", "type": "mass_max", "kg": 0.35 },
@@ -92,9 +95,11 @@ Flow: `get_scene_summary` → `batch_cad_operations` (or `extrude_sketch` + `lin
           { "id": "req_fos",  "type": "min_safety_factor", "value": 2.0, "fea_case": "tip_load" }
         ]
     }},
-    { "tool": "add_feature_primitive", "params": { "part_id": "bracket", "primitive_type": "box", "params": { "width": 100.0, "height": 20.0, "depth": 20.0 } } },
-    { "tool": "cut_hole", "params": { "part_id": "bracket", "position": [30.0, 0.0, 0.0], "normal": [0.0, 0.0, 1.0], "radius": 5.0, "through": true } }
-  ]
+    { "tool": "add_feature_primitive", "params": { "part_id": "$p.part_id", "primitive_type": "box", "params": { "width": "$w", "height": 20.0, "depth": 20.0 } } },
+    { "tool": "cut_hole", "params": { "part_id": "$p.part_id", "position": [30.0, 0.0, 0.0], "normal": [0.0, 0.0, 1.0], "radius": "$hole_r", "through": true } }
+  ],
+  "response_mode": "summary",
+  "post_check": { "validate_mesh": true, "query_geometry": { "where": { "kind": "plane" } } }
 }
 ```
 

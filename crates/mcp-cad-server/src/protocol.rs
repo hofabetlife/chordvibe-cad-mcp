@@ -185,7 +185,7 @@ MCP-CAD Guide (docs/AGENT_GUIDE.md, SKILL.md): DO NOT read crates/ — contracts
 - length_unit='mm' (N, N*m, MPa, GPa, kg, deg; export_stl/import_stl default stl_unit='mm'; STEP/3MF='mm').
 - Physics gravity=[0,0,-9.81] m/s^2; FEA defaults to standard TET10 (part_id or part_ids+tied_contacts).
 - capture_viewport/get_fea_heatmap_image: 6 views+iso, camera_orbit, multiview_2x2, clip_plane, show_annotations; open_preview_window(--stl).
-- Cycle: get_scene_summary -> set_requirements(auto_check:true) -> batch_cad_operations -> validate_mesh -> query_part_geometry -> run_fea_analysis -> save_project.
+- Cycle: get_scene_summary -> set_requirements(auto_check:true) -> batch_cad_operations(as/$ref/vars/response_mode/post_check) -> validate_mesh -> query_part_geometry -> run_fea_analysis -> save_project.
 - Edit bumps revision (FEA STALE); run_physics_simulation/bake_coupled_simulation run full duration; errors: isError=true JSON.";
 
 /// Dispatches an MCP request and returns the optional JSON-RPC response.
