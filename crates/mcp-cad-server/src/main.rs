@@ -304,7 +304,17 @@ fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
                                 if out.is_empty() { None } else { Some(out) }
                             });
 
-                        if let Some(colored) = colored_opt {
+                        let anim_sidecar = stl_path.with_extension("anim.json");
+                        if let Some((anim_frames, fps)) =
+                            load_preview_animation_frames(&mesh, &anim_sidecar)
+                        {
+                            app.scene.mesh = Some(anim_frames[0].clone());
+                            app.playback.set_animation(anim_frames, fps);
+                            tracing::info!(
+                                "Loaded startup preview animation sidecar: {:?}",
+                                anim_sidecar
+                            );
+                        } else if let Some(colored) = colored_opt {
                             app.scene.colored_meshes = Some(colored);
                         } else {
                             app.scene.mesh = Some(mesh);
@@ -342,4 +352,118 @@ fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     }
 
     Ok(())
+}
+
+fn transform_pos_quat(pos: [f64; 3], offset: [f64; 3], quat: [f64; 4]) -> [f64; 3] {
+    let (qx, qy, qz, qw) = (quat[0], quat[1], quat[2], quat[3]);
+    let rx = qy * pos[2] - qz * pos[1] + qw * pos[0];
+    let ry = qz * pos[0] - qx * pos[2] + qw * pos[1];
+    let rz = qx * pos[1] - qy * pos[0] + qw * pos[2];
+
+    let cx = qy * rz - qz * ry;
+    let cy = qz * rx - qx * rz;
+    let cz = qx * ry - qy * rx;
+
+    [
+        pos[0] + 2.0 * cx + offset[0],
+        pos[1] + 2.0 * cy + offset[1],
+        pos[2] + 2.0 * cz + offset[2],
+    ]
+}
+
+fn rotate_norm_quat(norm: [f64; 3], quat: [f64; 4]) -> [f64; 3] {
+    let (qx, qy, qz, qw) = (quat[0], quat[1], quat[2], quat[3]);
+    let rx = qy * norm[2] - qz * norm[1] + qw * norm[0];
+    let ry = qz * norm[0] - qx * norm[2] + qw * norm[1];
+    let rz = qx * norm[1] - qy * norm[0] + qw * norm[2];
+
+    let cx = qy * rz - qz * ry;
+    let cy = qz * rx - qx * rz;
+    let cz = qx * ry - qy * rx;
+
+    [norm[0] + 2.0 * cx, norm[1] + 2.0 * cy, norm[2] + 2.0 * cz]
+}
+
+fn load_preview_animation_frames(
+    base_mesh: &mcp_cad_core::topology::TriangleMesh,
+    anim_sidecar: &std::path::Path,
+) -> Option<(Vec<mcp_cad_core::topology::TriangleMesh>, f32)> {
+    let raw = std::fs::read_to_string(anim_sidecar).ok()?;
+    let val: serde_json::Value = serde_json::from_str(&raw).ok()?;
+    let fps = val.get("fps").and_then(|v| v.as_f64()).unwrap_or(30.0) as f32;
+    let parts_arr = val.get("parts")?.as_array()?;
+    let frames_arr = val.get("frames")?.as_array()?;
+    if parts_arr.is_empty() || frames_arr.len() < 2 {
+        return None;
+    }
+
+    let mut sub_meshes: Vec<mcp_cad_core::topology::TriangleMesh> =
+        Vec::with_capacity(parts_arr.len());
+    let mut tri_cursor = 0usize;
+    for p in parts_arr {
+        let tris_count = p.get("tris")?.as_u64()? as usize;
+        let end = tri_cursor.saturating_add(tris_count);
+        if end > base_mesh.indices.len() {
+            return None;
+        }
+        let mut sub_verts = Vec::with_capacity(tris_count * 3);
+        let mut sub_indices = Vec::with_capacity(tris_count);
+        for tri in &base_mesh.indices[tri_cursor..end] {
+            let base = sub_verts.len() as u32;
+            sub_verts.push(base_mesh.vertices[tri[0] as usize]);
+            sub_verts.push(base_mesh.vertices[tri[1] as usize]);
+            sub_verts.push(base_mesh.vertices[tri[2] as usize]);
+            sub_indices.push([base, base + 1, base + 2]);
+        }
+        sub_meshes.push(mcp_cad_core::topology::TriangleMesh::new(
+            sub_verts,
+            sub_indices,
+        ));
+        tri_cursor = end;
+    }
+
+    let mut out_frames = Vec::with_capacity(frames_arr.len());
+    for frame_val in frames_arr {
+        let poses = frame_val.as_array()?;
+        if poses.len() != sub_meshes.len() {
+            return None;
+        }
+        let mut combined_verts = Vec::new();
+        let mut combined_indices = Vec::new();
+        for (sub_mesh, pose_val) in sub_meshes.iter().zip(poses.iter()) {
+            let arr = pose_val.as_array()?;
+            if arr.len() != 7 {
+                return None;
+            }
+            let pos = [arr[0].as_f64()?, arr[1].as_f64()?, arr[2].as_f64()?];
+            let quat = [
+                arr[3].as_f64()?,
+                arr[4].as_f64()?,
+                arr[5].as_f64()?,
+                arr[6].as_f64()?,
+            ];
+            let offset = combined_verts.len() as u32;
+            for v in &sub_mesh.vertices {
+                combined_verts.push(mcp_cad_core::topology::Vertex {
+                    position: transform_pos_quat(v.position, pos, quat),
+                    normal: rotate_norm_quat(v.normal, quat),
+                });
+            }
+            for tri in &sub_mesh.indices {
+                combined_indices.push([tri[0] + offset, tri[1] + offset, tri[2] + offset]);
+            }
+        }
+        if !combined_verts.is_empty() {
+            out_frames.push(mcp_cad_core::topology::TriangleMesh::new(
+                combined_verts,
+                combined_indices,
+            ));
+        }
+    }
+
+    if out_frames.len() < 2 {
+        None
+    } else {
+        Some((out_frames, fps.max(1.0)))
+    }
 }

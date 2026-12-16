@@ -23,11 +23,17 @@ import {
   markBakedLiveSyncMesh,
   MCP_LIVE_PRESET_ID,
   shouldAutoFitCamera,
+  shouldAutoSimulateLiveSnapshot,
   upsertMaterialsList,
   type LivePartFeaField,
+  type LivePhysicsSimulation,
   type LiveSceneSnapshot,
   type LiveSyncApiResponse,
 } from '../cad/live_sync_adapter';
+import {
+  applyLivePhysicsPoseToParts,
+  hasPlayablePhysicsSimulation,
+} from '../cad/live_physics_playback';
 import {
   convertRustCoupledSimToDestructionCache,
   type RustCoupledSimBakeSummaryJson,
@@ -165,6 +171,8 @@ export function useLiveSync({
   const [liveSnapshot, setLiveSnapshot] = useState<LiveSceneSnapshot | null>(
     null
   );
+  const [livePhysicsSimulation, setLivePhysicsSimulation] =
+    useState<LivePhysicsSimulation | null>(null);
 
   const liveStlCacheRef = useRef<Map<string, MeshGeometryData>>(new Map());
   const liveFeaCacheRef = useRef<Map<string, FeaSurfaceMeshData>>(new Map());
@@ -203,7 +211,10 @@ export function useLiveSync({
         return false;
       }
 
-      const snapshotKey = `${snapshot.source}:${snapshot.revision}:${snapshot.timestamp_ms}:${snapshot.parts
+      const physSig = snapshot.physics_simulation
+        ? `${snapshot.physics_simulation.step_count}:${snapshot.physics_simulation.duration_s}:${snapshot.physics_simulation.trajectories.length}`
+        : 'nophys';
+      const snapshotKey = `${snapshot.source}:${snapshot.revision}:${snapshot.timestamp_ms}:${physSig}:${snapshot.parts
         .map(
           (p) =>
             `${p.safe_id}@${p.revision}:${p.color ?? ''}:${p.triangle_count}:${p.fea_file ? 'fea' : 'nofea'}:${
@@ -474,12 +485,27 @@ export function useLiveSync({
         return false;
       }
 
+      const playablePhysics =
+        !autoSimCache && hasPlayablePhysicsSimulation(snapshot.physics_simulation)
+          ? snapshot.physics_simulation
+          : null;
+      const initialParts = playablePhysics
+        ? applyLivePhysicsPoseToParts(hydratedParts, playablePhysics, 0)
+        : hydratedParts;
+
       setActivePreset(options?.preservePreset ?? MCP_LIVE_PRESET_ID);
-      setIsSimulatingPhysics(false);
-      setParts(hydratedParts);
+      setParts(initialParts);
       setSelectedPartId(nextSelectedId);
       setJoints(mappedJoints);
       setFeaResult(mappedFea);
+      setLivePhysicsSimulation(playablePhysics);
+      if (playablePhysics) {
+        setIsSimulatingPhysics(
+          shouldAutoSimulateLiveSnapshot(snapshot, mappedJoints)
+        );
+      } else {
+        setIsSimulatingPhysics(false);
+      }
 
       const lastToolName = snapshot.last_tool?.tool_name ?? '';
       const lastToolOk = snapshot.last_tool?.status !== 'error';
@@ -553,6 +579,10 @@ export function useLiveSync({
         if (autoSimCache) {
           showToast(
             `MCP Симуляция: ${autoSimCache.totalFrames + 1} кадр., σ_max=${autoSimCache.maxStressOverallMPa.toFixed(0)} МПа (${autoSimCache.solverLabel})`
+          );
+        } else if (playablePhysics) {
+          showToast(
+            `MCP Физика: ${playablePhysics.step_count} шагов (${playablePhysics.duration_s.toFixed(2)} с)`
           );
         } else if (isFeaTool && mappedFea) {
           showToast(
@@ -628,9 +658,16 @@ export function useLiveSync({
 
       setLiveSyncEnabled(false);
       liveSyncEnabledRef.current = false;
+      setLivePhysicsSimulation(null);
       loadScenePreset(presetId, quality);
     },
-    [applyLiveSnapshot, liveSnapshot, loadScenePreset, quality, showToast]
+    [
+      applyLiveSnapshot,
+      liveSnapshot,
+      loadScenePreset,
+      quality,
+      showToast,
+    ]
   );
 
   const handleToggleLiveSync = useCallback(async () => {
@@ -1034,6 +1071,7 @@ export function useLiveSync({
     });
     es.addEventListener('scene_cleared', () => {
       setLiveSnapshot(null);
+      setLivePhysicsSimulation(null);
       setLiveFemStatus(null);
       liveLastAppliedKeyRef.current = '';
     });
@@ -1073,6 +1111,7 @@ export function useLiveSync({
     liveSyncEnabled,
     liveSyncConnected,
     liveSnapshot,
+    livePhysicsSimulation,
     handleUserSelectPreset,
     handleToggleLiveSync,
     refreshFromLiveSyncNow,

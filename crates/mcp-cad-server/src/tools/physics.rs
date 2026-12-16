@@ -386,6 +386,13 @@ pub fn create_joint(args: &Value, state: &mut EngineState) -> Result<Value, Serv
         }
     };
 
+    let enabled = match args.get("enabled") {
+        None | Some(Value::Null) => true,
+        Some(v) => v.as_bool().ok_or_else(|| {
+            ServerError::InvalidArgument("Argument 'enabled' must be a boolean".to_string())
+        })?,
+    };
+
     if state.physics_world.joints().contains_key(&joint_id) {
         return Err(ServerError::Physics(PhysicsError::JointAlreadyExists(joint_id)));
     }
@@ -415,9 +422,13 @@ pub fn create_joint(args: &Value, state: &mut EngineState) -> Result<Value, Serv
         }
         return Err(ServerError::Physics(err));
     }
+    if !enabled {
+        let _ = state.physics_world.set_joint_enabled(&joint_id, false);
+    }
 
     let mut resp = json!({
         "joint_id": joint_id,
+        "enabled": enabled,
         "length_unit": unit.as_str(),
         "units": unit.units_metadata(),
     });
@@ -426,18 +437,29 @@ pub fn create_joint(args: &Value, state: &mut EngineState) -> Result<Value, Serv
     Ok(resp)
 }
 
-/// 9. `set_joint_motor`: Configures and activates a velocity motor on a joint.
+/// 9. `set_joint_motor`: Configures and activates a velocity or position-servo motor on a joint.
 pub fn set_joint_motor(args: &Value, state: &mut EngineState) -> Result<Value, ServerError> {
     let joint_id = args
         .get("joint_id")
         .and_then(|v| v.as_str())
         .ok_or_else(|| ServerError::InvalidArgument("Missing required argument 'joint_id'".to_string()))?;
 
+    let unit = state.resolve_length_unit(args)?;
+    let k_to_m = unit.to_meters_factor();
+    let pos_unit = parse_limits_unit_nested(args, args)?;
+
+    let raw_target_position = parse_opt_f64_strict(args, "target_position")?;
+    let position_gain = parse_opt_f64_strict(args, "position_gain")?;
+
     let target_velocity = match args.get("target_velocity") {
         None | Some(Value::Null) => {
-            return Err(ServerError::InvalidArgument(
-                "Missing required argument 'target_velocity'".to_string(),
-            ));
+            if raw_target_position.is_some() {
+                0.0
+            } else {
+                return Err(ServerError::InvalidArgument(
+                    "Missing required argument 'target_velocity'".to_string(),
+                ));
+            }
         }
         Some(v) => v.as_f64().ok_or_else(|| {
             ServerError::InvalidArgument(
@@ -481,17 +503,50 @@ pub fn set_joint_motor(args: &Value, state: &mut EngineState) -> Result<Value, S
         )));
     }
 
-    state
-        .physics_world
-        .set_joint_motor(joint_id, MotorConfig::new(target_velocity, max_force))?;
+    if let Some(kp) = position_gain {
+        if kp <= 0.0 {
+            return Err(ServerError::InvalidArgument(format!(
+                "Argument 'position_gain' must be positive (> 0.0), got {kp}"
+            )));
+        }
+    }
 
-    let unit = state.length_unit;
+    let motor_cfg = if let Some(raw_pos) = raw_target_position {
+        let jrec = state
+            .physics_world
+            .joints()
+            .get(joint_id)
+            .ok_or_else(|| ServerError::JointNotFound(joint_id.to_string()))?;
+        let target_pos_si = match &jrec.joint_type {
+            CadJointType::Prismatic { .. } => raw_pos * k_to_m,
+            CadJointType::Revolute { .. } => {
+                if pos_unit == "rad" {
+                    raw_pos
+                } else {
+                    raw_pos.to_radians()
+                }
+            }
+            _ => raw_pos,
+        };
+        MotorConfig::with_target_position(target_pos_si, target_velocity, max_force, position_gain)
+    } else {
+        MotorConfig::new(target_velocity, max_force)
+    };
+
+    state.physics_world.set_joint_motor(joint_id, motor_cfg)?;
 
     let mut resp = json!({
         "status": "motor_active",
+        "mode": if raw_target_position.is_some() { "position_servo" } else { "velocity" },
         "length_unit": unit.as_str(),
         "units": unit.units_metadata(),
     });
+    if let Some(raw_pos) = raw_target_position {
+        resp["target_position"] = json!(raw_pos);
+    }
+    if let Some(kp) = position_gain {
+        resp["position_gain"] = json!(kp);
+    }
     super::requirements::attach_auto_check_if_enabled(state, None, &mut resp);
 
     Ok(resp)
@@ -742,6 +797,21 @@ pub fn manage_joint(args: &Value, state: &mut EngineState) -> Result<Value, Serv
             super::requirements::attach_auto_check_if_enabled(state, None, &mut resp);
             Ok(resp)
         }
+        "enable" | "disable" => {
+            let enabled = action == "enable";
+            state.physics_world.set_joint_enabled(joint_id, enabled)?;
+            state.last_simulation = None;
+            let unit = state.length_unit;
+            let mut resp = json!({
+                "status": if enabled { "joint_enabled" } else { "joint_disabled" },
+                "joint_id": joint_id,
+                "enabled": enabled,
+                "length_unit": unit.as_str(),
+                "units": unit.units_metadata(),
+            });
+            super::requirements::attach_auto_check_if_enabled(state, None, &mut resp);
+            Ok(resp)
+        }
         "modify" => {
             let params = match args.get("params") {
                 None | Some(Value::Null) => args,
@@ -906,6 +976,14 @@ pub fn manage_joint(args: &Value, state: &mut EngineState) -> Result<Value, Serv
                 }
             };
 
+            let opt_enabled = match params.get("enabled") {
+                None | Some(Value::Null) => None,
+                Some(v) => Some(v.as_bool().ok_or_else(|| {
+                    ServerError::InvalidArgument("Invalid 'enabled': must be a boolean".to_string())
+                })?),
+            };
+            let target_enabled = opt_enabled.unwrap_or(existing.enabled);
+
             updated_joint_type.build_generic_joint(existing.motor)?;
 
             state.physics_world.remove_joint(joint_id)?;
@@ -923,7 +1001,13 @@ pub fn manage_joint(args: &Value, state: &mut EngineState) -> Result<Value, Serv
                     existing.joint_type,
                     existing.motor,
                 );
+                if !existing.enabled {
+                    let _ = state.physics_world.set_joint_enabled(joint_id, false);
+                }
                 return Err(ServerError::Physics(err));
+            }
+            if !target_enabled {
+                let _ = state.physics_world.set_joint_enabled(joint_id, false);
             }
             state.last_simulation = None;
 
@@ -932,6 +1016,7 @@ pub fn manage_joint(args: &Value, state: &mut EngineState) -> Result<Value, Serv
                 "joint_id": joint_id,
                 "part_a": existing.part_a,
                 "part_b": existing.part_b,
+                "enabled": target_enabled,
                 "has_motor": existing.motor.is_some(),
                 "length_unit": unit.as_str(),
                 "units": unit.units_metadata(),
@@ -940,7 +1025,7 @@ pub fn manage_joint(args: &Value, state: &mut EngineState) -> Result<Value, Serv
             Ok(resp)
         }
         other => Err(ServerError::InvalidArgument(format!(
-            "Unsupported 'action' '{other}'. Supported actions: delete, modify"
+            "Unsupported 'action' '{other}'. Supported actions: delete, modify, enable, disable"
         ))),
     }
 }
@@ -2668,6 +2753,149 @@ mod tests {
         let nf = manage_joint(&json!({ "joint_id": "j_arm", "action": "delete" }), &mut state)
             .unwrap_err();
         assert_eq!(nf.to_error_body().code, "JOINT_NOT_FOUND");
+    }
+
+    #[test]
+    fn test_clutch_enable_disable_and_prismatic_position_servo() {
+        let mut state = EngineState::new().unwrap();
+        state.physics_world.set_gravity([0.0, 0.0, 0.0]);
+
+        for id in ["gear_in", "gear_out", "sleeve"] {
+            crate::tools::cad::create_part(
+                &json!({ "part_id": id, "name": id, "material": "steel_structural_aisi1020" }),
+                &mut state,
+            )
+            .unwrap();
+            crate::tools::cad::add_feature_primitive(
+                &json!({
+                    "part_id": id,
+                    "primitive_type": "cylinder",
+                    "params": { "radius": 20.0, "height": 10.0 }
+                }),
+                &mut state,
+            )
+            .unwrap();
+        }
+        crate::tools::cad::transform_part(
+            &json!({ "part_id": "gear_out", "translation": [50.0, 0.0, 0.0] }),
+            &mut state,
+        )
+        .unwrap();
+        crate::tools::cad::transform_part(
+            &json!({ "part_id": "sleeve", "translation": [0.0, 0.0, 30.0] }),
+            &mut state,
+        )
+        .unwrap();
+
+        create_joint(
+            &json!({
+                "joint_id": "j_in",
+                "joint_type": "revolute",
+                "part_a": "ground",
+                "part_b": "gear_in",
+                "anchor_a": [0.0, 0.0, 0.0],
+                "anchor_b": [0.0, 0.0, 0.0],
+                "axis": [0.0, 0.0, 1.0]
+            }),
+            &mut state,
+        )
+        .unwrap();
+        create_joint(
+            &json!({
+                "joint_id": "j_out",
+                "joint_type": "revolute",
+                "part_a": "ground",
+                "part_b": "gear_out",
+                "anchor_a": [50.0, 0.0, 0.0],
+                "anchor_b": [50.0, 0.0, 0.0],
+                "axis": [0.0, 0.0, 1.0]
+            }),
+            &mut state,
+        )
+        .unwrap();
+        // Clutch gear joint initially disabled
+        let clutch = create_joint(
+            &json!({
+                "joint_id": "j_clutch",
+                "joint_type": "gear",
+                "part_a": "gear_in",
+                "part_b": "gear_out",
+                "axis": [0.0, 0.0, 1.0],
+                "ratio": 0.5,
+                "enabled": false
+            }),
+            &mut state,
+        )
+        .unwrap();
+        assert_eq!(clutch["enabled"], false);
+
+        // Prismatic sleeve on X [-12, +12] mm with position servo to +12 mm
+        create_joint(
+            &json!({
+                "joint_id": "j_sleeve",
+                "joint_type": "prismatic",
+                "part_a": "ground",
+                "part_b": "sleeve",
+                "anchor_a": [0.0, 0.0, 0.0],
+                "anchor_b": [0.0, 0.0, 0.0],
+                "axis": [1.0, 0.0, 0.0],
+                "limits": [-12.0, 12.0]
+            }),
+            &mut state,
+        )
+        .unwrap();
+
+        set_joint_motor(
+            &json!({ "joint_id": "j_in", "target_velocity": 10.0, "max_force": 50.0 }),
+            &mut state,
+        )
+        .unwrap();
+        let servo_res = set_joint_motor(
+            &json!({
+                "joint_id": "j_sleeve",
+                "target_position": 12.0,
+                "target_velocity": 0.1,
+                "max_force": 50.0
+            }),
+            &mut state,
+        )
+        .unwrap();
+        assert_eq!(servo_res["mode"], "position_servo");
+
+        // Phase 1: j_clutch disabled -> gear_in spins at 10 rad/s, gear_out stays 0, sleeve moves to +12 mm (0.012 m)
+        run_physics_simulation(&json!({ "duration_seconds": 0.4, "step_size_ms": 10.0 }), &mut state)
+            .unwrap();
+        let w_in_1 = state.physics_world.part_angular_velocity("gear_in").unwrap()[2];
+        let w_out_1 = state.physics_world.part_angular_velocity("gear_out").unwrap()[2];
+        let sleeve_x = state.physics_world.part_position("sleeve").unwrap()[0];
+        assert!((w_in_1 - 10.0).abs() < 1e-6, "expected w_in=10, got {w_in_1}");
+        assert!(w_out_1.abs() < 1e-6, "expected disengaged w_out=0, got {w_out_1}");
+        assert!(
+            (sleeve_x - 0.012).abs() < 1e-3,
+            "expected sleeve at +12mm (0.012m), got {sleeve_x}"
+        );
+
+        // Phase 2: engage j_clutch without reset -> gear_out smoothly couples to -5.0 rad/s
+        let en_res = manage_joint(&json!({ "joint_id": "j_clutch", "action": "enable" }), &mut state)
+            .unwrap();
+        assert_eq!(en_res["status"], "joint_enabled");
+        assert_eq!(en_res["enabled"], true);
+
+        run_physics_simulation(&json!({ "duration_seconds": 0.2, "step_size_ms": 10.0 }), &mut state)
+            .unwrap();
+        let w_in_2 = state.physics_world.part_angular_velocity("gear_in").unwrap()[2];
+        let w_out_2 = state.physics_world.part_angular_velocity("gear_out").unwrap()[2];
+        assert!((w_in_2 - 10.0).abs() < 1e-6, "expected w_in=10, got {w_in_2}");
+        assert!(
+            (w_out_2 - (-5.0)).abs() < 1e-6,
+            "expected engaged w_out=-5.0, got {w_out_2}"
+        );
+
+        // Phase 3: disengage j_clutch via manage_joint
+        let dis_res = manage_joint(&json!({ "joint_id": "j_clutch", "action": "disable" }), &mut state)
+            .unwrap();
+        assert_eq!(dis_res["status"], "joint_disabled");
+        assert_eq!(dis_res["enabled"], false);
     }
 }
 

@@ -83,6 +83,8 @@ pub struct SolvedJointRecord {
     pub motor: Option<MotorConfig>,
     /// Validated `f64` joint frame and limit data.
     pub data: JointData,
+    /// Whether this joint constraint is currently active in the solver.
+    pub enabled: bool,
     /// Initial relative orientation $q_{a,0}^{-1} q_{b,0}$ captured at joint creation.
     pub initial_rel_rot: UnitQuaternion<f64>,
     /// Initial scalar coordinate for `Revolute` ($\text{rad}$) or `Prismatic` ($\text{m}$).
@@ -398,6 +400,9 @@ impl MultiBodySolver {
 
         // 4. Advance Gear and Motor reference coordinates using midpoint velocities
         for j in joints.iter_mut() {
+            if !j.enabled {
+                continue;
+            }
             let Some(&ia) = handle_to_idx.get(&j.body_a) else {
                 continue;
             };
@@ -770,6 +775,21 @@ fn resolve_contact_penetrations(
     }
 }
 
+fn resolve_motor_velocity(m: MotorConfig, cur_coord: f64, default_max_vel: f64) -> f64 {
+    if let Some(target_pos) = m.target_position {
+        let kp = m.position_gain.unwrap_or(20.0);
+        let raw_v = kp * (target_pos - cur_coord);
+        let v_lim = if m.target_velocity.abs() > 1e-9 {
+            m.target_velocity.abs()
+        } else {
+            default_max_vel
+        };
+        raw_v.clamp(-v_lim, v_lim)
+    } else {
+        m.target_velocity
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn assemble_velocity_constraints(
     bodies: &BodyRegistry,
@@ -787,6 +807,9 @@ fn assemble_velocity_constraints(
     let axes = [Vector3::x(), Vector3::y(), Vector3::z()];
 
     for (j_idx, j) in joints.iter().enumerate() {
+        if !j.enabled {
+            continue;
+        }
         let (Some(&ia), Some(&ib)) = (handle_to_idx.get(&j.body_a), handle_to_idx.get(&j.body_b))
         else {
             continue;
@@ -974,7 +997,9 @@ fn assemble_velocity_constraints(
                     } else {
                         let rel_w = (wb - wa).dot(&z_a);
                         let pred_theta = cur_theta + rel_w * dt;
-                        let motor_v = j.motor.map_or(0.0, |m| m.target_velocity);
+                        let motor_v = j
+                            .motor
+                            .map_or(0.0, |m| resolve_motor_velocity(m, cur_theta, 20.0));
                         let pred_motor = cur_theta + motor_v * dt;
 
                         if cur_theta <= min_a + 1e-2
@@ -1020,10 +1045,11 @@ fn assemble_velocity_constraints(
                     }
                 }
 
-                // Velocity motor along z_a with exact torque saturation [-max_force * dt, +max_force * dt]
+                // Velocity or position-servo motor along z_a with exact torque saturation [-max_force * dt, +max_force * dt]
                 if let Some(m) = j.motor {
                     if m.max_force > 0.0 && !is_zero_range_limits(*limits) {
                         let max_imp = m.max_force * dt;
+                        let cmd_vel = resolve_motor_velocity(m, cur_theta, 20.0);
                         rows.push(AssembledConstraintRow {
                             joint_idx: Some(j_idx),
                             body_a: ia,
@@ -1032,7 +1058,7 @@ fn assemble_velocity_constraints(
                             j_ang_a: -z_a,
                             j_lin_b: Vector3::zeros(),
                             j_ang_b: z_a,
-                            rhs_velocity_bias: m.target_velocity,
+                            rhs_velocity_bias: cmd_vel,
                             lower_impulse: -max_imp,
                             upper_impulse: max_imp,
                             cfm: base_cfm.max(1e-11),
@@ -1120,7 +1146,9 @@ fn assemble_velocity_constraints(
                     } else {
                         let rel_v = v_rel_ab.dot(&z_a);
                         let pred_s = cur_s + rel_v * dt;
-                        let motor_v = j.motor.map_or(0.0, |m| m.target_velocity);
+                        let motor_v = j
+                            .motor
+                            .map_or(0.0, |m| resolve_motor_velocity(m, cur_s, 5.0));
                         let pred_motor = cur_s + motor_v * dt;
 
                         if cur_s <= min_s + 1e-2
@@ -1166,10 +1194,11 @@ fn assemble_velocity_constraints(
                     }
                 }
 
-                // Velocity motor along z_a with exact force saturation [-max_force * dt, +max_force * dt]
+                // Velocity or position-servo motor along z_a with exact force saturation [-max_force * dt, +max_force * dt]
                 if let Some(m) = j.motor {
                     if m.max_force > 0.0 && !is_zero_range_limits(*limits) {
                         let max_imp = m.max_force * dt;
+                        let cmd_vel = resolve_motor_velocity(m, cur_s, 5.0);
                         rows.push(AssembledConstraintRow {
                             joint_idx: Some(j_idx),
                             body_a: ia,
@@ -1178,7 +1207,7 @@ fn assemble_velocity_constraints(
                             j_ang_a: -r_a_eff.cross(&z_a),
                             j_lin_b: z_a,
                             j_ang_b: r_b.cross(&z_a),
-                            rhs_velocity_bias: m.target_velocity,
+                            rhs_velocity_bias: cmd_vel,
                             lower_impulse: -max_imp,
                             upper_impulse: max_imp,
                             cfm: base_cfm.max(1e-11),
@@ -1832,7 +1861,7 @@ fn project_holonomic_manifold(
     let mut trans_joint_counts: std::collections::HashMap<BodyHandle, usize> =
         std::collections::HashMap::new();
     for j in joints {
-        if !matches!(j.joint_type, CadJointType::Gear { .. }) {
+        if j.enabled && !matches!(j.joint_type, CadJointType::Gear { .. }) {
             *trans_joint_counts.entry(j.body_a).or_insert(0) += 1;
             *trans_joint_counts.entry(j.body_b).or_insert(0) += 1;
         }
@@ -1853,6 +1882,9 @@ fn project_holonomic_manifold(
             Vec::with_capacity(joints.len() * 6);
 
         for j in joints {
+            if !j.enabled {
+                continue;
+            }
             let (Some(&ia), Some(&ib)) =
                 (handle_to_idx.get(&j.body_a), handle_to_idx.get(&j.body_b))
             else {
@@ -2202,7 +2234,7 @@ fn project_velocity_and_compute_reactions(
     let mut trans_joint_counts: std::collections::HashMap<BodyHandle, usize> =
         std::collections::HashMap::new();
     for j in joints.iter() {
-        if !matches!(j.joint_type, CadJointType::Gear { .. }) {
+        if j.enabled && !matches!(j.joint_type, CadJointType::Gear { .. }) {
             *trans_joint_counts.entry(j.body_a).or_insert(0) += 1;
             *trans_joint_counts.entry(j.body_b).or_insert(0) += 1;
         }
@@ -2506,6 +2538,7 @@ pub fn create_solved_joint_record(
         body_b,
         joint_type,
         motor,
+        enabled: data.enabled,
         data,
         initial_rel_rot,
         initial_coord,
@@ -2572,6 +2605,9 @@ pub fn extract_joint_hub_couplings(
 ) -> Vec<JointHubCouplingSpec> {
     let mut specs = Vec::new();
     for j in joints {
+        if !j.enabled {
+            continue;
+        }
         let (Some(ba), Some(bb)) = (bodies.get(j.body_a), bodies.get(j.body_b)) else {
             continue;
         };
@@ -2708,6 +2744,9 @@ pub fn extract_gear_joint_couplings(
 ) -> Vec<GearJointCouplingSpec> {
     let mut specs = Vec::new();
     for j in joints {
+        if !j.enabled {
+            continue;
+        }
         let CadJointType::Gear { ratio, .. } = j.joint_type else {
             continue;
         };
@@ -2827,10 +2866,7 @@ mod p5_t4_coupling_tests {
             axis: [0.0, 0.0, 1.0],
             limits: Some([-1.5, 1.5]),
         };
-        let motor = MotorConfig {
-            target_velocity: 2.0,
-            max_force: 15.0,
-        };
+        let motor = MotorConfig::new(2.0, 15.0);
         let jdata = jtype.build_generic_joint(Some(motor)).unwrap();
         let rec = SolvedJointRecord {
             id: "shaft_rev".to_string(),
@@ -2841,6 +2877,7 @@ mod p5_t4_coupling_tests {
             body_b: h_rotor,
             joint_type: jtype,
             motor: Some(motor),
+            enabled: true,
             data: jdata,
             initial_rel_rot: UnitQuaternion::identity(),
             initial_coord: 0.0,

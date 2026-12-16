@@ -110,6 +110,8 @@ pub struct CadJointRecord {
     pub joint_type: CadJointType,
     /// Optional motor configuration for actuated joints.
     pub motor: Option<MotorConfig>,
+    /// Whether this joint constraint is currently active in simulation & analysis.
+    pub enabled: bool,
     /// Native `f64` joint handle.
     pub handle: JointHandle,
 }
@@ -733,6 +735,7 @@ impl PhysicsWorld {
                 part_b: norm_b,
                 joint_type,
                 motor,
+                enabled: true,
                 handle: joint_handle,
             },
         );
@@ -846,6 +849,61 @@ impl PhysicsWorld {
 
         if let Some(record) = self.joints.get_mut(joint_id) {
             record.motor = None;
+        }
+
+        for bh in [body_a, body_b] {
+            if let Some(rb) = self.bodies.get_mut(bh) {
+                rb.wake_up();
+            }
+        }
+        Ok(())
+    }
+
+    /// Enables or disables a registered joint without deleting it (e.g. engaging/disengaging a clutch).
+    ///
+    /// When re-enabling a joint, `Gear` phase accumulators (`gear_theta_a`/`gear_theta_b`) and
+    /// relative initial pose references are resynchronized from the current body orientations so
+    /// re-engagement occurs smoothly without an artificial snap impulse.
+    pub fn set_joint_enabled(&mut self, joint_id: &str, enabled: bool) -> Result<(), PhysicsError> {
+        let s_idx = self
+            .solved_joints
+            .iter()
+            .position(|j| j.id == joint_id)
+            .ok_or_else(|| PhysicsError::JointNotFound(joint_id.to_string()))?;
+
+        let (body_a, body_b) = {
+            let rec = &mut self.solved_joints[s_idx];
+            rec.enabled = enabled;
+            rec.data.enabled = enabled;
+            if enabled {
+                if let (Some(ba), Some(bb)) = (self.bodies.get(rec.body_a), self.bodies.get(rec.body_b)) {
+                    rec.initial_rel_rot = ba.orientation.inverse() * bb.orientation;
+                    rec.initial_coord = rec
+                        .joint_type
+                        .current_coordinate(
+                            ba.position,
+                            ba.rotation_matrix(),
+                            bb.position,
+                            bb.rotation_matrix(),
+                        )
+                        .unwrap_or(0.0);
+                    rec.motor_accum_coord = rec.initial_coord;
+                }
+                rec.gear_theta_a = 0.0;
+                rec.gear_theta_b = 0.0;
+                rec.motor_saturated = false;
+            } else {
+                rec.last_force_on_a = [0.0; 3];
+                rec.last_torque_on_a = [0.0; 3];
+                rec.last_force_on_b = [0.0; 3];
+                rec.last_torque_on_b = [0.0; 3];
+                rec.motor_saturated = false;
+            }
+            (rec.body_a, rec.body_b)
+        };
+
+        if let Some(record) = self.joints.get_mut(joint_id) {
+            record.enabled = enabled;
         }
 
         for bh in [body_a, body_b] {
@@ -1896,6 +1954,9 @@ impl PhysicsWorld {
 
         let mut active_joints = Vec::new();
         for joint in self.joints.values() {
+            if !joint.enabled {
+                continue;
+            }
             let na = norm_part(&joint.part_a);
             let nb = norm_part(&joint.part_b);
 

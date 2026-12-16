@@ -43,10 +43,7 @@ export function App() {
   const [uiMode, setUiMode] = useState<'windows_preview' | 'studio_ide'>(() =>
     resolveInitialUiMode(initialSession)
   );
-  const [activeWorkbench, setActiveWorkbench] =
-    useState<EngineeringWorkbench>(
-      () => initialSession?.activeWorkbench ?? 'modeling'
-    );
+  const [activeWorkbench, setActiveWorkbench] = useState<EngineeringWorkbench>(() => initialSession?.activeWorkbench ?? 'modeling');
   const [showLeftPanel, setShowLeftPanel] = useState<boolean>(() =>
     typeof window === 'undefined' ? true : window.innerWidth >= 1024
   );
@@ -76,11 +73,8 @@ export function App() {
     initialSession?.selectedPartId ?? ''
   );
   const [joints, setJoints] = useState<KinematicJoint[]>([]);
-  const [physicsFrames, setPhysicsFrames] = useState<PhysicsTrajectoryFrame[]>(
-    []
-  );
-  const [isSimulatingPhysics, setIsSimulatingPhysics] =
-    useState<boolean>(false);
+  const [physicsFrames, setPhysicsFrames] = useState<PhysicsTrajectoryFrame[]>([]);
+  const [isSimulatingPhysics, setIsSimulatingPhysics] = useState<boolean>(false);
   const [feaResult, setFeaResult] = useState<FeaSimulationResult | null>(null);
 
   const [isHoleModalOpen, setIsHoleModalOpen] = useState<boolean>(false);
@@ -271,6 +265,7 @@ export function App() {
     bridgeStatus,
     isSimulatingPhysics,
     destructionCache: destructionSim.destructionCache,
+    livePhysicsSimulation: liveSync.livePhysicsSimulation,
     setParts,
     setSelectedPartId,
     setJoints,
@@ -351,6 +346,10 @@ export function App() {
         activePreset={activePreset}
         liveSnapshot={liveSync.liveSnapshot}
         liveSyncEnabled={liveSync.liveSyncEnabled}
+        livePhysicsSimulation={liveSync.livePhysicsSimulation}
+        livePhysicsTimeSec={cadActions.livePhysicsTimeSec}
+        onSeekLivePhysicsTime={cadActions.handleSeekLivePhysicsTime}
+        onResetLivePhysics={cadActions.handleResetLivePhysics}
         renderMode={renderMode}
         projectionMode={cadActions.projectionMode}
         viewportLayout={cadActions.viewportLayout}
@@ -380,14 +379,8 @@ export function App() {
         captureFnRef={cadActions.captureFnRef}
         onSelectPreset={liveSync.handleUserSelectPreset}
         onChangeRenderMode={setRenderMode}
-        onToggleProjectionMode={() =>
-          cadActions.setProjectionMode((prev) =>
-            prev === 'perspective' ? 'orthographic' : 'perspective'
-          )
-        }
-        onToggleSimulatingPhysics={() =>
-          setIsSimulatingPhysics((prev) => !prev)
-        }
+        onToggleProjectionMode={() => cadActions.setProjectionMode((p) => (p === 'perspective' ? 'orthographic' : 'perspective'))}
+        onToggleSimulatingPhysics={() => setIsSimulatingPhysics((prev) => !prev)}
         onFitCamera={() => setFitTrigger((c) => c + 1)}
         onChangeQuality={scenePresets.handleChangeQuality}
         onToggleCadEdges={() => cadActions.setShowCadEdges((v) => !v)}

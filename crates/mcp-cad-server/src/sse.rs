@@ -62,6 +62,7 @@ pub struct AppState {
     pub live_scene_events_tx: broadcast::Sender<u64>,
     pub scene_event_seq: Arc<AtomicU64>,
     pub physics_step_count: Arc<AtomicUsize>,
+    pub last_synced_session_ms: Arc<AtomicU64>,
 }
 
 /// Lightweight Vulkan-independent state for the standalone coupled simulation router
@@ -134,6 +135,9 @@ fn serialize_joint_record(j: &CadJointRecord) -> Value {
             "limits": limits,
             "motor_target_velocity": j.motor.map(|m| m.target_velocity),
             "motor_max_force": j.motor.map(|m| m.max_force),
+            "motor_target_position": j.motor.and_then(|m| m.target_position),
+            "motor_position_gain": j.motor.and_then(|m| m.position_gain),
+            "enabled": j.enabled,
         }),
         CadJointType::Prismatic {
             anchor_a,
@@ -151,6 +155,9 @@ fn serialize_joint_record(j: &CadJointRecord) -> Value {
             "limits": limits,
             "motor_target_velocity": j.motor.map(|m| m.target_velocity),
             "motor_max_force": j.motor.map(|m| m.max_force),
+            "motor_target_position": j.motor.and_then(|m| m.target_position),
+            "motor_position_gain": j.motor.and_then(|m| m.position_gain),
+            "enabled": j.enabled,
         }),
         CadJointType::Spherical { anchor_a, anchor_b } => json!({
             "id": j.id,
@@ -161,6 +168,9 @@ fn serialize_joint_record(j: &CadJointRecord) -> Value {
             "anchor_b_m": anchor_b,
             "motor_target_velocity": j.motor.map(|m| m.target_velocity),
             "motor_max_force": j.motor.map(|m| m.max_force),
+            "motor_target_position": j.motor.and_then(|m| m.target_position),
+            "motor_position_gain": j.motor.and_then(|m| m.position_gain),
+            "enabled": j.enabled,
         }),
         CadJointType::Fixed { anchor_a, anchor_b } => json!({
             "id": j.id,
@@ -171,6 +181,9 @@ fn serialize_joint_record(j: &CadJointRecord) -> Value {
             "anchor_b_m": anchor_b,
             "motor_target_velocity": j.motor.map(|m| m.target_velocity),
             "motor_max_force": j.motor.map(|m| m.max_force),
+            "motor_target_position": j.motor.and_then(|m| m.target_position),
+            "motor_position_gain": j.motor.and_then(|m| m.position_gain),
+            "enabled": j.enabled,
         }),
         CadJointType::Gear {
             ratio,
@@ -186,6 +199,9 @@ fn serialize_joint_record(j: &CadJointRecord) -> Value {
             "axis_b": axis_b,
             "motor_target_velocity": j.motor.map(|m| m.target_velocity),
             "motor_max_force": j.motor.map(|m| m.max_force),
+            "motor_target_position": j.motor.and_then(|m| m.target_position),
+            "motor_position_gain": j.motor.and_then(|m| m.position_gain),
+            "enabled": j.enabled,
         }),
     }
 }
@@ -955,6 +971,73 @@ async fn studio_physics_trajectory_handler(State(app_state): State<AppState>) ->
     }))
 }
 
+/// `POST /api/live-sync/sync-engine`: Synchronizes this SSE engine with the latest saved
+/// Live MCP session (`project_session.json`) when the disk snapshot is newer (or `force: true`).
+async fn studio_sync_live_engine_handler(
+    State(app_state): State<AppState>,
+    body: Bytes,
+) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    let args: Value = if body.is_empty() {
+        json!({})
+    } else {
+        serde_json::from_slice(&body).map_err(|e| {
+            error_response(ServerError::InvalidArgument(format!(
+                "Invalid JSON body: {e}"
+            )))
+        })?
+    };
+    let force = args.get("force").and_then(|v| v.as_bool()).unwrap_or(false);
+
+    let status = crate::tools::project::session_status_from_live_dirs();
+    let exists = status
+        .get("exists")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false);
+    if !exists {
+        return Ok(Json(json!({
+            "synced": false,
+            "reason": "no_saved_session",
+        })));
+    }
+    let disk_ms = status
+        .get("saved_at_ms")
+        .and_then(|v| v.as_u64())
+        .unwrap_or(0);
+    let prev_ms = app_state.last_synced_session_ms.load(Ordering::Relaxed);
+    let current_parts_empty = app_state.engine.read().parts.is_empty();
+
+    if !force && disk_ms > 0 && disk_ms <= prev_ms && !current_parts_empty {
+        let guard = app_state.engine.read();
+        return Ok(Json(json!({
+            "synced": false,
+            "reason": "already_up_to_date",
+            "saved_at_ms": disk_ms,
+            "parts_count": guard.parts.len(),
+            "joints_count": guard.physics_world.joints().len(),
+        })));
+    }
+
+    let (restored, parts_count, joints_count) = {
+        let mut guard = app_state.engine.write();
+        let ok = crate::tools::project::restore_session_from_live_dirs(&mut guard)
+            .map_err(error_response)?;
+        (ok, guard.parts.len(), guard.physics_world.joints().len())
+    };
+
+    if restored && disk_ms > 0 {
+        app_state
+            .last_synced_session_ms
+            .store(disk_ms, Ordering::Relaxed);
+    }
+
+    Ok(Json(json!({
+        "synced": restored,
+        "saved_at_ms": disk_ms,
+        "parts_count": parts_count,
+        "joints_count": joints_count,
+    })))
+}
+
 /// Query parameters for `POST /api/parts/import-stl-bytes`.
 #[derive(Debug, Default, Deserialize)]
 pub struct ImportStlBytesQuery {
@@ -1247,6 +1330,7 @@ pub fn build_router(engine: SharedState) -> (Router, broadcast::Sender<String>) 
         live_scene_events_tx,
         scene_event_seq: Arc::new(AtomicU64::new(0)),
         physics_step_count: Arc::new(AtomicUsize::new(0)),
+        last_synced_session_ms: Arc::new(AtomicU64::new(0)),
     };
 
     let router = Router::new()
@@ -1281,6 +1365,10 @@ pub fn build_router(engine: SharedState) -> (Router, broadcast::Sender<String>) 
         )
         .route("/api/live/scene", get(app_live_scene_handler))
         .route("/api/live/part/:part_id", get(app_live_part_stl_handler))
+        .route(
+            "/api/live-sync/sync-engine",
+            post(studio_sync_live_engine_handler),
+        )
         .route("/api/coupled-sim/events", get(app_coupled_events_handler))
         .route("/api/coupled-sim/bake", post(app_coupled_bake_handler))
         .route("/api/coupled-sim/status", get(app_coupled_status_latest_handler))

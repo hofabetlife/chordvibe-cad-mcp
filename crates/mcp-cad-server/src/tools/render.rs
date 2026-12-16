@@ -715,6 +715,27 @@ pub fn open_preview_window(args: &Value, state: &EngineState) -> Result<Value, S
             let _ = std::fs::remove_file(&colors_sidecar);
         }
 
+        // Export compact animation sidecar (`<stl>.anim.json`) when a full-assembly physics
+        // simulation exists so the spawned native `--stl` viewer plays back motion immediately.
+        let anim_sidecar = preview_stl_path.with_extension("anim.json");
+        let mut has_anim_sidecar = false;
+        if part_id_opt.is_none() {
+            if let Some(sim) = &state.last_simulation {
+                if let Some(anim_payload) =
+                    build_preview_animation_sidecar(&state.parts, &sim.trajectories, 120)
+                {
+                    if let Ok(bytes) = serde_json::to_vec(&anim_payload) {
+                        if std::fs::write(&anim_sidecar, bytes).is_ok() {
+                            has_anim_sidecar = true;
+                        }
+                    }
+                }
+            }
+        }
+        if !has_anim_sidecar {
+            let _ = std::fs::remove_file(&anim_sidecar);
+        }
+
         // Also export a companion FEA surface + normalized scalar payload when fresh FEA exists
         let mut preview_fea_path: Option<std::path::PathBuf> = None;
         if !running_in_test_binary {
@@ -803,11 +824,16 @@ pub fn open_preview_window(args: &Value, state: &EngineState) -> Result<Value, S
         {
             Ok(child) => Ok(json!({
                 "status": "opened",
-                "mode": "spawned_gui_process",
+                "mode": if has_anim_sidecar { "spawned_gui_animation" } else { "spawned_gui_process" },
                 "pid": child.id(),
                 "stl_path": preview_stl_path.to_string_lossy(),
                 "part_id": part_id_opt,
-                "message": "Interactive 3D preview window spawned in background"
+                "has_animation": has_anim_sidecar,
+                "message": if has_anim_sidecar {
+                    "Interactive 3D preview window spawned playing mechanism simulation animation"
+                } else {
+                    "Interactive 3D preview window spawned in background"
+                }
             })),
             Err(err) => Ok(json!({
                 "status": "headless",
@@ -816,6 +842,71 @@ pub fn open_preview_window(args: &Value, state: &EngineState) -> Result<Value, S
             })),
         }
     }
+}
+
+/// Builds a compact JSON sidecar (`<stl>.anim.json`) containing per-part triangle counts and
+/// sampled `[px, py, pz, qx, qy, qz, qw]` rigid-body poses for spawned native GUI playback.
+pub(crate) fn build_preview_animation_sidecar(
+    parts: &std::collections::HashMap<String, mcp_cad_core::part::Part>,
+    trajectories: &std::collections::HashMap<String, mcp_cad_physics::telemetry::BodyTelemetry>,
+    max_frames: usize,
+) -> Option<Value> {
+    let min_samples = trajectories
+        .values()
+        .map(|t| t.samples.len())
+        .min()
+        .unwrap_or(0);
+    if min_samples < 2 || max_frames == 0 {
+        return None;
+    }
+
+    let mut keys: Vec<&String> = parts.keys().collect();
+    keys.sort();
+
+    let mut part_entries = Vec::new();
+    let mut part_ids = Vec::new();
+    for key in keys {
+        let Some(part) = parts.get(key) else {
+            continue;
+        };
+        if !part.mesh.vertices.is_empty() && !part.mesh.indices.is_empty() {
+            part_entries.push(json!({
+                "part_id": part.id,
+                "tris": part.mesh.indices.len(),
+            }));
+            part_ids.push(part.id.as_str());
+        }
+    }
+    if part_ids.is_empty() {
+        return None;
+    }
+
+    let stride = (min_samples / max_frames).max(1);
+    let mut frames = Vec::new();
+    for idx in (0..min_samples).step_by(stride) {
+        let mut frame_poses = Vec::with_capacity(part_ids.len());
+        for pid in &part_ids {
+            let (pos, rot) = trajectories
+                .get(*pid)
+                .and_then(|t| t.samples.get(idx))
+                .map(|s| (s.position, s.orientation_quat))
+                .unwrap_or(([0.0, 0.0, 0.0], [0.0, 0.0, 0.0, 1.0]));
+            frame_poses.push(json!([
+                pos[0], pos[1], pos[2], rot[0], rot[1], rot[2], rot[3]
+            ]));
+        }
+        frames.push(Value::Array(frame_poses));
+    }
+
+    if frames.len() < 2 {
+        return None;
+    }
+
+    Some(json!({
+        "fps": 30.0,
+        "parts": part_entries,
+        "frames": frames,
+    }))
 }
 
 #[cfg(test)]
@@ -1067,5 +1158,64 @@ mod tests {
             assert_eq!(body.code, "INVALID_ARGUMENT", "bad_args={bad_args:?}");
             assert_eq!(body.param.as_deref(), Some(expected_param), "bad_args={bad_args:?}");
         }
+    }
+
+    #[test]
+    fn test_build_preview_animation_sidecar_for_multi_part_simulation() {
+        let mut state = EngineState::new().unwrap();
+        crate::tools::cad::create_part(
+            &json!({ "part_id": "p_rotor", "name": "Rotor", "material": "steel_structural_aisi1020" }),
+            &mut state,
+        )
+        .unwrap();
+        crate::tools::cad::add_feature_primitive(
+            &json!({
+                "part_id": "p_rotor",
+                "primitive_type": "box",
+                "params": { "width": 20.0, "height": 10.0, "depth": 10.0 }
+            }),
+            &mut state,
+        )
+        .unwrap();
+        crate::tools::physics::create_joint(
+            &json!({
+                "joint_id": "j_rot",
+                "joint_type": "revolute",
+                "part_a": "ground",
+                "part_b": "p_rotor",
+                "axis": [0.0, 0.0, 1.0]
+            }),
+            &mut state,
+        )
+        .unwrap();
+        crate::tools::physics::set_joint_motor(
+            &json!({ "joint_id": "j_rot", "target_velocity": 5.0, "max_force": 10.0 }),
+            &mut state,
+        )
+        .unwrap();
+        crate::tools::physics::run_physics_simulation(
+            &json!({ "duration_seconds": 0.2, "step_size_ms": 20.0 }),
+            &mut state,
+        )
+        .unwrap();
+
+        let sim = state.last_simulation.as_ref().unwrap();
+        let sidecar = build_preview_animation_sidecar(&state.parts, &sim.trajectories, 120)
+            .expect("Sidecar must be generated for multi-sample trajectory");
+        assert_eq!(sidecar["fps"], 30.0);
+        assert_eq!(sidecar["parts"].as_array().unwrap().len(), 1);
+        assert!(sidecar["frames"].as_array().unwrap().len() >= 2);
+        let last_pose = sidecar["frames"]
+            .as_array()
+            .unwrap()
+            .last()
+            .unwrap()
+            .as_array()
+            .unwrap()[0]
+            .as_array()
+            .unwrap();
+        assert_eq!(last_pose.len(), 7);
+        // Quaternion z component must be non-zero after rotating around Z
+        assert!(last_pose[5].as_f64().unwrap().abs() > 1e-3);
     }
 }

@@ -2749,10 +2749,7 @@ fn test_p4_t3_f64_multibody_solver_coupled_gear_torque_limits_and_closed_loop() 
                 axis: [0.0, 0.0, 1.0],
                 limits: None,
             },
-            Some(MotorConfig {
-                target_velocity: 6.0,
-                max_force: 50.0,
-            }),
+            Some(MotorConfig::new(6.0, 50.0)),
         )
         .unwrap();
 
@@ -2768,10 +2765,7 @@ fn test_p4_t3_f64_multibody_solver_coupled_gear_torque_limits_and_closed_loop() 
                 axis: [0.0, 0.0, 1.0],
                 limits: None,
             },
-            Some(MotorConfig {
-                target_velocity: 0.0,
-                max_force: 4.0,
-            }),
+            Some(MotorConfig::new(0.0, 4.0)),
         )
         .unwrap();
 
@@ -2848,10 +2842,7 @@ fn test_p4_t3_f64_multibody_solver_coupled_gear_torque_limits_and_closed_loop() 
                 axis: [0.0, 0.0, 1.0],
                 limits: None,
             },
-            Some(MotorConfig {
-                target_velocity: 4.0,
-                max_force: 100.0,
-            }),
+            Some(MotorConfig::new(4.0, 100.0)),
         )
         .unwrap();
     loop_world

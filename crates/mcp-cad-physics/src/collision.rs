@@ -298,7 +298,7 @@ pub fn detect_contacts(
 
     let mut disabled_pairs = HashSet::new();
     for j in joints {
-        if !j.data.contacts_enabled {
+        if j.enabled && !j.data.contacts_enabled {
             let pair = if j.body_a <= j.body_b {
                 (j.body_a, j.body_b)
             } else {

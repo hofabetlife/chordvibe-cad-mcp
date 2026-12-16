@@ -143,6 +143,16 @@ pub struct LiveSceneJoint {
     pub motor_target_velocity: Option<f64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub motor_max_force: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub motor_target_position: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub motor_position_gain: Option<f64>,
+    #[serde(default = "default_live_joint_enabled")]
+    pub enabled: bool,
+}
+
+fn default_live_joint_enabled() -> bool {
+    true
 }
 
 /// Single sampled rigid-body pose in a live physics trajectory.
@@ -991,6 +1001,9 @@ fn serialize_live_joint(j: &CadJointRecord) -> LiveSceneJoint {
         ratio,
         motor_target_velocity: j.motor.map(|m| m.target_velocity),
         motor_max_force: j.motor.map(|m| m.max_force),
+        motor_target_position: j.motor.and_then(|m| m.target_position),
+        motor_position_gain: j.motor.and_then(|m| m.position_gain),
+        enabled: j.enabled,
     }
 }
 

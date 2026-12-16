@@ -1762,6 +1762,34 @@ export async function stepRustPhysics(
 }
 
 /**
+ * Synchronizes the background Rust SSE engine with the latest Live MCP session on disk
+ * (`POST /api/live-sync/sync-engine`) so live 60 Hz physics stepping reflects agent edits.
+ */
+export async function syncLiveSessionToRustEngine(
+  endpointUrl: string = '',
+  force: boolean = false,
+  signal?: AbortSignal
+): Promise<{ synced: boolean; parts_count?: number; joints_count?: number }> {
+  const base = resolveStudioApiBase(endpointUrl);
+  const res = await fetch(`${base}/api/live-sync/sync-engine`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ force }),
+    signal,
+  });
+  if (!res.ok) {
+    throw new Error(
+      `POST /api/live-sync/sync-engine failed: ${await readRustErrorText(res)}`
+    );
+  }
+  return (await res.json()) as {
+    synced: boolean;
+    parts_count?: number;
+    joints_count?: number;
+  };
+}
+
+/**
  * Fetches the latest Rust physics simulation telemetry summary (`GET /api/physics/trajectory`).
  */
 export async function fetchRustPhysicsTrajectory(

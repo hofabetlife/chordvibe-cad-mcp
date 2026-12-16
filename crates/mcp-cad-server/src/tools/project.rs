@@ -73,6 +73,10 @@ pub struct ProjectPart {
     pub revision: u64,
 }
 
+fn default_joint_enabled() -> bool {
+    true
+}
+
 /// Serialized representation of a kinematic/dynamic joint in a saved project file.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct SavedJoint {
@@ -87,6 +91,9 @@ pub struct SavedJoint {
     /// Optional motor actuation configuration.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub motor: Option<MotorConfig>,
+    /// Whether this joint constraint is enabled (defaults to `true` for older files).
+    #[serde(default = "default_joint_enabled")]
+    pub enabled: bool,
 }
 
 impl From<&CadJointRecord> for SavedJoint {
@@ -97,6 +104,7 @@ impl From<&CadJointRecord> for SavedJoint {
             part_b: r.part_b.clone(),
             joint_type: r.joint_type.clone(),
             motor: r.motor,
+            enabled: r.enabled,
         }
     }
 }
@@ -559,15 +567,22 @@ pub fn apply_project_file(
             )));
         }
 
+        let joint_id = joint.id;
+        let joint_enabled = joint.enabled;
         new_physics_world
             .add_joint(
-                joint.id,
+                joint_id.clone(),
                 &part_a,
                 &part_b,
                 joint.joint_type,
                 joint.motor,
             )
             .map_err(ServerError::Physics)?;
+        if !joint_enabled {
+            new_physics_world
+                .set_joint_enabled(&joint_id, false)
+                .map_err(ServerError::Physics)?;
+        }
     }
 
     let restored_fea = restore_fea_cache(project_file.fea);

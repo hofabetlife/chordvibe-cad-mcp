@@ -32,6 +32,8 @@ pub struct JointData {
     pub motor: Option<MotorConfig>,
     /// Whether collision contacts between the two connected bodies are enabled.
     pub contacts_enabled: bool,
+    /// Whether this joint constraint is currently active in the solver.
+    pub enabled: bool,
 }
 
 impl JointData {
@@ -87,19 +89,44 @@ pub enum CadJointType {
 /// Motor configuration for actuated kinematic joints.
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 pub struct MotorConfig {
-    /// Target velocity in rad/s (for revolute) or m/s (for prismatic).
+    /// Target velocity in rad/s (for revolute) or m/s (for prismatic), or max speed magnitude in position-servo mode.
     pub target_velocity: f64,
     /// Maximum actuation force (N) or torque (N*m).
     pub max_force: f64,
+    /// Optional target joint coordinate (rad for revolute, m for prismatic) for position-servo control.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target_position: Option<f64>,
+    /// Optional proportional gain $K_p$ (1/s) used in position-servo mode (defaults to 20.0).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub position_gain: Option<f64>,
 }
 
 impl MotorConfig {
-    /// Creates a new motor configuration.
+    /// Creates a new velocity motor configuration.
     #[must_use]
     pub fn new(target_velocity: f64, max_force: f64) -> Self {
         Self {
             target_velocity,
             max_force,
+            target_position: None,
+            position_gain: None,
+        }
+    }
+
+    /// Creates a closed-loop position-servo motor configuration targeting `target_position`
+    /// (rad for revolute, m for prismatic) with speed cap `max_velocity` and force/torque cap `max_force`.
+    #[must_use]
+    pub fn with_target_position(
+        target_position: f64,
+        max_velocity: f64,
+        max_force: f64,
+        position_gain: Option<f64>,
+    ) -> Self {
+        Self {
+            target_velocity: max_velocity.abs(),
+            max_force,
+            target_position: Some(target_position),
+            position_gain,
         }
     }
 }
@@ -116,6 +143,20 @@ fn validate_motor_f64(motor: MotorConfig) -> Result<MotorConfig, PhysicsError> {
             "Motor max_force must be non-negative, got {}",
             motor.max_force
         )));
+    }
+    if let Some(pos) = motor.target_position {
+        if !pos.is_finite() {
+            return Err(PhysicsError::InvalidJointConfiguration(format!(
+                "Motor target_position must be finite, got {pos}"
+            )));
+        }
+    }
+    if let Some(kp) = motor.position_gain {
+        if !kp.is_finite() || kp <= 0.0 {
+            return Err(PhysicsError::InvalidJointConfiguration(format!(
+                "Motor position_gain must be a positive finite number (> 0), got {kp}"
+            )));
+        }
     }
     Ok(motor)
 }
@@ -174,6 +215,7 @@ impl CadJointType {
                     limits: *limits,
                     motor: validated_motor,
                     contacts_enabled: false,
+                    enabled: true,
                 })
             }
             CadJointType::Prismatic {
@@ -221,6 +263,7 @@ impl CadJointType {
                     limits: *limits,
                     motor: validated_motor,
                     contacts_enabled: false,
+                    enabled: true,
                 })
             }
             CadJointType::Spherical { anchor_a, anchor_b } => {
@@ -241,6 +284,7 @@ impl CadJointType {
                     limits: None,
                     motor: None,
                     contacts_enabled: false,
+                    enabled: true,
                 })
             }
             CadJointType::Fixed { anchor_a, anchor_b } => {
@@ -261,6 +305,7 @@ impl CadJointType {
                     limits: None,
                     motor: None,
                     contacts_enabled: false,
+                    enabled: true,
                 })
             }
             CadJointType::Gear {
@@ -310,6 +355,7 @@ impl CadJointType {
                     limits: None,
                     motor: None,
                     contacts_enabled: false,
+                    enabled: true,
                 })
             }
         }

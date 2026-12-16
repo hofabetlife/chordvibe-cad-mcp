@@ -693,6 +693,15 @@ async function startServer() {
     await forwardRustJson(`${RUST_API_BASE}/api/physics/trajectory`, 'GET', undefined, res);
   });
 
+  app.post('/api/live-sync/sync-engine', async (req, res) => {
+    await forwardRustJson(
+      `${RUST_API_BASE}/api/live-sync/sync-engine`,
+      'POST',
+      req.body ?? {},
+      res
+    );
+  });
+
   app.post(
     '/api/parts/import-stl-bytes',
     express.raw({ type: '*/*', limit: '64mb' }),

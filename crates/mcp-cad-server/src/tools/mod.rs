@@ -935,6 +935,10 @@ fn build_all_tools() -> Vec<ToolDefinition> {
                         "type": "string",
                         "enum": ["deg", "rad"],
                         "description": "Angular unit for revolute joint 'limits' ('deg' by default, or 'rad'; case-insensitive)"
+                    },
+                    "enabled": {
+                        "type": "boolean",
+                        "description": "Whether the joint constraint is initially active (default true; set false for disengaged clutch joints)"
                     }
                 },
                 "required": ["joint_type", "part_a", "part_b"]
@@ -943,7 +947,7 @@ fn build_all_tools() -> Vec<ToolDefinition> {
         // 11. set_joint_motor
         ToolDefinition {
             name: "set_joint_motor".to_string(),
-            description: "Activates velocity motor control with a maximum force/torque limit on an existing revolute or prismatic joint. Units: target_velocity is in radians per second (rad/s) for revolute joints or meters per second (m/s) for prismatic joints; max_force (>= 0) is torque in Newton-meters (N*m) for revolute joints or force in Newtons (N) for prismatic joints. Example: {\"joint_id\": \"joint-123\", \"target_velocity\": 10.0, \"max_force\": 50.0}. Common errors: JOINT_NOT_FOUND, INVALID_ARGUMENT (non-finite target_velocity or max_force < 0), INVALID_JOINT_CONFIGURATION (motors are not supported on spherical, fixed, or gear joints). Next step: call 'run_physics_simulation' to simulate mechanism motion.".to_string(),
+            description: "Activates velocity or position-servo motor control with a maximum force/torque limit on an existing revolute or prismatic joint. Units: target_velocity is in radians per second (rad/s) for revolute joints or meters per second (m/s) for prismatic joints (acts as max speed cap when target_position is set); target_position is in active length_unit (mm or m) for prismatic joints or degrees (deg, default) / radians (rad) via limits_unit for revolute joints; max_force (>= 0) is torque in Newton-meters (N*m) for revolute joints or force in Newtons (N) for prismatic joints. Example: {\"joint_id\": \"joint-123\", \"target_velocity\": 10.0, \"max_force\": 50.0}. Common errors: JOINT_NOT_FOUND, INVALID_ARGUMENT (non-finite target_velocity or max_force < 0), INVALID_JOINT_CONFIGURATION (motors are not supported on spherical, fixed, or gear joints). Next step: call 'run_physics_simulation' to simulate mechanism motion.".to_string(),
             input_schema: json!({
                 "type": "object",
                 "properties": {
@@ -953,7 +957,26 @@ fn build_all_tools() -> Vec<ToolDefinition> {
                     },
                     "target_velocity": {
                         "type": "number",
-                        "description": "Desired finite angular velocity in radians per second (rad/s) for revolute joints, or linear velocity in meters per second (m/s) for prismatic joints"
+                        "description": "Desired angular velocity (rad/s) for revolute or linear velocity (m/s) for prismatic; in position-servo mode (when target_position is set), acts as optional speed cap magnitude (defaults to 5.0 m/s or 20.0 rad/s if omitted/0)"
+                    },
+                    "target_position": {
+                        "type": "number",
+                        "description": "Optional closed-loop target coordinate for position-servo mode: in active length_unit (mm or m) for prismatic joints, or degrees (deg, default) / radians (rad) via limits_unit for revolute joints"
+                    },
+                    "position_gain": {
+                        "type": "number",
+                        "exclusiveMinimum": 0.0,
+                        "description": "Optional proportional gain Kp (1/s, > 0, default 20.0) used in position-servo mode"
+                    },
+                    "limits_unit": {
+                        "type": "string",
+                        "enum": ["deg", "rad"],
+                        "description": "Angular unit for revolute 'target_position' ('deg' by default, or 'rad')"
+                    },
+                    "length_unit": {
+                        "type": "string",
+                        "enum": ["mm", "m"],
+                        "description": "Optional length unit override for prismatic 'target_position'"
                     },
                     "max_force": {
                         "type": "number",
@@ -961,7 +984,7 @@ fn build_all_tools() -> Vec<ToolDefinition> {
                         "description": "Maximum motor torque (>= 0) in Newton-meters (N*m) for revolute joints, or force in Newtons (N) for prismatic joints"
                     }
                 },
-                "required": ["joint_id", "target_velocity", "max_force"]
+                "required": ["joint_id", "max_force"]
             }),
         },
         // 12. run_physics_simulation
@@ -2927,13 +2950,13 @@ fn build_all_tools() -> Vec<ToolDefinition> {
         // 49. manage_joint
         ToolDefinition {
             name: "manage_joint".to_string(),
-            description: "Deletes or modifies parameters (anchors, axes, limits, ratio, teeth) of an existing kinematic joint while preserving attached motors.".to_string(),
+            description: "Deletes, enables/disables (clutch engagement), or modifies parameters (anchors, axes, limits, ratio, teeth, enabled) of an existing kinematic joint while preserving attached motors.".to_string(),
             input_schema: json!({
                 "type": "object",
                 "properties": {
                     "joint_id": { "type": "string", "description": "Target joint ID" },
-                    "action": { "type": "string", "enum": ["delete", "modify"], "description": "Joint management action" },
-                    "params": { "type": "object", "description": "Updated joint parameters for action='modify' (anchor_a, anchor_b, axis, axis_a, axis_b, limits, limits_unit, ratio, teeth_a, teeth_b)" },
+                    "action": { "type": "string", "enum": ["delete", "modify", "enable", "disable"], "description": "Joint management action" },
+                    "params": { "type": "object", "description": "Updated joint parameters for action='modify' (anchor_a, anchor_b, axis, axis_a, axis_b, limits, limits_unit, ratio, teeth_a, teeth_b, enabled)" },
                     "length_unit": { "type": "string", "enum": ["mm", "m"], "description": "Optional length unit override" }
                 },
                 "required": ["joint_id", "action"]

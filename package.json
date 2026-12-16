@@ -9,7 +9,7 @@
     "build": "vite build",
     "preview": "vite preview --port 3000",
     "lint": "tsc --noEmit",
-    "test": "tsx --test src/cad/cad_engine.test.ts src/cad/reference_views.test.ts src/cad/__tests__/coupled_sim_stream.test.ts src/cad/__tests__/dag_inspector.test.ts src/cad/__tests__/field_colormaps.test.ts src/cad/__tests__/live_sync_adapter.test.ts src/cad/__tests__/orbit_camera.test.ts src/cad/__tests__/ortho_views.test.ts src/cad/__tests__/project_persistence.test.ts src/cad/__tests__/rust_scene_sync.test.ts src/cad/__tests__/section_plane.test.ts src/cad/__tests__/ui_formatters.test.ts src/server/__tests__/live_sync_store.test.ts src/server/__tests__/server_security.test.ts"
+    "test": "tsx --test src/cad/cad_engine.test.ts src/cad/reference_views.test.ts src/cad/__tests__/coupled_sim_stream.test.ts src/cad/__tests__/dag_inspector.test.ts src/cad/__tests__/field_colormaps.test.ts src/cad/__tests__/live_physics_playback.test.ts src/cad/__tests__/live_sync_adapter.test.ts src/cad/__tests__/orbit_camera.test.ts src/cad/__tests__/ortho_views.test.ts src/cad/__tests__/project_persistence.test.ts src/cad/__tests__/rust_scene_sync.test.ts src/cad/__tests__/section_plane.test.ts src/cad/__tests__/ui_formatters.test.ts src/server/__tests__/live_sync_store.test.ts src/server/__tests__/server_security.test.ts"
   },
   "dependencies": {
     "@types/express": "^5.0.6",

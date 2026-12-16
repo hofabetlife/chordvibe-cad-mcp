@@ -46,7 +46,14 @@ import {
 import {
   mapRustDagNodesToWebStudio,
   mapRustJointsToWebStudio,
+  MCP_LIVE_PRESET_ID,
+  type LivePhysicsSimulation,
 } from '../cad/live_sync_adapter';
+import {
+  applyLivePhysicsPoseToParts,
+  hasPlayablePhysicsSimulation,
+  resolvePhysicsPlaybackDurationSec,
+} from '../cad/live_physics_playback';
 import { resolveRustMaterialForPart } from '../cad/rust_scene_sync';
 import {
   buildFallbackProjectFileFromStudio,
@@ -64,6 +71,7 @@ import {
   NativeBridgeStatus,
   type NativeStlLoadOptions,
   stepRustPhysics,
+  syncLiveSessionToRustEngine,
 } from '../cad/native_bridge';
 
 export function triggerDownloadBuffer(buffer: ArrayBuffer, filename: string): void {
@@ -199,6 +207,7 @@ export interface UseCadWorkspaceActionsOptions {
   bridgeStatus: NativeBridgeStatus;
   isSimulatingPhysics: boolean;
   destructionCache: DestructionCache | null;
+  livePhysicsSimulation?: LivePhysicsSimulation | null;
   setParts: React.Dispatch<React.SetStateAction<CadPart[]>>;
   setSelectedPartId: React.Dispatch<React.SetStateAction<string>>;
   setJoints: React.Dispatch<React.SetStateAction<KinematicJoint[]>>;
@@ -260,6 +269,7 @@ export function useCadWorkspaceActions({
   bridgeStatus,
   isSimulatingPhysics,
   destructionCache,
+  livePhysicsSimulation = null,
   setParts,
   setSelectedPartId,
   setJoints,
@@ -325,8 +335,16 @@ export function useCadWorkspaceActions({
       { pos: [number, number, number]; rot: [number, number, number] }
     >
   >(new Map());
+  const [livePhysicsTimeSec, setLivePhysicsTimeSec] = useState<number>(0);
   const partsRef = useRef<CadPart[]>(parts);
   partsRef.current = parts;
+  const livePhysicsTimeRef = useRef<number>(livePhysicsTimeSec);
+  livePhysicsTimeRef.current = livePhysicsTimeSec;
+
+  useEffect(() => {
+    livePhysicsTimeRef.current = 0;
+    setLivePhysicsTimeSec(0);
+  }, [livePhysicsSimulation]);
 
   useEffect(() => {
     physicsBasePoseRef.current.clear();
@@ -389,9 +407,42 @@ export function useCadWorkspaceActions({
     [setParts]
   );
 
-  // 60Hz Live Kinematics Loop backed by Rust POST /api/physics/step
+  // 60Hz Live Kinematics Loop: plays back cached MCP `run_physics_simulation` trajectories
+  // via SLERP/LERP when available, or steps Rust `POST /api/physics/step` (syncing live session first).
   useEffect(() => {
     if (!isSimulatingPhysics || destructionCache) return;
+
+    if (
+      activePreset === MCP_LIVE_PRESET_ID &&
+      hasPlayablePhysicsSimulation(livePhysicsSimulation)
+    ) {
+      const durationSec = Math.max(
+        0.016,
+        resolvePhysicsPlaybackDurationSec(livePhysicsSimulation)
+      );
+      let rafId = 0;
+      let lastTs = performance.now();
+      let accTime =
+        livePhysicsTimeRef.current >= durationSec
+          ? 0
+          : Math.max(0, livePhysicsTimeRef.current);
+
+      const tick = (now: number) => {
+        const dtSec = Math.min(0.1, Math.max(0, (now - lastTs) / 1000));
+        lastTs = now;
+        accTime = (accTime + dtSec) % durationSec;
+        livePhysicsTimeRef.current = accTime;
+        setLivePhysicsTimeSec(accTime);
+        setParts((prev) =>
+          applyLivePhysicsPoseToParts(prev, livePhysicsSimulation, accTime)
+        );
+        rafId = requestAnimationFrame(tick);
+      };
+
+      rafId = requestAnimationFrame(tick);
+      return () => cancelAnimationFrame(rafId);
+    }
+
     for (const p of partsRef.current) {
       if (!physicsBasePoseRef.current.has(p.id)) {
         physicsBasePoseRef.current.set(p.id, {
@@ -400,29 +451,53 @@ export function useCadWorkspaceActions({
         });
       }
     }
-    const interval = setInterval(() => {
-      if (inFlightPhysicsStepRef.current) return;
-      inFlightPhysicsStepRef.current = true;
-      void stepRustPhysics(16.6667, { endpointUrl: bridgeStatus.endpointUrl })
-        .then((res) => {
-          applyRustPhysicsStepResponse(res.bodies);
-        })
-        .catch(() => {
-          // Ignore transient network failures while stepping
-        })
+
+    let cancelled = false;
+    let interval: ReturnType<typeof setInterval> | null = null;
+
+    const startStepping = () => {
+      if (cancelled) return;
+      interval = setInterval(() => {
+        if (inFlightPhysicsStepRef.current) return;
+        inFlightPhysicsStepRef.current = true;
+        void stepRustPhysics(16.6667, { endpointUrl: bridgeStatus.endpointUrl })
+          .then((res) => {
+            applyRustPhysicsStepResponse(res.bodies);
+          })
+          .catch(() => {
+            // Ignore transient network failures while stepping
+          })
+          .finally(() => {
+            inFlightPhysicsStepRef.current = false;
+          });
+      }, 16);
+    };
+
+    if (activePreset === MCP_LIVE_PRESET_ID) {
+      void syncLiveSessionToRustEngine(bridgeStatus.endpointUrl)
+        .catch(() => null)
         .finally(() => {
-          inFlightPhysicsStepRef.current = false;
+          startStepping();
         });
-    }, 16);
+    } else {
+      startStepping();
+    }
+
     return () => {
-      clearInterval(interval);
+      cancelled = true;
+      if (interval !== null) {
+        clearInterval(interval);
+      }
       inFlightPhysicsStepRef.current = false;
     };
   }, [
+    activePreset,
     applyRustPhysicsStepResponse,
     bridgeStatus.endpointUrl,
     destructionCache,
     isSimulatingPhysics,
+    livePhysicsSimulation,
+    setParts,
   ]);
 
   const syncWorkspaceFromRust = useCallback(
@@ -1077,10 +1152,76 @@ export function useCadWorkspaceActions({
     setUiMode,
   ]);
 
+  const handleSeekLivePhysicsTime = useCallback(
+    (timeSec: number) => {
+      if (!hasPlayablePhysicsSimulation(livePhysicsSimulation)) return;
+      const durationSec = resolvePhysicsPlaybackDurationSec(livePhysicsSimulation);
+      const clamped = Math.max(0, Math.min(durationSec, timeSec));
+      livePhysicsTimeRef.current = clamped;
+      setLivePhysicsTimeSec(clamped);
+      setParts((prev) =>
+        applyLivePhysicsPoseToParts(prev, livePhysicsSimulation, clamped)
+      );
+    },
+    [livePhysicsSimulation, setParts]
+  );
+
+  const handleResetLivePhysics = useCallback(() => {
+    setIsSimulatingPhysics(false);
+    physicsBasePoseRef.current.clear();
+    livePhysicsTimeRef.current = 0;
+    setLivePhysicsTimeSec(0);
+    if (hasPlayablePhysicsSimulation(livePhysicsSimulation)) {
+      setParts((prev) =>
+        applyLivePhysicsPoseToParts(prev, livePhysicsSimulation, 0)
+      );
+    } else {
+      setParts((prev) =>
+        prev.map((p) => ({
+          ...p,
+          position: [0, 0, 0],
+          rotation: [0, 0, 0],
+        }))
+      );
+      void executeRemoteWindowsMcpTool(
+        bridgeStatus.endpointUrl,
+        'reset_physics_state',
+        {}
+      ).catch(() => null);
+    }
+  }, [
+    bridgeStatus.endpointUrl,
+    livePhysicsSimulation,
+    setIsSimulatingPhysics,
+    setParts,
+  ]);
+
   const handleStepPhysics = useCallback(() => {
+    if (
+      activePreset === MCP_LIVE_PRESET_ID &&
+      hasPlayablePhysicsSimulation(livePhysicsSimulation)
+    ) {
+      const durationSec = Math.max(
+        0.016,
+        resolvePhysicsPlaybackDurationSec(livePhysicsSimulation)
+      );
+      const stepSec =
+        livePhysicsSimulation.step_size_s > 0
+          ? livePhysicsSimulation.step_size_s
+          : 1 / 30;
+      const next = (livePhysicsTimeRef.current + stepSec) % durationSec;
+      handleSeekLivePhysicsTime(next);
+      return;
+    }
     if (inFlightPhysicsStepRef.current) return;
     inFlightPhysicsStepRef.current = true;
-    void stepRustPhysics(1000 / 15, { endpointUrl: bridgeStatus.endpointUrl })
+    void (activePreset === MCP_LIVE_PRESET_ID
+      ? syncLiveSessionToRustEngine(bridgeStatus.endpointUrl).catch(() => null)
+      : Promise.resolve()
+    )
+      .then(() =>
+        stepRustPhysics(1000 / 15, { endpointUrl: bridgeStatus.endpointUrl })
+      )
       .then((res) => {
         applyRustPhysicsStepResponse(res.bodies);
       })
@@ -1090,7 +1231,14 @@ export function useCadWorkspaceActions({
       .finally(() => {
         inFlightPhysicsStepRef.current = false;
       });
-  }, [applyRustPhysicsStepResponse, bridgeStatus.endpointUrl, showToast]);
+  }, [
+    activePreset,
+    applyRustPhysicsStepResponse,
+    bridgeStatus.endpointUrl,
+    handleSeekLivePhysicsTime,
+    livePhysicsSimulation,
+    showToast,
+  ]);
 
   const referenceViewsBundle: ViewportReferenceViewsBundle = {
     state: referenceViewsState,
@@ -1184,6 +1332,10 @@ export function useCadWorkspaceActions({
     isSimulating: isSimulatingPhysics,
     onToggle: () => setIsSimulatingPhysics((prev) => !prev),
     onReset: () => {
+      if (activePreset === MCP_LIVE_PRESET_ID) {
+        handleResetLivePhysics();
+        return;
+      }
       physicsBasePoseRef.current.clear();
       void executeRemoteWindowsMcpTool(
         bridgeStatus.endpointUrl,
@@ -1543,6 +1695,9 @@ export function useCadWorkspaceActions({
     handleSelectWorkbench,
     handleOpenSculptingMode,
     handleStepPhysics,
+    livePhysicsTimeSec,
+    handleSeekLivePhysicsTime,
+    handleResetLivePhysics,
     handleTogglePartVisibility,
     handleAssignMaterial,
     handleAssignPartColor,

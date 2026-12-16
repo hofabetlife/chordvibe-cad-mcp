@@ -43,7 +43,15 @@ import {
 } from './CadViewport3D';
 import { CadDestructionTimeline } from './CadDestructionTimeline';
 import { ShortcutsHelpModal } from './ShortcutsHelpModal';
-import { MCP_LIVE_PRESET_ID, type LiveSceneSnapshot } from '../cad/live_sync_adapter';
+import {
+  MCP_LIVE_PRESET_ID,
+  type LivePhysicsSimulation,
+  type LiveSceneSnapshot,
+} from '../cad/live_sync_adapter';
+import {
+  hasPlayablePhysicsSimulation,
+  resolvePhysicsPlaybackDurationSec,
+} from '../cad/live_physics_playback';
 import { formatBoundingBoxMm } from '../cad/ui_formatters';
 import { triggerDownloadDataUrl } from '../hooks/useCadWorkspaceActions';
 
@@ -51,6 +59,10 @@ export interface PreviewWindowViewProps {
   activePreset: string;
   liveSnapshot: LiveSceneSnapshot | null;
   liveSyncEnabled: boolean;
+  livePhysicsSimulation?: LivePhysicsSimulation | null;
+  livePhysicsTimeSec?: number;
+  onSeekLivePhysicsTime?: (timeSec: number) => void;
+  onResetLivePhysics?: () => void;
   renderMode: RenderMode;
   projectionMode: ProjectionMode;
   viewportLayout: ViewportLayout;
@@ -121,6 +133,10 @@ export function PreviewWindowView({
   activePreset,
   liveSnapshot,
   liveSyncEnabled,
+  livePhysicsSimulation = null,
+  livePhysicsTimeSec = 0,
+  onSeekLivePhysicsTime,
+  onResetLivePhysics,
   renderMode,
   projectionMode,
   viewportLayout,
@@ -611,6 +627,76 @@ export function PreviewWindowView({
             actions={destructionActions}
           />
         )}
+
+        {/* Rigid-Body Physics Trajectory Scrubber Bar (MCP run_physics_simulation) */}
+        {!showDestructionDock &&
+          activePreset === MCP_LIVE_PRESET_ID &&
+          hasPlayablePhysicsSimulation(livePhysicsSimulation) && (() => {
+            const totalDur = Math.max(
+              0.001,
+              resolvePhysicsPlaybackDurationSec(livePhysicsSimulation)
+            );
+            const clampedT = Math.max(0, Math.min(totalDur, livePhysicsTimeSec));
+            return (
+              <div
+                data-testid="live-physics-timeline"
+                className={`absolute right-3 z-20 flex items-center gap-2.5 px-3 py-1.5 rounded-xl bg-[#121418]/85 backdrop-blur-md border border-white/[0.10] shadow-xl text-xs text-zinc-200 ${
+                  parts.length > 1 ? 'bottom-14' : 'bottom-3'
+                }`}
+              >
+                <button
+                  type="button"
+                  onClick={onToggleSimulatingPhysics}
+                  aria-label={
+                    isSimulatingPhysics
+                      ? 'Пауза кинематики'
+                      : 'Воспроизведение кинематики'
+                  }
+                  title={isSimulatingPhysics ? 'Пауза (P)' : 'Воспроизведение (P)'}
+                  className={`p-1 rounded-md cursor-pointer transition-colors ${
+                    isSimulatingPhysics
+                      ? 'bg-emerald-500/20 text-emerald-300'
+                      : 'bg-white/[0.06] text-zinc-200 hover:bg-white/[0.12]'
+                  }`}
+                >
+                  {isSimulatingPhysics ? (
+                    <Pause className="w-3.5 h-3.5" />
+                  ) : (
+                    <Play className="w-3.5 h-3.5" />
+                  )}
+                </button>
+                {onResetLivePhysics && (
+                  <button
+                    type="button"
+                    onClick={onResetLivePhysics}
+                    aria-label="Сбросить симуляцию к t=0"
+                    title="В начало (t = 0)"
+                    className="p-1 rounded-md text-zinc-400 hover:text-white hover:bg-white/[0.08] cursor-pointer transition-colors"
+                  >
+                    <RotateCcw className="w-3.5 h-3.5" />
+                  </button>
+                )}
+                <input
+                  type="range"
+                  aria-label="Время симуляции физики"
+                  min={0}
+                  max={totalDur}
+                  step={Math.max(0.001, totalDur / 240)}
+                  value={clampedT}
+                  onChange={(e) => {
+                    onSeekLivePhysicsTime?.(Number(e.target.value));
+                  }}
+                  className="w-36 sm:w-48 accent-emerald-400 cursor-pointer"
+                />
+                <span className="font-mono text-[11px] text-zinc-300 tabular-nums whitespace-nowrap">
+                  {clampedT.toFixed(2)} / {totalDur.toFixed(2)} с
+                </span>
+                <span className="hidden md:inline text-[10px] font-mono text-zinc-500">
+                  {livePhysicsSimulation.step_count} ш.
+                </span>
+              </div>
+            );
+          })()}
 
         {/* Minimal Bottom-Left Model Caption (hidden when timeline dock or multi-part assembly bar is shown) */}
         {!showDestructionDock && selectedPart && (
