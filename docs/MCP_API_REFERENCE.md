@@ -1,6 +1,6 @@
-﻿# MCP-CAD Server: Справочник инструментов API
+# MCP-CAD Server: Справочник инструментов API
 
-> Автогенерировано из `mcp-cad-server --dump-api-docs`. Всего инструментов: **65**.
+> Автогенерировано из `mcp-cad-server --dump-api-docs`. Всего инструментов: **69**.
 
 ### 1. `create_part`
 
@@ -26,13 +26,13 @@ Creates empty part. Materials: aluminum_6061_t6 (alu_6061, Al6061-T6), steel_str
 
 ### 2. `list_parts`
 
-Lists all existing CAD parts in the engine scene. Units: mm|m. Common errors: INVALID. Next step: validate_mesh. Example: {}.
+Lists all exi.... Units:mm.Common errors:-.Next step:-.Example:{}.
 
 #### Входные параметры
 
 | Параметр | Тип | Обязателен | Описание |
 |---|---|---|---|
-| `length_unit` | `string` | Нет |  |
+| `length_unit` | `string` | Нет | (enum: mm, m) |
 
 #### Пример запроса
 
@@ -44,7 +44,7 @@ Lists all existing CAD parts in the engine scene. Units: mm|m. Common errors: IN
 
 ### 3. `delete_part`
 
-Deletes a part from the scene, physics simula.... Units: mm|m. Common errors: INVALID. Next step: validate_mesh. Example: {}.
+Deletes a par.... Units:mm.Common errors:-.Next step:-.Example:{}.
 
 #### Входные параметры
 
@@ -68,13 +68,14 @@ Adds centered [-height/2, +height/2] primitive (auto csg_union; cone supports ra
 
 | Параметр | Тип | Обязателен | Описание |
 |---|---|---|---|
-| `length_unit` | `string` | Нет |  |
+| `length_unit` | `string` | Нет | (enum: mm, m) |
 | `params` | `object` | Да |  |
 | `params.angle_deg` | `number` | Нет | deg |
 | `params.bolt_hole_diameter` | `number` | Нет | mm |
 | `params.bolt_holes_count` | `integer` | Нет | dimensionless |
 | `params.bore_diameter` | `number` | Нет | mm |
 | `params.bore_radius` | `number` | Нет | mm |
+| `params.cap_style` | `string` | Нет | (enum: hemisphere, flat) |
 | `params.chamfer` | `number` | Нет | deg |
 | `params.depth` | `number` | Нет | mm |
 | `params.face_width` | `number` | Нет | mm |
@@ -91,6 +92,7 @@ Adds centered [-height/2, +height/2] primitive (auto csg_union; cone supports ra
 | `params.keyway_width` | `number` | Нет | mm |
 | `params.module` | `number` | Нет | length_unit |
 | `params.offset_et` | `number` | Нет | mm |
+| `params.operation` | `string` | Нет | (enum: add, cut, intersect) |
 | `params.pcd_diameter` | `number` | Нет | mm |
 | `params.pitch` | `number` | Нет | mm |
 | `params.points` | `array` | Нет | mm |
@@ -123,7 +125,7 @@ Adds centered [-height/2, +height/2] primitive (auto csg_union; cone supports ra
 | `params.wire_diameter` | `number` | Нет | mm |
 | `params.wire_radius` | `number` | Нет | mm |
 | `part_id` | `string` | Да |  |
-| `primitive_type` | `string` | Да |  |
+| `primitive_type` | `string` | Да | (enum: box, cylinder, sphere, cone, polygon_prism, spur_gear, revolve, wheel_rim, helix, coil_spring, sculpt_clay_sphere, sculpt_bust_blank, curve_tube, hair_strand) |
 
 #### Пример запроса
 
@@ -135,7 +137,7 @@ Adds centered [-height/2, +height/2] primitive (auto csg_union; cone supports ra
 
 ### 5. `cut_hole`
 
-Cuts a cylindrical hole through or into a CAD.... Units: mm|m. Common errors: INVALID. Next step: validate_mesh. Example: {}.
+Cuts a cylind.... Units:mm.Common errors:-.Next step:-.Example:{}.
 
 #### Входные параметры
 
@@ -145,7 +147,7 @@ Cuts a cylindrical hole through or into a CAD.... Units: mm|m. Common errors: IN
 | `diameter` | `number` | Нет | mm |
 | `keyway_depth` | `number` | Нет | mm |
 | `keyway_width` | `number` | Нет | mm |
-| `length_unit` | `string` | Нет |  |
+| `length_unit` | `string` | Нет | (enum: mm, m) |
 | `normal` | `array` | Нет | dimensionless |
 | `part_id` | `string` | Да |  |
 | `position` | `array` | Да | mm |
@@ -162,14 +164,14 @@ Cuts a cylindrical hole through or into a CAD.... Units: mm|m. Common errors: IN
 
 ### 6. `modify_feature`
 
-Edits parameters of an existing step in the p.... Units: mm|m. Common errors: INVALID. Next step: validate_mesh. Example: {}.
+Edits paramet.... Units:mm.Common errors:-.Next step:-.Example:{}.
 
 #### Входные параметры
 
 | Параметр | Тип | Обязателен | Описание |
 |---|---|---|---|
 | `feature_id` | `string` | Да |  |
-| `length_unit` | `string` | Нет |  |
+| `length_unit` | `string` | Нет | (enum: mm, m) |
 | `params` | `object` | Да |  |
 | `part_id` | `string` | Да |  |
 
@@ -183,13 +185,13 @@ Edits parameters of an existing step in the p.... Units: mm|m. Common errors: IN
 
 ### 7. `get_feature_tree`
 
-Retrieves the full ordered parametric DAG his.... Units: mm|m. Common errors: INVALID. Next step: validate_mesh. Example: {}.
+Retrieves the.... Units:mm.Common errors:-.Next step:-.Example:{}.
 
 #### Входные параметры
 
 | Параметр | Тип | Обязателен | Описание |
 |---|---|---|---|
-| `length_unit` | `string` | Нет |  |
+| `length_unit` | `string` | Нет | (enum: mm, m) |
 | `part_id` | `string` | Да |  |
 
 #### Пример запроса
@@ -202,7 +204,7 @@ Retrieves the full ordered parametric DAG his.... Units: mm|m. Common errors: IN
 
 ### 8. `cut_helical_groove`
 
-Cuts one or more helical grooves (drill flute.... Units: mm|m. Common errors: INVALID. Next step: validate_mesh. Example: {}.
+Cuts one or m.... Units:mm.Common errors:-.Next step:-.Example:{}.
 
 #### Входные параметры
 
@@ -212,10 +214,10 @@ Cuts one or more helical grooves (drill flute.... Units: mm|m. Common errors: IN
 | `height` | `number` | Да | mm |
 | `helix_radius` | `number` | Да | mm |
 | `is_right_hand` | `boolean` | Нет |  |
-| `length_unit` | `string` | Нет |  |
+| `length_unit` | `string` | Нет | (enum: mm, m) |
 | `part_id` | `string` | Да |  |
 | `pitch` | `number` | Да | deg |
-| `profile_type` | `string` | Нет |  |
+| `profile_type` | `string` | Нет | (enum: circular, metric_60) |
 | `start_z` | `number` | Нет | mm |
 | `starts` | `integer` | Нет | mm |
 
@@ -229,14 +231,14 @@ Cuts one or more helical grooves (drill flute.... Units: mm|m. Common errors: IN
 
 ### 9. `boolean_difference`
 
-Subtracts the 3D geometry of 'tool_part_id' f.... Units: mm|m. Common errors: INVALID. Next step: validate_mesh. Example: {}.
+Subtracts the.... Units:mm.Common errors:-.Next step:-.Example:{}.
 
 #### Входные параметры
 
 | Параметр | Тип | Обязателен | Описание |
 |---|---|---|---|
 | `keep_tool` | `boolean` | Нет |  |
-| `length_unit` | `string` | Нет |  |
+| `length_unit` | `string` | Нет | (enum: mm, m) |
 | `new_part_id` | `string` | Нет |  |
 | `target_part_id` | `string` | Да |  |
 | `tool_part_id` | `string` | Да |  |
@@ -262,11 +264,12 @@ Creates kinematic joint (revolute|prismatic|spherical|fixed|gear); gear omega_b 
 | `axis` | `array` | Нет | dimensionless |
 | `axis_a` | `array` | Нет | dimensionless |
 | `axis_b` | `array` | Нет | dimensionless |
+| `enabled` | `boolean` | Нет |  |
 | `joint_id` | `string` | Нет |  |
-| `joint_type` | `string` | Да |  |
-| `length_unit` | `string` | Нет |  |
+| `joint_type` | `string` | Да | (enum: revolute, prismatic, spherical, fixed, gear) |
+| `length_unit` | `string` | Нет | (enum: mm, m) |
 | `limits` | `array` | Нет | deg\|rad via limits_unit (or mm for prismatic) |
-| `limits_unit` | `string` | Нет |  |
+| `limits_unit` | `string` | Нет | (enum: deg, rad) |
 | `part_a` | `string` | Да |  |
 | `part_b` | `string` | Да |  |
 | `ratio` | `number` | Нет | dimensionless (omega_b = -ratio * omega_a, ratio = -omega_b / omega_a) |
@@ -283,15 +286,19 @@ Creates kinematic joint (revolute|prismatic|spherical|fixed|gear); gear omega_b 
 
 ### 11. `set_joint_motor`
 
-Activates velocity motor control with a maxim.... Units: mm|m. Common errors: INVALID. Next step: validate_mesh. Example: {}.
+Activates vel.... Units:mm.Common errors:-.Next step:-.Example:{}.
 
 #### Входные параметры
 
 | Параметр | Тип | Обязателен | Описание |
 |---|---|---|---|
 | `joint_id` | `string` | Да |  |
+| `length_unit` | `string` | Нет | (enum: mm, m) |
+| `limits_unit` | `string` | Нет | (enum: deg, rad) |
 | `max_force` | `number` | Да | N*m |
-| `target_velocity` | `number` | Да | rad/s |
+| `position_gain` | `number` | Нет | mm |
+| `target_position` | `number` | Нет | deg |
+| `target_velocity` | `number` | Нет | rad/s |
 
 #### Пример запроса
 
@@ -303,7 +310,7 @@ Activates velocity motor control with a maxim.... Units: mm|m. Common errors: IN
 
 ### 12. `run_physics_simulation`
 
-Steps the f64 DAE multi-body physics simulati.... Units: mm|m. Common errors: INVALID. Next step: validate_mesh. Example: {}.
+Steps the f64.... Units:mm.Common errors:-.Next step:-.Example:{}.
 
 #### Входные параметры
 
@@ -323,26 +330,45 @@ Steps the f64 DAE multi-body physics simulati.... Units: mm|m. Common errors: IN
 
 ### 13. `run_fea_analysis`
 
-Generates a 3D tetrahedral mesh (TET4), solve.... Units: mm|m. Common errors: INVALID. Next step: validate_mesh. Example: {}.
+Generates a 3.... Units:mm.Common errors:-.Next step:-.Example:{}.
 
 #### Входные параметры
 
 | Параметр | Тип | Обязателен | Описание |
 |---|---|---|---|
-| `accuracy_mode` | `string` | Нет |  |
+| `accuracy_mode` | `string` | Нет | (enum: fast, standard, high) |
 | `convergence_study` | `boolean` | Нет |  |
 | `element_order` | `integer` | Нет | dimensionless |
 | `fea_case` | `string` | Нет |  |
 | `fixed` | `array` | Нет |  |
+| `fixed[].components` | `string` | Нет | (enum: all, x, y, z, xy, xz, yz) |
+| `fixed[].face` | `string` | Нет |  |
+| `fixed[].face_id` | `integer` | Нет | mm |
+| `fixed[].faces` | `array` | Нет |  |
+| `fixed[].tolerance` | `number` | Нет | mm |
+| `fixed[].where` | `object` | Нет |  |
 | `fixed_faces` | `array` | Нет |  |
-| `length_unit` | `string` | Нет |  |
+| `length_unit` | `string` | Нет | (enum: mm, m) |
 | `levels` | `array` | Нет |  |
 | `loads` | `array` | Нет |  |
+| `loads[].face` | `string` | Нет |  |
+| `loads[].face_id` | `integer` | Нет | mm |
+| `loads[].faces` | `array` | Нет |  |
+| `loads[].force` | `array` | Нет | Newton |
+| `loads[].moment` | `array` | Нет | N*m |
+| `loads[].pressure` | `number` | Нет | MPa |
+| `loads[].tolerance` | `number` | Нет | mm |
+| `loads[].where` | `object` | Нет |  |
 | `max_seconds` | `number` | Нет | second |
-| `mesh_density` | `string` | Нет |  |
+| `mesh_density` | `string` | Нет | (enum: coarse, medium, fine) |
 | `part_id` | `string` | Нет |  |
 | `part_ids` | `array` | Нет |  |
 | `tied_contacts` | `array` | Нет |  |
+| `tied_contacts[].face_a` | `string` | Нет |  |
+| `tied_contacts[].face_b` | `string` | Нет |  |
+| `tied_contacts[].part_a` | `string` | Да |  |
+| `tied_contacts[].part_b` | `string` | Да |  |
+| `tied_contacts[].tolerance` | `number` | Нет | mm |
 
 #### Пример запроса
 
@@ -354,7 +380,7 @@ Generates a 3D tetrahedral mesh (TET4), solve.... Units: mm|m. Common errors: IN
 
 ### 14. `get_fea_heatmap_image`
 
-Renders an offscreen 3D view of the part colo.... Units: mm|m. Common errors: INVALID. Next step: validate_mesh. Example: {}.
+Renders an of.... Units:mm.Common errors:-.Next step:-.Example:{}.
 
 #### Входные параметры
 
@@ -365,12 +391,12 @@ Renders an offscreen 3D view of the part colo.... Units: mm|m. Common errors: IN
 | `camera_orbit.azimuth_deg` | `number` | Нет | deg |
 | `camera_orbit.elevation_deg` | `number` | Нет | deg |
 | `camera_orbit.zoom` | `number` | Нет | mm |
-| `camera_preset` | `string` | Нет |  |
+| `camera_preset` | `string` | Нет | (enum: isometric, iso, front, back, left, right, top, bottom) |
 | `camera_target` | `array` | Нет | mm |
 | `clip_plane` | `any` | Нет |  |
 | `height` | `integer` | Нет | px |
-| `layout` | `string` | Нет |  |
-| `length_unit` | `string` | Нет |  |
+| `layout` | `string` | Нет | (enum: single, multiview_2x2) |
+| `length_unit` | `string` | Нет | (enum: mm, m) |
 | `part_id` | `string` | Да |  |
 | `show_annotations` | `boolean` | Нет |  |
 | `width` | `integer` | Нет | px |
@@ -396,14 +422,14 @@ Captures offscreen PNG/Base64 viewport (output_path restricted to workspace root
 | `camera_orbit.azimuth_deg` | `number` | Нет | deg |
 | `camera_orbit.elevation_deg` | `number` | Нет | deg |
 | `camera_orbit.zoom` | `number` | Нет | mm |
-| `camera_preset` | `string` | Нет |  |
+| `camera_preset` | `string` | Нет | (enum: isometric, iso, front, back, left, right, top, bottom) |
 | `camera_target` | `array` | Нет | mm |
 | `clip_plane` | `any` | Нет |  |
-| `debug_mode` | `string` | Нет |  |
+| `debug_mode` | `string` | Нет | (enum: none, wireframe, shaded_wireframe, normals, backfaces, boundary_edges, flat_shading) |
 | `height` | `integer` | Нет | px |
 | `include_base64` | `boolean` | Нет |  |
-| `layout` | `string` | Нет |  |
-| `length_unit` | `string` | Нет |  |
+| `layout` | `string` | Нет | (enum: single, multiview_2x2) |
+| `length_unit` | `string` | Нет | (enum: mm, m) |
 | `output_path` | `string` | Нет | PNG output path confined to workspace root (or MCP_CAD_ALLOWED_OUTPUT_DIRS); when set, include_base64 defaults to false |
 | `part_id` | `string` | Нет |  |
 | `show_annotations` | `boolean` | Нет |  |
@@ -419,7 +445,7 @@ Captures offscreen PNG/Base64 viewport (output_path restricted to workspace root
 
 ### 16. `export_stl`
 
-Exports a CAD part's surface mesh to an STL f.... Units: mm|m. Common errors: INVALID. Next step: validate_mesh. Example: {}.
+Exports a CAD.... Units:mm.Common errors:-.Next step:-.Example:{}.
 
 #### Входные параметры
 
@@ -430,11 +456,11 @@ Exports a CAD part's surface mesh to an STL f.... Units: mm|m. Common errors: IN
 | `chord_tolerance` | `number` | Нет | mm |
 | `file_path` | `string` | Нет |  |
 | `filepath` | `string` | Да |  |
-| `length_unit` | `string` | Нет |  |
+| `length_unit` | `string` | Нет | (enum: mm, m) |
 | `max_edge_length` | `number` | Нет | mm |
 | `part_id` | `string` | Да |  |
-| `quality` | `string` | Нет |  |
-| `stl_unit` | `string` | Нет |  |
+| `quality` | `string` | Нет | (enum: coarse, medium, fine) |
+| `stl_unit` | `string` | Нет | (enum: mm, m) |
 
 #### Пример запроса
 
@@ -446,13 +472,13 @@ Exports a CAD part's surface mesh to an STL f.... Units: mm|m. Common errors: IN
 
 ### 17. `get_simulation_metrics_json`
 
-Returns the comprehensive engineering metrics.... Units: mm|m. Common errors: INVALID. Next step: validate_mesh. Example: {}.
+Returns the c.... Units:mm.Common errors:-.Next step:-.Example:{}.
 
 #### Входные параметры
 
 | Параметр | Тип | Обязателен | Описание |
 |---|---|---|---|
-| `length_unit` | `string` | Нет |  |
+| `length_unit` | `string` | Нет | (enum: mm, m) |
 
 #### Пример запроса
 
@@ -482,7 +508,7 @@ Opens 3D viewer window (spawns binary with --stl). Units: mm. Common errors: PAR
 
 ### 19. `import_stl`
 
-Imports an external 3D STL file (ASCII or bin.... Units: mm|m. Common errors: INVALID. Next step: validate_mesh. Example: {}.
+Imports an ex.... Units:mm.Common errors:-.Next step:-.Example:{}.
 
 #### Входные параметры
 
@@ -491,11 +517,11 @@ Imports an external 3D STL file (ASCII or bin.... Units: mm|m. Common errors: IN
 | `file_path` | `string` | Нет |  |
 | `filepath` | `string` | Нет |  |
 | `is_fixed` | `boolean` | Нет |  |
-| `length_unit` | `string` | Нет |  |
+| `length_unit` | `string` | Нет | (enum: mm, m) |
 | `material` | `string` | Нет |  |
 | `name` | `string` | Нет |  |
 | `part_id` | `string` | Нет |  |
-| `stl_unit` | `string` | Нет |  |
+| `stl_unit` | `string` | Нет | (enum: mm, m, auto) |
 
 #### Пример запроса
 
@@ -507,7 +533,7 @@ Imports an external 3D STL file (ASCII or bin.... Units: mm|m. Common errors: IN
 
 ### 20. `tessellate_part`
 
-Evaluates adaptive tessellation on a CAD part.... Units: mm|m. Common errors: INVALID. Next step: validate_mesh. Example: {}.
+Evaluates ada.... Units:mm.Common errors:-.Next step:-.Example:{}.
 
 #### Входные параметры
 
@@ -515,10 +541,10 @@ Evaluates adaptive tessellation on a CAD part.... Units: mm|m. Common errors: IN
 |---|---|---|---|
 | `angular_tolerance_deg` | `number` | Нет | deg |
 | `chord_tolerance` | `number` | Нет | mm |
-| `length_unit` | `string` | Нет |  |
+| `length_unit` | `string` | Нет | (enum: mm, m) |
 | `max_edge_length` | `number` | Нет | mm |
 | `part_id` | `string` | Да |  |
-| `quality` | `string` | Нет |  |
+| `quality` | `string` | Нет | (enum: coarse, medium, fine) |
 
 #### Пример запроса
 
@@ -530,14 +556,14 @@ Evaluates adaptive tessellation on a CAD part.... Units: mm|m. Common errors: IN
 
 ### 21. `query_part_geometry`
 
-Inspects detailed 3D geometry and topological.... Units: mm|m. Common errors: INVALID. Next step: validate_mesh. Example: {}.
+Inspects deta.... Units:mm.Common errors:-.Next step:-.Example:{}.
 
 #### Входные параметры
 
 | Параметр | Тип | Обязателен | Описание |
 |---|---|---|---|
 | `face_selector` | `any` | Нет |  |
-| `length_unit` | `string` | Нет |  |
+| `length_unit` | `string` | Нет | (enum: mm, m) |
 | `part_id` | `string` | Да |  |
 | `where` | `object` | Нет |  |
 
@@ -551,14 +577,14 @@ Inspects detailed 3D geometry and topological.... Units: mm|m. Common errors: IN
 
 ### 22. `boolean_union`
 
-Performs a CSG boolean union combining the 3D.... Units: mm|m. Common errors: INVALID. Next step: validate_mesh. Example: {}.
+Performs a CS.... Units:mm.Common errors:-.Next step:-.Example:{}.
 
 #### Входные параметры
 
 | Параметр | Тип | Обязателен | Описание |
 |---|---|---|---|
 | `keep_tool` | `boolean` | Нет |  |
-| `length_unit` | `string` | Нет |  |
+| `length_unit` | `string` | Нет | (enum: mm, m) |
 | `new_part_id` | `string` | Нет |  |
 | `target_part_id` | `string` | Да |  |
 | `tool_part_id` | `string` | Да |  |
@@ -573,14 +599,14 @@ Performs a CSG boolean union combining the 3D.... Units: mm|m. Common errors: IN
 
 ### 23. `boolean_intersection`
 
-Performs a CSG boolean intersection keeping o.... Units: mm|m. Common errors: INVALID. Next step: validate_mesh. Example: {}.
+Performs a CS.... Units:mm.Common errors:-.Next step:-.Example:{}.
 
 #### Входные параметры
 
 | Параметр | Тип | Обязателен | Описание |
 |---|---|---|---|
 | `keep_tool` | `boolean` | Нет |  |
-| `length_unit` | `string` | Нет |  |
+| `length_unit` | `string` | Нет | (enum: mm, m) |
 | `new_part_id` | `string` | Нет |  |
 | `target_part_id` | `string` | Да |  |
 | `tool_part_id` | `string` | Да |  |
@@ -595,7 +621,7 @@ Performs a CSG boolean intersection keeping o.... Units: mm|m. Common errors: IN
 
 ### 24. `transform_part`
 
-Applies translation, Euler RPY rotation, dime.... Units: mm|m. Common errors: INVALID. Next step: validate_mesh. Example: {}.
+Applies trans.... Units:mm.Common errors:-.Next step:-.Example:{}.
 
 #### Входные параметры
 
@@ -604,7 +630,7 @@ Applies translation, Euler RPY rotation, dime.... Units: mm|m. Common errors: IN
 | `align_face` | `object` | Нет |  |
 | `align_face.face` | `any` | Нет |  |
 | `align_face.target_point` | `array` | Нет | mm |
-| `length_unit` | `string` | Нет |  |
+| `length_unit` | `string` | Нет | (enum: mm, m) |
 | `part_id` | `string` | Да |  |
 | `pivot_face` | `any` | Нет |  |
 | `rotation_deg` | `array` | Нет | deg |
@@ -628,7 +654,7 @@ Defines custom material with Phase 5 fields: ultimate_strength_mpa, ultimate_str
 | Параметр | Тип | Обязателен | Описание |
 |---|---|---|---|
 | `density_kg_m3` | `number` | Да | kg |
-| `failure_mode` | `string` | Нет |  |
+| `failure_mode` | `string` | Нет | (enum: ductile, brittle) |
 | `fracture_energy_j_m2` | `number` | Нет | j/m^2 |
 | `fracture_strain` | `number` | Нет | dimensionless |
 | `friction_coeff` | `number` | Нет | dimensionless |
@@ -650,13 +676,25 @@ Defines custom material with Phase 5 fields: ultimate_strength_mpa, ultimate_str
 
 ### 26. `batch_cad_operations`
 
-Executes a sequence of MCP CAD operations ato.... Units: mm|m. Common errors: INVALID. Next step: validate_mesh. Example: {}.
+Executes a pi.... Units:mm.Common errors:-.Next step:-.Example:{}.
 
 #### Входные параметры
 
 | Параметр | Тип | Обязателен | Описание |
 |---|---|---|---|
 | `operations` | `array` | Да |  |
+| `operations[].as` | `string` | Нет |  |
+| `operations[].params` | `object` | Да |  |
+| `operations[].tool` | `string` | Да |  |
+| `post_check` | `object` | Нет |  |
+| `post_check.capture_viewport` | `any` | Нет |  |
+| `post_check.check_requirements` | `boolean` | Нет |  |
+| `post_check.part_ids` | `array` | Нет |  |
+| `post_check.query_geometry` | `any` | Нет |  |
+| `post_check.scene_summary` | `boolean` | Нет |  |
+| `post_check.validate_mesh` | `boolean` | Нет |  |
+| `response_mode` | `string` | Нет | (enum: full, summary, last_only) |
+| `vars` | `object` | Нет |  |
 
 #### Пример запроса
 
@@ -675,7 +713,7 @@ Checks manifoldness & quality (strict_slivers for sliver strictness). Units: mm|
 | Параметр | Тип | Обязателен | Описание |
 |---|---|---|---|
 | `expected_genus` | `integer` | Нет | mm |
-| `length_unit` | `string` | Нет |  |
+| `length_unit` | `string` | Нет | (enum: mm, m) |
 | `part_id` | `string` | Да |  |
 | `strict_slivers` | `boolean` | Нет |  |
 
@@ -689,14 +727,14 @@ Checks manifoldness & quality (strict_slivers for sliver strictness). Units: mm|
 
 ### 28. `optimize_feature_tree`
 
-Runs the Cost-Based CAD Query Optimizer (CBO).... Units: mm|m. Common errors: INVALID. Next step: validate_mesh. Example: {}.
+Runs the Cost.... Units:mm.Common errors:-.Next step:-.Example:{}.
 
 #### Входные параметры
 
 | Параметр | Тип | Обязателен | Описание |
 |---|---|---|---|
 | `apply` | `boolean` | Нет |  |
-| `length_unit` | `string` | Нет |  |
+| `length_unit` | `string` | Нет | (enum: mm, m) |
 | `part_id` | `string` | Да |  |
 
 #### Пример запроса
@@ -709,13 +747,13 @@ Runs the Cost-Based CAD Query Optimizer (CBO).... Units: mm|m. Common errors: IN
 
 ### 29. `set_units`
 
-Sets the active linear length unit ('mm' or '.... Units: mm|m. Common errors: INVALID. Next step: validate_mesh. Example: {}.
+Sets the acti.... Units:mm.Common errors:-.Next step:-.Example:{}.
 
 #### Входные параметры
 
 | Параметр | Тип | Обязателен | Описание |
 |---|---|---|---|
-| `length_unit` | `string` | Да |  |
+| `length_unit` | `string` | Да | (enum: mm, m) |
 
 #### Пример запроса
 
@@ -727,7 +765,7 @@ Sets the active linear length unit ('mm' or '.... Units: mm|m. Common errors: IN
 
 ### 30. `save_project`
 
-Saves the complete CAD/CAE engine state (part.... Units: mm|m. Common errors: INVALID. Next step: validate_mesh. Example: {}.
+Saves the com.... Units:mm.Common errors:-.Next step:-.Example:{}.
 
 #### Входные параметры
 
@@ -747,7 +785,7 @@ Saves the complete CAD/CAE engine state (part.... Units: mm|m. Common errors: IN
 
 ### 31. `load_project`
 
-Atomically loads a CAD/CAE project from a ver.... Units: mm|m. Common errors: INVALID. Next step: validate_mesh. Example: {}.
+Atomically lo.... Units:mm.Common errors:-.Next step:-.Example:{}.
 
 #### Входные параметры
 
@@ -765,17 +803,26 @@ Atomically loads a CAD/CAE project from a ver.... Units: mm|m. Common errors: IN
 
 ### 32. `set_requirements`
 
-Declares engineering design requirements for .... Units: mm|m. Common errors: INVALID. Next step: validate_mesh. Example: {}.
+Declares engi.... Units:mm.Common errors:-.Next step:-.Example:{}.
 
 #### Входные параметры
 
 | Параметр | Тип | Обязателен | Описание |
 |---|---|---|---|
 | `auto_check` | `boolean` | Нет |  |
-| `length_unit` | `string` | Нет |  |
+| `length_unit` | `string` | Нет | (enum: mm, m) |
 | `part_id` | `string` | Нет |  |
 | `requirements` | `array` | Да |  |
-| `scope` | `string` | Нет |  |
+| `requirements[].dims` | `array` | Нет | mm |
+| `requirements[].expected` | `integer` | Нет | deg |
+| `requirements[].expected_genus` | `integer` | Нет | mm |
+| `requirements[].fea_case` | `string` | Нет |  |
+| `requirements[].id` | `string` | Нет |  |
+| `requirements[].kg` | `number` | Нет | kg |
+| `requirements[].pairs` | `array` | Нет |  |
+| `requirements[].type` | `string` | Да | (enum: bbox_max, bbox_min, mass_max, mesh_valid, min_safety_factor, no_interference, mechanism_dof) |
+| `requirements[].value` | `number` | Нет | dimensionless |
+| `scope` | `string` | Нет | (enum: part, scene) |
 
 #### Пример запроса
 
@@ -787,13 +834,13 @@ Declares engineering design requirements for .... Units: mm|m. Common errors: IN
 
 ### 33. `check_requirements`
 
-Evaluates registered engineering requirements.... Units: mm|m. Common errors: INVALID. Next step: validate_mesh. Example: {}.
+Evaluates reg.... Units:mm.Common errors:-.Next step:-.Example:{}.
 
 #### Входные параметры
 
 | Параметр | Тип | Обязателен | Описание |
 |---|---|---|---|
-| `length_unit` | `string` | Нет |  |
+| `length_unit` | `string` | Нет | (enum: mm, m) |
 | `part_id` | `string` | Нет |  |
 
 #### Пример запроса
@@ -806,13 +853,13 @@ Evaluates registered engineering requirements.... Units: mm|m. Common errors: IN
 
 ### 34. `get_scene_summary`
 
-Returns a compact text and JSON overview of t.... Units: mm|m. Common errors: INVALID. Next step: validate_mesh. Example: {}.
+Returns a com.... Units:mm.Common errors:-.Next step:-.Example:{}.
 
 #### Входные параметры
 
 | Параметр | Тип | Обязателен | Описание |
 |---|---|---|---|
-| `length_unit` | `string` | Нет |  |
+| `length_unit` | `string` | Нет | (enum: mm, m) |
 
 #### Пример запроса
 
@@ -824,13 +871,13 @@ Returns a compact text and JSON overview of t.... Units: mm|m. Common errors: IN
 
 ### 35. `get_part_load_cases`
 
-Extracts dynamic or quasi-static load cases a.... Units: mm|m. Common errors: INVALID. Next step: validate_mesh. Example: {}.
+Extracts dyna.... Units:mm.Common errors:-.Next step:-.Example:{}.
 
 #### Входные параметры
 
 | Параметр | Тип | Обязателен | Описание |
 |---|---|---|---|
-| `length_unit` | `string` | Нет |  |
+| `length_unit` | `string` | Нет | (enum: mm, m) |
 | `part_id` | `string` | Да |  |
 | `select` | `any` | Нет |  |
 
@@ -844,22 +891,22 @@ Extracts dynamic or quasi-static load cases a.... Units: mm|m. Common errors: IN
 
 ### 36. `run_fea_from_simulation`
 
-Runs 3D Finite Element Analysis (FEA) on a pa.... Units: mm|m. Common errors: INVALID. Next step: validate_mesh. Example: {}.
+Runs 3D Finit.... Units:mm.Common errors:-.Next step:-.Example:{}.
 
 #### Входные параметры
 
 | Параметр | Тип | Обязателен | Описание |
 |---|---|---|---|
-| `accuracy_mode` | `string` | Нет |  |
+| `accuracy_mode` | `string` | Нет | (enum: fast, standard, high) |
 | `convergence_study` | `boolean` | Нет |  |
 | `element_order` | `integer` | Нет | dimensionless |
 | `fea_case` | `string` | Нет |  |
 | `joint_faces` | `object` | Нет |  |
-| `length_unit` | `string` | Нет |  |
+| `length_unit` | `string` | Нет | (enum: mm, m) |
 | `levels` | `array` | Нет |  |
 | `load_radius` | `number` | Нет | mm |
 | `max_seconds` | `number` | Нет | second |
-| `mesh_density` | `string` | Нет |  |
+| `mesh_density` | `string` | Нет | (enum: coarse, medium, fine) |
 | `part_id` | `string` | Да |  |
 | `select` | `any` | Нет |  |
 
@@ -882,8 +929,8 @@ Checks spur gear bending/pitting (youngs_modulus_gpa in GPa, poissons_ratio dime
 | `allowable_bending_stress_mpa` | `number` | Нет | MPa |
 | `allowable_contact_stress_mpa` | `number` | Нет | MPa |
 | `face_width` | `number` | Нет | mm |
-| `length_unit` | `string` | Нет |  |
-| `manufacturing_method` | `string` | Нет |  |
+| `length_unit` | `string` | Нет | (enum: mm, m) |
+| `manufacturing_method` | `string` | Нет | (enum: commercial_cut, precision_ground, static) |
 | `material` | `string` | Нет |  |
 | `mating_material` | `string` | Нет |  |
 | `mating_teeth` | `integer` | Нет | dimensionless |
@@ -909,13 +956,13 @@ Checks spur gear bending/pitting (youngs_modulus_gpa in GPa, poissons_ratio dime
 
 ### 38. `analyze_mechanism`
 
-Analyzes mechanism mobility, degrees of freed.... Units: mm|m. Common errors: INVALID. Next step: validate_mesh. Example: {}.
+Analyzes mech.... Units:mm.Common errors:-.Next step:-.Example:{}.
 
 #### Входные параметры
 
 | Параметр | Тип | Обязателен | Описание |
 |---|---|---|---|
-| `length_unit` | `string` | Нет |  |
+| `length_unit` | `string` | Нет | (enum: mm, m) |
 | `part_ids` | `array` | Нет |  |
 | `rank_tolerance` | `number` | Нет | dimensionless |
 
@@ -929,14 +976,14 @@ Analyzes mechanism mobility, degrees of freed.... Units: mm|m. Common errors: IN
 
 ### 39. `check_interference`
 
-Performs static multi-body geometric interfer.... Units: mm|m. Common errors: INVALID. Next step: validate_mesh. Example: {}.
+Performs stat.... Units:mm.Common errors:-.Next step:-.Example:{}.
 
 #### Входные параметры
 
 | Параметр | Тип | Обязателен | Описание |
 |---|---|---|---|
 | `ignore_adjacent` | `boolean` | Нет |  |
-| `length_unit` | `string` | Нет |  |
+| `length_unit` | `string` | Нет | (enum: mm, m) |
 | `pairs` | `array` | Нет |  |
 | `part_ids` | `array` | Нет |  |
 
@@ -950,17 +997,17 @@ Performs static multi-body geometric interfer.... Units: mm|m. Common errors: IN
 
 ### 40. `sweep_joint`
 
-Sweeps a 'revolute' or 'prismatic' joint acro.... Units: mm|m. Common errors: INVALID. Next step: validate_mesh. Example: {}.
+Sweeps a 'rev.... Units:mm.Common errors:-.Next step:-.Example:{}.
 
 #### Входные параметры
 
 | Параметр | Тип | Обязателен | Описание |
 |---|---|---|---|
-| `angle_unit` | `string` | Нет |  |
+| `angle_unit` | `string` | Нет | (enum: deg, rad) |
 | `from` | `number` | Да | deg |
 | `ignore_adjacent` | `boolean` | Нет |  |
 | `joint_id` | `string` | Да |  |
-| `length_unit` | `string` | Нет |  |
+| `length_unit` | `string` | Нет | (enum: mm, m) |
 | `steps` | `integer` | Да | dimensionless |
 | `to` | `number` | Да | deg |
 
@@ -974,13 +1021,13 @@ Sweeps a 'revolute' or 'prismatic' joint acro.... Units: mm|m. Common errors: IN
 
 ### 41. `apply_recipe`
 
-Applies a named parametric engineering recipe.... Units: mm|m. Common errors: INVALID. Next step: validate_mesh. Example: {}.
+Applies a nam.... Units:mm.Common errors:-.Next step:-.Example:{}.
 
 #### Входные параметры
 
 | Параметр | Тип | Обязателен | Описание |
 |---|---|---|---|
-| `length_unit` | `string` | Нет |  |
+| `length_unit` | `string` | Нет | (enum: mm, m) |
 | `params` | `object` | Нет |  |
 | `params.active_coils` | `number` | Нет | dimensionless |
 | `params.bolt_hole_diameter` | `number` | Нет | mm |
@@ -988,7 +1035,7 @@ Applies a named parametric engineering recipe.... Units: mm|m. Common errors: IN
 | `params.bore_diameter` | `number` | Нет | mm |
 | `params.face_width` | `number` | Нет | mm |
 | `params.flange_diameter` | `number` | Нет | mm |
-| `params.flange_position` | `string` | Нет | enum: bottom, top, center |
+| `params.flange_position` | `string` | Нет | (enum: bottom, top, center) |
 | `params.flange_thickness` | `number` | Нет | mm |
 | `params.frame_clearance` | `number` | Нет | mm |
 | `params.frame_id` | `string` | Нет |  |
@@ -1004,7 +1051,7 @@ Applies a named parametric engineering recipe.... Units: mm|m. Common errors: IN
 | `params.keyway_length` | `number` | Нет | mm |
 | `params.keyway_step_index` | `integer` | Нет | dimensionless |
 | `params.keyway_width` | `number` | Нет | mm |
-| `params.length_unit` | `string` | Нет | enum: mm, m |
+| `params.length_unit` | `string` | Нет | (enum: mm, m) |
 | `params.material` | `string` | Нет |  |
 | `params.module` | `number` | Нет | mm |
 | `params.motor_max_torque_nm` | `number` | Нет | N*m |
@@ -1021,7 +1068,7 @@ Applies a named parametric engineering recipe.... Units: mm|m. Common errors: IN
 | `params.teeth_gear` | `integer` | Нет | dimensionless |
 | `params.teeth_pinion` | `integer` | Нет | dimensionless |
 | `params.wire_radius` | `number` | Нет | mm |
-| `recipe` | `string` | Да |  |
+| `recipe` | `string` | Да | (enum: flanged_bushing, stepped_shaft, gear_transmission, coil_spring) |
 
 #### Пример запроса
 
@@ -1033,14 +1080,14 @@ Applies a named parametric engineering recipe.... Units: mm|m. Common errors: IN
 
 ### 42. `bake_coupled_simulation`
 
-Runs, monitors, or cancels a server-side coup.... Units: mm|m. Common errors: INVALID. Next step: validate_mesh. Example: {}.
+Runs, monitor.... Units:mm.Common errors:-.Next step:-.Example:{}.
 
 #### Входные параметры
 
 | Параметр | Тип | Обязателен | Описание |
 |---|---|---|---|
-| `accuracy_level` | `string` | Нет |  |
-| `action` | `string` | Нет |  |
+| `accuracy_level` | `string` | Нет | (enum: standard, high, ultra) |
+| `action` | `string` | Нет | (enum: bake, status, cancel) |
 | `async_mode` | `boolean` | Нет |  |
 | `contact_friction` | `number` | Нет | dimensionless |
 | `corotated` | `boolean` | Нет |  |
@@ -1062,20 +1109,20 @@ Runs, monitors, or cancels a server-side coup.... Units: mm|m. Common errors: IN
 | `force_curve.frequency_hz` | `number` | Нет | Hz |
 | `force_curve.phase_rad` | `number` | Нет | dimensionless |
 | `force_curve.start_s` | `number` | Нет | second |
-| `force_curve.type` | `string` | Нет | enum: constant, ramp, pulse, sine |
-| `fracture_topology_mode` | `string` | Нет |  |
+| `force_curve.type` | `string` | Нет | (enum: constant, ramp, pulse, sine) |
+| `fracture_topology_mode` | `string` | Нет | (enum: element_erosion, face_splitting) |
 | `gravity` | `array` | Нет | m/s |
 | `hht_alpha` | `number` | Нет | dimensionless |
-| `initial_overlap_mode` | `string` | Нет |  |
+| `initial_overlap_mode` | `string` | Нет | (enum: offset, ramp_in, strict) |
 | `initial_overlap_ramp_ms` | `number` | Нет | Duration in milliseconds (ms) |
 | `initial_velocities` | `any` | Нет |  |
 | `job_id` | `string` | Нет |  |
-| `length_unit` | `string` | Нет |  |
-| `linear_solver` | `string` | Нет |  |
+| `length_unit` | `string` | Нет | (enum: mm, m) |
+| `linear_solver` | `string` | Нет | (enum: auto, ldlt, ic_pcg, ssor_pcg, jacobi_pcg) |
 | `loads` | `array` | Нет | AABB (min_x..max_z) or named CAD faces (e.g. cap_bottom, cap_top); tolerance in length_unit |
-| `mass_matrix` | `string` | Нет |  |
+| `mass_matrix` | `string` | Нет | (enum: consistent, lumped) |
 | `max_frames` | `integer` | Нет | mm |
-| `mesh_density` | `string` | Нет |  |
+| `mesh_density` | `string` | Нет | (enum: coarse, medium, fine) |
 | `output_fps` | `number` | Нет | dimensionless |
 | `part_ids` | `array` | Нет |  |
 | `use_physics_joints` | `boolean` | Нет |  |
@@ -1092,7 +1139,7 @@ Runs, monitors, or cancels a server-side coup.... Units: mm|m. Common errors: IN
 
 ### 43. `query_simulation_frame`
 
-Queries a compact cached frame from an active.... Units: mm|m. Common errors: INVALID. Next step: validate_mesh. Example: {}.
+Queries a com.... Units:mm.Common errors:-.Next step:-.Example:{}.
 
 #### Входные параметры
 
@@ -1101,7 +1148,7 @@ Queries a compact cached frame from an active.... Units: mm|m. Common errors: IN
 | `frame_index` | `integer` | Нет | mm |
 | `include_fragment_meshes` | `boolean` | Нет |  |
 | `include_mesh_fields` | `boolean` | Нет |  |
-| `length_unit` | `string` | Нет |  |
+| `length_unit` | `string` | Нет | (enum: mm, m) |
 | `part_id` | `string` | Нет |  |
 | `simulation_id` | `string` | Нет |  |
 | `time_s` | `number` | Нет | second |
@@ -1116,26 +1163,29 @@ Queries a compact cached frame from an active.... Units: mm|m. Common errors: IN
 
 ### 44. `sculpt_stroke`
 
-Applies an organic digital sculpting brush st.... Units: mm|m. Common errors: INVALID. Next step: validate_mesh. Example: {}.
+Applies an or.... Units:mm.Common errors:-.Next step:-.Example:{}.
 
 #### Входные параметры
 
 | Параметр | Тип | Обязателен | Описание |
 |---|---|---|---|
 | `auto_subdivide` | `boolean` | Нет |  |
-| `brush` | `string` | Нет |  |
+| `brush` | `string` | Нет | (enum: standard, clay_buildup, inflate, smooth, flatten, crease, pinch, move, grab, snake_hook) |
 | `dyntopo_collapse_factor` | `number` | Нет | dimensionless |
 | `dyntopo_constant_detail` | `number` | Нет | mm |
 | `dyntopo_detail_ratio` | `number` | Нет | dimensionless |
 | `dyntopo_enabled` | `boolean` | Нет |  |
-| `dyntopo_mode` | `string` | Нет |  |
+| `dyntopo_mode` | `string` | Нет | (enum: relative, constant) |
 | `dyntopo_split_factor` | `number` | Нет | dimensionless |
-| `falloff` | `string` | Нет |  |
+| `falloff` | `string` | Нет | (enum: smooth, linear, sharp, plateau) |
 | `invert` | `boolean` | Нет |  |
-| `length_unit` | `string` | Нет |  |
+| `length_unit` | `string` | Нет | (enum: mm, m) |
 | `masks` | `array` | Нет |  |
 | `part_id` | `string` | Да |  |
 | `points` | `array` | Нет |  |
+| `points[].delta` | `array` | Нет | mm |
+| `points[].normal` | `array` | Нет | dimensionless |
+| `points[].position` | `array` | Да | mm |
 | `project_to_surface` | `boolean` | Нет |  |
 | `radial_count` | `integer` | Нет | mm |
 | `radius` | `number` | Нет | mm |
@@ -1155,14 +1205,14 @@ Applies an organic digital sculpting brush st.... Units: mm|m. Common errors: IN
 
 ### 45. `subdivide_mesh`
 
-Applies global watertight 1-to-4 edge-midpoin.... Units: mm|m. Common errors: INVALID. Next step: validate_mesh. Example: {}.
+Applies globa.... Units:mm.Common errors:-.Next step:-.Example:{}.
 
 #### Входные параметры
 
 | Параметр | Тип | Обязателен | Описание |
 |---|---|---|---|
 | `iterations` | `integer` | Нет | dimensionless |
-| `length_unit` | `string` | Нет |  |
+| `length_unit` | `string` | Нет | (enum: mm, m) |
 | `part_id` | `string` | Да |  |
 | `smooth_factor` | `number` | Нет | dimensionless |
 
@@ -1176,7 +1226,7 @@ Applies global watertight 1-to-4 edge-midpoin.... Units: mm|m. Common errors: IN
 
 ### 46. `raycast_surface`
 
-Queries exact 3D surface positions and normal.... Units: mm|m. Common errors: INVALID. Next step: validate_mesh. Example: {}.
+Queries exact.... Units:mm.Common errors:-.Next step:-.Example:{}.
 
 #### Входные параметры
 
@@ -1184,11 +1234,11 @@ Queries exact 3D surface positions and normal.... Units: mm|m. Common errors: IN
 |---|---|---|---|
 | `all_hits` | `boolean` | Нет |  |
 | `camera_orbit` | `object` | Нет |  |
-| `camera_preset` | `string` | Нет |  |
+| `camera_preset` | `string` | Нет | (enum: isometric, iso, front, back, left, right, top, bottom) |
 | `closest_points` | `array` | Нет | mm |
 | `direction` | `array` | Нет | mm |
 | `height` | `integer` | Нет | mm |
-| `length_unit` | `string` | Нет |  |
+| `length_unit` | `string` | Нет | (enum: mm, m) |
 | `max_distance` | `number` | Нет | mm |
 | `origin` | `array` | Нет | mm |
 | `part_id` | `string` | Да |  |
@@ -1208,13 +1258,13 @@ Queries exact 3D surface positions and normal.... Units: mm|m. Common errors: IN
 
 ### 47. `remesh_mesh`
 
-Watertight Surface-Nets Voxel Remesher that m.... Units: mm|m. Common errors: INVALID. Next step: validate_mesh. Example: {}.
+Watertight Su.... Units:mm.Common errors:-.Next step:-.Example:{}.
 
 #### Входные параметры
 
 | Параметр | Тип | Обязателен | Описание |
 |---|---|---|---|
-| `length_unit` | `string` | Нет |  |
+| `length_unit` | `string` | Нет | (enum: mm, m) |
 | `part_id` | `string` | Да |  |
 | `reproject_strength` | `number` | Нет | mm |
 | `smooth_iterations` | `integer` | Нет | dimensionless |
@@ -1230,15 +1280,15 @@ Watertight Surface-Nets Voxel Remesher that m.... Units: mm|m. Common errors: IN
 
 ### 48. `manage_feature`
 
-Deletes, suppresses, or unsuppresses a node i.... Units: mm|m. Common errors: INVALID. Next step: validate_mesh. Example: {}.
+Deletes, supp.... Units:mm.Common errors:-.Next step:-.Example:{}.
 
 #### Входные параметры
 
 | Параметр | Тип | Обязателен | Описание |
 |---|---|---|---|
-| `action` | `string` | Да |  |
+| `action` | `string` | Да | (enum: delete, suppress, unsuppress) |
 | `feature_id` | `string` | Да |  |
-| `length_unit` | `string` | Нет |  |
+| `length_unit` | `string` | Нет | (enum: mm, m) |
 | `part_id` | `string` | Да |  |
 
 #### Пример запроса
@@ -1251,7 +1301,7 @@ Deletes, suppresses, or unsuppresses a node i.... Units: mm|m. Common errors: IN
 
 ### 49. `update_part`
 
-Updates a part's name, engineering material (.... Units: mm|m. Common errors: INVALID. Next step: validate_mesh. Example: {}.
+Updates a par.... Units:mm.Common errors:-.Next step:-.Example:{}.
 
 #### Входные параметры
 
@@ -1273,7 +1323,7 @@ Updates a part's name, engineering material (.... Units: mm|m. Common errors: IN
 
 ### 50. `clone_part`
 
-Deeply clones an existing part (DAG, material.... Units: mm|m. Common errors: INVALID. Next step: validate_mesh. Example: {}.
+Deeply clones.... Units:mm.Common errors:-.Next step:-.Example:{}.
 
 #### Входные параметры
 
@@ -1282,7 +1332,7 @@ Deeply clones an existing part (DAG, material.... Units: mm|m. Common errors: IN
 | `color` | `any` | Нет |  |
 | `copy_requirements` | `boolean` | Нет |  |
 | `is_fixed` | `boolean` | Нет |  |
-| `length_unit` | `string` | Нет |  |
+| `length_unit` | `string` | Нет | (enum: mm, m) |
 | `name` | `string` | Нет |  |
 | `new_part_id` | `string` | Нет |  |
 | `rotation_deg` | `array` | Нет | deg |
@@ -1299,16 +1349,16 @@ Deeply clones an existing part (DAG, material.... Units: mm|m. Common errors: IN
 
 ### 51. `manage_joint`
 
-Deletes or modifies parameters (anchors, axes.... Units: mm|m. Common errors: INVALID. Next step: validate_mesh. Example: {}.
+Deletes, enab.... Units:mm.Common errors:-.Next step:-.Example:{}.
 
 #### Входные параметры
 
 | Параметр | Тип | Обязателен | Описание |
 |---|---|---|---|
-| `action` | `string` | Да |  |
+| `action` | `string` | Да | (enum: delete, modify, enable, disable) |
 | `joint_id` | `string` | Да |  |
-| `length_unit` | `string` | Нет |  |
-| `params` | `object` | Нет | Updated joint parameters for action='modify' (anchor_a, anchor_b, axis, axis_a, axis_b, limits, limits_unit, ratio, teeth_a, teeth_b) |
+| `length_unit` | `string` | Нет | (enum: mm, m) |
+| `params` | `object` | Нет | Updated joint parameters for action='modify' (anchor_a, anchor_b, axis, axis_a, axis_b, limits, limits_unit, ratio, teeth_a, teeth_b, enabled) |
 
 #### Пример запроса
 
@@ -1320,7 +1370,7 @@ Deletes or modifies parameters (anchors, axes.... Units: mm|m. Common errors: IN
 
 ### 52. `reset_physics_state`
 
-Resets physics body poses, velocities, solver.... Units: mm|m. Common errors: INVALID. Next step: validate_mesh. Example: {}.
+Resets physic.... Units:mm.Common errors:-.Next step:-.Example:{}.
 
 #### Входные параметры
 
@@ -1337,7 +1387,7 @@ Resets physics body poses, velocities, solver.... Units: mm|m. Common errors: IN
 
 ### 53. `clear_scene`
 
-Clears all parts, joints, FEA results, couple.... Units: mm|m. Common errors: INVALID. Next step: validate_mesh. Example: {}.
+Clears all pa.... Units:mm.Common errors:-.Next step:-.Example:{}.
 
 #### Входные параметры
 
@@ -1356,7 +1406,7 @@ Clears all parts, joints, FEA results, couple.... Units: mm|m. Common errors: IN
 
 ### 54. `extrude_sketch`
 
-Extrudes a closed 2D polygon profile with opt.... Units: mm|m. Common errors: INVALID. Next step: validate_mesh. Example: {}.
+Extrudes (add.... Units:mm.Common errors:-.Next step:-.Example:{}.
 
 #### Входные параметры
 
@@ -1364,14 +1414,21 @@ Extrudes a closed 2D polygon profile with opt.... Units: mm|m. Common errors: IN
 |---|---|---|---|
 | `centered` | `boolean` | Нет |  |
 | `corner_fillet_radius` | `number` | Нет | mm |
-| `depth` | `number` | Да | mm |
+| `depth` | `number` | Нет | mm |
+| `draft_angle_deg` | `number` | Нет | deg |
+| `hole_segments` | `array` | Нет |  |
 | `holes` | `array` | Нет |  |
-| `length_unit` | `string` | Нет |  |
+| `length_unit` | `string` | Нет | (enum: mm, m) |
+| `operation` | `string` | Нет | (enum: add, cut, intersect) |
 | `part_id` | `string` | Да |  |
-| `plane` | `string` | Нет |  |
+| `plane` | `any` | Нет |  |
 | `position` | `array` | Нет | mm |
-| `profile` | `array` | Да | mm |
+| `profile` | `array` | Нет | mm |
 | `rotation_deg` | `array` | Нет | deg |
+| `segments` | `array` | Нет |  |
+| `through_all` | `boolean` | Нет |  |
+| `twist_deg` | `number` | Нет | deg |
+| `vertex_fillets` | `array` | Нет |  |
 
 #### Пример запроса
 
@@ -1381,9 +1438,168 @@ Extrudes a closed 2D polygon profile with opt.... Units: mm|m. Common errors: IN
 
 ---
 
-### 55. `linear_pattern`
+### 55. `define_datum`
 
-Creates a 1D or 2D linear pattern of a featur.... Units: mm|m. Common errors: INVALID. Next step: validate_mesh. Example: {}.
+Creates or up.... Units:mm.Common errors:-.Next step:-.Example:{}.
+
+#### Входные параметры
+
+| Параметр | Тип | Обязателен | Описание |
+|---|---|---|---|
+| `angle_deg` | `number` | Нет | deg |
+| `axis_direction` | `array` | Нет |  |
+| `axis_origin` | `array` | Нет |  |
+| `base` | `string` | Нет | (enum: xy, xz, yz) |
+| `datum_axis` | `string` | Нет |  |
+| `direction` | `array` | Нет |  |
+| `face` | `string` | Нет |  |
+| `kind` | `string` | Нет | (enum: plane, axis) |
+| `length_unit` | `string` | Нет | (enum: mm, m) |
+| `method` | `string` | Нет | (enum: auto, offset_principal, three_points, from_face, from_datum, angled, origin_normal) |
+| `name` | `string` | Да |  |
+| `normal` | `array` | Нет |  |
+| `offset` | `number` | Нет | mm |
+| `origin` | `array` | Нет |  |
+| `part_id` | `string` | Да |  |
+| `points` | `array` | Нет |  |
+| `source_datum` | `string` | Нет |  |
+| `u_axis` | `array` | Нет |  |
+
+#### Пример запроса
+
+```json
+{"name": "define_datum", "arguments": {}}
+```
+
+---
+
+### 56. `loft_profiles`
+
+Lofts 2+ plan.... Units:mm.Common errors:-.Next step:-.Example:{}.
+
+#### Входные параметры
+
+| Параметр | Тип | Обязателен | Описание |
+|---|---|---|---|
+| `closed_caps` | `boolean` | Нет |  |
+| `guide_curves` | `array` | Нет |  |
+| `interpolation` | `string` | Нет | (enum: linear, smooth_spline) |
+| `length_unit` | `string` | Нет | (enum: mm, m) |
+| `operation` | `string` | Нет | (enum: add, cut, intersect) |
+| `part_id` | `string` | Да |  |
+| `position` | `array` | Нет | mm |
+| `rotation_deg` | `array` | Нет | deg |
+| `seam_alignment` | `string` | Нет | (enum: auto_min_twist, fixed_index) |
+| `sections` | `array` | Да |  |
+| `sections[].corner_fillet_radius` | `number` | Нет | mm |
+| `sections[].hole_segments` | `array` | Нет |  |
+| `sections[].holes` | `array` | Нет |  |
+| `sections[].normal` | `array` | Нет | dimensionless |
+| `sections[].offset` | `number` | Нет | mm |
+| `sections[].origin` | `array` | Нет | mm |
+| `sections[].pivot` | `array` | Нет | mm |
+| `sections[].plane` | `any` | Нет |  |
+| `sections[].position` | `array` | Нет | mm |
+| `sections[].profile` | `array` | Нет | mm |
+| `sections[].scale` | `number` | Нет | dimensionless |
+| `sections[].segments` | `array` | Нет |  |
+| `sections[].twist_deg` | `number` | Нет | deg |
+| `sections[].u_axis` | `array` | Нет | dimensionless |
+| `sections[].vertex_fillets` | `array` | Нет |  |
+| `sections[].z_offset` | `number` | Нет | mm |
+| `u_samples` | `integer` | Нет | dimensionless |
+| `v_substeps` | `integer` | Нет | dimensionless |
+| `wall_thickness` | `number` | Нет | mm |
+
+#### Пример запроса
+
+```json
+{"name": "loft_profiles", "arguments": {}}
+```
+
+---
+
+### 57. `sweep_profile`
+
+Sweeps a clos.... Units:mm.Common errors:-.Next step:-.Example:{}.
+
+#### Входные параметры
+
+| Параметр | Тип | Обязателен | Описание |
+|---|---|---|---|
+| `corner_fillet_radius` | `number` | Нет | mm |
+| `hole_segments` | `array` | Нет |  |
+| `holes` | `array` | Нет |  |
+| `length_unit` | `string` | Нет | (enum: mm, m) |
+| `operation` | `string` | Нет | (enum: add, cut, intersect) |
+| `orientation` | `any` | Нет |  |
+| `part_id` | `string` | Да |  |
+| `path` | `object` | Да |  |
+| `path.axis` | `array` | Нет | dimensionless |
+| `path.center` | `array` | Нет | mm |
+| `path.is_right_hand` | `boolean` | Нет |  |
+| `path.kind` | `string` | Нет | (enum: polyline, spline, helix) |
+| `path.pitch` | `number` | Нет | mm |
+| `path.points` | `array` | Нет | mm |
+| `path.radius` | `number` | Нет | mm |
+| `path.turns` | `number` | Нет | dimensionless |
+| `path_segments` | `integer` | Нет | dimensionless |
+| `position` | `array` | Нет | mm |
+| `profile` | `array` | Нет | mm |
+| `rotation_deg` | `array` | Нет | deg |
+| `scale_end` | `number` | Нет | dimensionless |
+| `scale_points` | `array` | Нет | dimensionless |
+| `segments` | `array` | Нет |  |
+| `twist_deg` | `number` | Нет | deg |
+| `vertex_fillets` | `array` | Нет |  |
+
+#### Пример запроса
+
+```json
+{"name": "sweep_profile", "arguments": {}}
+```
+
+---
+
+### 58. `modify_body_shape`
+
+Applies mold .... Units:mm.Common errors:-.Next step:-.Example:{}.
+
+#### Входные параметры
+
+| Параметр | Тип | Обязателен | Описание |
+|---|---|---|---|
+| `action` | `string` | Да | (enum: draft, rib, thicken, split_body) |
+| `angle_deg` | `number` | Нет | deg |
+| `depth` | `number` | Нет | mm |
+| `draft_angle_deg` | `number` | Нет | deg |
+| `faces` | `array` | Нет |  |
+| `keep` | `string` | Нет | (enum: positive, negative) |
+| `length_unit` | `string` | Нет | (enum: mm, m) |
+| `neutral_origin` | `array` | Нет |  |
+| `operation` | `string` | Нет | (enum: add, cut, intersect) |
+| `part_id` | `string` | Да |  |
+| `path_2d` | `array` | Нет |  |
+| `plane` | `any` | Нет |  |
+| `plane_normal` | `array` | Нет |  |
+| `plane_origin` | `array` | Нет |  |
+| `points_grid` | `array` | Нет |  |
+| `pull_direction` | `array` | Нет |  |
+| `symmetric` | `boolean` | Нет |  |
+| `thickness` | `number` | Нет | mm |
+| `thickness_grid` | `array` | Нет |  |
+
+#### Пример запроса
+
+```json
+{"name": "modify_body_shape", "arguments": {}}
+```
+
+---
+
+### 59. `linear_pattern`
+
+Creates a 1D .... Units:mm.Common errors:-.Next step:-.Example:{}.
 
 #### Входные параметры
 
@@ -1394,7 +1610,7 @@ Creates a 1D or 2D linear pattern of a featur.... Units: mm|m. Common errors: IN
 | `direction` | `array` | Да | mm |
 | `direction_2` | `array` | Нет | mm |
 | `feature_id` | `string` | Нет |  |
-| `length_unit` | `string` | Нет |  |
+| `length_unit` | `string` | Нет | (enum: mm, m) |
 | `part_id` | `string` | Да |  |
 | `spacing` | `number` | Да | mm |
 | `spacing_2` | `number` | Нет | mm |
@@ -1407,9 +1623,9 @@ Creates a 1D or 2D linear pattern of a featur.... Units: mm|m. Common errors: IN
 
 ---
 
-### 56. `circular_pattern`
+### 60. `circular_pattern`
 
-Creates a circular array of a feature node or.... Units: mm|m. Common errors: INVALID. Next step: validate_mesh. Example: {}.
+Creates a cir.... Units:mm.Common errors:-.Next step:-.Example:{}.
 
 #### Входные параметры
 
@@ -1419,7 +1635,7 @@ Creates a circular array of a feature node or.... Units: mm|m. Common errors: IN
 | `axis_origin` | `array` | Нет | mm |
 | `count` | `integer` | Да | dimensionless |
 | `feature_id` | `string` | Нет |  |
-| `length_unit` | `string` | Нет |  |
+| `length_unit` | `string` | Нет | (enum: mm, m) |
 | `part_id` | `string` | Да |  |
 | `total_angle_deg` | `number` | Нет | deg |
 
@@ -1431,16 +1647,16 @@ Creates a circular array of a feature node or.... Units: mm|m. Common errors: IN
 
 ---
 
-### 57. `mirror_part`
+### 61. `mirror_part`
 
-Mirrors a part across a coordinate or custom .... Units: mm|m. Common errors: INVALID. Next step: validate_mesh. Example: {}.
+Mirrors a par.... Units:mm.Common errors:-.Next step:-.Example:{}.
 
 #### Входные параметры
 
 | Параметр | Тип | Обязателен | Описание |
 |---|---|---|---|
 | `keep_original` | `boolean` | Нет |  |
-| `length_unit` | `string` | Нет |  |
+| `length_unit` | `string` | Нет | (enum: mm, m) |
 | `new_part_id` | `string` | Нет |  |
 | `part_id` | `string` | Да |  |
 | `plane` | `any` | Да |  |
@@ -1453,9 +1669,9 @@ Mirrors a part across a coordinate or custom .... Units: mm|m. Common errors: IN
 
 ---
 
-### 58. `mate_parts`
+### 62. `mate_parts`
 
-Aligns two assembly parts face-to-face ('coin.... Units: mm|m. Common errors: INVALID. Next step: validate_mesh. Example: {}.
+Aligns two as.... Units:mm.Common errors:-.Next step:-.Example:{}.
 
 #### Входные параметры
 
@@ -1463,8 +1679,8 @@ Aligns two assembly parts face-to-face ('coin.... Units: mm|m. Common errors: IN
 |---|---|---|---|
 | `axial_offset` | `number` | Нет | mm |
 | `flush` | `boolean` | Нет |  |
-| `length_unit` | `string` | Нет |  |
-| `mate_type` | `string` | Нет |  |
+| `length_unit` | `string` | Нет | (enum: mm, m) |
+| `mate_type` | `string` | Нет | (enum: coincident, concentric) |
 | `moving_face` | `any` | Да |  |
 | `moving_part_id` | `string` | Да |  |
 | `offset` | `number` | Нет | mm |
@@ -1479,9 +1695,9 @@ Aligns two assembly parts face-to-face ('coin.... Units: mm|m. Common errors: IN
 
 ---
 
-### 59. `measure_distance`
+### 63. `measure_distance`
 
-Measures exact minimum surface distance, cent.... Units: mm|m. Common errors: INVALID. Next step: validate_mesh. Example: {}.
+Measures exac.... Units:mm.Common errors:-.Next step:-.Example:{}.
 
 #### Входные параметры
 
@@ -1489,7 +1705,7 @@ Measures exact minimum surface distance, cent.... Units: mm|m. Common errors: IN
 |---|---|---|---|
 | `face_a` | `any` | Нет |  |
 | `face_b` | `any` | Нет |  |
-| `length_unit` | `string` | Нет |  |
+| `length_unit` | `string` | Нет | (enum: mm, m) |
 | `part_a` | `string` | Да |  |
 | `part_b` | `string` | Да |  |
 
@@ -1501,9 +1717,9 @@ Measures exact minimum surface distance, cent.... Units: mm|m. Common errors: IN
 
 ---
 
-### 60. `fillet_edges`
+### 64. `fillet_edges`
 
-Fillets sharp convex or concave edges on a pa.... Units: mm|m. Common errors: INVALID. Next step: validate_mesh. Example: {}.
+Fillets sharp.... Units:mm.Common errors:-.Next step:-.Example:{}.
 
 #### Входные параметры
 
@@ -1511,9 +1727,12 @@ Fillets sharp convex or concave edges on a pa.... Units: mm|m. Common errors: IN
 |---|---|---|---|
 | `face_a` | `string` | Нет |  |
 | `face_b` | `string` | Нет |  |
-| `length_unit` | `string` | Нет |  |
+| `length_unit` | `string` | Нет | (enum: mm, m) |
 | `part_id` | `string` | Да |  |
-| `radius` | `number` | Да | mm |
+| `radius` | `number` | Нет | mm |
+| `radius_end` | `number` | Нет | mm |
+| `radius_points` | `array` | Нет |  |
+| `radius_start` | `number` | Нет | mm |
 | `segments` | `integer` | Нет | dimensionless |
 
 #### Пример запроса
@@ -1524,9 +1743,9 @@ Fillets sharp convex or concave edges on a pa.... Units: mm|m. Common errors: IN
 
 ---
 
-### 61. `chamfer_edges`
+### 65. `chamfer_edges`
 
-Chamfers sharp edges on a part (optionally fi.... Units: mm|m. Common errors: INVALID. Next step: validate_mesh. Example: {}.
+Chamfers shar.... Units:mm.Common errors:-.Next step:-.Example:{}.
 
 #### Входные параметры
 
@@ -1535,7 +1754,7 @@ Chamfers sharp edges on a part (optionally fi.... Units: mm|m. Common errors: IN
 | `distance` | `number` | Да | mm |
 | `face_a` | `string` | Нет |  |
 | `face_b` | `string` | Нет |  |
-| `length_unit` | `string` | Нет |  |
+| `length_unit` | `string` | Нет | (enum: mm, m) |
 | `part_id` | `string` | Да |  |
 
 #### Пример запроса
@@ -1546,15 +1765,15 @@ Chamfers sharp edges on a part (optionally fi.... Units: mm|m. Common errors: IN
 
 ---
 
-### 62. `shell_part`
+### 66. `shell_part`
 
-Hollows out a solid part leaving uniform wall.... Units: mm|m. Common errors: INVALID. Next step: validate_mesh. Example: {}.
+Hollows out a.... Units:mm.Common errors:-.Next step:-.Example:{}.
 
 #### Входные параметры
 
 | Параметр | Тип | Обязателен | Описание |
 |---|---|---|---|
-| `length_unit` | `string` | Нет |  |
+| `length_unit` | `string` | Нет | (enum: mm, m) |
 | `open_faces` | `array` | Нет |  |
 | `part_id` | `string` | Да |  |
 | `wall_thickness` | `number` | Да | mm |
@@ -1567,14 +1786,15 @@ Hollows out a solid part leaving uniform wall.... Units: mm|m. Common errors: IN
 
 ---
 
-### 63. `export_step`
+### 67. `export_step`
 
-Exports analytical B-Rep CAD part(s) as ISO 1.... Units: mm|m. Common errors: INVALID. Next step: validate_mesh. Example: {}.
+Exports analy.... Units:mm.Common errors:-.Next step:-.Example:{}.
 
 #### Входные параметры
 
 | Параметр | Тип | Обязателен | Описание |
 |---|---|---|---|
+| `allow_faceted_fallback` | `boolean` | Нет |  |
 | `filepath` | `string` | Да |  |
 | `part_id` | `string` | Нет |  |
 | `part_ids` | `array` | Нет |  |
@@ -1587,9 +1807,9 @@ Exports analytical B-Rep CAD part(s) as ISO 1.... Units: mm|m. Common errors: IN
 
 ---
 
-### 64. `export_3mf`
+### 68. `export_3mf`
 
-Exports part(s) or full assembly as a 3MF con.... Units: mm|m. Common errors: INVALID. Next step: validate_mesh. Example: {}.
+Exports part(.... Units:mm.Common errors:-.Next step:-.Example:{}.
 
 #### Входные параметры
 
@@ -1607,16 +1827,16 @@ Exports part(s) or full assembly as a 3MF con.... Units: mm|m. Common errors: IN
 
 ---
 
-### 65. `export_glb`
+### 69. `export_glb`
 
-Exports part(s) or full assembly as a binary .... Units: mm|m. Common errors: INVALID. Next step: validate_mesh. Example: {}.
+Exports part(.... Units:mm.Common errors:-.Next step:-.Example:{}.
 
 #### Входные параметры
 
 | Параметр | Тип | Обязателен | Описание |
 |---|---|---|---|
 | `filepath` | `string` | Да |  |
-| `glb_unit` | `string` | Нет |  |
+| `glb_unit` | `string` | Нет | (enum: m, mm) |
 | `part_id` | `string` | Нет |  |
 | `part_ids` | `array` | Нет |  |
 
@@ -1627,5 +1847,3 @@ Exports part(s) or full assembly as a binary .... Units: mm|m. Common errors: IN
 ```
 
 ---
-
-

@@ -182,6 +182,9 @@ pub struct SweepParams {
     pub twist_deg: f64,
     #[serde(default = "default_one")]
     pub scale_end: f64,
+    /// Optional piecewise-linear scale profile `[s, scale]` along normalized path position `s` in `[0.0, 1.0]`.
+    #[serde(default)]
+    pub scale_points: Vec<[f64; 2]>,
     #[serde(default = "default_sweep_segments")]
     pub path_segments: usize,
 }
@@ -900,7 +903,7 @@ pub fn create_loft_mesh(
         .sum();
     if chord_len <= 1e-9 {
         return Err(CadError::InvalidParameter(
-            "Loft sections have zero separation distance along the loft spine".to_string(),
+            "Loft sections have zero separation distance along the loft spine; place each section on a distinct 3D plane via section.plane (e.g. {\"base\":\"xy\",\"offset\":...} or {\"origin\":[x,y,z],\"normal\":[nx,ny,nz]}) or section.z_offset".to_string(),
         ));
     }
 
@@ -1310,6 +1313,26 @@ fn compute_sweep_frames(
     Ok(frames)
 }
 
+/// Evaluates piecewise-linear scale at normalized path position `frac`, clamping outside `[s_min, s_max]`.
+fn eval_scale_points(points: &[[f64; 2]], frac: f64) -> f64 {
+    if points.len() == 1 || frac <= points[0][0] {
+        return points[0][1];
+    }
+    for w in points.windows(2) {
+        let [s0, sc0] = w[0];
+        let [s1, sc1] = w[1];
+        if frac <= s1 {
+            let ds = s1 - s0;
+            if ds <= 1e-12 {
+                return sc1;
+            }
+            let u = ((frac - s0) / ds).clamp(0.0, 1.0);
+            return sc0 + (sc1 - sc0) * u;
+        }
+    }
+    points[points.len() - 1][1]
+}
+
 /// Sweeps a closed 2D profile (with optional holes and corner fillets) along a 3D path (`CAD-05`).
 pub fn create_sweep_mesh(
     params: &SweepParams,
@@ -1320,6 +1343,20 @@ pub fn create_sweep_mesh(
             "Sweep scale_end must be finite and > 0".to_string(),
         ));
     }
+    for (idx, &[s, scale]) in params.scale_points.iter().enumerate() {
+        if !s.is_finite() || !(0.0..=1.0).contains(&s) {
+            return Err(CadError::InvalidParameter(format!(
+                "Sweep scale_points[{idx}] position s must be finite and in [0.0, 1.0] (got {s})"
+            )));
+        }
+        if !scale.is_finite() || scale <= 1e-6 {
+            return Err(CadError::InvalidParameter(format!(
+                "Sweep scale_points[{idx}] scale must be finite and > 1e-6 (got {scale})"
+            )));
+        }
+    }
+    let mut sorted_scale_points = params.scale_points.clone();
+    sorted_scale_points.sort_by(|a, b| a[0].total_cmp(&b[0]));
     if !params.twist_deg.is_finite() {
         return Err(CadError::InvalidParameter(
             "Sweep twist_deg must be finite".to_string(),
@@ -1372,7 +1409,11 @@ pub fn create_sweep_mesh(
         } else {
             (i as f64) / ((m - 1) as f64)
         };
-        let scale = 1.0 + (params.scale_end - 1.0) * frac;
+        let scale = if sorted_scale_points.is_empty() {
+            1.0 + (params.scale_end - 1.0) * frac
+        } else {
+            eval_scale_points(&sorted_scale_points, frac)
+        };
         let twist = params.twist_deg * frac;
         let (_t, n_ax, b_ax) = frames[i];
         let origin = path_pts[i];
@@ -1812,6 +1853,7 @@ mod tests {
                 orientation: SweepOrientation::Rmf,
                 twist_deg: 45.0,
                 scale_end: 0.8,
+                scale_points: vec![],
                 path_segments: 36,
             },
             &settings,
@@ -1844,6 +1886,7 @@ mod tests {
                 orientation: SweepOrientation::Rmf,
                 twist_deg: 0.0,
                 scale_end: 1.0,
+                scale_points: vec![],
                 path_segments: 48,
             },
             &settings,
@@ -1851,6 +1894,106 @@ mod tests {
         .expect("Closed ring sweep should succeed");
         let ring_rep = validate_mesh(&ring, Some(1));
         assert_eq!(ring_rep.status, "PASS", "closed sweep issues: {:?}", ring_rep.issues);
+    }
+
+    #[test]
+    fn test_cad05_sweep_variable_scale_points_d_profile() {
+        let settings = TessellationSettings::default();
+        // D-shaped cross-section (vertical chord + CCW semicircle arc), intentionally passed unsorted scale_points
+        // covering clamping outside [0.1, 0.9] and piecewise-linear non-linear scaling.
+        let d_segments = vec![
+            SketchSegment::MoveTo { to: [0.0, -0.008] },
+            SketchSegment::Arc {
+                to: [0.0, 0.008],
+                radius: None,
+                center: Some([0.0, 0.0]),
+                mid: None,
+                bulge: None,
+                ccw: Some(true),
+                large_arc: false,
+            },
+            SketchSegment::Line { to: [0.0, -0.008] },
+        ];
+        let mesh = create_sweep_mesh(
+            &SweepParams {
+                profile: vec![],
+                segments: d_segments.clone(),
+                holes: vec![],
+                hole_segments: vec![],
+                corner_fillet_radius: 0.0,
+                vertex_fillets: vec![],
+                path: SweepPath::Spline {
+                    points: vec![
+                        [0.0, 0.0, 0.0],
+                        [0.035, 0.015, 0.030],
+                        [0.070, -0.012, 0.065],
+                        [0.105, 0.004, 0.100],
+                    ],
+                },
+                orientation: SweepOrientation::Rmf,
+                twist_deg: 20.0,
+                scale_end: 1.0,
+                scale_points: vec![[0.9, 0.7], [0.1, 0.6], [0.45, 1.5], [0.7, 0.9]],
+                path_segments: 40,
+            },
+            &settings,
+        )
+        .expect("Variable scale_points D-profile sweep should succeed");
+
+        let rep = validate_mesh(&mesh, Some(0));
+        assert_eq!(rep.status, "PASS", "variable scale sweep issues: {:?}", rep.issues);
+        assert_eq!(rep.topology.boundary_edges_count, 0);
+        assert_eq!(rep.topology.non_manifold_edges_count, 0);
+        assert!(mesh.volume() > 0.0);
+
+        // Verify clamping and piecewise-linear interpolation helper directly.
+        let sorted = [[0.1, 0.6], [0.45, 1.5], [0.7, 0.9], [0.9, 0.7]];
+        assert!((eval_scale_points(&sorted, 0.0) - 0.6).abs() < 1e-12);
+        assert!((eval_scale_points(&sorted, 1.0) - 0.7).abs() < 1e-12);
+        assert!((eval_scale_points(&sorted, 0.575) - 1.2).abs() < 1e-12);
+
+        // Invalid scale_points s or scale should return InvalidParameter.
+        let bad_s = create_sweep_mesh(
+            &SweepParams {
+                profile: vec![],
+                segments: d_segments.clone(),
+                holes: vec![],
+                hole_segments: vec![],
+                corner_fillet_radius: 0.0,
+                vertex_fillets: vec![],
+                path: SweepPath::Polyline {
+                    points: vec![[0.0, 0.0, 0.0], [0.0, 0.0, 0.05]],
+                },
+                orientation: SweepOrientation::Rmf,
+                twist_deg: 0.0,
+                scale_end: 1.0,
+                scale_points: vec![[1.2, 1.0]],
+                path_segments: 8,
+            },
+            &settings,
+        );
+        assert!(matches!(bad_s, Err(CadError::InvalidParameter(_))));
+
+        let bad_scale = create_sweep_mesh(
+            &SweepParams {
+                profile: vec![],
+                segments: d_segments,
+                holes: vec![],
+                hole_segments: vec![],
+                corner_fillet_radius: 0.0,
+                vertex_fillets: vec![],
+                path: SweepPath::Polyline {
+                    points: vec![[0.0, 0.0, 0.0], [0.0, 0.0, 0.05]],
+                },
+                orientation: SweepOrientation::Rmf,
+                twist_deg: 0.0,
+                scale_end: 1.0,
+                scale_points: vec![[0.5, 0.0]],
+                path_segments: 8,
+            },
+            &settings,
+        );
+        assert!(matches!(bad_scale, Err(CadError::InvalidParameter(_))));
     }
 
     #[test]

@@ -29,6 +29,40 @@ pub struct MeshValidationReport {
     pub geometry: GeometryMetrics,
     /// Triangle angle statistics in degrees
     pub angle_stats: AngleStatistics,
+    /// Per-component breakdown (populated when `topology.connected_components > 1`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub components: Vec<ComponentSummary>,
+    /// Spatial bounds and sample pairs for self-intersecting triangles (populated when `geometry.self_intersections_count > 0`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub self_intersection_details: Option<SelfIntersectionDetails>,
+}
+
+/// Bounding box and signed volume summary for an individual connected surface component.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ComponentSummary {
+    pub component_index: usize,
+    pub triangles_count: usize,
+    pub signed_volume: f64,
+    pub min: [f64; 3],
+    pub max: [f64; 3],
+}
+
+/// Sample pair of non-adjacent self-intersecting triangles with their combined AABB.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SelfIntersectionSample {
+    pub tri_a: usize,
+    pub tri_b: usize,
+    pub min: [f64; 3],
+    pub max: [f64; 3],
+    pub center: [f64; 3],
+}
+
+/// Spatial localization summary for detected self-intersections.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SelfIntersectionDetails {
+    pub overall_min: [f64; 3],
+    pub overall_max: [f64; 3],
+    pub samples: Vec<SelfIntersectionSample>,
 }
 
 /// Topology metrics covering boundary edges, orientation, Euler characteristic, and components.
@@ -235,6 +269,8 @@ pub fn validate_mesh_options(
                 p5_angle_deg: 0.0,
                 histogram: AngleHistogramBuckets::default(),
             },
+            components: Vec::new(),
+            self_intersection_details: None,
         };
     }
 
@@ -447,6 +483,7 @@ pub fn validate_mesh_options(
 
     let mut visited_triangles = vec![false; welded_indices.len()];
     let mut connected_components = 0usize;
+    let mut component_tris_list: Vec<Vec<usize>> = Vec::new();
 
     for start_t in 0..welded_indices.len() {
         if visited_triangles[start_t] {
@@ -454,9 +491,11 @@ pub fn validate_mesh_options(
         }
         connected_components += 1;
         let mut queue = vec![start_t];
+        let mut component_tris = Vec::new();
         visited_triangles[start_t] = true;
 
         while let Some(curr) = queue.pop() {
+            component_tris.push(curr);
             let tri = welded_indices[curr];
             for &(u, v) in &[(tri[0], tri[1]), (tri[1], tri[2]), (tri[2], tri[0])] {
                 if let Some(neighbors) = edge_to_triangles.get(&UndirectedEdge::new(u, v)) {
@@ -469,7 +508,44 @@ pub fn validate_mesh_options(
                 }
             }
         }
+        component_tris_list.push(component_tris);
     }
+
+    let components = if connected_components > 1 {
+        component_tris_list
+            .into_iter()
+            .enumerate()
+            .map(|(component_index, component_tris)| {
+                let mut signed_volume = 0.0;
+                let mut min = [f64::INFINITY; 3];
+                let mut max = [f64::NEG_INFINITY; 3];
+                for &t_idx in &component_tris {
+                    let tri = welded_indices[t_idx];
+                    let p0 = welded_positions[tri[0] as usize];
+                    let p1 = welded_positions[tri[1] as usize];
+                    let p2 = welded_positions[tri[2] as usize];
+                    signed_volume += p0.dot(&p1.cross(&p2)) / 6.0;
+                    for p in [p0, p1, p2] {
+                        min[0] = min[0].min(p.x);
+                        min[1] = min[1].min(p.y);
+                        min[2] = min[2].min(p.z);
+                        max[0] = max[0].max(p.x);
+                        max[1] = max[1].max(p.y);
+                        max[2] = max[2].max(p.z);
+                    }
+                }
+                ComponentSummary {
+                    component_index,
+                    triangles_count: component_tris.len(),
+                    signed_volume,
+                    min,
+                    max,
+                }
+            })
+            .collect()
+    } else {
+        Vec::new()
+    };
 
     // Generalized Euler-Poincare formula for k closed surface components:
     // chi = 2 * k - 2 * g  =>  g = (2 * k - chi) / 2
@@ -606,7 +682,7 @@ pub fn validate_mesh_options(
     }
 
     // Self-intersections and Coplanar overlaps detection (AABB accelerated)
-    let (self_intersections_count, coplanar_overlaps_count) =
+    let (self_intersections_count, coplanar_overlaps_count, self_intersection_details) =
         check_self_intersections(&welded_positions, &welded_indices);
 
     // Evaluate issues and final status (including strict Sliver Quality Gate)
@@ -767,6 +843,8 @@ pub fn validate_mesh_options(
             p5_angle_deg,
             histogram: angle_histogram,
         },
+        components,
+        self_intersection_details,
     }
 }
 
@@ -781,7 +859,7 @@ struct TriAabb {
 fn check_self_intersections(
     positions: &[Vector3<f64>],
     indices: &[[u32; 3]],
-) -> (usize, usize) {
+) -> (usize, usize, Option<SelfIntersectionDetails>) {
     let mut aabbs: Vec<TriAabb> = Vec::with_capacity(indices.len());
     for (idx, tri) in indices.iter().enumerate() {
         let p0 = positions[tri[0] as usize];
@@ -807,6 +885,9 @@ fn check_self_intersections(
 
     let mut self_intersections = 0usize;
     let mut coplanar_overlaps = 0usize;
+    let mut overall_min = [f64::INFINITY; 3];
+    let mut overall_max = [f64::NEG_INFINITY; 3];
+    let mut samples: Vec<SelfIntersectionSample> = Vec::new();
 
     // Limit check pairs to prevent server freeze on degenerate geometries
     let mut checked_pairs = 0usize;
@@ -861,6 +942,34 @@ fn check_self_intersections(
             match tri_tri_intersection_test(p0, p1, p2, q0, q1, q2) {
                 TriIntersectResult::Intersect => {
                     self_intersections += 1;
+                    let pair_min = [
+                        box_a.min.x.min(box_b.min.x),
+                        box_a.min.y.min(box_b.min.y),
+                        box_a.min.z.min(box_b.min.z),
+                    ];
+                    let pair_max = [
+                        box_a.max.x.max(box_b.max.x),
+                        box_a.max.y.max(box_b.max.y),
+                        box_a.max.z.max(box_b.max.z),
+                    ];
+                    for k in 0..3 {
+                        overall_min[k] = overall_min[k].min(pair_min[k]);
+                        overall_max[k] = overall_max[k].max(pair_max[k]);
+                    }
+                    if samples.len() < 16 {
+                        let center = [
+                            0.5 * (pair_min[0] + pair_max[0]),
+                            0.5 * (pair_min[1] + pair_max[1]),
+                            0.5 * (pair_min[2] + pair_max[2]),
+                        ];
+                        samples.push(SelfIntersectionSample {
+                            tri_a: box_a.idx,
+                            tri_b: box_b.idx,
+                            min: pair_min,
+                            max: pair_max,
+                            center,
+                        });
+                    }
                 }
                 TriIntersectResult::CoplanarOverlap => {
                     coplanar_overlaps += 1;
@@ -870,7 +979,17 @@ fn check_self_intersections(
         }
     }
 
-    (self_intersections, coplanar_overlaps)
+    let details = if self_intersections > 0 {
+        Some(SelfIntersectionDetails {
+            overall_min,
+            overall_max,
+            samples,
+        })
+    } else {
+        None
+    };
+
+    (self_intersections, coplanar_overlaps, details)
 }
 
 #[derive(Debug, PartialEq)]
@@ -1185,5 +1304,78 @@ mod tests {
         assert_eq!(rep_g1.topology.connected_components, 2);
         assert_eq!(rep_g1.topology.euler_characteristic, 2);
         assert!((rep_g1.topology.genus - 1.0).abs() < 1e-12);
+    }
+
+    #[test]
+    fn test_validate_mesh_component_summaries() {
+        use crate::csg::csg_union;
+
+        let b1 = create_box(1.0, 1.0, 1.0);
+        let single_rep = validate_mesh(&b1, Some(0));
+        assert!(
+            single_rep.components.is_empty(),
+            "Single-component mesh should not populate components"
+        );
+
+        let mut b2 = create_box(2.0, 1.0, 1.0);
+        b2.translate([5.0, 0.0, 0.0]);
+        let two_comp = csg_union(&b1, &b2);
+        let rep = validate_mesh(&two_comp, Some(0));
+        assert_eq!(rep.topology.connected_components, 2);
+        assert_eq!(rep.components.len(), 2);
+
+        let total_tris: usize = rep.components.iter().map(|c| c.triangles_count).sum();
+        assert_eq!(total_tris, 24);
+        assert_eq!(rep.components[0].triangles_count, 12);
+        assert_eq!(rep.components[1].triangles_count, 12);
+
+        // Volumes should be 1.0 and 2.0 (in component discovery order)
+        let mut vols: Vec<f64> = rep.components.iter().map(|c| c.signed_volume).collect();
+        vols.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+        assert!((vols[0] - 1.0).abs() < 1e-9, "got vol[0]={}", vols[0]);
+        assert!((vols[1] - 2.0).abs() < 1e-9, "got vol[1]={}", vols[1]);
+
+        // Verify bounding boxes of the two separated boxes
+        let comp_b1 = rep.components.iter().find(|c| (c.signed_volume - 1.0).abs() < 1e-6).unwrap();
+        assert!((comp_b1.min[0] - (-0.5)).abs() < 1e-9);
+        assert!((comp_b1.max[0] - 0.5).abs() < 1e-9);
+        let comp_b2 = rep.components.iter().find(|c| (c.signed_volume - 2.0).abs() < 1e-6).unwrap();
+        assert!((comp_b2.min[0] - 4.0).abs() < 1e-9);
+        assert!((comp_b2.max[0] - 6.0).abs() < 1e-9);
+    }
+
+    #[test]
+    fn test_validate_mesh_self_intersection_details() {
+        // Two non-adjacent intersecting triangles in a raw mesh
+        let mut m1 = create_box(1.0, 1.0, 1.0);
+        let mut m2 = create_box(1.0, 1.0, 1.0);
+        m2.translate([0.5, 0.25, 0.25]);
+        let base_v = m1.vertices.len() as u32;
+        m1.vertices.extend(m2.vertices);
+        for tri in m2.indices {
+            m1.indices.push([tri[0] + base_v, tri[1] + base_v, tri[2] + base_v]);
+        }
+
+        let rep = validate_mesh(&m1, None);
+        assert_eq!(rep.status, "FAIL");
+        assert!(rep.geometry.self_intersections_count > 0);
+        let details = rep
+            .self_intersection_details
+            .as_ref()
+            .expect("self_intersection_details must be populated");
+        assert!(!details.samples.is_empty());
+        assert!(details.samples.len() <= 16);
+        for k in 0..3 {
+            assert!(details.overall_min[k] <= details.overall_max[k]);
+        }
+        for s in &details.samples {
+            assert_ne!(s.tri_a, s.tri_b);
+            for k in 0..3 {
+                assert!(s.min[k] >= details.overall_min[k] - 1e-12);
+                assert!(s.max[k] <= details.overall_max[k] + 1e-12);
+                let expected_c = 0.5 * (s.min[k] + s.max[k]);
+                assert!((s.center[k] - expected_c).abs() < 1e-12);
+            }
+        }
     }
 }

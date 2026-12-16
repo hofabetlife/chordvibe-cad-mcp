@@ -41,6 +41,19 @@ fn parse_opt_str_strict<'a>(args: &'a Value, field: &str) -> Result<Option<&'a s
         .ok_or_else(|| ServerError::InvalidArgument(format!("Invalid '{field}': must be a string")))
 }
 
+/// Strictly parses an optional boolean argument by key (`None` or `Value::Null` => `Ok(None)`).
+fn parse_opt_bool_strict(args: &Value, field: &str) -> Result<Option<bool>, ServerError> {
+    let Some(v) = args.get(field) else {
+        return Ok(None);
+    };
+    if v.is_null() {
+        return Ok(None);
+    }
+    v.as_bool()
+        .map(Some)
+        .ok_or_else(|| ServerError::InvalidArgument(format!("Invalid '{field}': must be a boolean")))
+}
+
 /// Strictly parses `filepath` / `file_path` and validates it against the workspace sandbox.
 fn parse_filepath_arg(args: &Value) -> Result<(String, PathBuf), ServerError> {
     let mut resolved_filepath: Option<(&'static str, String)> = None;
@@ -319,6 +332,7 @@ pub(crate) fn part_effective_color_hex(part: &Part) -> String {
 #[cfg(feature = "step-export")]
 pub fn export_step(args: &Value, state: &EngineState) -> Result<Value, ServerError> {
     let (_raw_path, resolved_path) = parse_filepath_arg(args)?;
+    let allow_faceted_fallback = parse_opt_bool_strict(args, "allow_faceted_fallback")?.unwrap_or(false);
     let raw_path = args
         .get("filepath")
         .or_else(|| args.get("file_path"))
@@ -328,9 +342,34 @@ pub fn export_step(args: &Value, state: &EngineState) -> Result<Value, ServerErr
     let parts = resolve_part_selection(args, state, false)?;
 
     let mut solids = Vec::with_capacity(parts.len());
+    let mut warnings: Vec<String> = Vec::new();
+    let mut exact_count = 0usize;
+    let mut faceted_count = 0usize;
+
     for part in &parts {
-        solids.push(build_brep_solid_for_part(part)?);
+        match build_brep_solid_for_part(part) {
+            Ok(solid) => {
+                exact_count += 1;
+                solids.push(solid);
+            }
+            Err(ServerError::InvalidArgument(_)) if allow_faceted_fallback => {
+                let solid = build_faceted_brep_solid_from_mesh(part)?;
+                faceted_count += 1;
+                warnings.push(format!(
+                    "Part '{}' exported as faceted B-Rep STEP fallback (triangulated planar faces) because it contains non-analytical features (e.g. twist/loft/sweep/curve_tube/mesh boolean)",
+                    part.id
+                ));
+                solids.push(solid);
+            }
+            Err(err) => return Err(err),
+        }
     }
+
+    let export_mode = match (exact_count, faceted_count) {
+        (_, 0) => "exact_brep",
+        (0, _) => "faceted_brep_fallback",
+        _ => "mixed_brep_and_faceted",
+    };
 
     let compressed: Vec<_> = solids.iter().map(|s| s.compress()).collect();
     let file_name = resolved_path
@@ -372,6 +411,8 @@ pub fn export_step(args: &Value, state: &EngineState) -> Result<Value, ServerErr
         "status": "exported",
         "format": "STEP",
         "schema": "AP214",
+        "export_mode": export_mode,
+        "warnings": warnings,
         "filepath": raw_path,
         "file_path": raw_path,
         "file_size_bytes": step_string.len(),
@@ -392,6 +433,7 @@ pub fn export_step(args: &Value, state: &EngineState) -> Result<Value, ServerErr
 #[cfg(not(feature = "step-export"))]
 pub fn export_step(args: &Value, state: &EngineState) -> Result<Value, ServerError> {
     let _ = parse_filepath_arg(args)?;
+    let _ = parse_opt_bool_strict(args, "allow_faceted_fallback")?;
     let _ = resolve_part_selection(args, state, false)?;
     Err(ServerError::InvalidArgument(
         "STEP export is unavailable because 'mcp-cad-server' was built without the 'step-export' feature. Enable 'step-export' or use 'export_stl' / 'export_3mf' instead."
@@ -444,6 +486,7 @@ mod step_brep {
             FeatureOp::BooleanIntersectionMesh { .. } => "BooleanIntersectionMesh",
             FeatureOp::CutHelicalGroove { .. } => "CutHelicalGroove",
             FeatureOp::Mirror { .. } => "Mirror",
+            FeatureOp::PrimitiveBoolean { .. } => "PrimitiveBoolean",
             _ => "Other",
         }
     }
@@ -1514,8 +1557,14 @@ mod step_brep {
                 | FeatureOp::AddCone { .. }
                 | FeatureOp::AddSphere { .. }
                 | FeatureOp::AddPolygonPrism { .. }
-                | FeatureOp::AddRevolve { .. }
-                | FeatureOp::ExtrudeSketch { .. }
+                | FeatureOp::AddRevolve {
+                    operation: mcp_cad_core::SketchBooleanOp::Add,
+                    ..
+                }
+                | FeatureOp::ExtrudeSketch {
+                    operation: mcp_cad_core::SketchBooleanOp::Add,
+                    ..
+                }
                 | FeatureOp::AddSpurGear { .. }
                 | FeatureOp::AddWheelRim { .. }
                 | FeatureOp::AddHelix { .. }
@@ -2191,6 +2240,92 @@ mod step_brep {
                         "CutHelicalGroove",
                     ))
                 }
+                FeatureOp::PrimitiveBoolean { inner, operation } => {
+                    if is_additive_op(inner) && *operation == mcp_cad_core::SketchBooleanOp::Add {
+                        let prim = build_additive_brep(&part.id, inner)?;
+                        current = match current {
+                            None => Some(prim),
+                            Some(existing) => {
+                                let label = format!("union on feature '{}'", node.name);
+                                Some(brep_boolean_op(&existing, &prim, true, &label, ctx)?)
+                            }
+                        };
+                    } else if is_additive_op(inner)
+                        && *operation == mcp_cad_core::SketchBooleanOp::Cut
+                    {
+                        let existing = current.ok_or_else(|| {
+                            ServerError::InvalidArgument(
+                                "Cannot cut primitive from empty solid".to_string(),
+                            )
+                        })?;
+                        let tool = build_additive_brep(&part.id, inner)?;
+                        let label = format!("cut on feature '{}'", node.name);
+                        current = Some(brep_boolean_op(&existing, &tool, false, &label, ctx)?);
+                    } else {
+                        return Err(non_brep_err(
+                            &part.id,
+                            Some(&node_id_str),
+                            "PrimitiveBoolean(intersect/non-brep)",
+                        ));
+                    }
+                }
+                FeatureOp::ExtrudeSketch {
+                    profile,
+                    segments,
+                    holes,
+                    hole_segments,
+                    depth,
+                    plane,
+                    corner_fillet_radius,
+                    vertex_fillets,
+                    centered,
+                    position,
+                    rotation_deg,
+                    operation,
+                    draft_angle_deg,
+                    twist_deg,
+                    through_all,
+                } => {
+                    if *operation == mcp_cad_core::SketchBooleanOp::Cut
+                        && segments.is_empty()
+                        && hole_segments.is_empty()
+                        && vertex_fillets.is_empty()
+                        && draft_angle_deg.abs() <= 1e-9
+                        && twist_deg.abs() <= 1e-9
+                        && !*through_all
+                        && matches!(plane, SketchPlane::Xy | SketchPlane::Xz | SketchPlane::Yz)
+                    {
+                        let existing = current.ok_or_else(|| {
+                            ServerError::InvalidArgument(
+                                "Cannot cut sketch from empty solid".to_string(),
+                            )
+                        })?;
+                        let s = make_brep_extrude_sketch(
+                            profile,
+                            holes,
+                            *depth,
+                            plane.clone(),
+                            *corner_fillet_radius,
+                            *centered,
+                        )?;
+                        let tool = apply_opt_pos_rot(s, *position, *rotation_deg)?;
+                        let label = format!("cut on feature '{}'", node.name);
+                        current = Some(brep_boolean_op(&existing, &tool, false, &label, ctx)?);
+                    } else {
+                        return Err(non_brep_err(
+                            &part.id,
+                            Some(&node_id_str),
+                            "ExtrudeSketch (curves/cut/draft/twist/datum)",
+                        ));
+                    }
+                }
+                FeatureOp::AddRevolve { .. } => {
+                    return Err(non_brep_err(
+                        &part.id,
+                        Some(&node_id_str),
+                        "AddRevolve(cut/intersect)",
+                    ));
+                }
                 FeatureOp::Mirror { .. } => {
                     return Err(non_brep_err(&part.id, Some(&node_id_str), "Mirror"))
                 }
@@ -2205,10 +2340,168 @@ mod step_brep {
             ))
         })
     }
+
+    /// Builds a faceted B-Rep `Solid` (triangulated planar faces, in mm) from a part's triangle mesh.
+    pub(super) fn build_faceted_brep_solid_from_mesh(part: &Part) -> Result<mt::Solid, ServerError> {
+        let mesh = super::resolve_part_mesh(part)?;
+        if mesh.vertices.is_empty() || mesh.indices.is_empty() {
+            return Err(ServerError::InvalidArgument(format!(
+                "Part '{}' has an empty mesh and cannot be exported as faceted B-Rep STEP",
+                part.id
+            )));
+        }
+
+        // Weld vertices within 1e-6 m (1e-3 mm) in millimeter space.
+        const WELD_TOL_MM: f64 = 1e-3;
+        const WELD_TOL_SQ_MM: f64 = WELD_TOL_MM * WELD_TOL_MM;
+        let inv_cell = 1.0 / WELD_TOL_MM;
+
+        let mut spatial: std::collections::HashMap<(i64, i64, i64), Vec<usize>> =
+            std::collections::HashMap::with_capacity(mesh.vertices.len());
+        let mut welded_pts: Vec<mt::Point3> = Vec::with_capacity(mesh.vertices.len());
+        let mut welded_verts: Vec<mt::Vertex> = Vec::with_capacity(mesh.vertices.len());
+        let mut orig_to_welded: Vec<usize> = Vec::with_capacity(mesh.vertices.len());
+
+        for (v_idx, v) in mesh.vertices.iter().enumerate() {
+            if v.position.iter().any(|c| !c.is_finite()) {
+                return Err(ServerError::InvalidArgument(format!(
+                    "Part '{}' mesh vertex {v_idx} contains non-finite coordinates",
+                    part.id
+                )));
+            }
+            let p_mm = mt::Point3::new(
+                v.position[0] * MM_PER_M,
+                v.position[1] * MM_PER_M,
+                v.position[2] * MM_PER_M,
+            );
+            let gx = (p_mm.x * inv_cell).round() as i64;
+            let gy = (p_mm.y * inv_cell).round() as i64;
+            let gz = (p_mm.z * inv_cell).round() as i64;
+
+            let mut found = None;
+            'neighbor: for dx in -1..=1 {
+                for dy in -1..=1 {
+                    for dz in -1..=1 {
+                        if let Some(bucket) = spatial.get(&(gx + dx, gy + dy, gz + dz)) {
+                            for &cand in bucket {
+                                if p_mm.distance2(welded_pts[cand]) <= WELD_TOL_SQ_MM {
+                                    found = Some(cand);
+                                    break 'neighbor;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            let w_idx = match found {
+                Some(idx) => idx,
+                None => {
+                    let idx = welded_pts.len();
+                    welded_pts.push(p_mm);
+                    welded_verts.push(mt::builder::vertex(p_mm));
+                    spatial.entry((gx, gy, gz)).or_default().push(idx);
+                    idx
+                }
+            };
+            orig_to_welded.push(w_idx);
+        }
+
+        let mut edge_cache: std::collections::HashMap<(usize, usize), mt::Edge> =
+            std::collections::HashMap::with_capacity(mesh.indices.len() * 2);
+        let mut get_directed_edge = |u: usize, v: usize| -> mt::Edge {
+            let key = if u < v { (u, v) } else { (v, u) };
+            let canonical = edge_cache
+                .entry(key)
+                .or_insert_with(|| mt::builder::line(&welded_verts[key.0], &welded_verts[key.1]));
+            if u < v {
+                canonical.clone()
+            } else {
+                canonical.inverse()
+            }
+        };
+
+        let mut shell = mt::Shell::new();
+        for (tri_idx, tri) in mesh.indices.iter().enumerate() {
+            let i0 = tri[0] as usize;
+            let i1 = tri[1] as usize;
+            let i2 = tri[2] as usize;
+            if i0 >= orig_to_welded.len()
+                || i1 >= orig_to_welded.len()
+                || i2 >= orig_to_welded.len()
+            {
+                return Err(ServerError::InvalidArgument(format!(
+                    "Part '{}' mesh triangle {tri_idx} has out-of-bounds vertex index",
+                    part.id
+                )));
+            }
+            let a = orig_to_welded[i0];
+            let b = orig_to_welded[i1];
+            let c = orig_to_welded[i2];
+            if a == b || b == c || c == a {
+                continue;
+            }
+
+            let p0 = welded_pts[a];
+            let p1 = welded_pts[b];
+            let p2 = welded_pts[c];
+            let e_ab = p1 - p0;
+            let e_bc = p2 - p1;
+            let e_ca = p0 - p2;
+            let max_edge = mt::InnerSpace::magnitude(e_ab)
+                .max(mt::InnerSpace::magnitude(e_bc))
+                .max(mt::InnerSpace::magnitude(e_ca));
+            let tri_normal = e_ab.cross(p2 - p0);
+            let area2 = mt::InnerSpace::magnitude(tri_normal);
+            if !area2.is_finite() || area2 <= 1e-12 || area2 <= 1e-10 * max_edge {
+                continue;
+            }
+
+            let wire = mt::Wire::from(vec![
+                get_directed_edge(a, b),
+                get_directed_edge(b, c),
+                get_directed_edge(c, a),
+            ]);
+            let mut face: mt::Face =
+                mt::profile::attach_plane_normalized(vec![wire]).map_err(|e| {
+                    ServerError::InvalidArgument(format!(
+                        "Failed to construct planar faceted face on part '{}' triangle {tri_idx}: {e}",
+                        part.id
+                    ))
+                })?;
+            if face.oriented_surface().normal(0.5, 0.5).dot(tri_normal) < 0.0 {
+                face.invert();
+            }
+            shell.push(face);
+        }
+
+        if shell.is_empty() {
+            return Err(ServerError::InvalidArgument(format!(
+                "Part '{}' mesh produced no valid non-degenerate faces for faceted B-Rep STEP export",
+                part.id
+            )));
+        }
+
+        let shells = shell.connected_components();
+        if shells.is_empty() {
+            return Err(ServerError::InvalidArgument(format!(
+                "Part '{}' mesh produced no connected shells for faceted B-Rep STEP export",
+                part.id
+            )));
+        }
+        let solid = mt::Solid::try_new(shells).map_err(|e| {
+            ServerError::InvalidArgument(format!(
+                "Part '{}' mesh cannot form a closed manifold faceted B-Rep solid: {e}",
+                part.id
+            ))
+        })?;
+        let _ = solid.compress();
+        Ok(solid)
+    }
 }
 
 #[cfg(feature = "step-export")]
-use step_brep::build_brep_solid_for_part;
+use step_brep::{build_brep_solid_for_part, build_faceted_brep_solid_from_mesh};
 
 // ============================================================================
 // 2. Pure-Rust PKZIP Writer + 3MF Export (`export_3mf`)
@@ -3336,5 +3629,215 @@ mod tests {
         assert_eq!(body.details["feature_id"], feat_b_id.to_string());
         assert_eq!(body.details["feature_type"], "CutHole");
         assert!(body.hint.is_some());
+    }
+
+    #[cfg(feature = "step-export")]
+    #[test]
+    fn test_export_step_primitive_boolean_cut_box_exact_brep() {
+        let mut state = EngineState::new().unwrap();
+        let mat = state.materials.get("aluminum_6061_t6").unwrap().clone();
+        let mut part = Part::new("prim_cut_box", "PrimCutBox", mat);
+        part.dag.add_feature(
+            FeatureOp::AddBox {
+                width: 0.04,
+                height: 0.04,
+                depth: 0.02,
+                position: None,
+                rotation_deg: None,
+            },
+            Some("BaseBox".into()),
+        );
+        part.dag.add_feature(
+            FeatureOp::PrimitiveBoolean {
+                inner: Box::new(FeatureOp::AddBox {
+                    width: 0.015,
+                    height: 0.015,
+                    depth: 0.03,
+                    position: None,
+                    rotation_deg: None,
+                }),
+                operation: mcp_cad_core::SketchBooleanOp::Cut,
+            },
+            Some("CenterSlot".into()),
+        );
+        part.rebuild().expect("rebuild primitive boolean cut box");
+        state.parts.insert(part.id.clone(), part);
+
+        let step_path = temp_out_path("prim_cut_box.step");
+        let res = export_step(
+            &json!({
+                "part_id": "prim_cut_box",
+                "filepath": step_path.to_string_lossy()
+            }),
+            &state,
+        )
+        .expect("export_step must succeed on PrimitiveBoolean(Cut, AddBox)");
+
+        assert_eq!(res["status"], "exported");
+        assert_eq!(res["export_mode"], "exact_brep");
+        assert_eq!(res["warnings"], json!([]));
+        let contents = std::fs::read_to_string(&step_path).expect("read STEP file");
+        assert!(contents.starts_with("ISO-10303-21;"));
+        assert!(contents.trim_end().ends_with("END-ISO-10303-21;"));
+        let _ = std::fs::remove_file(&step_path);
+    }
+
+    #[cfg(feature = "step-export")]
+    #[test]
+    fn test_export_step_extrude_sketch_cut_exact_brep() {
+        let mut state = EngineState::new().unwrap();
+        let mat = state.materials.get("aluminum_6061_t6").unwrap().clone();
+        let mut part = Part::new("sketch_cut_1", "SketchCutBox", mat);
+        part.dag.add_feature(
+            FeatureOp::AddBox {
+                width: 0.04,
+                height: 0.04,
+                depth: 0.02,
+                position: None,
+                rotation_deg: None,
+            },
+            Some("BaseBox".into()),
+        );
+        part.dag.add_feature(
+            FeatureOp::ExtrudeSketch {
+                profile: vec![
+                    [-0.008, -0.008],
+                    [0.008, -0.008],
+                    [0.008, 0.008],
+                    [-0.008, 0.008],
+                ],
+                segments: vec![],
+                holes: vec![],
+                hole_segments: vec![],
+                depth: 0.03,
+                plane: SketchPlane::Xy,
+                corner_fillet_radius: 0.0,
+                vertex_fillets: vec![],
+                centered: true,
+                position: None,
+                rotation_deg: None,
+                operation: mcp_cad_core::SketchBooleanOp::Cut,
+                draft_angle_deg: 0.0,
+                twist_deg: 0.0,
+                through_all: false,
+            },
+            Some("PocketCut".into()),
+        );
+        part.rebuild().expect("rebuild sketch cut");
+        state.parts.insert(part.id.clone(), part);
+
+        let step_path = temp_out_path("sketch_cut.step");
+        let res = export_step(
+            &json!({
+                "part_id": "sketch_cut_1",
+                "filepath": step_path.to_string_lossy()
+            }),
+            &state,
+        )
+        .expect("export_step must succeed on ExtrudeSketch(Cut)");
+
+        assert_eq!(res["status"], "exported");
+        assert_eq!(res["export_mode"], "exact_brep");
+        assert_eq!(res["warnings"], json!([]));
+        let contents = std::fs::read_to_string(&step_path).expect("read STEP file");
+        assert!(contents.starts_with("ISO-10303-21;"));
+        assert!(contents.trim_end().ends_with("END-ISO-10303-21;"));
+        let _ = std::fs::remove_file(&step_path);
+    }
+
+    #[cfg(feature = "step-export")]
+    #[test]
+    fn test_export_step_twisted_extrude_requires_fallback_flag_and_succeeds_with_it() {
+        let mut state = EngineState::new().unwrap();
+        let mat = state.materials.get("nylon_pa12").unwrap().clone();
+        let mut part = Part::new("twisted_1", "Twisted Prism", mat);
+        part.dag.add_feature(
+            FeatureOp::ExtrudeSketch {
+                profile: vec![
+                    [-0.015, -0.015],
+                    [0.015, -0.015],
+                    [0.015, 0.015],
+                    [-0.015, 0.015],
+                ],
+                segments: vec![],
+                holes: vec![],
+                hole_segments: vec![],
+                depth: 0.04,
+                plane: SketchPlane::Xy,
+                corner_fillet_radius: 0.0,
+                vertex_fillets: vec![],
+                centered: false,
+                position: None,
+                rotation_deg: None,
+                operation: mcp_cad_core::SketchBooleanOp::Add,
+                draft_angle_deg: 0.0,
+                twist_deg: 30.0,
+                through_all: false,
+            },
+            Some("TwistedExtrude".into()),
+        );
+        part.rebuild().expect("rebuild twisted extrude");
+        state.parts.insert(part.id.clone(), part);
+
+        let step_path = temp_out_path("twisted.step");
+
+        // Omitted allow_faceted_fallback must fail
+        let err_omitted = export_step(
+            &json!({
+                "part_id": "twisted_1",
+                "filepath": step_path.to_string_lossy()
+            }),
+            &state,
+        )
+        .expect_err("export_step must reject twisted extrude when allow_faceted_fallback is omitted");
+        assert_eq!(err_omitted.to_error_body().code, "INVALID_ARGUMENT");
+
+        // Explicit allow_faceted_fallback: false must also fail
+        let err_false = export_step(
+            &json!({
+                "part_id": "twisted_1",
+                "filepath": step_path.to_string_lossy(),
+                "allow_faceted_fallback": false
+            }),
+            &state,
+        )
+        .expect_err("export_step must reject twisted extrude when allow_faceted_fallback is false");
+        assert_eq!(err_false.to_error_body().code, "INVALID_ARGUMENT");
+
+        // Non-bool allow_faceted_fallback must fail strictly
+        let err_bad_type = export_step(
+            &json!({
+                "part_id": "twisted_1",
+                "filepath": step_path.to_string_lossy(),
+                "allow_faceted_fallback": "yes"
+            }),
+            &state,
+        )
+        .expect_err("non-bool allow_faceted_fallback must fail");
+        assert_eq!(err_bad_type.to_error_body().code, "INVALID_ARGUMENT");
+
+        // allow_faceted_fallback: true must succeed with faceted B-Rep STEP
+        let res = export_step(
+            &json!({
+                "part_id": "twisted_1",
+                "filepath": step_path.to_string_lossy(),
+                "allow_faceted_fallback": true
+            }),
+            &state,
+        )
+        .expect("export_step must succeed on twisted extrude with allow_faceted_fallback=true");
+
+        assert_eq!(res["status"], "exported");
+        assert_eq!(res["format"], "STEP");
+        assert_eq!(res["export_mode"], "faceted_brep_fallback");
+        let warnings = res["warnings"].as_array().expect("warnings array");
+        assert_eq!(warnings.len(), 1);
+        assert!(warnings[0].as_str().unwrap().contains("twisted_1"));
+
+        let contents = std::fs::read_to_string(&step_path).expect("read faceted STEP file");
+        assert!(contents.starts_with("ISO-10303-21;"));
+        assert!(contents.trim_end().ends_with("END-ISO-10303-21;"));
+        assert!(contents.contains("SI_UNIT(.MILLI.,.METRE.)"));
+        let _ = std::fs::remove_file(&step_path);
     }
 }

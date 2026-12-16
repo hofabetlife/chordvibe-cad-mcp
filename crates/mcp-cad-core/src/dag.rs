@@ -24,7 +24,7 @@ use crate::primitives::{
     create_helix_with_settings, create_polygon_prism, create_revolve, create_sphere,
     create_spur_gear_with_settings, create_wheel_rim_with_settings, cut_hole_with_settings,
 };
-use crate::remesh::{create_curve_tube, voxel_remesh_mesh};
+use crate::remesh::{create_curve_tube_with_cap_style, voxel_remesh_mesh, CurveTubeCapStyle};
 use crate::sculpt::{
     apply_sculpt_stroke_to_mesh, create_sculpt_bust_blank_with_options,
     create_sculpt_clay_sphere, subdivide_mesh_watertight, SculptBrushConfig, SculptBrushType,
@@ -258,6 +258,8 @@ pub enum FeatureOp {
         #[serde(default = "default_curve_segments")]
         segments: usize,
         #[serde(default)]
+        cap_style: CurveTubeCapStyle,
+        #[serde(default)]
         position: Option<[f64; 3]>,
         #[serde(default)]
         rotation_deg: Option<[f64; 3]>,
@@ -476,6 +478,11 @@ pub enum FeatureOp {
         plane_normal: [f64; 3],
         #[serde(default)]
         keep: SplitKeepMode,
+    },
+    /// Evaluates a standalone primitive/feature operation and applies a CSG boolean (`add`, `cut`, `intersect`).
+    PrimitiveBoolean {
+        inner: Box<FeatureOp>,
+        operation: SketchBooleanOp,
     },
 }
 
@@ -1182,10 +1189,11 @@ fn build_standalone_feature_mesh(
             radius_end,
             profile_flatten,
             segments,
+            cap_style,
             position,
             rotation_deg,
         } => {
-            let mut mesh = create_curve_tube(
+            let mut mesh = create_curve_tube_with_cap_style(
                 points,
                 radii,
                 *radius,
@@ -1193,9 +1201,21 @@ fn build_standalone_feature_mesh(
                 *profile_flatten,
                 *segments,
                 8,
+                *cap_style,
             )?;
             apply_pos_rot(&mut mesh, position, rotation_deg);
             Ok(Some((mesh, SketchBooleanOp::Add)))
+        }
+        FeatureOp::PrimitiveBoolean { inner, operation } => {
+            if let Some((mesh, _)) =
+                build_standalone_feature_mesh(inner, settings, datums, current_mesh)?
+            {
+                Ok(Some((mesh, *operation)))
+            } else {
+                Err(CadError::InvalidParameter(
+                    "PrimitiveBoolean inner operation must be a standalone geometry feature".into(),
+                ))
+            }
         }
         FeatureOp::ExtrudeSketch {
             profile,
@@ -1744,6 +1764,54 @@ pub struct FeatureTree {
     pub nodes: Vec<FeatureNode>,
 }
 
+fn default_feature_name(op: &FeatureOp) -> String {
+    match op {
+        FeatureOp::AddBox { .. } => "Box".to_string(),
+        FeatureOp::AddCylinder { .. } => "Cylinder".to_string(),
+        FeatureOp::AddPolygonPrism { .. } => "Polygon Prism".to_string(),
+        FeatureOp::AddSphere { .. } => "Sphere".to_string(),
+        FeatureOp::AddCone { .. } => "Cone".to_string(),
+        FeatureOp::AddSpurGear { .. } => "Spur Gear".to_string(),
+        FeatureOp::AddRevolve { .. } => "Revolve".to_string(),
+        FeatureOp::AddWheelRim { .. } => "Wheel Rim".to_string(),
+        FeatureOp::AddHelix { .. } => "Helix".to_string(),
+        FeatureOp::CutHole { .. } => "Cut Hole".to_string(),
+        FeatureOp::CutHelicalGroove { .. } => "Cut Helical Groove".to_string(),
+        FeatureOp::BooleanDifferenceMesh { .. } => "Boolean Difference Mesh".to_string(),
+        FeatureOp::BooleanUnionMesh { .. } => "Boolean Union Mesh".to_string(),
+        FeatureOp::BooleanIntersectionMesh { .. } => "Boolean Intersection Mesh".to_string(),
+        FeatureOp::ImportedMesh { .. } => "Imported Mesh".to_string(),
+        FeatureOp::AddSculptClaySphere { .. } => "Sculpt Clay Sphere".to_string(),
+        FeatureOp::AddSculptBustBlank { .. } => "Sculpt Bust Blank".to_string(),
+        FeatureOp::AddCurveTube { .. } => "Curve Tube".to_string(),
+        FeatureOp::SubdivideMesh { .. } => "Subdivide Mesh".to_string(),
+        FeatureOp::RemeshMesh { .. } => "Voxel Remesh".to_string(),
+        FeatureOp::SculptStroke { .. } => "Sculpt Stroke".to_string(),
+        FeatureOp::Transform { .. } => "Transform".to_string(),
+        FeatureOp::ExtrudeSketch { .. } => "Extrude Sketch".to_string(),
+        FeatureOp::LinearPattern { .. } => "Linear Pattern".to_string(),
+        FeatureOp::CircularPattern { .. } => "Circular Pattern".to_string(),
+        FeatureOp::Mirror { .. } => "Mirror".to_string(),
+        FeatureOp::FilletEdges { .. } => "Fillet Edges".to_string(),
+        FeatureOp::ChamferEdges { .. } => "Chamfer Edges".to_string(),
+        FeatureOp::ShellPart { .. } => "Shell Part".to_string(),
+        FeatureOp::Loft { .. } => "Loft".to_string(),
+        FeatureOp::Sweep { .. } => "Sweep".to_string(),
+        FeatureOp::ThickenSurface { .. } => "Thicken Surface".to_string(),
+        FeatureOp::DraftFaces { .. } => "Draft Faces".to_string(),
+        FeatureOp::AddRib { .. } => "Add Rib".to_string(),
+        FeatureOp::SplitBody { .. } => "Split Body".to_string(),
+        FeatureOp::PrimitiveBoolean { inner, operation } => {
+            let inner_name = default_feature_name(inner);
+            match operation {
+                SketchBooleanOp::Add => inner_name,
+                SketchBooleanOp::Cut => format!("Cut {inner_name}"),
+                SketchBooleanOp::Intersect => format!("Intersect {inner_name}"),
+            }
+        }
+    }
+}
+
 impl FeatureTree {
     /// Creates a new empty feature tree.
     pub fn new() -> Self {
@@ -1752,43 +1820,7 @@ impl FeatureTree {
 
     /// Appends a new feature operation to the history tree, returning its unique ID.
     pub fn add_feature(&mut self, op: FeatureOp, name: Option<String>) -> Uuid {
-        let default_name = match &op {
-            FeatureOp::AddBox { .. } => "Box".to_string(),
-            FeatureOp::AddCylinder { .. } => "Cylinder".to_string(),
-            FeatureOp::AddPolygonPrism { .. } => "Polygon Prism".to_string(),
-            FeatureOp::AddSphere { .. } => "Sphere".to_string(),
-            FeatureOp::AddCone { .. } => "Cone".to_string(),
-            FeatureOp::AddSpurGear { .. } => "Spur Gear".to_string(),
-            FeatureOp::AddRevolve { .. } => "Revolve".to_string(),
-            FeatureOp::AddWheelRim { .. } => "Wheel Rim".to_string(),
-            FeatureOp::AddHelix { .. } => "Helix".to_string(),
-            FeatureOp::CutHole { .. } => "Cut Hole".to_string(),
-            FeatureOp::CutHelicalGroove { .. } => "Cut Helical Groove".to_string(),
-            FeatureOp::BooleanDifferenceMesh { .. } => "Boolean Difference Mesh".to_string(),
-            FeatureOp::BooleanUnionMesh { .. } => "Boolean Union Mesh".to_string(),
-            FeatureOp::BooleanIntersectionMesh { .. } => "Boolean Intersection Mesh".to_string(),
-            FeatureOp::ImportedMesh { .. } => "Imported Mesh".to_string(),
-            FeatureOp::AddSculptClaySphere { .. } => "Sculpt Clay Sphere".to_string(),
-            FeatureOp::AddSculptBustBlank { .. } => "Sculpt Bust Blank".to_string(),
-            FeatureOp::AddCurveTube { .. } => "Curve Tube".to_string(),
-            FeatureOp::SubdivideMesh { .. } => "Subdivide Mesh".to_string(),
-            FeatureOp::RemeshMesh { .. } => "Voxel Remesh".to_string(),
-            FeatureOp::SculptStroke { .. } => "Sculpt Stroke".to_string(),
-            FeatureOp::Transform { .. } => "Transform".to_string(),
-            FeatureOp::ExtrudeSketch { .. } => "Extrude Sketch".to_string(),
-            FeatureOp::LinearPattern { .. } => "Linear Pattern".to_string(),
-            FeatureOp::CircularPattern { .. } => "Circular Pattern".to_string(),
-            FeatureOp::Mirror { .. } => "Mirror".to_string(),
-            FeatureOp::FilletEdges { .. } => "Fillet Edges".to_string(),
-            FeatureOp::ChamferEdges { .. } => "Chamfer Edges".to_string(),
-            FeatureOp::ShellPart { .. } => "Shell Part".to_string(),
-            FeatureOp::Loft { .. } => "Loft".to_string(),
-            FeatureOp::Sweep { .. } => "Sweep".to_string(),
-            FeatureOp::ThickenSurface { .. } => "Thicken Surface".to_string(),
-            FeatureOp::DraftFaces { .. } => "Draft Faces".to_string(),
-            FeatureOp::AddRib { .. } => "Add Rib".to_string(),
-            FeatureOp::SplitBody { .. } => "Split Body".to_string(),
-        };
+        let default_name = default_feature_name(&op);
         let node_name = name.unwrap_or(default_name);
         let node = FeatureNode::new(node_name, op);
         let id = node.id;
@@ -2357,6 +2389,7 @@ impl FeatureTree {
                 | FeatureOp::AddSculptClaySphere { .. }
                 | FeatureOp::AddSculptBustBlank { .. }
                 | FeatureOp::AddCurveTube { .. }
+                | FeatureOp::PrimitiveBoolean { .. }
                 | FeatureOp::ExtrudeSketch { .. }
                 | FeatureOp::Loft { .. }
                 | FeatureOp::Sweep { .. }
@@ -3025,5 +3058,70 @@ mod tests {
         let rep = crate::diagnostics::validate_mesh(&mesh, Some(0));
         assert_eq!(rep.status, "PASS", "dag blade rotor issues: {:?}", rep.issues);
         assert!(mesh.volume() > create_cylinder(0.015, 0.025, 32).volume());
+    }
+
+    #[test]
+    fn test_add_curve_tube_flat_cap_bounds_and_validates() {
+        let mut tree = FeatureTree::new();
+        tree.add_feature(
+            FeatureOp::AddCurveTube {
+                points: vec![[0.0, 0.0, 0.0], [0.0, 0.0, 0.1]],
+                radii: vec![],
+                radius: 0.01,
+                radius_end: None,
+                profile_flatten: 1.0,
+                segments: 16,
+                cap_style: CurveTubeCapStyle::Flat,
+                position: None,
+                rotation_deg: None,
+            },
+            None,
+        );
+        let mesh = tree.evaluate().unwrap();
+        let rep = crate::diagnostics::validate_mesh(&mesh, Some(0));
+        assert_eq!(rep.status, "PASS", "flat cap tube issues: {:?}", rep.issues);
+        let bbox = mesh.bounding_box();
+        assert!((bbox.min[2] - 0.0).abs() < 1e-9, "min_z = {}", bbox.min[2]);
+        assert!((bbox.max[2] - 0.1).abs() < 1e-9, "max_z = {}", bbox.max[2]);
+    }
+
+    #[test]
+    fn test_primitive_boolean_cut_box_validates() {
+        let mut tree = FeatureTree::new();
+        tree.add_feature(
+            FeatureOp::AddBox {
+                width: 0.10,
+                height: 0.10,
+                depth: 0.10,
+                position: None,
+                rotation_deg: None,
+            },
+            None,
+        );
+        let cut_id = tree.add_feature(
+            FeatureOp::PrimitiveBoolean {
+                inner: Box::new(FeatureOp::AddBox {
+                    width: 0.04,
+                    height: 0.04,
+                    depth: 0.12,
+                    position: None,
+                    rotation_deg: None,
+                }),
+                operation: SketchBooleanOp::Cut,
+            },
+            None,
+        );
+        assert_eq!(tree.nodes.last().unwrap().id, cut_id);
+        assert_eq!(tree.nodes.last().unwrap().name, "Cut Box");
+
+        let mesh = tree.evaluate().unwrap();
+        let rep = crate::diagnostics::validate_mesh(&mesh, Some(1));
+        assert_eq!(rep.status, "PASS", "primitive boolean cut issues: {:?}", rep.issues);
+        let expected_vol = 0.10_f64.powi(3) - 0.04 * 0.04 * 0.10;
+        assert!(
+            (mesh.volume() - expected_vol).abs() < 1e-6,
+            "volume = {}, expected = {expected_vol}",
+            mesh.volume()
+        );
     }
 }

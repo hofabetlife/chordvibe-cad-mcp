@@ -28,7 +28,10 @@ pub use error::CadError;
 pub use material::{FailureMode, Material, MaterialRegistry, MaterialSpec};
 pub use tessellation::{TessellationQuality, TessellationSettings};
 pub use topology::{BoundingBox, FaceInfo, FaceKind, GeometryInspection, PlanarFaceInfo, TriangleMesh, Vertex};
-pub use diagnostics::{validate_mesh, MeshValidationReport, TopologyMetrics, GeometryMetrics, AngleStatistics};
+pub use diagnostics::{
+    validate_mesh, AngleStatistics, ComponentSummary, GeometryMetrics, MeshValidationReport,
+    SelfIntersectionDetails, SelfIntersectionSample, TopologyMetrics,
+};
 pub use query_optimizer::{
     estimate_dag_cost, optimize_feature_tree_dag, AppliedRewriteRule, CadExecutionPlan,
     CadOptimizationReport, CadPlanCostBreakdown, CadRewriteRuleId, EquivalenceVerification,
@@ -65,8 +68,8 @@ pub use sculpt::{
 };
 pub use sculpt_dyntopo::{DynamicSculptMesh, DyntopoPassStats, DyntopoRemeshParams};
 pub use remesh::{
-    closest_point_on_mesh, create_curve_tube, raycast_mesh, surface_nets_from_sdf,
-    voxel_remesh_mesh, MeshBvh, SurfaceHit,
+    closest_point_on_mesh, create_curve_tube, create_curve_tube_with_cap_style, raycast_mesh,
+    surface_nets_from_sdf, voxel_remesh_mesh, CurveTubeCapStyle, MeshBvh, SurfaceHit,
 };
 pub use sketch::{
     create_extrude_sketch, create_extrude_sketch_resolved, create_extrude_sketch_with_settings,

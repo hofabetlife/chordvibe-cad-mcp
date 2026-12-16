@@ -224,6 +224,85 @@ fn parse_opt_vec3_strict(args: &Value, field: &str) -> Result<Option<[f64; 3]>, 
     Ok(Some(out))
 }
 
+/// Parses an optional `cap_style` string (`"hemisphere"` or `"flat"`, case-insensitive) for `AddCurveTube`.
+fn parse_curve_tube_cap_style(raw: &str) -> Result<mcp_cad_core::CurveTubeCapStyle, ServerError> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "hemisphere" => Ok(mcp_cad_core::CurveTubeCapStyle::Hemisphere),
+        "flat" => Ok(mcp_cad_core::CurveTubeCapStyle::Flat),
+        other => Err(ServerError::InvalidArgument(format!(
+            "Invalid 'cap_style' '{other}': expected 'hemisphere' or 'flat'"
+        ))),
+    }
+}
+
+/// Strictly parses `points` for `AddCurveTube` (`>= 2` finite `[x, y, z]` coordinates scaled by `k_to_m`).
+fn parse_curve_tube_points(val: &Value, k_to_m: f64) -> Result<Vec<[f64; 3]>, ServerError> {
+    let pts_arr = val.as_array().ok_or_else(|| {
+        ServerError::InvalidArgument(
+            "curve_tube requires 'points' as an array of at least 2 [x, y, z] coordinates"
+                .to_string(),
+        )
+    })?;
+    if pts_arr.len() < 2 {
+        return Err(ServerError::InvalidArgument(
+            "curve_tube 'points' must contain at least 2 control points".to_string(),
+        ));
+    }
+    let mut ctrl_pts = Vec::with_capacity(pts_arr.len());
+    for (idx, item) in pts_arr.iter().enumerate() {
+        let arr = item.as_array().filter(|a| a.len() == 3).ok_or_else(|| {
+            ServerError::InvalidArgument(format!(
+                "curve_tube points[{idx}] must be a 3-element array [x, y, z]"
+            ))
+        })?;
+        let mut p = [0.0_f64; 3];
+        for (ax, comp) in arr.iter().enumerate() {
+            p[ax] = comp
+                .as_f64()
+                .filter(|x| x.is_finite())
+                .ok_or_else(|| {
+                    ServerError::InvalidArgument(format!(
+                        "curve_tube points[{idx}][{ax}] must be a finite number"
+                    ))
+                })?
+                * k_to_m;
+        }
+        ctrl_pts.push(p);
+    }
+    Ok(ctrl_pts)
+}
+
+/// Strictly parses `radii` for `AddCurveTube`, verifying length matches `expected_len` and all entries > 0.
+fn parse_curve_tube_radii(
+    val: &Value,
+    expected_len: usize,
+    k_to_m: f64,
+) -> Result<Vec<f64>, ServerError> {
+    let arr = val.as_array().ok_or_else(|| {
+        ServerError::InvalidArgument(
+            "curve_tube 'radii' must be an array of positive numbers".to_string(),
+        )
+    })?;
+    if arr.len() != expected_len {
+        return Err(ServerError::InvalidArgument(
+            "curve_tube 'radii' length must match 'points' length".to_string(),
+        ));
+    }
+    let mut rs = Vec::with_capacity(arr.len());
+    for (idx, item) in arr.iter().enumerate() {
+        let r = item
+            .as_f64()
+            .filter(|x| x.is_finite() && *x > 0.0)
+            .ok_or_else(|| {
+                ServerError::InvalidArgument(format!(
+                    "curve_tube radii[{idx}] must be finite and > 0"
+                ))
+            })?;
+        rs.push(r * k_to_m);
+    }
+    Ok(rs)
+}
+
 /// Parses an optional `"color"` argument:
 /// - `None` (key omitted) => `Ok(None)` (leave unchanged)
 /// - `Some(Null)` or reset keyword (`""`, `"default"`, `"none"`, `"reset"`, `"auto"`, `"material"`) => `Ok(Some(None))`
@@ -664,6 +743,7 @@ fn scale_feature_op_from_meters(op: &FeatureOp, k_from_m: f64) -> FeatureOp {
             radius_end,
             profile_flatten,
             segments,
+            cap_style,
             position,
             rotation_deg,
         } => FeatureOp::AddCurveTube {
@@ -673,6 +753,7 @@ fn scale_feature_op_from_meters(op: &FeatureOp, k_from_m: f64) -> FeatureOp {
             radius_end: radius_end.map(|r| r * k_from_m),
             profile_flatten: *profile_flatten,
             segments: *segments,
+            cap_style: *cap_style,
             position: position.map(|p| scale_vec3(p, k_from_m)),
             rotation_deg: *rotation_deg,
         },
@@ -1052,6 +1133,10 @@ fn scale_feature_op_from_meters(op: &FeatureOp, k_from_m: f64) -> FeatureOp {
             plane_origin: scale_vec3(*plane_origin, k_from_m),
             plane_normal: *plane_normal,
             keep: *keep,
+        },
+        FeatureOp::PrimitiveBoolean { inner, operation } => FeatureOp::PrimitiveBoolean {
+            inner: Box::new(scale_feature_op_from_meters(inner, k_from_m)),
+            operation: *operation,
         },
     }
 }
@@ -1561,6 +1646,14 @@ pub fn add_feature_primitive(args: &Value, state: &mut EngineState) -> Result<Va
     let mut extra_dims_m: Vec<f64> = Vec::new();
     let mut wheel_rim_diameter_m: Option<f64> = None;
 
+    let operation = match parse_opt_str_strict(params, "operation")?
+        .or(parse_opt_str_strict(args, "operation")?)
+    {
+        Some(op_str) => mcp_cad_core::SketchBooleanOp::from_str_ignore_case(op_str)
+            .map_err(ServerError::Cad)?,
+        None => mcp_cad_core::SketchBooleanOp::Add,
+    };
+
     let op = match prim_type.to_lowercase().as_str() {
         "box" => {
             let width = params
@@ -1853,12 +1946,6 @@ pub fn add_feature_primitive(args: &Value, state: &mut EngineState) -> Result<Va
                 ));
             }
 
-            let operation = match parse_opt_str_strict(params, "operation")? {
-                Some(op_str) => mcp_cad_core::SketchBooleanOp::from_str_ignore_case(op_str)
-                    .map_err(ServerError::Cad)?,
-                None => mcp_cad_core::SketchBooleanOp::Add,
-            };
-
             FeatureOp::AddRevolve {
                 profile,
                 angle_deg,
@@ -2133,68 +2220,16 @@ pub fn add_feature_primitive(args: &Value, state: &mut EngineState) -> Result<Va
             }
         }
         "curve_tube" | "hair_strand" => {
-            let pts_arr = params
-                .get("points")
-                .and_then(|v| v.as_array())
-                .ok_or_else(|| {
-                    ServerError::InvalidArgument(
-                        "curve_tube requires 'points' as an array of at least 2 [x, y, z] coordinates"
-                            .to_string(),
-                    )
-                })?;
-            if pts_arr.len() < 2 {
-                return Err(ServerError::InvalidArgument(
-                    "curve_tube 'points' must contain at least 2 control points".to_string(),
-                ));
-            }
-            let mut ctrl_pts = Vec::with_capacity(pts_arr.len());
-            for (idx, item) in pts_arr.iter().enumerate() {
-                let arr = item.as_array().filter(|a| a.len() == 3).ok_or_else(|| {
-                    ServerError::InvalidArgument(format!(
-                        "curve_tube points[{idx}] must be a 3-element array [x, y, z]"
-                    ))
-                })?;
-                let mut p = [0.0_f64; 3];
-                for (ax, comp) in arr.iter().enumerate() {
-                    p[ax] = comp
-                        .as_f64()
-                        .filter(|x| x.is_finite())
-                        .ok_or_else(|| {
-                            ServerError::InvalidArgument(format!(
-                                "curve_tube points[{idx}][{ax}] must be a finite number"
-                            ))
-                        })?
-                        * k_to_m;
-                }
-                ctrl_pts.push(p);
-            }
+            let pts_val = params.get("points").ok_or_else(|| {
+                ServerError::InvalidArgument(
+                    "curve_tube requires 'points' as an array of at least 2 [x, y, z] coordinates"
+                        .to_string(),
+                )
+            })?;
+            let ctrl_pts = parse_curve_tube_points(pts_val, k_to_m)?;
             let radii: Vec<f64> = match params.get("radii") {
                 None | Some(Value::Null) => Vec::new(),
-                Some(v) => {
-                    let arr = v.as_array().ok_or_else(|| {
-                        ServerError::InvalidArgument(
-                            "curve_tube 'radii' must be an array of positive numbers".to_string(),
-                        )
-                    })?;
-                    if arr.len() != ctrl_pts.len() {
-                        return Err(ServerError::InvalidArgument(
-                            "curve_tube 'radii' length must match 'points' length".to_string(),
-                        ));
-                    }
-                    let mut rs = Vec::with_capacity(arr.len());
-                    for (idx, item) in arr.iter().enumerate() {
-                        let r = item
-                            .as_f64()
-                            .filter(|x| x.is_finite() && *x > 0.0)
-                            .ok_or_else(|| {
-                                ServerError::InvalidArgument(format!(
-                                    "curve_tube radii[{idx}] must be finite and > 0"
-                                ))
-                            })?;
-                        rs.push(r * k_to_m);
-                    }
-                    rs
-                }
+                Some(v) => parse_curve_tube_radii(v, ctrl_pts.len(), k_to_m)?,
             };
             let radius = match parse_opt_f64_strict(params, "radius")? {
                 Some(r) if r > 0.0 => r * k_to_m,
@@ -2232,6 +2267,12 @@ pub fn add_feature_primitive(args: &Value, state: &mut EngineState) -> Result<Va
                 }
                 None => 14,
             };
+            let cap_style = match parse_opt_str_strict(params, "cap_style")?
+                .or(parse_opt_str_strict(args, "cap_style")?)
+            {
+                Some(s) => parse_curve_tube_cap_style(s)?,
+                None => mcp_cad_core::CurveTubeCapStyle::Hemisphere,
+            };
             extra_dims_m.push(radius * 2.0);
             FeatureOp::AddCurveTube {
                 points: ctrl_pts,
@@ -2240,6 +2281,7 @@ pub fn add_feature_primitive(args: &Value, state: &mut EngineState) -> Result<Va
                 radius_end,
                 profile_flatten,
                 segments,
+                cap_style,
                 position,
                 rotation_deg,
             }
@@ -2250,6 +2292,17 @@ pub fn add_feature_primitive(args: &Value, state: &mut EngineState) -> Result<Va
                 other
             )));
         }
+    };
+
+    let op = if operation != mcp_cad_core::SketchBooleanOp::Add
+        && !matches!(op, FeatureOp::AddRevolve { .. })
+    {
+        FeatureOp::PrimitiveBoolean {
+            inner: Box::new(op),
+            operation,
+        }
+    } else {
+        op
     };
 
     let k_from_m = unit.from_meters_factor();
@@ -2304,6 +2357,7 @@ pub fn add_feature_primitive(args: &Value, state: &mut EngineState) -> Result<Va
         "part_id": part_id,
         "feature_id": feature_id.to_string(),
         "primitive_type": prim_type,
+        "operation": operation.as_str(),
         "revision": part_rev,
         "bounding_box": {
             "min": scale_vec3(aabb.min, k_from_m),
@@ -2551,6 +2605,1814 @@ pub fn cut_hole(args: &Value, state: &mut EngineState) -> Result<Value, ServerEr
     Ok(resp)
 }
 
+const MODIFY_ENVELOPE_KEYS: &[&str] = &[
+    "part_id",
+    "feature_id",
+    "length_unit",
+    "params",
+    "new_params",
+    "parameters",
+    "name",
+];
+
+/// Rejects unknown/unsupported keys in `modify_feature` `params` (ignoring envelope/meta keys).
+fn reject_unknown_modify_keys(
+    params: &Value,
+    feat_name: &str,
+    allowed: &[&str],
+) -> Result<(), ServerError> {
+    if let Some(obj) = params.as_object() {
+        for key in obj.keys() {
+            if MODIFY_ENVELOPE_KEYS.contains(&key.as_str()) || allowed.contains(&key.as_str()) {
+                continue;
+            }
+            return Err(ServerError::InvalidArgument(format!(
+                "Parameter '{key}' is not supported by modify_feature on '{feat_name}'. Supported keys: {}",
+                allowed.join(", ")
+            )));
+        }
+    }
+    Ok(())
+}
+
+/// Wraps a primitive `FeatureOp` in `FeatureOp::PrimitiveBoolean` when `operation` is non-`Add`
+/// and we are not already inside a `PrimitiveBoolean` delegation.
+fn maybe_wrap_primitive_op(
+    op: FeatureOp,
+    params: &Value,
+    from_primitive_boolean: bool,
+) -> Result<FeatureOp, ServerError> {
+    if from_primitive_boolean {
+        return Ok(op);
+    }
+    let new_op = match parse_opt_str_strict(params, "operation")? {
+        Some(op_str) => mcp_cad_core::SketchBooleanOp::from_str_ignore_case(op_str)
+            .map_err(ServerError::Cad)?,
+        None => mcp_cad_core::SketchBooleanOp::Add,
+    };
+    if new_op != mcp_cad_core::SketchBooleanOp::Add {
+        Ok(FeatureOp::PrimitiveBoolean {
+            inner: Box::new(op),
+            operation: new_op,
+        })
+    } else {
+        Ok(op)
+    }
+}
+
+/// Builds an updated `FeatureOp` from `modify_feature` `params`.
+fn build_updated_op(
+    op: &FeatureOp,
+    params: &Value,
+    part_mesh: &mcp_cad_core::TriangleMesh,
+    k_to_m: f64,
+    extra_dims_m: &mut Vec<f64>,
+    wheel_rim_diameter_m: &mut Option<f64>,
+) -> Result<FeatureOp, ServerError> {
+    build_updated_op_inner(
+        op,
+        params,
+        part_mesh,
+        k_to_m,
+        extra_dims_m,
+        wheel_rim_diameter_m,
+        false,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_updated_op_inner(
+    op: &FeatureOp,
+    params: &Value,
+    part_mesh: &mcp_cad_core::TriangleMesh,
+    k_to_m: f64,
+    extra_dims_m: &mut Vec<f64>,
+    wheel_rim_diameter_m: &mut Option<f64>,
+    from_primitive_boolean: bool,
+) -> Result<FeatureOp, ServerError> {
+    let parse_pos = |current: Option<[f64; 3]>| -> Result<Option<[f64; 3]>, ServerError> {
+        Ok(parse_opt_vec3_strict(params, "position")?
+            .map(|p| scale_vec3(p, k_to_m))
+            .or(current))
+    };
+    let parse_rot = |current: Option<[f64; 3]>| -> Result<Option<[f64; 3]>, ServerError> {
+        Ok(parse_opt_vec3_strict(params, "rotation_deg")?
+            .or(parse_opt_vec3_strict(params, "rotation_rpy_deg")?)
+            .or(current))
+    };
+
+    let updated = match op {
+        FeatureOp::AddBox { width, height, depth, position, rotation_deg } => {
+            reject_unknown_modify_keys(
+                params,
+                "AddBox",
+                &["width", "height", "depth", "position", "rotation_deg", "rotation_rpy_deg", "operation"],
+            )?;
+            let new_w = parse_opt_f64_strict(params, "width")?.map(|w| w * k_to_m).unwrap_or(*width);
+            let new_h = parse_opt_f64_strict(params, "height")?.map(|h| h * k_to_m).unwrap_or(*height);
+            let new_d = parse_opt_f64_strict(params, "depth")?.map(|d| d * k_to_m).unwrap_or(*depth);
+            let pos = parse_pos(*position)?;
+            let rot = parse_rot(*rotation_deg)?;
+            extra_dims_m.extend_from_slice(&[new_w, new_h, new_d]);
+            maybe_wrap_primitive_op(
+                FeatureOp::AddBox {
+                    width: new_w,
+                    height: new_h,
+                    depth: new_d,
+                    position: pos,
+                    rotation_deg: rot,
+                },
+                params,
+                from_primitive_boolean,
+            )?
+        }
+        FeatureOp::AddCylinder { radius, height, segments, position, rotation_deg } => {
+            reject_unknown_modify_keys(
+                params,
+                "AddCylinder",
+                &["radius", "height", "segments", "position", "rotation_deg", "rotation_rpy_deg", "operation"],
+            )?;
+            let new_r = parse_opt_f64_strict(params, "radius")?.map(|r| r * k_to_m).unwrap_or(*radius);
+            let new_h = parse_opt_f64_strict(params, "height")?.map(|h| h * k_to_m).unwrap_or(*height);
+            let new_s = parse_opt_u64_strict(params, "segments")?.map(|s| s as usize).unwrap_or(*segments);
+            let pos = parse_pos(*position)?;
+            let rot = parse_rot(*rotation_deg)?;
+            extra_dims_m.extend_from_slice(&[new_r * 2.0, new_h]);
+            maybe_wrap_primitive_op(
+                FeatureOp::AddCylinder {
+                    radius: new_r,
+                    height: new_h,
+                    segments: new_s,
+                    position: pos,
+                    rotation_deg: rot,
+                },
+                params,
+                from_primitive_boolean,
+            )?
+        }
+        FeatureOp::AddSphere { radius, sectors, stacks, position, rotation_deg } => {
+            reject_unknown_modify_keys(
+                params,
+                "AddSphere",
+                &["radius", "sectors", "stacks", "position", "rotation_deg", "rotation_rpy_deg", "operation"],
+            )?;
+            let new_r = parse_opt_f64_strict(params, "radius")?.map(|r| r * k_to_m).unwrap_or(*radius);
+            let new_sec = parse_opt_u64_strict(params, "sectors")?.map(|s| s as usize).unwrap_or(*sectors);
+            let new_stk = parse_opt_u64_strict(params, "stacks")?.map(|s| s as usize).unwrap_or(*stacks);
+            let pos = parse_pos(*position)?;
+            let rot = parse_rot(*rotation_deg)?;
+            extra_dims_m.push(new_r * 2.0);
+            maybe_wrap_primitive_op(
+                FeatureOp::AddSphere {
+                    radius: new_r,
+                    sectors: new_sec,
+                    stacks: new_stk,
+                    position: pos,
+                    rotation_deg: rot,
+                },
+                params,
+                from_primitive_boolean,
+            )?
+        }
+        FeatureOp::AddCone { radius_bottom, radius_top, height, segments, position, rotation_deg } => {
+            reject_unknown_modify_keys(
+                params,
+                "AddCone",
+                &[
+                    "radius_bottom",
+                    "radius",
+                    "radius_top",
+                    "height",
+                    "segments",
+                    "position",
+                    "rotation_deg",
+                    "rotation_rpy_deg",
+                    "operation",
+                ],
+            )?;
+            let new_rb = parse_opt_f64_aliases_strict(params, &["radius_bottom", "radius"])?
+                .map(|r| r * k_to_m)
+                .unwrap_or(*radius_bottom);
+            let new_rt = parse_opt_f64_strict(params, "radius_top")?.map(|r| r * k_to_m).unwrap_or(*radius_top);
+            let new_h = parse_opt_f64_strict(params, "height")?.map(|h| h * k_to_m).unwrap_or(*height);
+            let new_s = parse_opt_u64_strict(params, "segments")?.map(|s| s as usize).unwrap_or(*segments);
+            let pos = parse_pos(*position)?;
+            let rot = parse_rot(*rotation_deg)?;
+            extra_dims_m.extend_from_slice(&[new_rb * 2.0, new_h]);
+            if new_rt > 0.0 {
+                extra_dims_m.push(new_rt * 2.0);
+            }
+            maybe_wrap_primitive_op(
+                FeatureOp::AddCone {
+                    radius_bottom: new_rb,
+                    radius_top: new_rt,
+                    height: new_h,
+                    segments: new_s,
+                    position: pos,
+                    rotation_deg: rot,
+                },
+                params,
+                from_primitive_boolean,
+            )?
+        }
+        FeatureOp::AddPolygonPrism {
+            sides,
+            height,
+            width_across_flats,
+            radius,
+            chamfer,
+            position,
+            rotation_deg,
+        } => {
+            reject_unknown_modify_keys(
+                params,
+                "AddPolygonPrism",
+                &[
+                    "sides",
+                    "height",
+                    "width_across_flats",
+                    "s",
+                    "radius",
+                    "outer_radius",
+                    "r",
+                    "chamfer",
+                    "chamfer_radius",
+                    "position",
+                    "rotation_deg",
+                    "rotation_rpy_deg",
+                    "operation",
+                ],
+            )?;
+            let new_sides = parse_opt_u64_strict(params, "sides")?.map(|s| s as usize).unwrap_or(*sides);
+            let new_h = parse_opt_f64_strict(params, "height")?.map(|h| h * k_to_m).unwrap_or(*height);
+            let new_waf = parse_opt_f64_aliases_strict(params, &["width_across_flats", "s"])?
+                .map(|w| w * k_to_m)
+                .or(*width_across_flats);
+            let new_r = parse_opt_f64_aliases_strict(params, &["radius", "outer_radius", "r"])?
+                .map(|r| r * k_to_m)
+                .or(*radius);
+            let new_chamfer = parse_opt_f64_aliases_strict(params, &["chamfer", "chamfer_radius"])?
+                .map(|c| c * k_to_m)
+                .or(*chamfer);
+            let pos = parse_pos(*position)?;
+            let rot = parse_rot(*rotation_deg)?;
+            extra_dims_m.push(new_h);
+            if let Some(w) = new_waf {
+                extra_dims_m.push(w);
+            }
+            if let Some(r) = new_r {
+                extra_dims_m.push(r * 2.0);
+            }
+            maybe_wrap_primitive_op(
+                FeatureOp::AddPolygonPrism {
+                    sides: new_sides,
+                    height: new_h,
+                    width_across_flats: new_waf,
+                    radius: new_r,
+                    chamfer: new_chamfer,
+                    position: pos,
+                    rotation_deg: rot,
+                },
+                params,
+                from_primitive_boolean,
+            )?
+        }
+        FeatureOp::AddSpurGear {
+            module,
+            teeth,
+            pressure_angle_deg,
+            face_width,
+            bore_radius,
+            keyway_width,
+            keyway_depth,
+            hub_diameter,
+            hub_length,
+            position,
+            rotation_deg,
+        } => {
+            reject_unknown_modify_keys(
+                params,
+                "AddSpurGear",
+                &[
+                    "module",
+                    "m",
+                    "teeth",
+                    "z",
+                    "pressure_angle_deg",
+                    "pressure_angle",
+                    "face_width",
+                    "width",
+                    "b",
+                    "bore_radius",
+                    "bore_diameter",
+                    "keyway_width",
+                    "keyway_depth",
+                    "hub_diameter",
+                    "hub_length",
+                    "position",
+                    "rotation_deg",
+                    "rotation_rpy_deg",
+                    "operation",
+                ],
+            )?;
+            let pos = parse_pos(*position)?;
+            let rot = parse_rot(*rotation_deg)?;
+
+            let gear_op = parse_spur_gear_feature_op(
+                params,
+                k_to_m,
+                Some(SpurGearDefaults {
+                    module: *module,
+                    teeth: *teeth,
+                    pressure_angle_deg: *pressure_angle_deg,
+                    face_width: *face_width,
+                    bore_radius: *bore_radius,
+                    keyway_width: *keyway_width,
+                    keyway_depth: *keyway_depth,
+                    hub_diameter: *hub_diameter,
+                    hub_length: *hub_length,
+                }),
+                pos,
+                rot,
+                extra_dims_m,
+            )?;
+            maybe_wrap_primitive_op(gear_op, params, from_primitive_boolean)?
+        }
+        FeatureOp::AddRevolve { profile, angle_deg, segments, position, rotation_deg, operation } => {
+            reject_unknown_modify_keys(
+                params,
+                "AddRevolve",
+                &[
+                    "profile",
+                    "inner_radius",
+                    "angle_deg",
+                    "angle",
+                    "segments",
+                    "position",
+                    "rotation_deg",
+                    "rotation_rpy_deg",
+                    "operation",
+                ],
+            )?;
+            let inner_r_opt = parse_opt_f64_strict(params, "inner_radius")?;
+            let new_profile = if let Some(arr) = params.get("profile").and_then(|v| v.as_array()) {
+                let mut p = Vec::with_capacity(arr.len());
+                for item in arr {
+                    let coords = item.as_array().ok_or_else(|| {
+                        ServerError::InvalidArgument(
+                            "Each profile point must be a [r, z] array".to_string(),
+                        )
+                    })?;
+                    if coords.len() != 2 {
+                        return Err(ServerError::InvalidArgument(
+                            "Each profile point must have 2 elements [r, z]".to_string(),
+                        ));
+                    }
+                    let r = coords[0].as_f64().ok_or_else(|| {
+                        ServerError::InvalidArgument("Profile 'r' must be a number".to_string())
+                    })?;
+                    let z = coords[1].as_f64().ok_or_else(|| {
+                        ServerError::InvalidArgument("Profile 'z' must be a number".to_string())
+                    })?;
+                    if !r.is_finite() || !z.is_finite() || r < 0.0 {
+                        return Err(ServerError::InvalidArgument(
+                            "Profile 'r' must be finite and >= 0, and 'z' must be finite".to_string(),
+                        ));
+                    }
+                    p.push([r * k_to_m, z * k_to_m]);
+                }
+                if p.len() == 2 {
+                    if let Some(inner_r) = inner_r_opt {
+                        let ir_m = inner_r * k_to_m;
+                        if !ir_m.is_finite() || ir_m < 0.0 {
+                            return Err(ServerError::InvalidArgument(
+                                "Revolve 'inner_radius' must be >= 0".to_string(),
+                            ));
+                        }
+                        if ir_m >= p[0][0] || ir_m >= p[1][0] {
+                            return Err(ServerError::InvalidArgument(
+                                "Revolve 'inner_radius' must be strictly less than outer profile radius".to_string(),
+                            ));
+                        }
+                        if (p[1][1] - p[0][1]).abs() <= 1e-12 {
+                            return Err(ServerError::InvalidArgument(
+                                "Revolve 2-point profile with 'inner_radius' must span non-zero axial height".to_string(),
+                            ));
+                        }
+                        vec![
+                            [ir_m, p[0][1]],
+                            p[0],
+                            p[1],
+                            [ir_m, p[1][1]],
+                        ]
+                    } else {
+                        return Err(ServerError::InvalidArgument(
+                            "Revolve 'profile' must contain at least 3 [r, z] points (or 2 outer points with 'inner_radius')".to_string(),
+                        ));
+                    }
+                } else if p.len() >= 3 {
+                    p
+                } else {
+                    return Err(ServerError::InvalidArgument(
+                        "Revolve 'profile' must contain at least 3 [r, z] points".to_string(),
+                    ));
+                }
+            } else if params.get("profile").is_some_and(|v| !v.is_null()) {
+                return Err(ServerError::InvalidArgument(
+                    "Revolve 'profile' must be an array of [r, z] points".to_string(),
+                ));
+            } else {
+                profile.clone()
+            };
+            if let (Some(max_r), Some(min_z), Some(max_z)) = (
+                new_profile.iter().map(|p| p[0]).reduce(f64::max),
+                new_profile.iter().map(|p| p[1]).reduce(f64::min),
+                new_profile.iter().map(|p| p[1]).reduce(f64::max),
+            ) {
+                extra_dims_m.push(max_r * 2.0);
+                extra_dims_m.push((max_z - min_z).abs());
+            }
+            let new_angle = parse_opt_f64_aliases_strict(params, &["angle_deg", "angle"])?
+                .unwrap_or(*angle_deg);
+            let new_segs = parse_opt_u64_strict(params, "segments")?
+                .map(|s| s as usize)
+                .unwrap_or(*segments);
+            let pos = parse_pos(*position)?;
+            let rot = parse_rot(*rotation_deg)?;
+            let new_op_mode = match parse_opt_str_strict(params, "operation")? {
+                Some(op_str) => mcp_cad_core::SketchBooleanOp::from_str_ignore_case(op_str)
+                    .map_err(ServerError::Cad)?,
+                None => *operation,
+            };
+            FeatureOp::AddRevolve {
+                profile: new_profile,
+                angle_deg: new_angle,
+                segments: new_segs,
+                position: pos,
+                rotation_deg: rot,
+                operation: new_op_mode,
+            }
+        }
+        FeatureOp::AddWheelRim {
+            rim_diameter,
+            rim_width,
+            flange_diameter,
+            hub_diameter,
+            hub_bore_diameter,
+            pcd_diameter,
+            bolt_holes_count,
+            bolt_hole_diameter,
+            spokes_count,
+            spoke_width,
+            spoke_thickness,
+            offset_et,
+            position,
+            rotation_deg,
+        } => {
+            reject_unknown_modify_keys(
+                params,
+                "AddWheelRim",
+                &[
+                    "rim_diameter",
+                    "diameter",
+                    "rim_width",
+                    "width",
+                    "flange_diameter",
+                    "hub_diameter",
+                    "hub_bore_diameter",
+                    "bore_diameter",
+                    "pcd_diameter",
+                    "pcd",
+                    "bolt_holes_count",
+                    "bolts_count",
+                    "bolts",
+                    "bolt_hole_diameter",
+                    "spokes_count",
+                    "spokes",
+                    "spoke_width",
+                    "spoke_thickness",
+                    "offset_et",
+                    "et",
+                    "position",
+                    "rotation_deg",
+                    "rotation_rpy_deg",
+                    "operation",
+                ],
+            )?;
+            let new_dia = parse_opt_f64_aliases_strict(params, &["rim_diameter", "diameter"])?
+                .map(|v| v * k_to_m)
+                .unwrap_or(*rim_diameter);
+            let new_w = parse_opt_f64_aliases_strict(params, &["rim_width", "width"])?
+                .map(|v| v * k_to_m)
+                .unwrap_or(*rim_width);
+            let new_flange = parse_opt_f64_strict(params, "flange_diameter")?.map(|v| v * k_to_m).or(*flange_diameter);
+            let new_hub = parse_opt_f64_strict(params, "hub_diameter")?.map(|v| v * k_to_m).or(*hub_diameter);
+            let new_bore = parse_opt_f64_aliases_strict(params, &["hub_bore_diameter", "bore_diameter"])?
+                .map(|v| v * k_to_m)
+                .or(*hub_bore_diameter);
+            let new_pcd = parse_opt_f64_aliases_strict(params, &["pcd_diameter", "pcd"])?
+                .map(|v| v * k_to_m)
+                .or(*pcd_diameter);
+            let new_bolts = parse_opt_u64_aliases_strict(params, &["bolt_holes_count", "bolts_count", "bolts"])?
+                .map(|b| b as usize)
+                .or(*bolt_holes_count);
+            let new_bolt_d = parse_opt_f64_strict(params, "bolt_hole_diameter")?.map(|v| v * k_to_m).or(*bolt_hole_diameter);
+            let new_spokes = parse_opt_u64_aliases_strict(params, &["spokes_count", "spokes"])?
+                .map(|s| s as usize)
+                .or(*spokes_count);
+            let new_spoke_w = parse_opt_f64_strict(params, "spoke_width")?.map(|v| v * k_to_m).or(*spoke_width);
+            let new_spoke_t = parse_opt_f64_strict(params, "spoke_thickness")?.map(|v| v * k_to_m).or(*spoke_thickness);
+            let new_et = parse_opt_f64_aliases_strict(params, &["offset_et", "et"])?
+                .map(|v| v * k_to_m)
+                .or(*offset_et);
+            let pos = parse_pos(*position)?;
+            let rot = parse_rot(*rotation_deg)?;
+
+            *wheel_rim_diameter_m = Some(new_dia);
+            extra_dims_m.extend_from_slice(&[new_dia, new_w]);
+
+            maybe_wrap_primitive_op(
+                FeatureOp::AddWheelRim {
+                    rim_diameter: new_dia,
+                    rim_width: new_w,
+                    flange_diameter: new_flange,
+                    hub_diameter: new_hub,
+                    hub_bore_diameter: new_bore,
+                    pcd_diameter: new_pcd,
+                    bolt_holes_count: new_bolts,
+                    bolt_hole_diameter: new_bolt_d,
+                    spokes_count: new_spokes,
+                    spoke_width: new_spoke_w,
+                    spoke_thickness: new_spoke_t,
+                    offset_et: new_et,
+                    position: pos,
+                    rotation_deg: rot,
+                },
+                params,
+                from_primitive_boolean,
+            )?
+        }
+        FeatureOp::AddHelix {
+            helix_radius,
+            wire_radius,
+            pitch,
+            height,
+            starts,
+            is_right_hand,
+            position,
+            rotation_deg,
+        } => {
+            reject_unknown_modify_keys(
+                params,
+                "AddHelix",
+                &[
+                    "helix_radius",
+                    "coil_radius",
+                    "mean_radius",
+                    "coil_diameter",
+                    "mean_diameter",
+                    "wire_radius",
+                    "tube_radius",
+                    "groove_radius",
+                    "radius",
+                    "wire_diameter",
+                    "tube_diameter",
+                    "pitch",
+                    "height",
+                    "free_length",
+                    "turns",
+                    "active_coils",
+                    "starts",
+                    "is_right_hand",
+                    "position",
+                    "rotation_deg",
+                    "rotation_rpy_deg",
+                    "operation",
+                ],
+            )?;
+            let new_helix_r = parse_opt_f64_aliases_strict(params, &["helix_radius", "coil_radius", "mean_radius"])?
+                .or_else(|| {
+                    parse_opt_f64_aliases_strict(params, &["coil_diameter", "mean_diameter"])
+                        .ok()
+                        .flatten()
+                        .map(|d| d * 0.5)
+                })
+                .map(|v| v * k_to_m)
+                .unwrap_or(*helix_radius);
+            let _ = parse_opt_f64_aliases_strict(params, &["coil_diameter", "mean_diameter"])?;
+            let new_wire_r = parse_opt_f64_aliases_strict(params, &["wire_radius", "tube_radius", "groove_radius", "radius"])?
+                .or_else(|| {
+                    parse_opt_f64_aliases_strict(params, &["wire_diameter", "tube_diameter"])
+                        .ok()
+                        .flatten()
+                        .map(|d| d * 0.5)
+                })
+                .map(|v| v * k_to_m)
+                .unwrap_or(*wire_radius);
+            let _ = parse_opt_f64_aliases_strict(params, &["wire_diameter", "tube_diameter"])?;
+
+            let pitch_param = parse_opt_f64_strict(params, "pitch")?.map(|v| v * k_to_m);
+            let height_param = parse_opt_f64_aliases_strict(params, &["height", "free_length"])?
+                .map(|v| v * k_to_m);
+            let turns_param = parse_opt_f64_aliases_strict(params, &["turns", "active_coils"])?;
+
+            let (new_pitch, new_height) = match (pitch_param, height_param, turns_param) {
+                (Some(p), Some(h), _) => (p, h),
+                (Some(p), None, Some(t)) if t > 0.0 => (p, p * t),
+                (None, Some(h), Some(t)) if t > 0.0 => (h / t, h),
+                (None, None, Some(t)) if t > 0.0 => (*pitch, *pitch * t),
+                (_, _, Some(_)) => {
+                    return Err(ServerError::InvalidArgument(
+                        "helix 'turns' must be positive and finite".to_string(),
+                    ));
+                }
+                (p_opt, h_opt, None) => (p_opt.unwrap_or(*pitch), h_opt.unwrap_or(*height)),
+            };
+
+            let new_starts = parse_opt_u64_strict(params, "starts")?
+                .map(|s| (s as usize).max(1))
+                .unwrap_or(*starts);
+            let new_rh = parse_opt_bool_strict(params, "is_right_hand")?.unwrap_or(*is_right_hand);
+            let pos = parse_pos(*position)?;
+            let rot = parse_rot(*rotation_deg)?;
+
+            extra_dims_m.extend_from_slice(&[new_helix_r * 2.0, new_wire_r * 2.0, new_pitch, new_height]);
+
+            maybe_wrap_primitive_op(
+                FeatureOp::AddHelix {
+                    helix_radius: new_helix_r,
+                    wire_radius: new_wire_r,
+                    pitch: new_pitch,
+                    height: new_height,
+                    starts: new_starts,
+                    is_right_hand: new_rh,
+                    position: pos,
+                    rotation_deg: rot,
+                },
+                params,
+                from_primitive_boolean,
+            )?
+        }
+        FeatureOp::CutHelicalGroove { helix_radius, groove_radius, pitch, height, start_z, starts, is_right_hand, profile_type } => {
+            reject_unknown_modify_keys(
+                params,
+                "CutHelicalGroove",
+                &[
+                    "helix_radius",
+                    "groove_radius",
+                    "pitch",
+                    "height",
+                    "start_z",
+                    "starts",
+                    "is_right_hand",
+                    "profile_type",
+                ],
+            )?;
+            let hr = parse_opt_f64_strict(params, "helix_radius")?.map(|v| v * k_to_m).unwrap_or(*helix_radius);
+            let gr = parse_opt_f64_strict(params, "groove_radius")?.map(|v| v * k_to_m).unwrap_or(*groove_radius);
+            let p = parse_opt_f64_strict(params, "pitch")?.map(|v| v * k_to_m).unwrap_or(*pitch);
+            let h = parse_opt_f64_strict(params, "height")?.map(|v| v * k_to_m).unwrap_or(*height);
+            let sz = parse_opt_f64_strict(params, "start_z")?.map(|v| v * k_to_m).unwrap_or(*start_z);
+            let st = parse_opt_u64_strict(params, "starts")?.map(|s| s as usize).unwrap_or(*starts);
+            let rh = parse_opt_bool_strict(params, "is_right_hand")?.unwrap_or(*is_right_hand);
+            let pt = parse_opt_str_strict(params, "profile_type")?.map(|s| s.to_string()).unwrap_or_else(|| profile_type.clone());
+            extra_dims_m.extend_from_slice(&[hr * 2.0, gr, p, h]);
+            FeatureOp::CutHelicalGroove {
+                helix_radius: hr,
+                groove_radius: gr,
+                pitch: p,
+                height: h,
+                start_z: sz,
+                starts: st,
+                is_right_hand: rh,
+                profile_type: pt,
+            }
+        }
+        FeatureOp::BooleanDifferenceMesh { .. }
+        | FeatureOp::BooleanUnionMesh { .. }
+        | FeatureOp::BooleanIntersectionMesh { .. }
+        | FeatureOp::ImportedMesh { .. } => {
+            return Err(ServerError::InvalidArgument(
+                "In-place modify_feature is not supported for mesh snapshot features (Boolean*Mesh / ImportedMesh); delete and re-apply the operation instead.".to_string(),
+            ));
+        }
+        FeatureOp::CutHole { center, normal, radius, depth, keyway_width, keyway_depth } => {
+            reject_unknown_modify_keys(
+                params,
+                "CutHole",
+                &[
+                    "position",
+                    "center",
+                    "normal",
+                    "direction",
+                    "radius",
+                    "diameter",
+                    "depth",
+                    "through",
+                    "through_all",
+                    "keyway_width",
+                    "keyway_depth",
+                ],
+            )?;
+            let new_center = parse_opt_vec3_strict(params, "position")?
+                .or(parse_opt_vec3_strict(params, "center")?)
+                .map(|p| scale_vec3(p, k_to_m))
+                .unwrap_or(*center);
+            let new_normal = parse_opt_vec3_strict(params, "normal")?
+                .or(parse_opt_vec3_strict(params, "direction")?)
+                .unwrap_or(*normal);
+            let norm_len_sq = new_normal[0] * new_normal[0]
+                + new_normal[1] * new_normal[1]
+                + new_normal[2] * new_normal[2];
+            if !norm_len_sq.is_finite() || norm_len_sq <= 1e-18 {
+                return Err(ServerError::InvalidArgument(
+                    "Argument 'normal' must be a non-zero 3D vector".to_string(),
+                ));
+            }
+            let radius_opt = parse_opt_f64_strict(params, "radius")?;
+            let diameter_opt = parse_opt_f64_strict(params, "diameter")?;
+            if let Some(r) = radius_opt {
+                if r <= 0.0 {
+                    return Err(ServerError::InvalidArgument(
+                        "Argument 'radius' must be a positive number (> 0)".to_string(),
+                    ));
+                }
+            }
+            if let Some(d) = diameter_opt {
+                if d <= 0.0 {
+                    return Err(ServerError::InvalidArgument(
+                        "Argument 'diameter' must be a positive number (> 0)".to_string(),
+                    ));
+                }
+            }
+            let new_r = radius_opt
+                .or_else(|| diameter_opt.map(|d| d * 0.5))
+                .map(|v| v * k_to_m)
+                .unwrap_or(*radius);
+            let through = parse_opt_bool_strict(params, "through")?
+                .or(parse_opt_bool_strict(params, "through_all")?)
+                .unwrap_or(false);
+            let explicit_d = parse_opt_f64_strict(params, "depth")?;
+            if let Some(d) = explicit_d {
+                if d <= 0.0 {
+                    return Err(ServerError::InvalidArgument(
+                        "Argument 'depth' must be a positive number (> 0)".to_string(),
+                    ));
+                }
+            }
+            let explicit_d_m = explicit_d.map(|v| v * k_to_m);
+            let new_d = if through {
+                compute_through_hole_depth_m(part_mesh, new_center, new_normal, explicit_d_m.or(Some(*depth)))
+            } else {
+                explicit_d_m.unwrap_or(*depth)
+            };
+            let new_kw = parse_opt_nonneg_f64_strict(params, "keyway_width")?
+                .map(|v| v * k_to_m)
+                .or(*keyway_width);
+            let new_kd = parse_opt_nonneg_f64_strict(params, "keyway_depth")?
+                .map(|v| v * k_to_m)
+                .or(*keyway_depth);
+            extra_dims_m.extend_from_slice(&[new_r * 2.0, new_d]);
+            FeatureOp::CutHole {
+                center: new_center,
+                normal: new_normal,
+                radius: new_r,
+                depth: new_d,
+                keyway_width: new_kw,
+                keyway_depth: new_kd,
+            }
+        }
+        FeatureOp::Transform { translation, rotation_deg, scale } => {
+            reject_unknown_modify_keys(
+                params,
+                "Transform",
+                &["translation", "rotation_deg", "rotation_rpy_deg", "scale"],
+            )?;
+            let t = parse_opt_vec3_strict(params, "translation")?
+                .map(|p| scale_vec3(p, k_to_m))
+                .unwrap_or(*translation);
+            let r = parse_rot(Some(*rotation_deg))?.unwrap_or(*rotation_deg);
+            let s = parse_opt_vec3_strict(params, "scale")?.unwrap_or(*scale);
+            FeatureOp::Transform {
+                translation: t,
+                rotation_deg: r,
+                scale: s,
+            }
+        }
+        FeatureOp::AddSculptClaySphere {
+            radius,
+            subdivisions,
+            position,
+            rotation_deg,
+        } => {
+            reject_unknown_modify_keys(
+                params,
+                "AddSculptClaySphere",
+                &["radius", "diameter", "subdivisions", "position", "rotation_deg", "rotation_rpy_deg", "operation"],
+            )?;
+            let r_opt = parse_opt_f64_strict(params, "radius")?;
+            let d_opt = parse_opt_f64_strict(params, "diameter")?;
+            let new_r = r_opt
+                .or_else(|| d_opt.map(|d| d * 0.5))
+                .map(|v| v * k_to_m)
+                .unwrap_or(*radius);
+            if !new_r.is_finite() || new_r <= 0.0 {
+                return Err(ServerError::InvalidArgument("sculpt_clay_sphere radius must be > 0".to_string()));
+            }
+            let new_sub = parse_opt_u64_strict(params, "subdivisions")?
+                .map(|s| (s as usize).clamp(1, 6))
+                .unwrap_or(*subdivisions);
+            let new_pos = parse_pos(*position)?;
+            let new_rot = parse_rot(*rotation_deg)?;
+            extra_dims_m.push(new_r * 2.0);
+            maybe_wrap_primitive_op(
+                FeatureOp::AddSculptClaySphere {
+                    radius: new_r,
+                    subdivisions: new_sub,
+                    position: new_pos,
+                    rotation_deg: new_rot,
+                },
+                params,
+                from_primitive_boolean,
+            )?
+        }
+        FeatureOp::AddSculptBustBlank {
+            scale,
+            subdivisions,
+            include_shoulders,
+            position,
+            rotation_deg,
+        } => {
+            reject_unknown_modify_keys(
+                params,
+                "AddSculptBustBlank",
+                &[
+                    "scale",
+                    "radius",
+                    "subdivisions",
+                    "include_shoulders",
+                    "position",
+                    "rotation_deg",
+                    "rotation_rpy_deg",
+                    "operation",
+                ],
+            )?;
+            let new_s = parse_opt_f64_aliases_strict(params, &["scale", "radius"])?
+                .map(|v| v * k_to_m)
+                .unwrap_or(*scale);
+            if !new_s.is_finite() || new_s <= 0.0 {
+                return Err(ServerError::InvalidArgument("sculpt_bust_blank scale must be > 0".to_string()));
+            }
+            let new_sub = parse_opt_u64_strict(params, "subdivisions")?
+                .map(|s| (s as usize).clamp(1, 6))
+                .unwrap_or(*subdivisions);
+            let new_shoulders = parse_opt_bool_strict(params, "include_shoulders")?.unwrap_or(*include_shoulders);
+            let new_pos = parse_pos(*position)?;
+            let new_rot = parse_rot(*rotation_deg)?;
+            extra_dims_m.push(new_s * 2.0);
+            maybe_wrap_primitive_op(
+                FeatureOp::AddSculptBustBlank {
+                    scale: new_s,
+                    subdivisions: new_sub,
+                    include_shoulders: new_shoulders,
+                    position: new_pos,
+                    rotation_deg: new_rot,
+                },
+                params,
+                from_primitive_boolean,
+            )?
+        }
+        FeatureOp::AddCurveTube {
+            points,
+            radii,
+            radius,
+            radius_end,
+            profile_flatten,
+            segments,
+            cap_style,
+            position,
+            rotation_deg,
+        } => {
+            reject_unknown_modify_keys(
+                params,
+                "AddCurveTube",
+                &[
+                    "points",
+                    "radii",
+                    "radius",
+                    "radius_end",
+                    "profile_flatten",
+                    "segments",
+                    "cap_style",
+                    "position",
+                    "rotation_deg",
+                    "rotation_rpy_deg",
+                    "operation",
+                ],
+            )?;
+            let new_points = match params.get("points") {
+                Some(v) if !v.is_null() => parse_curve_tube_points(v, k_to_m)?,
+                _ => points.clone(),
+            };
+            let new_radii = match params.get("radii") {
+                Some(v) if v.is_null() => Vec::new(),
+                Some(v) => parse_curve_tube_radii(v, new_points.len(), k_to_m)?,
+                None => {
+                    if !radii.is_empty() && radii.len() != new_points.len() {
+                        return Err(ServerError::InvalidArgument(
+                            "curve_tube 'radii' length must match 'points' length".to_string(),
+                        ));
+                    }
+                    radii.clone()
+                }
+            };
+            let new_r = match parse_opt_f64_strict(params, "radius")? {
+                Some(r) if r > 0.0 => r * k_to_m,
+                Some(_) => {
+                    return Err(ServerError::InvalidArgument(
+                        "curve_tube 'radius' must be finite and > 0".to_string(),
+                    ));
+                }
+                None => *radius,
+            };
+            let new_radius_end = match params.get("radius_end") {
+                Some(v) if v.is_null() => None,
+                Some(_) => match parse_opt_f64_strict(params, "radius_end")? {
+                    Some(r) if r > 0.0 => Some(r * k_to_m),
+                    _ => {
+                        return Err(ServerError::InvalidArgument(
+                            "curve_tube 'radius_end' must be finite and > 0".to_string(),
+                        ));
+                    }
+                },
+                None => *radius_end,
+            };
+            let new_flatten = match parse_opt_f64_strict(params, "profile_flatten")? {
+                Some(f) if (0.15..=2.0).contains(&f) => f,
+                Some(_) => {
+                    return Err(ServerError::InvalidArgument(
+                        "curve_tube 'profile_flatten' must be in [0.15, 2.0]".to_string(),
+                    ));
+                }
+                None => *profile_flatten,
+            };
+            let new_segments = match parse_opt_u64_strict(params, "segments")? {
+                Some(s) if (6..=48).contains(&s) => s as usize,
+                Some(_) => {
+                    return Err(ServerError::InvalidArgument(
+                        "curve_tube 'segments' must be an integer in 6..=48".to_string(),
+                    ));
+                }
+                None => *segments,
+            };
+            let new_cap_style = match parse_opt_str_strict(params, "cap_style")? {
+                Some(s) => parse_curve_tube_cap_style(s)?,
+                None => *cap_style,
+            };
+            let new_pos = parse_pos(*position)?;
+            let new_rot = parse_rot(*rotation_deg)?;
+            extra_dims_m.push(new_r * 2.0);
+            maybe_wrap_primitive_op(
+                FeatureOp::AddCurveTube {
+                    points: new_points,
+                    radii: new_radii,
+                    radius: new_r,
+                    radius_end: new_radius_end,
+                    profile_flatten: new_flatten,
+                    segments: new_segments,
+                    cap_style: new_cap_style,
+                    position: new_pos,
+                    rotation_deg: new_rot,
+                },
+                params,
+                from_primitive_boolean,
+            )?
+        }
+        FeatureOp::SubdivideMesh {
+            iterations,
+            smooth_factor,
+        } => {
+            reject_unknown_modify_keys(params, "SubdivideMesh", &["iterations", "smooth_factor"])?;
+            let new_iter = match parse_opt_u64_strict(params, "iterations")? {
+                None => *iterations,
+                Some(i) if (1..=3).contains(&i) => i as usize,
+                Some(_) => {
+                    return Err(ServerError::InvalidArgument(
+                        "Parameter 'iterations' must be an integer in range 1..=3".to_string(),
+                    ));
+                }
+            };
+            let new_smooth = match parse_opt_f64_strict(params, "smooth_factor")? {
+                None => *smooth_factor,
+                Some(s) if (0.0..=1.0).contains(&s) => s,
+                Some(_) => {
+                    return Err(ServerError::InvalidArgument(
+                        "'smooth_factor' must be in [0.0, 1.0]".to_string(),
+                    ));
+                }
+            };
+            FeatureOp::SubdivideMesh {
+                iterations: new_iter,
+                smooth_factor: new_smooth,
+            }
+        }
+        FeatureOp::RemeshMesh {
+            voxel_size,
+            smooth_iterations,
+            reproject_strength,
+        } => {
+            reject_unknown_modify_keys(
+                params,
+                "RemeshMesh",
+                &["voxel_size", "smooth_iterations", "reproject_strength"],
+            )?;
+            let new_v = match parse_opt_f64_strict(params, "voxel_size")? {
+                None => *voxel_size,
+                Some(v) if v > 0.0 => v * k_to_m,
+                Some(_) => {
+                    return Err(ServerError::InvalidArgument(
+                        "'voxel_size' must be finite and > 0".to_string(),
+                    ));
+                }
+            };
+            let new_s = match parse_opt_u64_strict(params, "smooth_iterations")? {
+                None => *smooth_iterations,
+                Some(i) if i <= 20 => i as usize,
+                Some(_) => {
+                    return Err(ServerError::InvalidArgument(
+                        "'smooth_iterations' must be an integer in 0..=20".to_string(),
+                    ));
+                }
+            };
+            let new_rep = match parse_opt_f64_strict(params, "reproject_strength")? {
+                None => *reproject_strength,
+                Some(r) if (0.0..=1.0).contains(&r) => r,
+                Some(_) => {
+                    return Err(ServerError::InvalidArgument(
+                        "'reproject_strength' must be in [0.0, 1.0]".to_string(),
+                    ));
+                }
+            };
+            FeatureOp::RemeshMesh {
+                voxel_size: new_v,
+                smooth_iterations: new_s,
+                reproject_strength: new_rep,
+            }
+        }
+        FeatureOp::SculptStroke {
+            brush,
+            radius,
+            strength,
+            invert,
+            falloff,
+            symmetry_x,
+            symmetry_y,
+            symmetry_z,
+            radial_count,
+            auto_subdivide,
+            dyntopo_enabled,
+            dyntopo_mode,
+            dyntopo_detail_ratio,
+            dyntopo_constant_detail_m,
+            dyntopo_split_factor,
+            dyntopo_collapse_factor,
+            points,
+            masks,
+        } => {
+            reject_unknown_modify_keys(
+                params,
+                "SculptStroke",
+                &[
+                    "brush",
+                    "radius",
+                    "radius_mm",
+                    "strength",
+                    "invert",
+                    "falloff",
+                    "symmetry_x",
+                    "symmetry_y",
+                    "symmetry_z",
+                    "radial_count",
+                    "auto_subdivide",
+                    "dyntopo_enabled",
+                    "dyntopo_mode",
+                    "dyntopo_detail_ratio",
+                    "dyntopo_constant_detail",
+                    "dyntopo_constant_mm",
+                    "dyntopo_split_factor",
+                    "dyntopo_collapse_factor",
+                    "points",
+                    "masks",
+                    "mask",
+                ],
+            )?;
+            let new_brush = parse_opt_str_strict(params, "brush")?
+                .map(parse_sculpt_brush_type)
+                .transpose()?
+                .unwrap_or(*brush);
+            let radius_val = parse_opt_f64_strict(params, "radius")?;
+            let radius_mm_val = parse_opt_f64_strict(params, "radius_mm")?;
+            if radius_val.is_some_and(|r| r <= 0.0) {
+                return Err(ServerError::InvalidArgument(
+                    "Sculpt brush 'radius' must be finite and > 0".to_string(),
+                ));
+            }
+            if radius_mm_val.is_some_and(|r| r <= 0.0) {
+                return Err(ServerError::InvalidArgument(
+                    "Sculpt brush 'radius_mm' must be finite and > 0".to_string(),
+                ));
+            }
+            let new_radius = radius_val
+                .map(|r| r * k_to_m)
+                .or_else(|| radius_mm_val.map(|r_mm| r_mm * 0.001))
+                .unwrap_or(*radius);
+            if !new_radius.is_finite() || new_radius <= 0.0 {
+                return Err(ServerError::InvalidArgument(
+                    "Sculpt brush 'radius' must be finite and > 0".to_string(),
+                ));
+            }
+            let new_strength = match parse_opt_f64_strict(params, "strength")? {
+                None => *strength,
+                Some(s) if (0.0..=2.0).contains(&s) => s,
+                Some(_) => {
+                    return Err(ServerError::InvalidArgument(
+                        "Sculpt brush 'strength' must be in [0.0, 2.0]".to_string(),
+                    ));
+                }
+            };
+            let new_invert = parse_opt_bool_strict(params, "invert")?.unwrap_or(*invert);
+            let new_falloff = parse_opt_str_strict(params, "falloff")?
+                .map(parse_sculpt_falloff_type)
+                .transpose()?
+                .unwrap_or(*falloff);
+            let new_sx = parse_opt_bool_strict(params, "symmetry_x")?.unwrap_or(*symmetry_x);
+            let new_sy = parse_opt_bool_strict(params, "symmetry_y")?.unwrap_or(*symmetry_y);
+            let new_sz = parse_opt_bool_strict(params, "symmetry_z")?.unwrap_or(*symmetry_z);
+            let new_radial = match parse_opt_u64_strict(params, "radial_count")? {
+                None => *radial_count,
+                Some(c) if (1..=32).contains(&c) => c as usize,
+                Some(_) => {
+                    return Err(ServerError::InvalidArgument(
+                        "Parameter 'radial_count' must be an integer in range 1..=32"
+                            .to_string(),
+                    ));
+                }
+            };
+            let new_auto_sub =
+                parse_opt_bool_strict(params, "auto_subdivide")?.unwrap_or(*auto_subdivide);
+            let new_dyn_en =
+                parse_opt_bool_strict(params, "dyntopo_enabled")?.unwrap_or(*dyntopo_enabled);
+            let new_dyn_mode = parse_opt_str_strict(params, "dyntopo_mode")?
+                .map(parse_dyntopo_mode)
+                .transpose()?
+                .unwrap_or(*dyntopo_mode);
+            let new_dyn_ratio = match parse_opt_f64_strict(params, "dyntopo_detail_ratio")? {
+                None => *dyntopo_detail_ratio,
+                Some(v) if v > 0.0 => v,
+                Some(_) => {
+                    return Err(ServerError::InvalidArgument(
+                        "'dyntopo_detail_ratio' must be finite and > 0".to_string(),
+                    ));
+                }
+            };
+            let dyn_const_val = parse_opt_f64_strict(params, "dyntopo_constant_detail")?;
+            let dyn_const_mm_val = parse_opt_f64_strict(params, "dyntopo_constant_mm")?;
+            if dyn_const_val.is_some_and(|v| v <= 0.0) {
+                return Err(ServerError::InvalidArgument(
+                    "'dyntopo_constant_detail' must be finite and > 0".to_string(),
+                ));
+            }
+            if dyn_const_mm_val.is_some_and(|v| v <= 0.0) {
+                return Err(ServerError::InvalidArgument(
+                    "'dyntopo_constant_mm' must be finite and > 0".to_string(),
+                ));
+            }
+            let new_dyn_const = dyn_const_val
+                .map(|c| c * k_to_m)
+                .or_else(|| dyn_const_mm_val.map(|c_mm| c_mm * 0.001))
+                .unwrap_or(*dyntopo_constant_detail_m);
+            if !new_dyn_const.is_finite() || new_dyn_const <= 0.0 {
+                return Err(ServerError::InvalidArgument(
+                    "'dyntopo_constant_detail' must be finite and > 0".to_string(),
+                ));
+            }
+            let new_split_f = match parse_opt_f64_strict(params, "dyntopo_split_factor")? {
+                None => *dyntopo_split_factor,
+                Some(v) if v > 0.0 => v,
+                Some(_) => {
+                    return Err(ServerError::InvalidArgument(
+                        "'dyntopo_split_factor' must be finite and > 0".to_string(),
+                    ));
+                }
+            };
+            let new_col_f = match parse_opt_f64_strict(params, "dyntopo_collapse_factor")? {
+                None => *dyntopo_collapse_factor,
+                Some(v) if v > 0.0 => v,
+                Some(_) => {
+                    return Err(ServerError::InvalidArgument(
+                        "'dyntopo_collapse_factor' must be finite and > 0".to_string(),
+                    ));
+                }
+            };
+            let new_points = if params.get("points").is_some_and(|v| !v.is_null()) {
+                let pts = parse_sculpt_points(params, k_to_m)?;
+                if pts.is_empty() {
+                    return Err(ServerError::InvalidArgument(
+                        "Invalid 'points': must contain at least one stroke sample".to_string(),
+                    ));
+                }
+                pts
+            } else {
+                points.clone()
+            };
+            let new_masks = if params.get("masks").is_some() || params.get("mask").is_some() {
+                parse_sculpt_masks(params, k_to_m)?
+            } else {
+                masks.clone()
+            };
+            FeatureOp::SculptStroke {
+                brush: new_brush,
+                radius: new_radius,
+                strength: new_strength,
+                invert: new_invert,
+                falloff: new_falloff,
+                symmetry_x: new_sx,
+                symmetry_y: new_sy,
+                symmetry_z: new_sz,
+                radial_count: new_radial,
+                auto_subdivide: new_auto_sub,
+                dyntopo_enabled: new_dyn_en,
+                dyntopo_mode: new_dyn_mode,
+                dyntopo_detail_ratio: new_dyn_ratio,
+                dyntopo_constant_detail_m: new_dyn_const,
+                dyntopo_split_factor: new_split_f,
+                dyntopo_collapse_factor: new_col_f,
+                points: new_points,
+                masks: new_masks,
+            }
+        }
+        FeatureOp::ExtrudeSketch {
+            profile,
+            segments,
+            holes,
+            hole_segments,
+            depth,
+            plane,
+            corner_fillet_radius,
+            vertex_fillets,
+            centered,
+            position,
+            rotation_deg,
+            operation,
+            draft_angle_deg,
+            twist_deg,
+            through_all,
+        } => {
+            reject_unknown_modify_keys(
+                params,
+                "ExtrudeSketch",
+                &[
+                    "profile",
+                    "segments",
+                    "holes",
+                    "hole_segments",
+                    "depth",
+                    "plane",
+                    "corner_fillet_radius",
+                    "vertex_fillets",
+                    "centered",
+                    "position",
+                    "rotation_deg",
+                    "rotation_rpy_deg",
+                    "operation",
+                    "draft_angle_deg",
+                    "twist_deg",
+                    "through_all",
+                ],
+            )?;
+            let parse_2d_loop = |arr: &[Value], label: &str| -> Result<Vec<[f64; 2]>, ServerError> {
+                let mut out = Vec::with_capacity(arr.len());
+                for (idx, item) in arr.iter().enumerate() {
+                    let pair = item.as_array().ok_or_else(|| {
+                        ServerError::InvalidArgument(format!("{label}[{idx}] must be [u, v]"))
+                    })?;
+                    if pair.len() != 2 {
+                        return Err(ServerError::InvalidArgument(format!(
+                            "{label}[{idx}] must have 2 coordinates [u, v]"
+                        )));
+                    }
+                    let u = pair[0].as_f64().filter(|x| x.is_finite()).ok_or_else(|| {
+                        ServerError::InvalidArgument(format!("{label}[{idx}][0] must be a finite number"))
+                    })?;
+                    let v = pair[1].as_f64().filter(|x| x.is_finite()).ok_or_else(|| {
+                        ServerError::InvalidArgument(format!("{label}[{idx}][1] must be a finite number"))
+                    })?;
+                    out.push([u * k_to_m, v * k_to_m]);
+                }
+                Ok(out)
+            };
+            let new_profile = if let Some(v) = params.get("profile").filter(|v| !v.is_null()) {
+                let arr = v.as_array().ok_or_else(|| {
+                    ServerError::InvalidArgument("Invalid 'profile': must be an array of [u, v] points".to_string())
+                })?;
+                parse_2d_loop(arr, "profile")?
+            } else {
+                profile.clone()
+            };
+            let new_segments = if let Some(v) = params.get("segments").filter(|v| !v.is_null()) {
+                super::modeling::parse_sketch_segments_value(v, "segments", k_to_m)?
+            } else {
+                segments.clone()
+            };
+            let new_holes = if let Some(v) = params.get("holes").filter(|v| !v.is_null()) {
+                let arr = v.as_array().ok_or_else(|| {
+                    ServerError::InvalidArgument("Invalid 'holes': must be an array of 2D loops".to_string())
+                })?;
+                let mut out_holes = Vec::with_capacity(arr.len());
+                for (h_idx, h_val) in arr.iter().enumerate() {
+                    let loop_arr = h_val.as_array().ok_or_else(|| {
+                        ServerError::InvalidArgument(format!("Invalid 'holes[{h_idx}]': must be an array of [u, v] points"))
+                    })?;
+                    out_holes.push(parse_2d_loop(loop_arr, &format!("holes[{h_idx}]"))?);
+                }
+                out_holes
+            } else {
+                holes.clone()
+            };
+            let new_hole_segments = if let Some(v) = params.get("hole_segments").filter(|v| !v.is_null()) {
+                let arr = v.as_array().ok_or_else(|| {
+                    ServerError::InvalidArgument("Invalid 'hole_segments': must be an array of segment arrays".to_string())
+                })?;
+                let mut out_hs = Vec::with_capacity(arr.len());
+                for (h_idx, h_val) in arr.iter().enumerate() {
+                    out_hs.push(super::modeling::parse_sketch_segments_value(
+                        h_val,
+                        &format!("hole_segments[{h_idx}]"),
+                        k_to_m,
+                    )?);
+                }
+                out_hs
+            } else {
+                hole_segments.clone()
+            };
+            let new_depth = parse_opt_f64_strict(params, "depth")?
+                .map(|d| d * k_to_m)
+                .unwrap_or(*depth);
+            let new_plane = match params.get("plane").filter(|v| !v.is_null()) {
+                Some(v) => super::modeling::parse_sketch_plane_value(v, k_to_m)?,
+                None => plane.clone(),
+            };
+            let new_fillet = parse_opt_nonneg_f64_strict(params, "corner_fillet_radius")?
+                .map(|r| r * k_to_m)
+                .unwrap_or(*corner_fillet_radius);
+            let new_vertex_fillets = if let Some(v) = params.get("vertex_fillets").filter(|v| !v.is_null()) {
+                super::modeling::parse_vertex_fillets_value(v, k_to_m)?
+            } else {
+                vertex_fillets.clone()
+            };
+            let new_centered = parse_opt_bool_strict(params, "centered")?.unwrap_or(*centered);
+            let new_pos = parse_pos(*position)?;
+            let new_rot = parse_rot(*rotation_deg)?;
+            let new_op = match parse_opt_str_strict(params, "operation")? {
+                Some(op_str) => mcp_cad_core::SketchBooleanOp::from_str_ignore_case(op_str)
+                    .map_err(ServerError::Cad)?,
+                None => *operation,
+            };
+            let new_draft = parse_opt_f64_strict(params, "draft_angle_deg")?.unwrap_or(*draft_angle_deg);
+            let new_twist = parse_opt_f64_strict(params, "twist_deg")?.unwrap_or(*twist_deg);
+            let new_through_all = parse_opt_bool_strict(params, "through_all")?.unwrap_or(*through_all);
+            extra_dims_m.push(new_depth);
+            FeatureOp::ExtrudeSketch {
+                profile: new_profile,
+                segments: new_segments,
+                holes: new_holes,
+                hole_segments: new_hole_segments,
+                depth: new_depth,
+                plane: new_plane,
+                corner_fillet_radius: new_fillet,
+                vertex_fillets: new_vertex_fillets,
+                centered: new_centered,
+                position: new_pos,
+                rotation_deg: new_rot,
+                operation: new_op,
+                draft_angle_deg: new_draft,
+                twist_deg: new_twist,
+                through_all: new_through_all,
+            }
+        }
+        FeatureOp::LinearPattern {
+            direction,
+            count,
+            spacing,
+            direction_2,
+            count_2,
+            spacing_2,
+            feature_id,
+        } => {
+            reject_unknown_modify_keys(
+                params,
+                "LinearPattern",
+                &["direction", "count", "spacing", "direction_2", "count_2", "spacing_2"],
+            )?;
+            let new_dir = parse_opt_vec3_strict(params, "direction")?.unwrap_or(*direction);
+            let new_count = parse_opt_u64_strict(params, "count")?
+                .map(|c| c as usize)
+                .unwrap_or(*count);
+            let new_spacing = parse_opt_f64_strict(params, "spacing")?
+                .map(|s| s * k_to_m)
+                .unwrap_or(*spacing);
+            let new_dir2 = parse_opt_vec3_strict(params, "direction_2")?.or(*direction_2);
+            let new_count2 = parse_opt_u64_strict(params, "count_2")?
+                .map(|c| c as usize)
+                .or(*count_2);
+            let new_spacing2 = parse_opt_f64_strict(params, "spacing_2")?
+                .map(|s| s * k_to_m)
+                .or(*spacing_2);
+            FeatureOp::LinearPattern {
+                direction: new_dir,
+                count: new_count,
+                spacing: new_spacing,
+                direction_2: new_dir2,
+                count_2: new_count2,
+                spacing_2: new_spacing2,
+                feature_id: *feature_id,
+            }
+        }
+        FeatureOp::CircularPattern {
+            axis_origin,
+            axis_direction,
+            count,
+            total_angle_deg,
+            feature_id,
+        } => {
+            reject_unknown_modify_keys(
+                params,
+                "CircularPattern",
+                &["axis_origin", "axis_direction", "count", "total_angle_deg"],
+            )?;
+            let new_origin = parse_opt_vec3_strict(params, "axis_origin")?
+                .map(|p| scale_vec3(p, k_to_m))
+                .unwrap_or(*axis_origin);
+            let new_dir = parse_opt_vec3_strict(params, "axis_direction")?.unwrap_or(*axis_direction);
+            let new_count = parse_opt_u64_strict(params, "count")?
+                .map(|c| c as usize)
+                .unwrap_or(*count);
+            let new_angle = parse_opt_f64_strict(params, "total_angle_deg")?.unwrap_or(*total_angle_deg);
+            FeatureOp::CircularPattern {
+                axis_origin: new_origin,
+                axis_direction: new_dir,
+                count: new_count,
+                total_angle_deg: new_angle,
+                feature_id: *feature_id,
+            }
+        }
+        FeatureOp::Mirror {
+            plane_origin,
+            plane_normal,
+            keep_original,
+        } => {
+            reject_unknown_modify_keys(
+                params,
+                "Mirror",
+                &["plane_origin", "plane_normal", "keep_original"],
+            )?;
+            let new_origin = parse_opt_vec3_strict(params, "plane_origin")?
+                .map(|p| scale_vec3(p, k_to_m))
+                .unwrap_or(*plane_origin);
+            let new_normal = parse_opt_vec3_strict(params, "plane_normal")?.unwrap_or(*plane_normal);
+            let new_keep = parse_opt_bool_strict(params, "keep_original")?.unwrap_or(*keep_original);
+            FeatureOp::Mirror {
+                plane_origin: new_origin,
+                plane_normal: new_normal,
+                keep_original: new_keep,
+            }
+        }
+        FeatureOp::FilletEdges {
+            face_a,
+            face_b,
+            radius,
+            radius_end,
+            radius_points,
+            segments,
+        } => {
+            reject_unknown_modify_keys(
+                params,
+                "FilletEdges",
+                &["face_a", "face_b", "radius", "radius_start", "radius_end", "segments"],
+            )?;
+            let new_radius = parse_opt_f64_strict(params, "radius")?
+                .or(parse_opt_f64_strict(params, "radius_start")?)
+                .map(|r| r * k_to_m)
+                .unwrap_or(*radius);
+            if new_radius <= 0.0 {
+                return Err(ServerError::InvalidArgument(
+                    "Argument 'radius' must be finite and > 0".to_string(),
+                ));
+            }
+            let new_radius_end = match params.get("radius_end") {
+                Some(v) if v.is_null() => None,
+                Some(_) => parse_opt_f64_strict(params, "radius_end")?.map(|r| r * k_to_m),
+                None => *radius_end,
+            };
+            let new_segments = match parse_opt_u64_strict(params, "segments")? {
+                Some(s) if s < 2 => {
+                    return Err(ServerError::InvalidArgument(format!(
+                        "Argument 'segments' must be >= 2, got {s}"
+                    )));
+                }
+                Some(s) => s as usize,
+                None => *segments,
+            };
+            let new_face_a = match params.get("face_a") {
+                Some(v) if v.is_null() => None,
+                Some(_) => parse_opt_str_strict(params, "face_a")?.map(|s| s.trim().to_string()),
+                None => face_a.clone(),
+            };
+            let new_face_b = match params.get("face_b") {
+                Some(v) if v.is_null() => None,
+                Some(_) => parse_opt_str_strict(params, "face_b")?.map(|s| s.trim().to_string()),
+                None => face_b.clone(),
+            };
+            extra_dims_m.push(new_radius);
+            FeatureOp::FilletEdges {
+                face_a: new_face_a,
+                face_b: new_face_b,
+                radius: new_radius,
+                radius_end: new_radius_end,
+                radius_points: radius_points.clone(),
+                segments: new_segments,
+            }
+        }
+        FeatureOp::ChamferEdges {
+            face_a,
+            face_b,
+            distance,
+        } => {
+            reject_unknown_modify_keys(
+                params,
+                "ChamferEdges",
+                &["face_a", "face_b", "distance"],
+            )?;
+            let new_distance = parse_opt_f64_strict(params, "distance")?
+                .map(|d| d * k_to_m)
+                .unwrap_or(*distance);
+            if new_distance <= 0.0 {
+                return Err(ServerError::InvalidArgument(
+                    "Argument 'distance' must be finite and > 0".to_string(),
+                ));
+            }
+            let new_face_a = match params.get("face_a") {
+                Some(v) if v.is_null() => None,
+                Some(_) => parse_opt_str_strict(params, "face_a")?.map(|s| s.trim().to_string()),
+                None => face_a.clone(),
+            };
+            let new_face_b = match params.get("face_b") {
+                Some(v) if v.is_null() => None,
+                Some(_) => parse_opt_str_strict(params, "face_b")?.map(|s| s.trim().to_string()),
+                None => face_b.clone(),
+            };
+            extra_dims_m.push(new_distance);
+            FeatureOp::ChamferEdges {
+                face_a: new_face_a,
+                face_b: new_face_b,
+                distance: new_distance,
+            }
+        }
+        FeatureOp::ShellPart {
+            open_faces,
+            wall_thickness,
+        } => {
+            reject_unknown_modify_keys(
+                params,
+                "ShellPart",
+                &["open_faces", "wall_thickness"],
+            )?;
+            let new_wall = parse_opt_f64_strict(params, "wall_thickness")?
+                .map(|t| t * k_to_m)
+                .unwrap_or(*wall_thickness);
+            if new_wall <= 0.0 {
+                return Err(ServerError::InvalidArgument(
+                    "Argument 'wall_thickness' must be finite and > 0".to_string(),
+                ));
+            }
+            let new_open_faces = if let Some(v) = params.get("open_faces") {
+                if v.is_null() {
+                    Vec::new()
+                } else {
+                    let arr = v.as_array().ok_or_else(|| {
+                        ServerError::InvalidArgument(
+                            "Invalid 'open_faces': must be an array of face name strings"
+                                .to_string(),
+                        )
+                    })?;
+                    let mut out = Vec::with_capacity(arr.len());
+                    for (idx, item) in arr.iter().enumerate() {
+                        let s = item.as_str().map(str::trim).filter(|s| !s.is_empty()).ok_or_else(|| {
+                            ServerError::InvalidArgument(format!(
+                                "Invalid 'open_faces[{idx}]': must be a non-empty string"
+                            ))
+                        })?;
+                        out.push(s.to_string());
+                    }
+                    out
+                }
+            } else {
+                open_faces.clone()
+            };
+            extra_dims_m.push(new_wall);
+            FeatureOp::ShellPart {
+                open_faces: new_open_faces,
+                wall_thickness: new_wall,
+            }
+        }
+        FeatureOp::DraftFaces {
+            face_selectors,
+            angle_deg,
+            neutral_origin,
+            pull_direction,
+        } => {
+            reject_unknown_modify_keys(
+                params,
+                "DraftFaces",
+                &["faces", "face_selectors", "angle_deg", "neutral_origin", "pull_direction"],
+            )?;
+            let new_face_selectors = if let Some(v) = params
+                .get("faces")
+                .filter(|v| !v.is_null())
+                .or_else(|| params.get("face_selectors").filter(|v| !v.is_null()))
+            {
+                let arr = v.as_array().ok_or_else(|| {
+                    ServerError::InvalidArgument("Invalid 'faces': must be array of face names".to_string())
+                })?;
+                let mut out = Vec::with_capacity(arr.len());
+                for (i, item) in arr.iter().enumerate() {
+                    let s = item.as_str().map(str::trim).filter(|s| !s.is_empty()).ok_or_else(|| {
+                        ServerError::InvalidArgument(format!("Invalid 'faces[{i}]': expected non-empty string"))
+                    })?;
+                    out.push(s.to_string());
+                }
+                out
+            } else {
+                face_selectors.clone()
+            };
+            let new_angle = parse_opt_f64_strict(params, "angle_deg")?.unwrap_or(*angle_deg);
+            let new_neutral_origin = parse_opt_vec3_strict(params, "neutral_origin")?
+                .map(|p| scale_vec3(p, k_to_m))
+                .unwrap_or(*neutral_origin);
+            let new_pull_direction = parse_opt_vec3_strict(params, "pull_direction")?.unwrap_or(*pull_direction);
+            let pull_len_sq = new_pull_direction[0] * new_pull_direction[0]
+                + new_pull_direction[1] * new_pull_direction[1]
+                + new_pull_direction[2] * new_pull_direction[2];
+            if !pull_len_sq.is_finite() || pull_len_sq <= 1e-18 {
+                return Err(ServerError::InvalidArgument(
+                    "Argument 'pull_direction' must be a non-zero 3D vector".to_string(),
+                ));
+            }
+            FeatureOp::DraftFaces {
+                face_selectors: new_face_selectors,
+                angle_deg: new_angle,
+                neutral_origin: new_neutral_origin,
+                pull_direction: new_pull_direction,
+            }
+        }
+        FeatureOp::AddRib {
+            path_2d,
+            plane,
+            thickness,
+            depth,
+            draft_angle_deg,
+            centered,
+        } => {
+            reject_unknown_modify_keys(
+                params,
+                "AddRib",
+                &["path_2d", "plane", "thickness", "depth", "draft_angle_deg", "centered"],
+            )?;
+            let new_path_2d = if let Some(v) = params.get("path_2d").filter(|v| !v.is_null()) {
+                let arr = v.as_array().ok_or_else(|| {
+                    ServerError::InvalidArgument("Invalid 'path_2d': expected array of [u, v] points".to_string())
+                })?;
+                if arr.len() < 2 {
+                    return Err(ServerError::InvalidArgument(
+                        "Invalid 'path_2d': must contain at least 2 [u, v] points".to_string(),
+                    ));
+                }
+                let mut out = Vec::with_capacity(arr.len());
+                for (idx, item) in arr.iter().enumerate() {
+                    let pair = item.as_array().ok_or_else(|| {
+                        ServerError::InvalidArgument(format!("path_2d[{idx}] must be [u, v]"))
+                    })?;
+                    if pair.len() != 2 {
+                        return Err(ServerError::InvalidArgument(format!(
+                            "path_2d[{idx}] must have 2 coordinates [u, v]"
+                        )));
+                    }
+                    let u = pair[0].as_f64().filter(|x| x.is_finite()).ok_or_else(|| {
+                        ServerError::InvalidArgument(format!("path_2d[{idx}][0] must be a finite number"))
+                    })?;
+                    let y = pair[1].as_f64().filter(|x| x.is_finite()).ok_or_else(|| {
+                        ServerError::InvalidArgument(format!("path_2d[{idx}][1] must be a finite number"))
+                    })?;
+                    out.push([u * k_to_m, y * k_to_m]);
+                }
+                out
+            } else {
+                path_2d.clone()
+            };
+            let new_plane = match params.get("plane").filter(|v| !v.is_null()) {
+                Some(v) => super::modeling::parse_sketch_plane_value(v, k_to_m)?,
+                None => plane.clone(),
+            };
+            let new_t = parse_opt_f64_strict(params, "thickness")?
+                .map(|v| v * k_to_m)
+                .unwrap_or(*thickness);
+            let new_d = parse_opt_f64_strict(params, "depth")?
+                .map(|v| v * k_to_m)
+                .unwrap_or(*depth);
+            let new_draft =
+                parse_opt_f64_strict(params, "draft_angle_deg")?.unwrap_or(*draft_angle_deg);
+            let new_centered = parse_opt_bool_strict(params, "centered")?.unwrap_or(*centered);
+            extra_dims_m.push(new_t);
+            extra_dims_m.push(new_d);
+            FeatureOp::AddRib {
+                path_2d: new_path_2d,
+                plane: new_plane,
+                thickness: new_t,
+                depth: new_d,
+                draft_angle_deg: new_draft,
+                centered: new_centered,
+            }
+        }
+        FeatureOp::SplitBody {
+            plane_origin,
+            plane_normal,
+            keep,
+        } => {
+            reject_unknown_modify_keys(
+                params,
+                "SplitBody",
+                &["plane_origin", "plane_normal", "keep"],
+            )?;
+            let new_origin = parse_opt_vec3_strict(params, "plane_origin")?
+                .map(|p| scale_vec3(p, k_to_m))
+                .unwrap_or(*plane_origin);
+            let new_normal = parse_opt_vec3_strict(params, "plane_normal")?.unwrap_or(*plane_normal);
+            let norm_len_sq = new_normal[0] * new_normal[0]
+                + new_normal[1] * new_normal[1]
+                + new_normal[2] * new_normal[2];
+            if !norm_len_sq.is_finite() || norm_len_sq <= 1e-18 {
+                return Err(ServerError::InvalidArgument(
+                    "Argument 'plane_normal' must be a non-zero 3D vector".to_string(),
+                ));
+            }
+            let new_keep = match parse_opt_str_strict(params, "keep")? {
+                Some(s) => mcp_cad_core::SplitKeepMode::from_str_ignore_case(s)
+                    .map_err(ServerError::Cad)?,
+                None => *keep,
+            };
+            FeatureOp::SplitBody {
+                plane_origin: new_origin,
+                plane_normal: new_normal,
+                keep: new_keep,
+            }
+        }
+        FeatureOp::PrimitiveBoolean { inner, operation } => {
+            let updated_inner = build_updated_op_inner(
+                inner,
+                params,
+                part_mesh,
+                k_to_m,
+                extra_dims_m,
+                wheel_rim_diameter_m,
+                true,
+            )?;
+            let new_operation = match parse_opt_str_strict(params, "operation")? {
+                Some(op_str) => mcp_cad_core::SketchBooleanOp::from_str_ignore_case(op_str)
+                    .map_err(ServerError::Cad)?,
+                None => *operation,
+            };
+            if new_operation == mcp_cad_core::SketchBooleanOp::Add
+                && !matches!(updated_inner, FeatureOp::AddRevolve { .. })
+            {
+                updated_inner
+            } else {
+                FeatureOp::PrimitiveBoolean {
+                    inner: Box::new(updated_inner),
+                    operation: new_operation,
+                }
+            }
+        }
+        FeatureOp::Loft { .. }
+        | FeatureOp::Sweep { .. }
+        | FeatureOp::ThickenSurface { .. } => {
+            return Err(ServerError::InvalidArgument(
+                "In-place modify_feature is not yet supported for Loft/Sweep/ThickenSurface; remove and re-add the feature node instead.".to_string(),
+            ));
+        }
+    };
+    Ok(updated)
+}
+
 /// 6. `modify_feature`: Edits parameters of an existing step in the history DAG.
 pub fn modify_feature(args: &Value, state: &mut EngineState) -> Result<Value, ServerError> {
     let part_id = args
@@ -2572,6 +4434,11 @@ pub fn modify_feature(args: &Value, state: &mut EngineState) -> Result<Value, Se
         .or_else(|| args.get("parameters"))
         .unwrap_or(args);
 
+    let params_empty = params.as_object().is_none_or(|obj| {
+        obj.iter()
+            .all(|(k, v)| MODIFY_ENVELOPE_KEYS.contains(&k.as_str()) || v.is_null())
+    });
+
     let unit = state.resolve_nested_length_unit(params, args)?;
     let k_to_m = unit.to_meters_factor();
     let k_from_m = unit.from_meters_factor();
@@ -2579,7 +4446,7 @@ pub fn modify_feature(args: &Value, state: &mut EngineState) -> Result<Value, Se
     let mut extra_dims_m: Vec<f64> = Vec::new();
     let mut wheel_rim_diameter_m: Option<f64> = None;
 
-    let (aabb, volume_m3, mesh_clone, part_rev) = {
+    let (aabb, volume_m3, prev_aabb, prev_volume_m3, mesh_clone, part_rev) = {
         let part = state
             .parts
             .get_mut(part_id)
@@ -2590,1239 +4457,14 @@ pub fn modify_feature(args: &Value, state: &mut EngineState) -> Result<Value, Se
             .get_feature(feature_id)
             .ok_or_else(|| ServerError::FeatureNotFound(feat_str.to_string()))?;
 
-        let updated_op = match &current_node.op {
-            FeatureOp::AddBox { width, height, depth, position, rotation_deg } => {
-                let new_w = params.get("width").and_then(|v| v.as_f64()).map(|w| w * k_to_m).unwrap_or(*width);
-                let new_h = params.get("height").and_then(|v| v.as_f64()).map(|h| h * k_to_m).unwrap_or(*height);
-                let new_d = params.get("depth").and_then(|v| v.as_f64()).map(|d| d * k_to_m).unwrap_or(*depth);
-                let pos = parse_vec3(params, "position").map(|p| scale_vec3(p, k_to_m)).or(*position);
-                let rot = parse_vec3(params, "rotation_deg")
-                    .or_else(|| parse_vec3(params, "rotation_rpy_deg"))
-                    .or(*rotation_deg);
-                extra_dims_m.extend_from_slice(&[new_w, new_h, new_d]);
-                FeatureOp::AddBox {
-                    width: new_w,
-                    height: new_h,
-                    depth: new_d,
-                    position: pos,
-                    rotation_deg: rot,
-                }
-            }
-            FeatureOp::AddCylinder { radius, height, segments, position, rotation_deg } => {
-                let new_r = params.get("radius").and_then(|v| v.as_f64()).map(|r| r * k_to_m).unwrap_or(*radius);
-                let new_h = params.get("height").and_then(|v| v.as_f64()).map(|h| h * k_to_m).unwrap_or(*height);
-                let new_s = params.get("segments").and_then(|v| v.as_u64()).map(|s| s as usize).unwrap_or(*segments);
-                let pos = parse_vec3(params, "position").map(|p| scale_vec3(p, k_to_m)).or(*position);
-                let rot = parse_vec3(params, "rotation_deg")
-                    .or_else(|| parse_vec3(params, "rotation_rpy_deg"))
-                    .or(*rotation_deg);
-                extra_dims_m.extend_from_slice(&[new_r * 2.0, new_h]);
-                FeatureOp::AddCylinder {
-                    radius: new_r,
-                    height: new_h,
-                    segments: new_s,
-                    position: pos,
-                    rotation_deg: rot,
-                }
-            }
-            FeatureOp::AddSphere { radius, sectors, stacks, position, rotation_deg } => {
-                let new_r = params.get("radius").and_then(|v| v.as_f64()).map(|r| r * k_to_m).unwrap_or(*radius);
-                let new_sec = params.get("sectors").and_then(|v| v.as_u64()).map(|s| s as usize).unwrap_or(*sectors);
-                let new_stk = params.get("stacks").and_then(|v| v.as_u64()).map(|s| s as usize).unwrap_or(*stacks);
-                let pos = parse_vec3(params, "position").map(|p| scale_vec3(p, k_to_m)).or(*position);
-                let rot = parse_vec3(params, "rotation_deg")
-                    .or_else(|| parse_vec3(params, "rotation_rpy_deg"))
-                    .or(*rotation_deg);
-                extra_dims_m.push(new_r * 2.0);
-                FeatureOp::AddSphere {
-                    radius: new_r,
-                    sectors: new_sec,
-                    stacks: new_stk,
-                    position: pos,
-                    rotation_deg: rot,
-                }
-            }
-            FeatureOp::AddCone { radius_bottom, radius_top, height, segments, position, rotation_deg } => {
-                let new_rb = params.get("radius_bottom").or_else(|| params.get("radius")).and_then(|v| v.as_f64()).map(|r| r * k_to_m).unwrap_or(*radius_bottom);
-                let new_rt = params.get("radius_top").and_then(|v| v.as_f64()).map(|r| r * k_to_m).unwrap_or(*radius_top);
-                let new_h = params.get("height").and_then(|v| v.as_f64()).map(|h| h * k_to_m).unwrap_or(*height);
-                let new_s = params.get("segments").and_then(|v| v.as_u64()).map(|s| s as usize).unwrap_or(*segments);
-                let pos = parse_vec3(params, "position").map(|p| scale_vec3(p, k_to_m)).or(*position);
-                let rot = parse_vec3(params, "rotation_deg")
-                    .or_else(|| parse_vec3(params, "rotation_rpy_deg"))
-                    .or(*rotation_deg);
-                extra_dims_m.extend_from_slice(&[new_rb * 2.0, new_h]);
-                if new_rt > 0.0 {
-                    extra_dims_m.push(new_rt * 2.0);
-                }
-                FeatureOp::AddCone {
-                    radius_bottom: new_rb,
-                    radius_top: new_rt,
-                    height: new_h,
-                    segments: new_s,
-                    position: pos,
-                    rotation_deg: rot,
-                }
-            }
-            FeatureOp::AddPolygonPrism {
-                sides,
-                height,
-                width_across_flats,
-                radius,
-                chamfer,
-                position,
-                rotation_deg,
-            } => {
-                let new_sides = params.get("sides").and_then(|v| v.as_u64()).map(|s| s as usize).unwrap_or(*sides);
-                let new_h = params.get("height").and_then(|v| v.as_f64()).map(|h| h * k_to_m).unwrap_or(*height);
-                let new_waf = params.get("width_across_flats").or_else(|| params.get("s")).and_then(|v| v.as_f64()).map(|w| w * k_to_m).or(*width_across_flats);
-                let new_r = params.get("radius").or_else(|| params.get("outer_radius")).or_else(|| params.get("r")).and_then(|v| v.as_f64()).map(|r| r * k_to_m).or(*radius);
-                let new_chamfer = params.get("chamfer").or_else(|| params.get("chamfer_radius")).and_then(|v| v.as_f64()).map(|c| c * k_to_m).or(*chamfer);
-                let pos = parse_vec3(params, "position").map(|p| scale_vec3(p, k_to_m)).or(*position);
-                let rot = parse_vec3(params, "rotation_deg")
-                    .or_else(|| parse_vec3(params, "rotation_rpy_deg"))
-                    .or(*rotation_deg);
-                extra_dims_m.push(new_h);
-                if let Some(w) = new_waf {
-                    extra_dims_m.push(w);
-                }
-                if let Some(r) = new_r {
-                    extra_dims_m.push(r * 2.0);
-                }
-                FeatureOp::AddPolygonPrism {
-                    sides: new_sides,
-                    height: new_h,
-                    width_across_flats: new_waf,
-                    radius: new_r,
-                    chamfer: new_chamfer,
-                    position: pos,
-                    rotation_deg: rot,
-                }
-            }
-            FeatureOp::AddSpurGear {
-                module,
-                teeth,
-                pressure_angle_deg,
-                face_width,
-                bore_radius,
-                keyway_width,
-                keyway_depth,
-                hub_diameter,
-                hub_length,
-                position,
-                rotation_deg,
-            } => {
-                let pos = parse_vec3(params, "position").map(|p| scale_vec3(p, k_to_m)).or(*position);
-                let rot = parse_vec3(params, "rotation_deg")
-                    .or_else(|| parse_vec3(params, "rotation_rpy_deg"))
-                    .or(*rotation_deg);
-
-                parse_spur_gear_feature_op(
-                    params,
-                    k_to_m,
-                    Some(SpurGearDefaults {
-                        module: *module,
-                        teeth: *teeth,
-                        pressure_angle_deg: *pressure_angle_deg,
-                        face_width: *face_width,
-                        bore_radius: *bore_radius,
-                        keyway_width: *keyway_width,
-                        keyway_depth: *keyway_depth,
-                        hub_diameter: *hub_diameter,
-                        hub_length: *hub_length,
-                    }),
-                    pos,
-                    rot,
-                    &mut extra_dims_m,
-                )?
-            }
-            FeatureOp::AddRevolve { profile, angle_deg, segments, position, rotation_deg, operation } => {
-                let inner_r_opt = params.get("inner_radius").and_then(|v| v.as_f64());
-                let new_profile = if let Some(arr) = params.get("profile").and_then(|v| v.as_array()) {
-                    let mut p = Vec::with_capacity(arr.len());
-                    for item in arr {
-                        let coords = item.as_array().ok_or_else(|| {
-                            ServerError::InvalidArgument(
-                                "Each profile point must be a [r, z] array".to_string(),
-                            )
-                        })?;
-                        if coords.len() != 2 {
-                            return Err(ServerError::InvalidArgument(
-                                "Each profile point must have 2 elements [r, z]".to_string(),
-                            ));
-                        }
-                        let r = coords[0].as_f64().ok_or_else(|| {
-                            ServerError::InvalidArgument("Profile 'r' must be a number".to_string())
-                        })?;
-                        let z = coords[1].as_f64().ok_or_else(|| {
-                            ServerError::InvalidArgument("Profile 'z' must be a number".to_string())
-                        })?;
-                        if !r.is_finite() || !z.is_finite() || r < 0.0 {
-                            return Err(ServerError::InvalidArgument(
-                                "Profile 'r' must be finite and >= 0, and 'z' must be finite".to_string(),
-                            ));
-                        }
-                        p.push([r * k_to_m, z * k_to_m]);
-                    }
-                    if p.len() == 2 {
-                        if let Some(inner_r) = inner_r_opt {
-                            let ir_m = inner_r * k_to_m;
-                            if !ir_m.is_finite() || ir_m < 0.0 {
-                                return Err(ServerError::InvalidArgument(
-                                    "Revolve 'inner_radius' must be >= 0".to_string(),
-                                ));
-                            }
-                            if ir_m >= p[0][0] || ir_m >= p[1][0] {
-                                return Err(ServerError::InvalidArgument(
-                                    "Revolve 'inner_radius' must be strictly less than outer profile radius".to_string(),
-                                ));
-                            }
-                            if (p[1][1] - p[0][1]).abs() <= 1e-12 {
-                                return Err(ServerError::InvalidArgument(
-                                    "Revolve 2-point profile with 'inner_radius' must span non-zero axial height".to_string(),
-                                ));
-                            }
-                            vec![
-                                [ir_m, p[0][1]],
-                                p[0],
-                                p[1],
-                                [ir_m, p[1][1]],
-                            ]
-                        } else {
-                            return Err(ServerError::InvalidArgument(
-                                "Revolve 'profile' must contain at least 3 [r, z] points (or 2 outer points with 'inner_radius')".to_string(),
-                            ));
-                        }
-                    } else if p.len() >= 3 {
-                        p
-                    } else {
-                        return Err(ServerError::InvalidArgument(
-                            "Revolve 'profile' must contain at least 3 [r, z] points".to_string(),
-                        ));
-                    }
-                } else if params.get("profile").is_some() {
-                    return Err(ServerError::InvalidArgument(
-                        "Revolve 'profile' must be an array of [r, z] points".to_string(),
-                    ));
-                } else {
-                    profile.clone()
-                };
-                if let (Some(max_r), Some(min_z), Some(max_z)) = (
-                    new_profile.iter().map(|p| p[0]).reduce(f64::max),
-                    new_profile.iter().map(|p| p[1]).reduce(f64::min),
-                    new_profile.iter().map(|p| p[1]).reduce(f64::max),
-                ) {
-                    extra_dims_m.push(max_r * 2.0);
-                    extra_dims_m.push((max_z - min_z).abs());
-                }
-                let new_angle = params.get("angle_deg").or_else(|| params.get("angle")).and_then(|v| v.as_f64()).unwrap_or(*angle_deg);
-                let new_segs = params.get("segments").and_then(|v| v.as_u64()).map(|s| s as usize).unwrap_or(*segments);
-                let pos = parse_vec3(params, "position").map(|p| scale_vec3(p, k_to_m)).or(*position);
-                let rot = parse_vec3(params, "rotation_deg")
-                    .or_else(|| parse_vec3(params, "rotation_rpy_deg"))
-                    .or(*rotation_deg);
-                let new_op_mode = match parse_opt_str_strict(params, "operation")? {
-                    Some(op_str) => mcp_cad_core::SketchBooleanOp::from_str_ignore_case(op_str)
-                        .map_err(ServerError::Cad)?,
-                    None => *operation,
-                };
-                FeatureOp::AddRevolve {
-                    profile: new_profile,
-                    angle_deg: new_angle,
-                    segments: new_segs,
-                    position: pos,
-                    rotation_deg: rot,
-                    operation: new_op_mode,
-                }
-            }
-            FeatureOp::AddWheelRim {
-                rim_diameter,
-                rim_width,
-                flange_diameter,
-                hub_diameter,
-                hub_bore_diameter,
-                pcd_diameter,
-                bolt_holes_count,
-                bolt_hole_diameter,
-                spokes_count,
-                spoke_width,
-                spoke_thickness,
-                offset_et,
-                position,
-                rotation_deg,
-            } => {
-                let new_dia = params.get("rim_diameter").or_else(|| params.get("diameter")).and_then(|v| v.as_f64()).map(|v| v * k_to_m).unwrap_or(*rim_diameter);
-                let new_w = params.get("rim_width").or_else(|| params.get("width")).and_then(|v| v.as_f64()).map(|v| v * k_to_m).unwrap_or(*rim_width);
-                let new_flange = params.get("flange_diameter").and_then(|v| v.as_f64()).map(|v| v * k_to_m).or(*flange_diameter);
-                let new_hub = params.get("hub_diameter").and_then(|v| v.as_f64()).map(|v| v * k_to_m).or(*hub_diameter);
-                let new_bore = params.get("hub_bore_diameter").or_else(|| params.get("bore_diameter")).and_then(|v| v.as_f64()).map(|v| v * k_to_m).or(*hub_bore_diameter);
-                let new_pcd = params.get("pcd_diameter").or_else(|| params.get("pcd")).and_then(|v| v.as_f64()).map(|v| v * k_to_m).or(*pcd_diameter);
-                let new_bolts = params.get("bolt_holes_count").or_else(|| params.get("bolts_count")).or_else(|| params.get("bolts")).and_then(|v| v.as_u64()).map(|b| b as usize).or(*bolt_holes_count);
-                let new_bolt_d = params.get("bolt_hole_diameter").and_then(|v| v.as_f64()).map(|v| v * k_to_m).or(*bolt_hole_diameter);
-                let new_spokes = params.get("spokes_count").or_else(|| params.get("spokes")).and_then(|v| v.as_u64()).map(|s| s as usize).or(*spokes_count);
-                let new_spoke_w = params.get("spoke_width").and_then(|v| v.as_f64()).map(|v| v * k_to_m).or(*spoke_width);
-                let new_spoke_t = params.get("spoke_thickness").and_then(|v| v.as_f64()).map(|v| v * k_to_m).or(*spoke_thickness);
-                let new_et = params.get("offset_et").or_else(|| params.get("et")).and_then(|v| v.as_f64()).map(|v| v * k_to_m).or(*offset_et);
-                let pos = parse_vec3(params, "position").map(|p| scale_vec3(p, k_to_m)).or(*position);
-                let rot = parse_vec3(params, "rotation_deg")
-                    .or_else(|| parse_vec3(params, "rotation_rpy_deg"))
-                    .or(*rotation_deg);
-
-                wheel_rim_diameter_m = Some(new_dia);
-                extra_dims_m.extend_from_slice(&[new_dia, new_w]);
-
-                FeatureOp::AddWheelRim {
-                    rim_diameter: new_dia,
-                    rim_width: new_w,
-                    flange_diameter: new_flange,
-                    hub_diameter: new_hub,
-                    hub_bore_diameter: new_bore,
-                    pcd_diameter: new_pcd,
-                    bolt_holes_count: new_bolts,
-                    bolt_hole_diameter: new_bolt_d,
-                    spokes_count: new_spokes,
-                    spoke_width: new_spoke_w,
-                    spoke_thickness: new_spoke_t,
-                    offset_et: new_et,
-                    position: pos,
-                    rotation_deg: rot,
-                }
-            }
-            FeatureOp::AddHelix {
-                helix_radius,
-                wire_radius,
-                pitch,
-                height,
-                starts,
-                is_right_hand,
-                position,
-                rotation_deg,
-            } => {
-                let new_helix_r = params
-                    .get("helix_radius")
-                    .or_else(|| params.get("coil_radius"))
-                    .or_else(|| params.get("mean_radius"))
-                    .and_then(|v| v.as_f64())
-                    .or_else(|| {
-                        params
-                            .get("coil_diameter")
-                            .or_else(|| params.get("mean_diameter"))
-                            .and_then(|v| v.as_f64())
-                            .map(|d| d * 0.5)
-                    })
-                    .map(|v| v * k_to_m)
-                    .unwrap_or(*helix_radius);
-                let new_wire_r = params
-                    .get("wire_radius")
-                    .or_else(|| params.get("tube_radius"))
-                    .or_else(|| params.get("groove_radius"))
-                    .or_else(|| params.get("radius"))
-                    .and_then(|v| v.as_f64())
-                    .or_else(|| {
-                        params
-                            .get("wire_diameter")
-                            .or_else(|| params.get("tube_diameter"))
-                            .and_then(|v| v.as_f64())
-                            .map(|d| d * 0.5)
-                    })
-                    .map(|v| v * k_to_m)
-                    .unwrap_or(*wire_radius);
-
-                let pitch_param = params.get("pitch").and_then(|v| v.as_f64()).map(|v| v * k_to_m);
-                let height_param = params
-                    .get("height")
-                    .or_else(|| params.get("free_length"))
-                    .and_then(|v| v.as_f64())
-                    .map(|v| v * k_to_m);
-                let turns_param = params
-                    .get("turns")
-                    .or_else(|| params.get("active_coils"))
-                    .and_then(|v| v.as_f64());
-
-                let (new_pitch, new_height) = match (pitch_param, height_param, turns_param) {
-                    (Some(p), Some(h), _) => (p, h),
-                    (Some(p), None, Some(t)) if t.is_finite() && t > 0.0 => (p, p * t),
-                    (None, Some(h), Some(t)) if t.is_finite() && t > 0.0 => (h / t, h),
-                    (None, None, Some(t)) if t.is_finite() && t > 0.0 => (*pitch, *pitch * t),
-                    (p_opt, h_opt, _) => (p_opt.unwrap_or(*pitch), h_opt.unwrap_or(*height)),
-                };
-
-                let new_starts = params
-                    .get("starts")
-                    .and_then(|v| v.as_u64())
-                    .map(|s| (s as usize).max(1))
-                    .unwrap_or(*starts);
-                let new_rh = params
-                    .get("is_right_hand")
-                    .and_then(|v| v.as_bool())
-                    .unwrap_or(*is_right_hand);
-                let pos = parse_vec3(params, "position").map(|p| scale_vec3(p, k_to_m)).or(*position);
-                let rot = parse_vec3(params, "rotation_deg")
-                    .or_else(|| parse_vec3(params, "rotation_rpy_deg"))
-                    .or(*rotation_deg);
-
-                extra_dims_m.extend_from_slice(&[new_helix_r * 2.0, new_wire_r * 2.0, new_pitch, new_height]);
-
-                FeatureOp::AddHelix {
-                    helix_radius: new_helix_r,
-                    wire_radius: new_wire_r,
-                    pitch: new_pitch,
-                    height: new_height,
-                    starts: new_starts,
-                    is_right_hand: new_rh,
-                    position: pos,
-                    rotation_deg: rot,
-                }
-            }
-            FeatureOp::CutHelicalGroove { helix_radius, groove_radius, pitch, height, start_z, starts, is_right_hand, profile_type } => {
-                let hr = params.get("helix_radius").and_then(|v| v.as_f64()).map(|v| v * k_to_m).unwrap_or(*helix_radius);
-                let gr = params.get("groove_radius").and_then(|v| v.as_f64()).map(|v| v * k_to_m).unwrap_or(*groove_radius);
-                let p = params.get("pitch").and_then(|v| v.as_f64()).map(|v| v * k_to_m).unwrap_or(*pitch);
-                let h = params.get("height").and_then(|v| v.as_f64()).map(|v| v * k_to_m).unwrap_or(*height);
-                let sz = params.get("start_z").and_then(|v| v.as_f64()).map(|v| v * k_to_m).unwrap_or(*start_z);
-                let st = params.get("starts").and_then(|v| v.as_u64()).map(|s| s as usize).unwrap_or(*starts);
-                let rh = params.get("is_right_hand").and_then(|v| v.as_bool()).unwrap_or(*is_right_hand);
-                let pt = params.get("profile_type").and_then(|v| v.as_str()).map(|s| s.to_string()).unwrap_or_else(|| profile_type.clone());
-                extra_dims_m.extend_from_slice(&[hr * 2.0, gr, p, h]);
-                FeatureOp::CutHelicalGroove {
-                    helix_radius: hr,
-                    groove_radius: gr,
-                    pitch: p,
-                    height: h,
-                    start_z: sz,
-                    starts: st,
-                    is_right_hand: rh,
-                    profile_type: pt,
-                }
-            }
-            FeatureOp::BooleanDifferenceMesh { tool_mesh } => {
-                FeatureOp::BooleanDifferenceMesh {
-                    tool_mesh: tool_mesh.clone(),
-                }
-            }
-            FeatureOp::BooleanUnionMesh { tool_mesh } => {
-                FeatureOp::BooleanUnionMesh {
-                    tool_mesh: tool_mesh.clone(),
-                }
-            }
-            FeatureOp::BooleanIntersectionMesh { tool_mesh } => {
-                FeatureOp::BooleanIntersectionMesh {
-                    tool_mesh: tool_mesh.clone(),
-                }
-            }
-            FeatureOp::ImportedMesh { mesh } => {
-                FeatureOp::ImportedMesh {
-                    mesh: mesh.clone(),
-                }
-            }
-            FeatureOp::CutHole { center, normal, radius, depth, keyway_width, keyway_depth } => {
-                let new_center = if let Some(arr) = params.get("position").or_else(|| params.get("center")).and_then(|v| v.as_array()) {
-                    if arr.len() != 3 {
-                        return Err(ServerError::InvalidArgument(
-                            "'position'/'center' must have 3 elements".to_string(),
-                        ));
-                    }
-                    [
-                        arr[0].as_f64().map(|v| v * k_to_m).unwrap_or(center[0]),
-                        arr[1].as_f64().map(|v| v * k_to_m).unwrap_or(center[1]),
-                        arr[2].as_f64().map(|v| v * k_to_m).unwrap_or(center[2]),
-                    ]
-                } else {
-                    *center
-                };
-                let new_normal = if let Some(arr) = params.get("normal").or_else(|| params.get("direction")).and_then(|v| v.as_array()) {
-                    if arr.len() != 3 {
-                        return Err(ServerError::InvalidArgument(
-                            "'normal'/'direction' must have 3 elements".to_string(),
-                        ));
-                    }
-                    [arr[0].as_f64().unwrap_or(normal[0]), arr[1].as_f64().unwrap_or(normal[1]), arr[2].as_f64().unwrap_or(normal[2])]
-                } else {
-                    *normal
-                };
-                let new_r = params.get("radius").and_then(|v| v.as_f64())
-                    .or_else(|| params.get("diameter").and_then(|v| v.as_f64()).map(|d| d * 0.5))
-                    .map(|v| v * k_to_m)
-                    .unwrap_or(*radius);
-                let through = params.get("through").or_else(|| params.get("through_all")).and_then(|v| v.as_bool()).unwrap_or(false);
-                let explicit_d = params.get("depth").and_then(|v| v.as_f64()).map(|v| v * k_to_m);
-                let new_d = if through {
-                    compute_through_hole_depth_m(&part.mesh, new_center, new_normal, explicit_d.or(Some(*depth)))
-                } else {
-                    explicit_d.unwrap_or(*depth)
-                };
-                let new_kw = params.get("keyway_width").and_then(|v| v.as_f64()).map(|v| v * k_to_m).or(*keyway_width);
-                let new_kd = params.get("keyway_depth").and_then(|v| v.as_f64()).map(|v| v * k_to_m).or(*keyway_depth);
-                extra_dims_m.extend_from_slice(&[new_r * 2.0, new_d]);
-                FeatureOp::CutHole {
-                    center: new_center,
-                    normal: new_normal,
-                    radius: new_r,
-                    depth: new_d,
-                    keyway_width: new_kw,
-                    keyway_depth: new_kd,
-                }
-            }
-            FeatureOp::Transform { translation, rotation_deg, scale } => {
-                let t = if let Some(arr) = params.get("translation").and_then(|v| v.as_array()) {
-                    if arr.len() != 3 {
-                        return Err(ServerError::InvalidArgument(
-                            "'translation' must have 3 elements".to_string(),
-                        ));
-                    }
-                    [
-                        arr[0].as_f64().map(|v| v * k_to_m).unwrap_or(translation[0]),
-                        arr[1].as_f64().map(|v| v * k_to_m).unwrap_or(translation[1]),
-                        arr[2].as_f64().map(|v| v * k_to_m).unwrap_or(translation[2]),
-                    ]
-                } else {
-                    *translation
-                };
-                let r = if let Some(arr) = params.get("rotation_deg").or_else(|| params.get("rotation_rpy_deg")).and_then(|v| v.as_array()) {
-                    if arr.len() != 3 {
-                        return Err(ServerError::InvalidArgument(
-                            "'rotation_deg' must have 3 elements".to_string(),
-                        ));
-                    }
-                    [arr[0].as_f64().unwrap_or(rotation_deg[0]), arr[1].as_f64().unwrap_or(rotation_deg[1]), arr[2].as_f64().unwrap_or(rotation_deg[2])]
-                } else {
-                    *rotation_deg
-                };
-                let s = if let Some(arr) = params.get("scale").and_then(|v| v.as_array()) {
-                    if arr.len() != 3 {
-                        return Err(ServerError::InvalidArgument(
-                            "'scale' must have 3 elements".to_string(),
-                        ));
-                    }
-                    [arr[0].as_f64().unwrap_or(scale[0]), arr[1].as_f64().unwrap_or(scale[1]), arr[2].as_f64().unwrap_or(scale[2])]
-                } else {
-                    *scale
-                };
-                FeatureOp::Transform {
-                    translation: t,
-                    rotation_deg: r,
-                    scale: s,
-                }
-            }
-            FeatureOp::AddSculptClaySphere {
-                radius,
-                subdivisions,
-                position,
-                rotation_deg,
-            } => {
-                let new_r = params
-                    .get("radius")
-                    .and_then(|v| v.as_f64())
-                    .map(|v| v * k_to_m)
-                    .unwrap_or(*radius);
-                if !new_r.is_finite() || new_r <= 0.0 {
-                    return Err(ServerError::InvalidArgument("sculpt_clay_sphere radius must be > 0".to_string()));
-                }
-                let new_sub = params
-                    .get("subdivisions")
-                    .and_then(|v| v.as_u64())
-                    .map(|s| (s as usize).clamp(1, 6))
-                    .unwrap_or(*subdivisions);
-                let new_pos = parse_vec3(params, "position")
-                    .map(|v| scale_vec3(v, k_to_m))
-                    .or(*position);
-                let new_rot = parse_vec3(params, "rotation_deg").or(*rotation_deg);
-                extra_dims_m.push(new_r * 2.0);
-                FeatureOp::AddSculptClaySphere {
-                    radius: new_r,
-                    subdivisions: new_sub,
-                    position: new_pos,
-                    rotation_deg: new_rot,
-                }
-            }
-            FeatureOp::AddSculptBustBlank {
-                scale,
-                subdivisions,
-                include_shoulders,
-                position,
-                rotation_deg,
-            } => {
-                let new_s = params
-                    .get("scale")
-                    .or_else(|| params.get("radius"))
-                    .and_then(|v| v.as_f64())
-                    .map(|v| v * k_to_m)
-                    .unwrap_or(*scale);
-                if !new_s.is_finite() || new_s <= 0.0 {
-                    return Err(ServerError::InvalidArgument("sculpt_bust_blank scale must be > 0".to_string()));
-                }
-                let new_sub = params
-                    .get("subdivisions")
-                    .and_then(|v| v.as_u64())
-                    .map(|s| (s as usize).clamp(1, 6))
-                    .unwrap_or(*subdivisions);
-                let new_shoulders = match params.get("include_shoulders") {
-                    None | Some(Value::Null) => *include_shoulders,
-                    Some(v) => v.as_bool().ok_or_else(|| {
-                        ServerError::InvalidArgument(
-                            "sculpt_bust_blank 'include_shoulders' must be a boolean".to_string(),
-                        )
-                    })?,
-                };
-                let new_pos = parse_vec3(params, "position")
-                    .map(|v| scale_vec3(v, k_to_m))
-                    .or(*position);
-                let new_rot = parse_vec3(params, "rotation_deg").or(*rotation_deg);
-                extra_dims_m.push(new_s * 2.0);
-                FeatureOp::AddSculptBustBlank {
-                    scale: new_s,
-                    subdivisions: new_sub,
-                    include_shoulders: new_shoulders,
-                    position: new_pos,
-                    rotation_deg: new_rot,
-                }
-            }
-            FeatureOp::AddCurveTube {
-                points,
-                radii,
-                radius,
-                radius_end,
-                profile_flatten,
-                segments,
-                position,
-                rotation_deg,
-            } => {
-                let new_r = parse_opt_f64_strict(params, "radius")?
-                    .map(|r| r * k_to_m)
-                    .unwrap_or(*radius);
-                if !new_r.is_finite() || new_r <= 0.0 {
-                    return Err(ServerError::InvalidArgument("curve_tube radius must be > 0".to_string()));
-                }
-                let new_pos = parse_vec3(params, "position")
-                    .map(|v| scale_vec3(v, k_to_m))
-                    .or(*position);
-                let new_rot = parse_vec3(params, "rotation_deg").or(*rotation_deg);
-                extra_dims_m.push(new_r * 2.0);
-                FeatureOp::AddCurveTube {
-                    points: points.clone(),
-                    radii: radii.clone(),
-                    radius: new_r,
-                    radius_end: *radius_end,
-                    profile_flatten: *profile_flatten,
-                    segments: *segments,
-                    position: new_pos,
-                    rotation_deg: new_rot,
-                }
-            }
-            FeatureOp::SubdivideMesh {
-                iterations,
-                smooth_factor,
-            } => {
-                let new_iter = match parse_opt_u64_strict(params, "iterations")? {
-                    None => *iterations,
-                    Some(i) if (1..=3).contains(&i) => i as usize,
-                    Some(_) => {
-                        return Err(ServerError::InvalidArgument(
-                            "Parameter 'iterations' must be an integer in range 1..=3".to_string(),
-                        ));
-                    }
-                };
-                let new_smooth = match parse_opt_f64_strict(params, "smooth_factor")? {
-                    None => *smooth_factor,
-                    Some(s) if (0.0..=1.0).contains(&s) => s,
-                    Some(_) => {
-                        return Err(ServerError::InvalidArgument(
-                            "'smooth_factor' must be in [0.0, 1.0]".to_string(),
-                        ));
-                    }
-                };
-                FeatureOp::SubdivideMesh {
-                    iterations: new_iter,
-                    smooth_factor: new_smooth,
-                }
-            }
-            FeatureOp::RemeshMesh {
-                voxel_size,
-                smooth_iterations,
-                reproject_strength,
-            } => {
-                let new_v = match parse_opt_f64_strict(params, "voxel_size")? {
-                    None => *voxel_size,
-                    Some(v) if v > 0.0 => v * k_to_m,
-                    Some(_) => {
-                        return Err(ServerError::InvalidArgument(
-                            "'voxel_size' must be finite and > 0".to_string(),
-                        ));
-                    }
-                };
-                let new_s = match parse_opt_u64_strict(params, "smooth_iterations")? {
-                    None => *smooth_iterations,
-                    Some(i) if i <= 20 => i as usize,
-                    Some(_) => {
-                        return Err(ServerError::InvalidArgument(
-                            "'smooth_iterations' must be an integer in 0..=20".to_string(),
-                        ));
-                    }
-                };
-                let new_rep = match parse_opt_f64_strict(params, "reproject_strength")? {
-                    None => *reproject_strength,
-                    Some(r) if (0.0..=1.0).contains(&r) => r,
-                    Some(_) => {
-                        return Err(ServerError::InvalidArgument(
-                            "'reproject_strength' must be in [0.0, 1.0]".to_string(),
-                        ));
-                    }
-                };
-                FeatureOp::RemeshMesh {
-                    voxel_size: new_v,
-                    smooth_iterations: new_s,
-                    reproject_strength: new_rep,
-                }
-            }
-            FeatureOp::SculptStroke {
-                brush,
-                radius,
-                strength,
-                invert,
-                falloff,
-                symmetry_x,
-                symmetry_y,
-                symmetry_z,
-                radial_count,
-                auto_subdivide,
-                dyntopo_enabled,
-                dyntopo_mode,
-                dyntopo_detail_ratio,
-                dyntopo_constant_detail_m,
-                dyntopo_split_factor,
-                dyntopo_collapse_factor,
-                points,
-                masks,
-            } => {
-                let new_brush = parse_opt_str_strict(params, "brush")?
-                    .map(parse_sculpt_brush_type)
-                    .transpose()?
-                    .unwrap_or(*brush);
-                let radius_val = parse_opt_f64_strict(params, "radius")?;
-                let radius_mm_val = parse_opt_f64_strict(params, "radius_mm")?;
-                if radius_val.is_some_and(|r| r <= 0.0) {
-                    return Err(ServerError::InvalidArgument(
-                        "Sculpt brush 'radius' must be finite and > 0".to_string(),
-                    ));
-                }
-                if radius_mm_val.is_some_and(|r| r <= 0.0) {
-                    return Err(ServerError::InvalidArgument(
-                        "Sculpt brush 'radius_mm' must be finite and > 0".to_string(),
-                    ));
-                }
-                let new_radius = radius_val
-                    .map(|r| r * k_to_m)
-                    .or_else(|| radius_mm_val.map(|r_mm| r_mm * 0.001))
-                    .unwrap_or(*radius);
-                if !new_radius.is_finite() || new_radius <= 0.0 {
-                    return Err(ServerError::InvalidArgument(
-                        "Sculpt brush 'radius' must be finite and > 0".to_string(),
-                    ));
-                }
-                let new_strength = match parse_opt_f64_strict(params, "strength")? {
-                    None => *strength,
-                    Some(s) if (0.0..=2.0).contains(&s) => s,
-                    Some(_) => {
-                        return Err(ServerError::InvalidArgument(
-                            "Sculpt brush 'strength' must be in [0.0, 2.0]".to_string(),
-                        ));
-                    }
-                };
-                let new_invert = parse_opt_bool_strict(params, "invert")?.unwrap_or(*invert);
-                let new_falloff = parse_opt_str_strict(params, "falloff")?
-                    .map(parse_sculpt_falloff_type)
-                    .transpose()?
-                    .unwrap_or(*falloff);
-                let new_sx = parse_opt_bool_strict(params, "symmetry_x")?.unwrap_or(*symmetry_x);
-                let new_sy = parse_opt_bool_strict(params, "symmetry_y")?.unwrap_or(*symmetry_y);
-                let new_sz = parse_opt_bool_strict(params, "symmetry_z")?.unwrap_or(*symmetry_z);
-                let new_radial = match parse_opt_u64_strict(params, "radial_count")? {
-                    None => *radial_count,
-                    Some(c) if (1..=32).contains(&c) => c as usize,
-                    Some(_) => {
-                        return Err(ServerError::InvalidArgument(
-                            "Parameter 'radial_count' must be an integer in range 1..=32"
-                                .to_string(),
-                        ));
-                    }
-                };
-                let new_auto_sub =
-                    parse_opt_bool_strict(params, "auto_subdivide")?.unwrap_or(*auto_subdivide);
-                let new_dyn_en =
-                    parse_opt_bool_strict(params, "dyntopo_enabled")?.unwrap_or(*dyntopo_enabled);
-                let new_dyn_mode = parse_opt_str_strict(params, "dyntopo_mode")?
-                    .map(parse_dyntopo_mode)
-                    .transpose()?
-                    .unwrap_or(*dyntopo_mode);
-                let new_dyn_ratio = match parse_opt_f64_strict(params, "dyntopo_detail_ratio")? {
-                    None => *dyntopo_detail_ratio,
-                    Some(v) if v > 0.0 => v,
-                    Some(_) => {
-                        return Err(ServerError::InvalidArgument(
-                            "'dyntopo_detail_ratio' must be finite and > 0".to_string(),
-                        ));
-                    }
-                };
-                let dyn_const_val = parse_opt_f64_strict(params, "dyntopo_constant_detail")?;
-                let dyn_const_mm_val = parse_opt_f64_strict(params, "dyntopo_constant_mm")?;
-                if dyn_const_val.is_some_and(|v| v <= 0.0) {
-                    return Err(ServerError::InvalidArgument(
-                        "'dyntopo_constant_detail' must be finite and > 0".to_string(),
-                    ));
-                }
-                if dyn_const_mm_val.is_some_and(|v| v <= 0.0) {
-                    return Err(ServerError::InvalidArgument(
-                        "'dyntopo_constant_mm' must be finite and > 0".to_string(),
-                    ));
-                }
-                let new_dyn_const = dyn_const_val
-                    .map(|c| c * k_to_m)
-                    .or_else(|| dyn_const_mm_val.map(|c_mm| c_mm * 0.001))
-                    .unwrap_or(*dyntopo_constant_detail_m);
-                if !new_dyn_const.is_finite() || new_dyn_const <= 0.0 {
-                    return Err(ServerError::InvalidArgument(
-                        "'dyntopo_constant_detail' must be finite and > 0".to_string(),
-                    ));
-                }
-                let new_split_f = match parse_opt_f64_strict(params, "dyntopo_split_factor")? {
-                    None => *dyntopo_split_factor,
-                    Some(v) if v > 0.0 => v,
-                    Some(_) => {
-                        return Err(ServerError::InvalidArgument(
-                            "'dyntopo_split_factor' must be finite and > 0".to_string(),
-                        ));
-                    }
-                };
-                let new_col_f = match parse_opt_f64_strict(params, "dyntopo_collapse_factor")? {
-                    None => *dyntopo_collapse_factor,
-                    Some(v) if v > 0.0 => v,
-                    Some(_) => {
-                        return Err(ServerError::InvalidArgument(
-                            "'dyntopo_collapse_factor' must be finite and > 0".to_string(),
-                        ));
-                    }
-                };
-                let new_points = if params.get("points").is_some_and(|v| !v.is_null()) {
-                    let pts = parse_sculpt_points(params, k_to_m)?;
-                    if pts.is_empty() {
-                        return Err(ServerError::InvalidArgument(
-                            "Invalid 'points': must contain at least one stroke sample".to_string(),
-                        ));
-                    }
-                    pts
-                } else {
-                    points.clone()
-                };
-                let new_masks = if params.get("masks").is_some() || params.get("mask").is_some() {
-                    parse_sculpt_masks(params, k_to_m)?
-                } else {
-                    masks.clone()
-                };
-                FeatureOp::SculptStroke {
-                    brush: new_brush,
-                    radius: new_radius,
-                    strength: new_strength,
-                    invert: new_invert,
-                    falloff: new_falloff,
-                    symmetry_x: new_sx,
-                    symmetry_y: new_sy,
-                    symmetry_z: new_sz,
-                    radial_count: new_radial,
-                    auto_subdivide: new_auto_sub,
-                    dyntopo_enabled: new_dyn_en,
-                    dyntopo_mode: new_dyn_mode,
-                    dyntopo_detail_ratio: new_dyn_ratio,
-                    dyntopo_constant_detail_m: new_dyn_const,
-                    dyntopo_split_factor: new_split_f,
-                    dyntopo_collapse_factor: new_col_f,
-                    points: new_points,
-                    masks: new_masks,
-                }
-            }
-            FeatureOp::ExtrudeSketch {
-                profile,
-                segments,
-                holes,
-                hole_segments,
-                depth,
-                plane,
-                corner_fillet_radius,
-                vertex_fillets,
-                centered,
-                position,
-                rotation_deg,
-                operation,
-                draft_angle_deg,
-                twist_deg,
-                through_all,
-            } => {
-                let parse_2d_loop = |arr: &[Value], label: &str| -> Result<Vec<[f64; 2]>, ServerError> {
-                    let mut out = Vec::with_capacity(arr.len());
-                    for (idx, item) in arr.iter().enumerate() {
-                        let pair = item.as_array().ok_or_else(|| {
-                            ServerError::InvalidArgument(format!("{label}[{idx}] must be [u, v]"))
-                        })?;
-                        if pair.len() != 2 {
-                            return Err(ServerError::InvalidArgument(format!(
-                                "{label}[{idx}] must have 2 coordinates [u, v]"
-                            )));
-                        }
-                        let u = pair[0].as_f64().filter(|x| x.is_finite()).ok_or_else(|| {
-                            ServerError::InvalidArgument(format!("{label}[{idx}][0] must be a finite number"))
-                        })?;
-                        let v = pair[1].as_f64().filter(|x| x.is_finite()).ok_or_else(|| {
-                            ServerError::InvalidArgument(format!("{label}[{idx}][1] must be a finite number"))
-                        })?;
-                        out.push([u * k_to_m, v * k_to_m]);
-                    }
-                    Ok(out)
-                };
-                let new_profile = if let Some(v) = params.get("profile").filter(|v| !v.is_null()) {
-                    let arr = v.as_array().ok_or_else(|| {
-                        ServerError::InvalidArgument("Invalid 'profile': must be an array of [u, v] points".to_string())
-                    })?;
-                    parse_2d_loop(arr, "profile")?
-                } else {
-                    profile.clone()
-                };
-                let new_segments = if let Some(v) = params.get("segments").filter(|v| !v.is_null()) {
-                    super::modeling::parse_sketch_segments_value(v, "segments", k_to_m)?
-                } else {
-                    segments.clone()
-                };
-                let new_holes = if let Some(v) = params.get("holes").filter(|v| !v.is_null()) {
-                    let arr = v.as_array().ok_or_else(|| {
-                        ServerError::InvalidArgument("Invalid 'holes': must be an array of 2D loops".to_string())
-                    })?;
-                    let mut out_holes = Vec::with_capacity(arr.len());
-                    for (h_idx, h_val) in arr.iter().enumerate() {
-                        let loop_arr = h_val.as_array().ok_or_else(|| {
-                            ServerError::InvalidArgument(format!("Invalid 'holes[{h_idx}]': must be an array of [u, v] points"))
-                        })?;
-                        out_holes.push(parse_2d_loop(loop_arr, &format!("holes[{h_idx}]"))?);
-                    }
-                    out_holes
-                } else {
-                    holes.clone()
-                };
-                let new_hole_segments = if let Some(v) = params.get("hole_segments").filter(|v| !v.is_null()) {
-                    let arr = v.as_array().ok_or_else(|| {
-                        ServerError::InvalidArgument("Invalid 'hole_segments': must be an array of segment arrays".to_string())
-                    })?;
-                    let mut out_hs = Vec::with_capacity(arr.len());
-                    for (h_idx, h_val) in arr.iter().enumerate() {
-                        out_hs.push(super::modeling::parse_sketch_segments_value(
-                            h_val,
-                            &format!("hole_segments[{h_idx}]"),
-                            k_to_m,
-                        )?);
-                    }
-                    out_hs
-                } else {
-                    hole_segments.clone()
-                };
-                let new_depth = parse_opt_f64_strict(params, "depth")?
-                    .map(|d| d * k_to_m)
-                    .unwrap_or(*depth);
-                let new_plane = match params.get("plane").filter(|v| !v.is_null()) {
-                    Some(v) => super::modeling::parse_sketch_plane_value(v, k_to_m)?,
-                    None => plane.clone(),
-                };
-                let new_fillet = parse_opt_nonneg_f64_strict(params, "corner_fillet_radius")?
-                    .map(|r| r * k_to_m)
-                    .unwrap_or(*corner_fillet_radius);
-                let new_vertex_fillets = if let Some(v) = params.get("vertex_fillets").filter(|v| !v.is_null()) {
-                    super::modeling::parse_vertex_fillets_value(v, k_to_m)?
-                } else {
-                    vertex_fillets.clone()
-                };
-                let new_centered = parse_opt_bool_strict(params, "centered")?.unwrap_or(*centered);
-                let new_pos = parse_opt_vec3_strict(params, "position")?
-                    .map(|p| scale_vec3(p, k_to_m))
-                    .or(*position);
-                let new_rot = parse_opt_vec3_strict(params, "rotation_deg")?.or(*rotation_deg);
-                let new_op = match parse_opt_str_strict(params, "operation")? {
-                    Some(op_str) => mcp_cad_core::SketchBooleanOp::from_str_ignore_case(op_str)
-                        .map_err(ServerError::Cad)?,
-                    None => *operation,
-                };
-                let new_draft = parse_opt_f64_strict(params, "draft_angle_deg")?.unwrap_or(*draft_angle_deg);
-                let new_twist = parse_opt_f64_strict(params, "twist_deg")?.unwrap_or(*twist_deg);
-                let new_through_all = parse_opt_bool_strict(params, "through_all")?.unwrap_or(*through_all);
-                extra_dims_m.push(new_depth);
-                FeatureOp::ExtrudeSketch {
-                    profile: new_profile,
-                    segments: new_segments,
-                    holes: new_holes,
-                    hole_segments: new_hole_segments,
-                    depth: new_depth,
-                    plane: new_plane,
-                    corner_fillet_radius: new_fillet,
-                    vertex_fillets: new_vertex_fillets,
-                    centered: new_centered,
-                    position: new_pos,
-                    rotation_deg: new_rot,
-                    operation: new_op,
-                    draft_angle_deg: new_draft,
-                    twist_deg: new_twist,
-                    through_all: new_through_all,
-                }
-            }
-            FeatureOp::LinearPattern {
-                direction,
-                count,
-                spacing,
-                direction_2,
-                count_2,
-                spacing_2,
-                feature_id,
-            } => {
-                let new_dir = parse_opt_vec3_strict(params, "direction")?.unwrap_or(*direction);
-                let new_count = parse_opt_u64_strict(params, "count")?
-                    .map(|c| c as usize)
-                    .unwrap_or(*count);
-                let new_spacing = parse_opt_f64_strict(params, "spacing")?
-                    .map(|s| s * k_to_m)
-                    .unwrap_or(*spacing);
-                let new_dir2 = parse_opt_vec3_strict(params, "direction_2")?.or(*direction_2);
-                let new_count2 = parse_opt_u64_strict(params, "count_2")?
-                    .map(|c| c as usize)
-                    .or(*count_2);
-                let new_spacing2 = parse_opt_f64_strict(params, "spacing_2")?
-                    .map(|s| s * k_to_m)
-                    .or(*spacing_2);
-                FeatureOp::LinearPattern {
-                    direction: new_dir,
-                    count: new_count,
-                    spacing: new_spacing,
-                    direction_2: new_dir2,
-                    count_2: new_count2,
-                    spacing_2: new_spacing2,
-                    feature_id: *feature_id,
-                }
-            }
-            FeatureOp::CircularPattern {
-                axis_origin,
-                axis_direction,
-                count,
-                total_angle_deg,
-                feature_id,
-            } => {
-                let new_origin = parse_opt_vec3_strict(params, "axis_origin")?
-                    .map(|p| scale_vec3(p, k_to_m))
-                    .unwrap_or(*axis_origin);
-                let new_dir = parse_opt_vec3_strict(params, "axis_direction")?.unwrap_or(*axis_direction);
-                let new_count = parse_opt_u64_strict(params, "count")?
-                    .map(|c| c as usize)
-                    .unwrap_or(*count);
-                let new_angle = parse_opt_f64_strict(params, "total_angle_deg")?.unwrap_or(*total_angle_deg);
-                FeatureOp::CircularPattern {
-                    axis_origin: new_origin,
-                    axis_direction: new_dir,
-                    count: new_count,
-                    total_angle_deg: new_angle,
-                    feature_id: *feature_id,
-                }
-            }
-            FeatureOp::Mirror {
-                plane_origin,
-                plane_normal,
-                keep_original,
-            } => {
-                let new_origin = parse_opt_vec3_strict(params, "plane_origin")?
-                    .map(|p| scale_vec3(p, k_to_m))
-                    .unwrap_or(*plane_origin);
-                let new_normal = parse_opt_vec3_strict(params, "plane_normal")?.unwrap_or(*plane_normal);
-                let new_keep = parse_opt_bool_strict(params, "keep_original")?.unwrap_or(*keep_original);
-                FeatureOp::Mirror {
-                    plane_origin: new_origin,
-                    plane_normal: new_normal,
-                    keep_original: new_keep,
-                }
-            }
-            FeatureOp::FilletEdges {
-                face_a,
-                face_b,
-                radius,
-                radius_end,
-                radius_points,
-                segments,
-            } => {
-                let new_radius = parse_opt_f64_strict(params, "radius")?
-                    .or(parse_opt_f64_strict(params, "radius_start")?)
-                    .map(|r| r * k_to_m)
-                    .unwrap_or(*radius);
-                if new_radius <= 0.0 {
-                    return Err(ServerError::InvalidArgument(
-                        "Argument 'radius' must be finite and > 0".to_string(),
-                    ));
-                }
-                let new_radius_end = match params.get("radius_end") {
-                    Some(v) if v.is_null() => None,
-                    Some(_) => parse_opt_f64_strict(params, "radius_end")?.map(|r| r * k_to_m),
-                    None => *radius_end,
-                };
-                let new_segments = match parse_opt_u64_strict(params, "segments")? {
-                    Some(s) if s < 2 => {
-                        return Err(ServerError::InvalidArgument(format!(
-                            "Argument 'segments' must be >= 2, got {s}"
-                        )));
-                    }
-                    Some(s) => s as usize,
-                    None => *segments,
-                };
-                let new_face_a = match params.get("face_a") {
-                    Some(v) if v.is_null() => None,
-                    Some(_) => parse_opt_str_strict(params, "face_a")?.map(|s| s.trim().to_string()),
-                    None => face_a.clone(),
-                };
-                let new_face_b = match params.get("face_b") {
-                    Some(v) if v.is_null() => None,
-                    Some(_) => parse_opt_str_strict(params, "face_b")?.map(|s| s.trim().to_string()),
-                    None => face_b.clone(),
-                };
-                extra_dims_m.push(new_radius);
-                FeatureOp::FilletEdges {
-                    face_a: new_face_a,
-                    face_b: new_face_b,
-                    radius: new_radius,
-                    radius_end: new_radius_end,
-                    radius_points: radius_points.clone(),
-                    segments: new_segments,
-                }
-            }
-            FeatureOp::ChamferEdges {
-                face_a,
-                face_b,
-                distance,
-            } => {
-                let new_distance = parse_opt_f64_strict(params, "distance")?
-                    .map(|d| d * k_to_m)
-                    .unwrap_or(*distance);
-                if new_distance <= 0.0 {
-                    return Err(ServerError::InvalidArgument(
-                        "Argument 'distance' must be finite and > 0".to_string(),
-                    ));
-                }
-                let new_face_a = match params.get("face_a") {
-                    Some(v) if v.is_null() => None,
-                    Some(_) => parse_opt_str_strict(params, "face_a")?.map(|s| s.trim().to_string()),
-                    None => face_a.clone(),
-                };
-                let new_face_b = match params.get("face_b") {
-                    Some(v) if v.is_null() => None,
-                    Some(_) => parse_opt_str_strict(params, "face_b")?.map(|s| s.trim().to_string()),
-                    None => face_b.clone(),
-                };
-                extra_dims_m.push(new_distance);
-                FeatureOp::ChamferEdges {
-                    face_a: new_face_a,
-                    face_b: new_face_b,
-                    distance: new_distance,
-                }
-            }
-            FeatureOp::ShellPart {
-                open_faces,
-                wall_thickness,
-            } => {
-                let new_wall = parse_opt_f64_strict(params, "wall_thickness")?
-                    .map(|t| t * k_to_m)
-                    .unwrap_or(*wall_thickness);
-                if new_wall <= 0.0 {
-                    return Err(ServerError::InvalidArgument(
-                        "Argument 'wall_thickness' must be finite and > 0".to_string(),
-                    ));
-                }
-                let new_open_faces = if let Some(v) = params.get("open_faces") {
-                    if v.is_null() {
-                        Vec::new()
-                    } else {
-                        let arr = v.as_array().ok_or_else(|| {
-                            ServerError::InvalidArgument(
-                                "Invalid 'open_faces': must be an array of face name strings"
-                                    .to_string(),
-                            )
-                        })?;
-                        let mut out = Vec::with_capacity(arr.len());
-                        for (idx, item) in arr.iter().enumerate() {
-                            let s = item.as_str().map(str::trim).filter(|s| !s.is_empty()).ok_or_else(|| {
-                                ServerError::InvalidArgument(format!(
-                                    "Invalid 'open_faces[{idx}]': must be a non-empty string"
-                                ))
-                            })?;
-                            out.push(s.to_string());
-                        }
-                        out
-                    }
-                } else {
-                    open_faces.clone()
-                };
-                extra_dims_m.push(new_wall);
-                FeatureOp::ShellPart {
-                    open_faces: new_open_faces,
-                    wall_thickness: new_wall,
-                }
-            }
-            FeatureOp::DraftFaces {
-                face_selectors,
-                angle_deg,
-                neutral_origin,
-                pull_direction,
-            } => {
-                let new_angle = parse_opt_f64_strict(params, "angle_deg")?.unwrap_or(*angle_deg);
-                FeatureOp::DraftFaces {
-                    face_selectors: face_selectors.clone(),
-                    angle_deg: new_angle,
-                    neutral_origin: *neutral_origin,
-                    pull_direction: *pull_direction,
-                }
-            }
-            FeatureOp::AddRib {
-                path_2d,
-                plane,
-                thickness,
-                depth,
-                draft_angle_deg,
-                centered,
-            } => {
-                let new_t = parse_opt_f64_strict(params, "thickness")?
-                    .map(|v| v * k_to_m)
-                    .unwrap_or(*thickness);
-                let new_d = parse_opt_f64_strict(params, "depth")?
-                    .map(|v| v * k_to_m)
-                    .unwrap_or(*depth);
-                let new_draft =
-                    parse_opt_f64_strict(params, "draft_angle_deg")?.unwrap_or(*draft_angle_deg);
-                extra_dims_m.push(new_t);
-                extra_dims_m.push(new_d);
-                FeatureOp::AddRib {
-                    path_2d: path_2d.clone(),
-                    plane: plane.clone(),
-                    thickness: new_t,
-                    depth: new_d,
-                    draft_angle_deg: new_draft,
-                    centered: *centered,
-                }
-            }
-            FeatureOp::SplitBody {
-                plane_origin,
-                plane_normal,
-                keep,
-            } => FeatureOp::SplitBody {
-                plane_origin: parse_opt_vec3_strict(params, "plane_origin")?
-                    .map(|p| scale_vec3(p, k_to_m))
-                    .unwrap_or(*plane_origin),
-                plane_normal: parse_opt_vec3_strict(params, "plane_normal")?.unwrap_or(*plane_normal),
-                keep: *keep,
-            },
-            FeatureOp::Loft { .. }
-            | FeatureOp::Sweep { .. }
-            | FeatureOp::ThickenSurface { .. } => {
-                return Err(ServerError::InvalidArgument(
-                    "In-place modify_feature is not yet supported for Loft/Sweep/ThickenSurface; remove and re-add the feature node instead.".to_string(),
-                ));
-            }
-        };
+        let updated_op = build_updated_op(
+            &current_node.op,
+            params,
+            &part.mesh,
+            k_to_m,
+            &mut extra_dims_m,
+            &mut wheel_rim_diameter_m,
+        )?;
 
         let prev_dag = part.dag.clone();
         let prev_mesh = part.mesh.clone();
@@ -3849,17 +4491,24 @@ pub fn modify_feature(args: &Value, state: &mut EngineState) -> Result<Value, Se
         // Also check if any node in the updated DAG is an AddWheelRim (so even if a non-wheel-rim node
         // on a wheel-rim part wasn't the target, or if AddWheelRim was modified without changing rim_diameter,
         // wheel_rim_diameter_m is populated when modifying AddWheelRim).
+        let prev_volume_m3 = prev_mesh.signed_volume();
+        let prev_aabb = prev_mesh.bounding_box();
         let aabb = part.bounding_box();
         let volume_m3 = part.volume();
         let mesh_clone = part.mesh.clone();
-        (aabb, volume_m3, mesh_clone, part.revision)
+        (aabb, volume_m3, prev_aabb, prev_volume_m3, mesh_clone, part.revision)
     };
 
-    let warnings = if let Some(part) = state.parts.get(part_id) {
+    let mut warnings = if let Some(part) = state.parts.get(part_id) {
         state.check_scale_sanity(part, &extra_dims_m, wheel_rim_diameter_m, unit)
     } else {
         Vec::new()
     };
+    if !params_empty && (volume_m3 - prev_volume_m3).abs() <= 1e-12 && aabb == prev_aabb {
+        warnings.push(
+            "Feature modification succeeded, but part volume and bounding box did not change (e.g. cut/hole may miss the solid or already span through it)".to_string(),
+        );
+    }
 
     state.send_gui_mesh(&mesh_clone);
 
@@ -5395,9 +6044,27 @@ pub fn validate_mesh_tool(args: &Value, state: &mut EngineState) -> Result<Value
     let unit = state.resolve_length_unit(args)?;
     let k_from_m = unit.from_meters_factor();
 
-    let report = mcp_cad_core::diagnostics::validate_mesh_options(&part.mesh, expected_genus, strict_slivers);
+    let mut report =
+        mcp_cad_core::diagnostics::validate_mesh_options(&part.mesh, expected_genus, strict_slivers);
     let vol_m3 = report.geometry.signed_volume;
     let area_m2 = part.surface_area();
+    if (k_from_m - 1.0).abs() > 1e-12 {
+        let k_vol = k_from_m.powi(3);
+        for comp in &mut report.components {
+            comp.min = scale_vec3(comp.min, k_from_m);
+            comp.max = scale_vec3(comp.max, k_from_m);
+            comp.signed_volume *= k_vol;
+        }
+        if let Some(ref mut details) = report.self_intersection_details {
+            details.overall_min = scale_vec3(details.overall_min, k_from_m);
+            details.overall_max = scale_vec3(details.overall_max, k_from_m);
+            for s in &mut details.samples {
+                s.min = scale_vec3(s.min, k_from_m);
+                s.max = scale_vec3(s.max, k_from_m);
+                s.center = scale_vec3(s.center, k_from_m);
+            }
+        }
+    }
     let mut val = serde_json::to_value(&report).map_err(ServerError::Json)?;
     if let Some(obj) = val.as_object_mut() {
         obj.insert("part_id".to_string(), json!(part.id));
@@ -12003,5 +12670,251 @@ mod tests {
         assert_eq!(bad.to_error_body().code, "INVALID_ARGUMENT");
 
         let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[test]
+    fn test_stage2b_primitive_boolean_cap_style_modify_feature_and_validate_mesh_units() {
+        let mut state = EngineState::new().expect("EngineState init");
+
+        create_part(
+            &json!({ "part_id": "p_s2b", "name": "Stage2B", "material": "aluminum_6061_t6" }),
+            &mut state,
+        )
+        .unwrap();
+
+        // 1. Add base box (default operation="add")
+        let add_box = add_feature_primitive(
+            &json!({
+                "part_id": "p_s2b",
+                "primitive_type": "box",
+                "params": { "width": 40.0, "height": 40.0, "depth": 40.0 }
+            }),
+            &mut state,
+        )
+        .unwrap();
+        assert_eq!(add_box["operation"], "add");
+        let box_fid = add_box["feature_id"].as_str().unwrap().to_string();
+
+        // 2. Cut cylinder via add_feature_primitive operation="cut"
+        let cut_cyl = add_feature_primitive(
+            &json!({
+                "part_id": "p_s2b",
+                "primitive_type": "cylinder",
+                "params": { "radius": 10.0, "height": 50.0, "operation": "cut" }
+            }),
+            &mut state,
+        )
+        .unwrap();
+        assert_eq!(cut_cyl["operation"], "cut");
+        let cyl_fid = Uuid::parse_str(cut_cyl["feature_id"].as_str().unwrap()).unwrap();
+        assert!(matches!(
+            &state.parts["p_s2b"].dag.get_feature(cyl_fid).unwrap().op,
+            FeatureOp::PrimitiveBoolean { operation: mcp_cad_core::SketchBooleanOp::Cut, .. }
+        ));
+        assert!(cut_cyl["volume"].as_f64().unwrap() < 40.0 * 40.0 * 40.0);
+
+        // Verify scale_feature_op_from_meters preserves PrimitiveBoolean
+        let scaled_prim_bool = scale_feature_op_from_meters(
+            &state.parts["p_s2b"].dag.get_feature(cyl_fid).unwrap().op,
+            1000.0,
+        );
+        assert!(matches!(
+            scaled_prim_bool,
+            FeatureOp::PrimitiveBoolean { operation: mcp_cad_core::SketchBooleanOp::Cut, .. }
+        ));
+
+        // 3. modify_feature on PrimitiveBoolean: reject unknown key
+        let bad_key = modify_feature(
+            &json!({
+                "part_id": "p_s2b",
+                "feature_id": cyl_fid.to_string(),
+                "params": { "bogus_param": 123 }
+            }),
+            &mut state,
+        )
+        .unwrap_err();
+        assert_eq!(bad_key.to_error_body().code, "INVALID_ARGUMENT");
+        assert!(bad_key.to_string().contains("bogus_param"));
+
+        // 4. modify_feature on PrimitiveBoolean: change operation="add" unwraps to AddCylinder
+        modify_feature(
+            &json!({
+                "part_id": "p_s2b",
+                "feature_id": cyl_fid.to_string(),
+                "params": { "operation": "add", "radius": 8.0 }
+            }),
+            &mut state,
+        )
+        .unwrap();
+        assert!(matches!(
+            &state.parts["p_s2b"].dag.get_feature(cyl_fid).unwrap().op,
+            FeatureOp::AddCylinder { .. }
+        ));
+
+        // 5. modify_feature on AddBox: change operation="add" with no change -> zero-change warning
+        let same_box = modify_feature(
+            &json!({
+                "part_id": "p_s2b",
+                "feature_id": box_fid,
+                "params": { "width": 40.0 }
+            }),
+            &mut state,
+        )
+        .unwrap();
+        assert!(
+            same_box["warnings"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|w| w.as_str().unwrap_or("").contains("did not change")),
+            "Expected zero-change warning, got {:?}",
+            same_box["warnings"]
+        );
+
+        // 6. curve_tube with cap_style="flat" + modify_feature all fields & operation="cut"
+        create_part(
+            &json!({ "part_id": "p_tube", "name": "Tube", "material": "aluminum_6061_t6" }),
+            &mut state,
+        )
+        .unwrap();
+        add_feature_primitive(
+            &json!({
+                "part_id": "p_tube",
+                "primitive_type": "box",
+                "params": { "width": 80.0, "height": 80.0, "depth": 80.0 }
+            }),
+            &mut state,
+        )
+        .unwrap();
+        let bad_cap = add_feature_primitive(
+            &json!({
+                "part_id": "p_tube",
+                "primitive_type": "curve_tube",
+                "params": {
+                    "points": [[0.0, 0.0, 0.0], [10.0, 0.0, 0.0]],
+                    "radius": 2.0,
+                    "cap_style": "beveled"
+                }
+            }),
+            &mut state,
+        )
+        .unwrap_err();
+        assert_eq!(bad_cap.to_error_body().code, "INVALID_ARGUMENT");
+
+        let tube_res = add_feature_primitive(
+            &json!({
+                "part_id": "p_tube",
+                "primitive_type": "curve_tube",
+                "params": {
+                    "points": [[-20.0, 0.0, 0.0], [20.0, 0.0, 0.0]],
+                    "radius": 3.0,
+                    "cap_style": "flat"
+                }
+            }),
+            &mut state,
+        )
+        .unwrap();
+        let tube_fid = Uuid::parse_str(tube_res["feature_id"].as_str().unwrap()).unwrap();
+        assert!(matches!(
+            &state.parts["p_tube"].dag.get_feature(tube_fid).unwrap().op,
+            FeatureOp::AddCurveTube { cap_style: mcp_cad_core::CurveTubeCapStyle::Flat, .. }
+        ));
+
+        modify_feature(
+            &json!({
+                "part_id": "p_tube",
+                "feature_id": tube_fid.to_string(),
+                "params": {
+                    "points": [[-25.0, 0.0, 0.0], [0.0, 2.0, 0.0], [25.0, 0.0, 0.0]],
+                    "radii": [4.0, 5.0, 4.0],
+                    "radius": 4.0,
+                    "radius_end": 3.5,
+                    "profile_flatten": 0.9,
+                    "segments": 12,
+                    "cap_style": "hemisphere",
+                    "position": [0.0, 0.0, 0.0],
+                    "rotation_deg": [0.0, 0.0, 0.0],
+                    "operation": "cut"
+                }
+            }),
+            &mut state,
+        )
+        .unwrap();
+        match &state.parts["p_tube"].dag.get_feature(tube_fid).unwrap().op {
+            FeatureOp::PrimitiveBoolean { inner, operation } => {
+                assert_eq!(*operation, mcp_cad_core::SketchBooleanOp::Cut);
+                assert!(matches!(
+                    inner.as_ref(),
+                    FeatureOp::AddCurveTube {
+                        cap_style: mcp_cad_core::CurveTubeCapStyle::Hemisphere,
+                        segments: 12,
+                        ..
+                    }
+                ));
+            }
+            other => panic!("Expected PrimitiveBoolean wrapping AddCurveTube, got {other:?}"),
+        }
+
+        // 7. CutHole strict validation & ImportedMesh rejection in modify_feature
+        let hole_res = cut_hole(
+            &json!({
+                "part_id": "p_s2b",
+                "position": [0.0, 0.0, 20.0],
+                "normal": [0.0, 0.0, -1.0],
+                "radius": 3.0,
+                "depth": 10.0
+            }),
+            &mut state,
+        )
+        .unwrap();
+        let hole_fid = hole_res["feature_id"].as_str().unwrap().to_string();
+        let bad_hole = modify_feature(
+            &json!({
+                "part_id": "p_s2b",
+                "feature_id": hole_fid,
+                "params": { "position": [0.0, "bad", 20.0] }
+            }),
+            &mut state,
+        )
+        .unwrap_err();
+        assert_eq!(bad_hole.to_error_body().code, "INVALID_ARGUMENT");
+
+        // 8. validate_mesh_tool scales components in mm vs m
+        create_part(
+            &json!({ "part_id": "p_multi", "name": "Multi", "material": "aluminum_6061_t6" }),
+            &mut state,
+        )
+        .unwrap();
+        add_feature_primitive(
+            &json!({
+                "part_id": "p_multi",
+                "primitive_type": "box",
+                "params": { "width": 10.0, "height": 10.0, "depth": 10.0, "position": [0.0, 0.0, 0.0] }
+            }),
+            &mut state,
+        )
+        .unwrap();
+        add_feature_primitive(
+            &json!({
+                "part_id": "p_multi",
+                "primitive_type": "box",
+                "params": { "width": 10.0, "height": 10.0, "depth": 10.0, "position": [50.0, 0.0, 0.0] }
+            }),
+            &mut state,
+        )
+        .unwrap();
+        let val_mm = validate_mesh_tool(&json!({ "part_id": "p_multi" }), &mut state).unwrap();
+        let val_m = validate_mesh_tool(
+            &json!({ "part_id": "p_multi", "length_unit": "m" }),
+            &mut state,
+        )
+        .unwrap();
+        let comps_mm = val_mm["components"].as_array().unwrap();
+        let comps_m = val_m["components"].as_array().unwrap();
+        assert_eq!(comps_mm.len(), 2);
+        assert!((comps_mm[0]["signed_volume"].as_f64().unwrap() - 1000.0).abs() < 1e-2);
+        assert!((comps_m[0]["signed_volume"].as_f64().unwrap() - 1e-6).abs() < 1e-10);
+        assert!((comps_mm[1]["max"][0].as_f64().unwrap() - 55.0).abs() < 1e-3);
+        assert!((comps_m[1]["max"][0].as_f64().unwrap() - 0.055).abs() < 1e-6);
     }
 }

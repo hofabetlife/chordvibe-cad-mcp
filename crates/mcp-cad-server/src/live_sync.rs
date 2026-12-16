@@ -453,9 +453,9 @@ pub fn is_web_studio_active() -> bool {
     false
 }
 
-/// Converts a single Rust `FeatureNode` into a lightweight `LiveDagNode` for Web Studio.
-fn serialize_live_dag_node(node: &FeatureNode) -> LiveDagNode {
-    let (op_type, params) = match &node.op {
+/// Extracts the live-sync operation type string and summary parameter JSON from a `FeatureOp`.
+fn feature_op_kind_and_params(op: &FeatureOp) -> (&'static str, Value) {
+    match op {
         FeatureOp::AddBox {
             width,
             height,
@@ -737,6 +737,7 @@ fn serialize_live_dag_node(node: &FeatureNode) -> LiveDagNode {
             radius_end,
             profile_flatten,
             segments,
+            cap_style,
             position,
             rotation_deg,
             ..
@@ -748,6 +749,7 @@ fn serialize_live_dag_node(node: &FeatureNode) -> LiveDagNode {
                 "radius_end": radius_end,
                 "profile_flatten": profile_flatten,
                 "segments": segments,
+                "cap_style": cap_style,
                 "position": position,
                 "rotation_deg": rotation_deg,
             }),
@@ -1044,8 +1046,19 @@ fn serialize_live_dag_node(node: &FeatureNode) -> LiveDagNode {
                 "keep": keep,
             }),
         ),
-    };
+        FeatureOp::PrimitiveBoolean { inner, operation } => {
+            let (inner_kind, mut inner_params) = feature_op_kind_and_params(inner);
+            if let Some(obj) = inner_params.as_object_mut() {
+                obj.insert("operation".into(), json!(operation.as_str()));
+            }
+            (inner_kind, inner_params)
+        }
+    }
+}
 
+/// Converts a single Rust `FeatureNode` into a lightweight `LiveDagNode` for Web Studio.
+fn serialize_live_dag_node(node: &FeatureNode) -> LiveDagNode {
+    let (op_type, params) = feature_op_kind_and_params(&node.op);
     LiveDagNode {
         id: node.id.to_string(),
         name: node.name.clone(),
@@ -2221,5 +2234,44 @@ mod tests {
         assert!(fea_json["indices"].as_array().unwrap().len() >= 12);
 
         let _ = std::fs::remove_dir_all(&temp_root);
+    }
+
+    #[test]
+    fn test_serialize_live_dag_node_curve_tube_cap_style_and_primitive_boolean() {
+        let tube_node = FeatureNode::new(
+            "Flat Tube",
+            FeatureOp::AddCurveTube {
+                points: vec![[0.0, 0.0, 0.0], [0.0, 0.0, 0.05]],
+                radii: vec![],
+                radius: 0.005,
+                radius_end: None,
+                profile_flatten: 1.0,
+                segments: 16,
+                cap_style: mcp_cad_core::CurveTubeCapStyle::Flat,
+                position: None,
+                rotation_deg: None,
+            },
+        );
+        let tube_live = serialize_live_dag_node(&tube_node);
+        assert_eq!(tube_live.op_type, "curve_tube");
+        assert_eq!(tube_live.params["cap_style"], "flat");
+
+        let bool_node = FeatureNode::new(
+            "Box Cut",
+            FeatureOp::PrimitiveBoolean {
+                inner: Box::new(FeatureOp::AddBox {
+                    width: 0.02,
+                    height: 0.02,
+                    depth: 0.02,
+                    position: None,
+                    rotation_deg: None,
+                }),
+                operation: mcp_cad_core::SketchBooleanOp::Cut,
+            },
+        );
+        let bool_live = serialize_live_dag_node(&bool_node);
+        assert_eq!(bool_live.op_type, "box");
+        assert_eq!(bool_live.params["operation"], "cut");
+        assert_eq!(bool_live.params["width"], 0.02);
     }
 }

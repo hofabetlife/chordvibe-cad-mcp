@@ -251,17 +251,17 @@ fn compact_tool_definitions(mut tools: Vec<ToolDefinition>) -> Vec<ToolDefinitio
             .unwrap_or(&cleaned)
             .trim()
             .trim_end_matches('.');
-        let short_core = if core.len() > 28 {
+        let short_core = if core.len() > 16 {
             let cut = core
                 .char_indices()
-                .nth(25)
+                .nth(13)
                 .map(|(i, _)| i)
                 .unwrap_or(core.len());
             format!("{}...", &core[..cut])
         } else {
             core.to_string()
         };
-        format!("{short_core}. Units: mm|m. Common errors: -. Next step: -. Example: {{}}.")
+        format!("{short_core}. Units:mm.Common errors:-.Next step:-.Example:{{}}.")
     }
 
     for tool in &mut tools {
@@ -408,6 +408,44 @@ pub fn render_api_reference_markdown() -> String {
             .and_then(|v| v.as_array())
             .map(|arr| arr.iter().filter_map(|v| v.as_str()).collect())
             .unwrap_or_default();
+        fn format_prop_desc(prop: &Value) -> String {
+            let mut desc = prop
+                .get("description")
+                .and_then(|d| d.as_str())
+                .unwrap_or("")
+                .replace('|', "\\|")
+                .replace('\n', " ");
+            if let Some(enum_vals) = prop.get("enum").and_then(|e| e.as_array()) {
+                let choices: Vec<&str> = enum_vals.iter().filter_map(|x| x.as_str()).collect();
+                if !choices.is_empty() {
+                    let enum_note = format!("(enum: {})", choices.join(", "));
+                    if desc.is_empty() {
+                        desc = enum_note;
+                    } else {
+                        desc = format!("{desc} {enum_note}");
+                    }
+                }
+            }
+            desc
+        }
+
+        fn append_sub_props(out: &mut String, prefix: &str, container: &Value) {
+            let Some(sub_props) = container.get("properties").and_then(|sp| sp.as_object()) else {
+                return;
+            };
+            let sub_req: Vec<&str> = container
+                .get("required")
+                .and_then(|r| r.as_array())
+                .map(|arr| arr.iter().filter_map(|x| x.as_str()).collect())
+                .unwrap_or_default();
+            for (sk, sv) in sub_props {
+                let sty = sv.get("type").and_then(|t| t.as_str()).unwrap_or("any");
+                let sreq = if sub_req.contains(&sk.as_str()) { "Да" } else { "Нет" };
+                let sdesc = format_prop_desc(sv);
+                out.push_str(&format!("| `{prefix}.{sk}` | `{sty}` | {sreq} | {sdesc} |\n"));
+            }
+        }
+
         if let Some(props) = tool
             .input_schema
             .get("properties")
@@ -419,40 +457,12 @@ pub fn render_api_reference_markdown() -> String {
                     .and_then(|t| t.as_str())
                     .unwrap_or("any");
                 let req = if req_list.contains(&k.as_str()) { "Да" } else { "Нет" };
-                let pdesc = v
-                    .get("description")
-                    .and_then(|d| d.as_str())
-                    .unwrap_or("")
-                    .replace('|', "\\|")
-                    .replace('\n', " ");
+                let pdesc = format_prop_desc(v);
                 out.push_str(&format!("| `{k}` | `{ty}` | {req} | {pdesc} |\n"));
-                if let Some(sub_props) = v.get("properties").and_then(|sp| sp.as_object()) {
-                    let sub_req: Vec<&str> = v
-                        .get("required")
-                        .and_then(|r| r.as_array())
-                        .map(|arr| arr.iter().filter_map(|x| x.as_str()).collect())
-                        .unwrap_or_default();
-                    for (sk, sv) in sub_props {
-                        let sty = sv.get("type").and_then(|t| t.as_str()).unwrap_or("any");
-                        let sreq = if sub_req.contains(&sk.as_str()) { "Да" } else { "Нет" };
-                        let mut sdesc = sv
-                            .get("description")
-                            .and_then(|d| d.as_str())
-                            .unwrap_or("")
-                            .replace('|', "\\|")
-                            .replace('\n', " ");
-                        if let Some(enum_vals) = sv.get("enum").and_then(|e| e.as_array()) {
-                            let choices: Vec<&str> = enum_vals.iter().filter_map(|x| x.as_str()).collect();
-                            if !choices.is_empty() {
-                                let enum_note = format!("enum: {}", choices.join(", "));
-                                if sdesc.is_empty() {
-                                    sdesc = enum_note;
-                                } else {
-                                    sdesc = format!("{sdesc} ({enum_note})");
-                                }
-                            }
-                        }
-                        out.push_str(&format!("| `{k}.{sk}` | `{sty}` | {sreq} | {sdesc} |\n"));
+                append_sub_props(&mut out, k, v);
+                if ty == "array" {
+                    if let Some(items) = v.get("items") {
+                        append_sub_props(&mut out, &format!("{k}[]"), items);
                     }
                 }
             }
@@ -535,7 +545,7 @@ fn build_all_tools() -> Vec<ToolDefinition> {
         // 4. add_feature_primitive
         ToolDefinition {
             name: "add_feature_primitive".to_string(),
-            description: "Appends a 3D solid primitive (box, cylinder, sphere, cone, polygon_prism, spur_gear, revolve, wheel_rim, or helix / coil_spring) into the parametric history DAG of a part. Coordinate conventions: all primitives are centered along Z in [-height/2, +height/2] with origin [0,0,0] (box: X in [-width/2, +width/2], Y in [-height/2, +height/2], Z in [-depth/2, +depth/2]; cone: base radius_bottom at Z=-height/2, apex radius_top at Z=+height/2; helix: circular wire swept along Z in [-height/2, +height/2] with named faces cap_bottom, cap_top, side). FeatureTree DAG semantics: subsequent add_feature_primitive calls on the same part_id AUTOMATICALLY perform csg_union with the existing solid body (they do not overwrite the part). Units: all linear dimensions, radii, module, pitch, and positions [x, y, z] are in active length_unit ('mm' by default, or 'm'); angles are in degrees (deg). Example: {\"part_id\": \"spring_1\", \"primitive_type\": \"helix\", \"params\": {\"helix_radius\": 17.5, \"wire_radius\": 2.5, \"pitch\": 12.0, \"turns\": 5}}. Common errors: PART_NOT_FOUND, INVALID_ARGUMENT (non-positive dimensions, wire_radius >= helix_radius, pitch <= 2*wire_radius, or invalid primitive_type), CAD_EVALUATION_ERROR. Next step: call 'cut_hole' to add bores, 'validate_mesh' to verify topology, or 'query_part_geometry' to inspect named faces.".to_string(),
+            description: "Appends a 3D solid primitive (box, cylinder, sphere, cone, polygon_prism, spur_gear, revolve, wheel_rim, helix / coil_spring, sculpt_clay_sphere, sculpt_bust_blank, or curve_tube / hair_strand) into the parametric history DAG of a part. Coordinate conventions: all primitives are centered along Z in [-height/2, +height/2] with origin [0,0,0] (box: X in [-width/2, +width/2], Y in [-height/2, +height/2], Z in [-depth/2, +depth/2]; cone: base radius_bottom at Z=-height/2, apex radius_top at Z=+height/2; helix: circular wire swept along Z in [-height/2, +height/2] with named faces cap_bottom, cap_top, side). FeatureTree DAG semantics: subsequent add_feature_primitive calls on the same part_id AUTOMATICALLY perform csg_union with the existing solid body by default (operation='add'), or boolean subtraction ('cut') / intersection ('intersect') for all primitives; curve_tube also supports cap_style ('hemisphere' or 'flat'). Units: all linear dimensions, radii, module, pitch, and positions [x, y, z] are in active length_unit ('mm' by default, or 'm'); angles are in degrees (deg). Example: {\"part_id\": \"spring_1\", \"primitive_type\": \"helix\", \"params\": {\"helix_radius\": 17.5, \"wire_radius\": 2.5, \"pitch\": 12.0, \"turns\": 5}}. Common errors: PART_NOT_FOUND, INVALID_ARGUMENT (non-positive dimensions, wire_radius >= helix_radius, pitch <= 2*wire_radius, or invalid primitive_type), CAD_EVALUATION_ERROR. Next step: call 'cut_hole' to add bores, 'validate_mesh' to verify topology, or 'query_part_geometry' to inspect named faces.".to_string(),
             input_schema: json!({
                 "type": "object",
                 "properties": {
@@ -590,7 +600,8 @@ fn build_all_tools() -> Vec<ToolDefinition> {
                             },
                             "inner_radius": { "type": "number", "description": "Optional inner bore radius for revolve when profile specifies a 2-point outer generating line [[r0, z0], [r1, z1]] in active length_unit (mm by default, or m)" },
                             "angle_deg": { "type": "number", "description": "Revolution sweep angle in degrees (deg, default 360.0)" },
-                            "operation": { "type": "string", "enum": ["add", "cut", "intersect"], "description": "Boolean op for revolve ('add'|'cut'|'intersect', default 'add')" },
+                            "operation": { "type": "string", "enum": ["add", "cut", "intersect"], "description": "Boolean op ('add'|'cut'|'intersect', default 'add') supported for all primitives" },
+                            "cap_style": { "type": "string", "enum": ["hemisphere", "flat"], "description": "End-cap style for curve_tube ('hemisphere' default or 'flat')" },
                             "rim_diameter": { "type": "number", "description": "Nominal wheel rim bead seat diameter in active length_unit (mm by default, e.g. 457.2 for 18-inch rim, or m)" },
                             "rim_width": { "type": "number", "description": "Wheel rim width in active length_unit (mm by default, e.g. 203.2 for 8-inch rim, or m)" },
                             "flange_diameter": { "type": "number", "description": "Optional outer rim flange diameter in active length_unit (mm by default, or m)" },
@@ -3056,16 +3067,57 @@ fn build_all_tools() -> Vec<ToolDefinition> {
                 "type": "object",
                 "properties": {
                     "part_id": { "type": "string" },
-                    "sections": { "type": "array", "items": { "type": "object" }, "minItems": 2 },
+                    "sections": {
+                        "type": "array",
+                        "minItems": 2,
+                        "items": {
+                            "type": "object",
+                            "properties": {
+                                "profile": {
+                                    "type": "array",
+                                    "items": { "type": "array", "items": { "type": "number" }, "minItems": 2, "maxItems": 2 },
+                                    "description": "2D boundary points [[u,v],...] in mm|m"
+                                },
+                                "segments": {
+                                    "type": "array",
+                                    "items": { "type": "object" },
+                                    "description": "2D curve segments (line|arc|circle|bezier|naca) in mm|m"
+                                },
+                                "holes": {
+                                    "type": "array",
+                                    "description": "Inner hole loops [[[u,v],...]] in mm|m"
+                                },
+                                "hole_segments": {
+                                    "type": "array",
+                                    "description": "Inner hole curve segment loops in mm|m"
+                                },
+                                "plane": {
+                                    "description": "Section plane: 'xy'|'xz'|'yz' or {base|datum|face, offset}|{origin, normal, u_axis} in mm|m"
+                                },
+                                "z_offset": { "type": "number", "description": "Z offset on XY plane in mm|m" },
+                                "offset": { "type": "number", "description": "Plane offset in mm|m" },
+                                "origin": { "type": "array", "items": { "type": "number" }, "minItems": 3, "maxItems": 3, "description": "Custom plane origin [x,y,z] in mm|m" },
+                                "normal": { "type": "array", "items": { "type": "number" }, "minItems": 3, "maxItems": 3, "description": "Custom plane normal [nx,ny,nz] (dimensionless)" },
+                                "u_axis": { "type": "array", "items": { "type": "number" }, "minItems": 3, "maxItems": 3, "description": "Custom plane U axis [ux,uy,uz] (dimensionless)" },
+                                "position": { "type": "array", "items": { "type": "number" }, "minItems": 3, "maxItems": 3, "description": "Section center offset [x,y,z] in mm|m" },
+                                "corner_fillet_radius": { "type": "number", "minimum": 0.0, "description": "Uniform corner fillet radius in mm|m" },
+                                "vertex_fillets": { "type": "array", "items": { "type": "object" }, "description": "Per-vertex fillets [{vertex_index, radius}] in mm|m" },
+                                "twist_deg": { "type": "number", "description": "In-plane rotation in deg" },
+                                "scale": { "type": "number", "description": "In-plane uniform scale factor (dimensionless)" },
+                                "pivot": { "type": "array", "items": { "type": "number" }, "minItems": 2, "maxItems": 2, "description": "2D pivot [u,v] in mm|m" }
+                            }
+                        }
+                    },
                     "guide_curves": { "type": "array", "items": { "type": "array" } },
                     "interpolation": { "type": "string", "enum": ["linear", "smooth_spline"] },
                     "seam_alignment": { "type": "string", "enum": ["auto_min_twist", "fixed_index"] },
-                    "wall_thickness": { "type": "number", "minimum": 0.0 },
-                    "u_samples": { "type": "integer", "minimum": 8 },
-                    "v_substeps": { "type": "integer", "minimum": 1 },
+                    "wall_thickness": { "type": "number", "minimum": 0.0, "description": "Hollow wall thickness in mm|m" },
+                    "u_samples": { "type": "integer", "minimum": 8, "description": "Circumferential samples (dimensionless)" },
+                    "v_substeps": { "type": "integer", "minimum": 1, "description": "Longitudinal subdivisions (dimensionless)" },
+                    "closed_caps": { "type": "boolean", "description": "Keep sharp boundary caps (default true)" },
                     "operation": { "type": "string", "enum": ["add", "cut", "intersect"] },
-                    "position": { "type": "array", "items": { "type": "number" }, "minItems": 3, "maxItems": 3 },
-                    "rotation_deg": { "type": "array", "items": { "type": "number" }, "minItems": 3, "maxItems": 3 },
+                    "position": { "type": "array", "items": { "type": "number" }, "minItems": 3, "maxItems": 3, "description": "Position [x,y,z] in mm|m" },
+                    "rotation_deg": { "type": "array", "items": { "type": "number" }, "minItems": 3, "maxItems": 3, "description": "Rotation [rx,ry,rz] in deg" },
                     "length_unit": { "type": "string", "enum": ["mm", "m"] }
                 },
                 "required": ["part_id", "sections"]
@@ -3079,20 +3131,45 @@ fn build_all_tools() -> Vec<ToolDefinition> {
                 "type": "object",
                 "properties": {
                     "part_id": { "type": "string" },
-                    "profile": { "type": "array" },
+                    "profile": {
+                        "type": "array",
+                        "items": { "type": "array", "items": { "type": "number" }, "minItems": 2, "maxItems": 2 },
+                        "description": "2D boundary points [[u,v],...] in mm|m"
+                    },
                     "segments": { "type": "array", "items": { "type": "object" } },
                     "holes": { "type": "array" },
                     "hole_segments": { "type": "array" },
-                    "corner_fillet_radius": { "type": "number", "minimum": 0.0 },
-                    "vertex_fillets": { "type": "array", "items": { "type": "object" } },
-                    "path": { "type": "object" },
+                    "corner_fillet_radius": { "type": "number", "minimum": 0.0, "description": "Corner fillet radius in mm|m" },
+                    "vertex_fillets": { "type": "array", "items": { "type": "object" }, "description": "Per-vertex fillets [{vertex_index, radius}] in mm|m" },
+                    "path": {
+                        "type": "object",
+                        "properties": {
+                            "kind": { "type": "string", "enum": ["polyline", "spline", "helix"] },
+                            "points": {
+                                "type": "array",
+                                "items": { "type": "array", "items": { "type": "number" }, "minItems": 3, "maxItems": 3 },
+                                "description": "3D path points [[x,y,z],...] in mm|m"
+                            },
+                            "radius": { "type": "number", "description": "Helix radius in mm|m" },
+                            "pitch": { "type": "number", "description": "Helix pitch in mm|m" },
+                            "turns": { "type": "number", "description": "Helix turns (dimensionless)" },
+                            "center": { "type": "array", "items": { "type": "number" }, "minItems": 3, "maxItems": 3, "description": "Helix center [x,y,z] in mm|m" },
+                            "axis": { "type": "array", "items": { "type": "number" }, "minItems": 3, "maxItems": 3, "description": "Helix axis [ax,ay,az] (dimensionless)" },
+                            "is_right_hand": { "type": "boolean" }
+                        }
+                    },
                     "orientation": { "description": "'rmf'|'frenet'|{kind:'fixed_up',up:[x,y,z]}" },
-                    "twist_deg": { "type": "number" },
-                    "scale_end": { "type": "number", "exclusiveMinimum": 0.0 },
-                    "path_segments": { "type": "integer", "minimum": 4 },
+                    "twist_deg": { "type": "number", "description": "Total twist along sweep in deg" },
+                    "scale_end": { "type": "number", "exclusiveMinimum": 0.0, "description": "End scale factor (dimensionless)" },
+                    "scale_points": {
+                        "type": "array",
+                        "items": { "type": "array", "items": { "type": "number" }, "minItems": 2, "maxItems": 2 },
+                        "description": "Piecewise-linear [s, scale] taper pairs (dimensionless)"
+                    },
+                    "path_segments": { "type": "integer", "minimum": 4, "description": "Path sample segments (dimensionless)" },
                     "operation": { "type": "string", "enum": ["add", "cut", "intersect"] },
-                    "position": { "type": "array", "items": { "type": "number" }, "minItems": 3, "maxItems": 3 },
-                    "rotation_deg": { "type": "array", "items": { "type": "number" }, "minItems": 3, "maxItems": 3 },
+                    "position": { "type": "array", "items": { "type": "number" }, "minItems": 3, "maxItems": 3, "description": "Position [x,y,z] in mm|m" },
+                    "rotation_deg": { "type": "array", "items": { "type": "number" }, "minItems": 3, "maxItems": 3, "description": "Rotation [rx,ry,rz] in deg" },
                     "length_unit": { "type": "string", "enum": ["mm", "m"] }
                 },
                 "required": ["part_id", "path"]
@@ -3272,13 +3349,14 @@ fn build_all_tools() -> Vec<ToolDefinition> {
         // 61. export_step
         ToolDefinition {
             name: "export_step".to_string(),
-            description: "Exports analytical B-Rep CAD part(s) as ISO 10303-21 AP214 STEP in engineering millimeters. Common errors: BREP_BOOLEAN_ERROR, INVALID_ARGUMENT (filepath outside workspace sandbox or non-analytical mesh ops).".to_string(),
+            description: "Exports analytical B-Rep CAD part(s) as ISO 10303-21 AP214 STEP in engineering millimeters (or faceted planar B-Rep when allow_faceted_fallback is true). Units: mm (ISO 10303-21 AP214 STEP always exports in engineering millimeters). Example: {\"part_id\": \"housing_1\", \"filepath\": \"housing.step\", \"allow_faceted_fallback\": true}. Common errors: BREP_BOOLEAN_ERROR, INVALID_ARGUMENT (filepath outside workspace sandbox or non-analytical mesh ops without allow_faceted_fallback). Next step: inspect the exported .step file in external CAD software or use export_3mf/export_stl for mesh-only workflows.".to_string(),
             input_schema: json!({
                 "type": "object",
                 "properties": {
                     "part_id": { "type": "string" },
                     "part_ids": { "type": "array", "items": { "type": "string" } },
-                    "filepath": { "type": "string", "description": "Destination .step path within workspace sandbox (or MCP_CAD_ALLOWED_OUTPUT_DIRS)" }
+                    "filepath": { "type": "string", "description": "Destination .step path within workspace sandbox (or MCP_CAD_ALLOWED_OUTPUT_DIRS)" },
+                    "allow_faceted_fallback": { "type": "boolean", "description": "If true, falls back to faceted planar B-Rep STEP when a part contains non-analytical features (twist, loft, sweep, curve_tube, fillet, boolean mesh). Default false." }
                 },
                 "required": ["filepath"]
             }),
@@ -3699,5 +3777,130 @@ mod tests {
                 "{key} description must mention named faces: {desc}"
             );
         }
+    }
+
+    #[test]
+    fn test_stage2b_loft_sweep_and_primitive_schemas_and_api_docs() {
+        let tools = list_tools();
+
+        let prim = tools
+            .iter()
+            .find(|t| t.name == "add_feature_primitive")
+            .expect("add_feature_primitive must exist");
+        let prim_params = prim.input_schema["properties"]["params"]["properties"]
+            .as_object()
+            .expect("add_feature_primitive.params.properties");
+        assert_eq!(
+            prim_params["operation"]["enum"],
+            json!(["add", "cut", "intersect"])
+        );
+        assert_eq!(
+            prim_params["cap_style"]["enum"],
+            json!(["hemisphere", "flat"])
+        );
+
+        let loft = tools
+            .iter()
+            .find(|t| t.name == "loft_profiles")
+            .expect("loft_profiles must exist");
+        let loft_props = loft.input_schema["properties"]
+            .as_object()
+            .expect("loft_profiles.properties");
+        assert_eq!(loft_props["closed_caps"]["type"], json!("boolean"));
+        let sec_props = loft_props["sections"]["items"]["properties"]
+            .as_object()
+            .expect("loft_profiles.sections.items.properties");
+        for key in [
+            "profile",
+            "segments",
+            "holes",
+            "hole_segments",
+            "plane",
+            "z_offset",
+            "offset",
+            "origin",
+            "normal",
+            "u_axis",
+            "position",
+            "corner_fillet_radius",
+            "vertex_fillets",
+            "twist_deg",
+            "scale",
+            "pivot",
+        ] {
+            assert!(sec_props.contains_key(key), "missing sections[].{key}");
+        }
+
+        let sweep = tools
+            .iter()
+            .find(|t| t.name == "sweep_profile")
+            .expect("sweep_profile must exist");
+        let sweep_props = sweep.input_schema["properties"]
+            .as_object()
+            .expect("sweep_profile.properties");
+        assert!(sweep_props.contains_key("scale_points"));
+        assert_eq!(
+            sweep_props["scale_points"]["description"],
+            json!("dimensionless")
+        );
+        let path_props = sweep_props["path"]["properties"]
+            .as_object()
+            .expect("sweep_profile.path.properties");
+        assert_eq!(
+            path_props["kind"]["enum"],
+            json!(["polyline", "spline", "helix"])
+        );
+        for key in [
+            "kind",
+            "points",
+            "radius",
+            "pitch",
+            "turns",
+            "center",
+            "axis",
+            "is_right_hand",
+        ] {
+            assert!(path_props.contains_key(key), "missing path.{key}");
+        }
+
+        let md = render_api_reference_markdown();
+        assert!(md.contains("`sections[].profile`"));
+        assert!(md.contains("`sections[].twist_deg`"));
+        assert!(md.contains("`path.kind`"));
+        assert!(md.contains("(enum: add, cut, intersect)"));
+        assert!(md.contains("(enum: polyline, spline, helix)"));
+    }
+
+    #[test]
+    fn test_stage3b_export_step_schema_and_docs() {
+        let all = build_all_tools();
+        let raw_step = all
+            .iter()
+            .find(|t| t.name == "export_step")
+            .expect("export_step must exist");
+        for section in ["Units:", "Common errors:", "Next step:", "Example:"] {
+            assert!(
+                raw_step.description.contains(section),
+                "export_step description missing '{section}'"
+            );
+        }
+        let fallback_prop = &raw_step.input_schema["properties"]["allow_faceted_fallback"];
+        assert_eq!(fallback_prop["type"], json!("boolean"));
+        assert!(fallback_prop["description"]
+            .as_str()
+            .is_some_and(|d| d.contains("faceted planar B-Rep STEP")));
+
+        let compact = list_tools();
+        let compact_step = compact
+            .iter()
+            .find(|t| t.name == "export_step")
+            .expect("compacted export_step must exist");
+        assert_eq!(
+            compact_step.input_schema["properties"]["allow_faceted_fallback"]["type"],
+            json!("boolean")
+        );
+
+        let md = render_api_reference_markdown();
+        assert!(md.contains("`allow_faceted_fallback`"));
     }
 }

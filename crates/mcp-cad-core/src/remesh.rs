@@ -1,6 +1,8 @@
 //! Pure-Rust Surface Nets Voxel Remesher, Flat Triangle BVH, Surface Raycaster,
 //! and Catmull-Rom Curve-to-Tube / Hair Strand Mesh Generator.
 
+use serde::{Deserialize, Serialize};
+
 use crate::error::CadError;
 use crate::sculpt::recompute_welded_normals;
 use crate::topology::{BoundingBox, FaceInfo, FaceKind, TriangleMesh, Vertex};
@@ -1230,6 +1232,17 @@ fn ray_z_triangle_xy(
     Some((z, sign_dir))
 }
 
+/// End-cap geometry style for [`create_curve_tube_with_cap_style`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CurveTubeCapStyle {
+    /// Rounded dome cap protruding `0.45 * radius` past the start/end spine points (default).
+    #[default]
+    Hemisphere,
+    /// Planar flush cap exactly at the start/end spine points with outward axial normals.
+    Flat,
+}
+
 /// Generates a watertight swept tube / hair-strand mesh along a 3D Catmull-Rom spline
 /// using Bishop parallel-transport frames, per-point or tapered radii, optional ribbon
 /// flattening (`profile_flatten` in `[0.15, 2.0]`), and watertight end caps.
@@ -1242,6 +1255,31 @@ pub fn create_curve_tube(
     profile_flatten: f64,
     cross_segments: usize,
     steps_per_segment: usize,
+) -> Result<TriangleMesh, CadError> {
+    create_curve_tube_with_cap_style(
+        control_points,
+        radii,
+        default_radius_m,
+        radius_end_m,
+        profile_flatten,
+        cross_segments,
+        steps_per_segment,
+        CurveTubeCapStyle::Hemisphere,
+    )
+}
+
+/// Generates a watertight swept tube / hair-strand mesh along a 3D Catmull-Rom spline
+/// with a configurable [`CurveTubeCapStyle`].
+#[allow(clippy::too_many_arguments)]
+pub fn create_curve_tube_with_cap_style(
+    control_points: &[[f64; 3]],
+    radii: &[f64],
+    default_radius_m: f64,
+    radius_end_m: Option<f64>,
+    profile_flatten: f64,
+    cross_segments: usize,
+    steps_per_segment: usize,
+    cap_style: CurveTubeCapStyle,
 ) -> Result<TriangleMesh, CadError> {
     if control_points.len() < 2 {
         return Err(CadError::InvalidParameter(
@@ -1359,8 +1397,39 @@ pub fn create_curve_tube(
         ));
     }
 
-    // Compute tangents and Bishop parallel-transport frames
+    // Check for tight bends that would cause inner-ring self-intersection
     let k_len = spine_pts.len();
+    for i in 1..(k_len - 1) {
+        let d0 = [
+            spine_pts[i][0] - spine_pts[i - 1][0],
+            spine_pts[i][1] - spine_pts[i - 1][1],
+            spine_pts[i][2] - spine_pts[i - 1][2],
+        ];
+        let d1 = [
+            spine_pts[i + 1][0] - spine_pts[i][0],
+            spine_pts[i + 1][1] - spine_pts[i][1],
+            spine_pts[i + 1][2] - spine_pts[i][2],
+        ];
+        let l0 = len3(d0);
+        let l1 = len3(d1);
+        if l0 > 1e-12 && l1 > 1e-12 {
+            let cos_a = (dot3(d0, d1) / (l0 * l1)).clamp(-1.0, 1.0);
+            let bend_ang = cos_a.acos();
+            if bend_ang > 1e-3 {
+                let approx_r = 0.5 * l0.min(l1) / (0.5 * bend_ang).tan().max(1e-6);
+                let r_eff = spine_rad[i] * flatten.max(1.0);
+                if r_eff > approx_r * 1.05 {
+                    return Err(CadError::InvalidParameter(format!(
+                        "curve_tube bend radius ({:.3} mm) is tighter than cross-section radius ({:.3} mm) near spine station {i}, which would cause self-intersection; reduce radius or space control points further apart",
+                        approx_r * 1000.0,
+                        r_eff * 1000.0
+                    )));
+                }
+            }
+        }
+    }
+
+    // Compute tangents and Bishop parallel-transport frames
     let mut tangents = Vec::with_capacity(k_len);
     for i in 0..k_len {
         let a = if i == 0 { spine_pts[0] } else { spine_pts[i - 1] };
@@ -1442,31 +1511,39 @@ pub fn create_curve_tube(
         }
     }
 
-    // Rounded start dome cap (outward along -t0)
+    // Start cap (outward along -t0)
     let start_tip_idx = raw_positions.len();
     let r_start = spine_rad[0];
     let t_start = tangents[0];
     let c_start = spine_pts[0];
-    raw_positions.push([
-        c_start[0] - t_start[0] * r_start * 0.45,
-        c_start[1] - t_start[1] * r_start * 0.45,
-        c_start[2] - t_start[2] * r_start * 0.45,
-    ]);
+    let start_tip_pos = match cap_style {
+        CurveTubeCapStyle::Hemisphere => [
+            c_start[0] - t_start[0] * r_start * 0.45,
+            c_start[1] - t_start[1] * r_start * 0.45,
+            c_start[2] - t_start[2] * r_start * 0.45,
+        ],
+        CurveTubeCapStyle::Flat => c_start,
+    };
+    raw_positions.push(start_tip_pos);
     for i in 0..m {
         let next_i = (i + 1) % m;
         tris.push([start_tip_idx, next_i, i]);
     }
 
-    // Rounded end dome cap (outward along +t_end)
+    // End cap (outward along +t_end)
     let end_tip_idx = raw_positions.len();
     let r_end = spine_rad[k_len - 1];
     let t_end = tangents[k_len - 1];
     let c_end = spine_pts[k_len - 1];
-    raw_positions.push([
-        c_end[0] + t_end[0] * r_end * 0.45,
-        c_end[1] + t_end[1] * r_end * 0.45,
-        c_end[2] + t_end[2] * r_end * 0.45,
-    ]);
+    let end_tip_pos = match cap_style {
+        CurveTubeCapStyle::Hemisphere => [
+            c_end[0] + t_end[0] * r_end * 0.45,
+            c_end[1] + t_end[1] * r_end * 0.45,
+            c_end[2] + t_end[2] * r_end * 0.45,
+        ],
+        CurveTubeCapStyle::Flat => c_end,
+    };
+    raw_positions.push(end_tip_pos);
     let last_row = (k_len - 1) * m;
     for i in 0..m {
         let next_i = (i + 1) % m;
@@ -1684,5 +1761,75 @@ mod tests {
         assert!(rep.topology.is_watertight);
         assert_eq!(rep.topology.non_manifold_edges_count, 0);
         assert!(rep.topology.orientation_consistent);
+    }
+
+    #[test]
+    fn test_create_curve_tube_flat_cap_exact_bounds_and_valid() {
+        // Straight Z-aligned tube from z=0.0 to z=0.10, radius=0.01
+        let pts = vec![[0.0, 0.0, 0.0], [0.0, 0.0, 0.05], [0.0, 0.0, 0.10]];
+        let r = 0.01;
+        let flat_tube = create_curve_tube_with_cap_style(
+            &pts,
+            &[],
+            r,
+            None,
+            1.0,
+            16,
+            4,
+            CurveTubeCapStyle::Flat,
+        )
+        .expect("flat curve_tube must succeed");
+
+        let bbox = flat_tube.bounding_box();
+        assert!(
+            (bbox.min[2] - 0.0).abs() < 1e-12,
+            "Flat cap min Z must have zero overshoot, got {}",
+            bbox.min[2]
+        );
+        assert!(
+            (bbox.max[2] - 0.10).abs() < 1e-12,
+            "Flat cap max Z must have zero overshoot, got {}",
+            bbox.max[2]
+        );
+
+        let rep = validate_mesh(&flat_tube, Some(0));
+        assert_eq!(rep.status, "PASS", "Flat cap tube must pass validate_mesh: {:?}", rep.issues);
+        assert!(rep.topology.is_watertight);
+        assert!(rep.topology.orientation_consistent);
+        assert_eq!(rep.geometry.normals_vs_winding_mismatches, 0);
+
+        // Compare with default Hemisphere cap which protrudes 0.45 * r on each end
+        let hemi_tube = create_curve_tube(&pts, &[], r, None, 1.0, 16, 4)
+            .expect("hemisphere curve_tube must succeed");
+        let hemi_bbox = hemi_tube.bounding_box();
+        assert!((hemi_bbox.min[2] - (-0.45 * r)).abs() < 1e-12);
+        assert!((hemi_bbox.max[2] - (0.10 + 0.45 * r)).abs() < 1e-12);
+    }
+
+    #[test]
+    fn test_create_curve_tube_tight_bend_rejected() {
+        // Sharp U-turn with bend radius much smaller than tube radius (r=0.02 m)
+        let pts = vec![
+            [0.0, 0.0, 0.0],
+            [0.01, 0.0, 0.0],
+            [0.01, 0.005, 0.0],
+            [0.0, 0.005, 0.0],
+        ];
+        let err = create_curve_tube_with_cap_style(
+            &pts,
+            &[],
+            0.02,
+            None,
+            1.0,
+            12,
+            6,
+            CurveTubeCapStyle::Hemisphere,
+        )
+        .expect_err("tight bend must return InvalidParameter error");
+        let msg = format!("{err}");
+        assert!(
+            msg.contains("self-intersection") && msg.contains("bend radius"),
+            "Unexpected error message: {msg}"
+        );
     }
 }

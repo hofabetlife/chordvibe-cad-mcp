@@ -1666,20 +1666,132 @@ pub fn loft_profiles(args: &Value, state: &mut EngineState) -> Result<Value, Ser
 
     let empty = Value::Null;
     let mut sections = Vec::with_capacity(sec_arr.len());
+    const ALLOWED_LOFT_SECTION_KEYS: &[&str] = &[
+        "profile",
+        "segments",
+        "holes",
+        "hole_segments",
+        "corner_fillet_radius",
+        "fillet_radius",
+        "vertex_fillets",
+        "plane",
+        "z_offset",
+        "offset",
+        "base",
+        "datum",
+        "datum_name",
+        "face",
+        "face_selector",
+        "origin",
+        "center",
+        "normal",
+        "u_axis",
+        "position",
+        "twist_deg",
+        "scale",
+        "pivot",
+    ];
     for (idx, item) in sec_arr.iter().enumerate() {
+        let sec_obj = item.as_object().ok_or_else(|| {
+            ServerError::InvalidArgument(format!("Invalid 'sections[{idx}]': must be a JSON object"))
+        })?;
+        for key in sec_obj.keys() {
+            if !ALLOWED_LOFT_SECTION_KEYS.contains(&key.as_str()) {
+                return Err(ServerError::InvalidArgument(format!(
+                    "Unknown field '{key}' in sections[{idx}]. Supported section fields: profile/segments, holes/hole_segments, plane (or shorthand base+offset / origin+normal / z_offset / datum / face / position), scale, twist_deg, pivot, corner_fillet_radius, vertex_fillets"
+                )));
+            }
+        }
+
+        let origin_val = sec_obj
+            .get("origin")
+            .filter(|v| !v.is_null())
+            .or_else(|| sec_obj.get("center").filter(|v| !v.is_null()));
+        let normal_val = sec_obj.get("normal").filter(|v| !v.is_null());
+        if origin_val.is_some() ^ normal_val.is_some() {
+            return Err(ServerError::InvalidArgument(format!(
+                "Invalid 'sections[{idx}]': 'origin'/'center' and 'normal' must both be provided together"
+            )));
+        }
+        if sec_obj.get("u_axis").filter(|v| !v.is_null()).is_some()
+            && (sec_obj.get("plane").filter(|v| !v.is_null()).is_some() || origin_val.is_none())
+        {
+            return Err(ServerError::InvalidArgument(format!(
+                "Invalid 'sections[{idx}]': 'u_axis' can only be used with shorthand 'origin'/'center' + 'normal'"
+            )));
+        }
+        let section_pos = if let Some(pos_v) = sec_obj.get("position").filter(|v| !v.is_null()) {
+            Some(parse_3d_pt(pos_v, &format!("sections[{idx}].position"), k_to_m)?)
+        } else {
+            None
+        };
+
         let loops = parse_sketch_loops_from_obj(item, &empty, &format!("sections[{idx}]"), k_to_m)?;
-        let plane = match item.get("plane").filter(|v| !v.is_null()) {
-            Some(pv) => parse_sketch_plane_value(pv, k_to_m)?,
-            None => {
-                if let Some(z_off) = parse_opt_f64_strict(item, "z_offset")? {
-                    SketchPlane::OffsetPrincipal {
-                        base: PrincipalPlane::Xy,
-                        offset: z_off * k_to_m,
+        let plane = if let Some(pv) = sec_obj.get("plane").filter(|v| !v.is_null()) {
+            let parsed = parse_sketch_plane_value(pv, k_to_m)?;
+            match parsed {
+                SketchPlane::Xy | SketchPlane::Xz | SketchPlane::Yz => {
+                    if let Some(origin) = section_pos {
+                        let principal = match parsed {
+                            SketchPlane::Xy => PrincipalPlane::Xy,
+                            SketchPlane::Xz => PrincipalPlane::Xz,
+                            SketchPlane::Yz => PrincipalPlane::Yz,
+                            _ => unreachable!(),
+                        };
+                        let datum = DatumPlane::from_principal(principal, 0.0);
+                        SketchPlane::Custom {
+                            origin,
+                            normal: datum.normal,
+                            u_axis: Some(datum.u_axis),
+                        }
+                    } else {
+                        parsed
                     }
-                } else {
-                    SketchPlane::Xy
+                }
+                other => {
+                    if section_pos.is_some() {
+                        return Err(ServerError::InvalidArgument(format!(
+                            "Invalid 'sections[{idx}]': 'position' cannot be combined with a non-principal 'plane' that already defines origin, offset, datum, or face"
+                        )));
+                    }
+                    other
                 }
             }
+        } else if let (Some(orig_v), Some(norm_v)) = (origin_val, normal_val) {
+            let origin = parse_3d_pt(orig_v, &format!("sections[{idx}].origin"), k_to_m)?;
+            let normal = parse_3d_pt(norm_v, &format!("sections[{idx}].normal"), 1.0)?;
+            let u_axis = match sec_obj.get("u_axis").filter(|v| !v.is_null()) {
+                None => None,
+                Some(v) => Some(parse_3d_pt(v, &format!("sections[{idx}].u_axis"), 1.0)?),
+            };
+            let _ = DatumPlane::from_origin_normal(origin, normal, u_axis).map_err(ServerError::Cad)?;
+            SketchPlane::Custom {
+                origin,
+                normal,
+                u_axis,
+            }
+        } else if sec_obj.get("datum").filter(|v| !v.is_null()).is_some()
+            || sec_obj.get("datum_name").filter(|v| !v.is_null()).is_some()
+            || sec_obj.get("face").filter(|v| !v.is_null()).is_some()
+            || sec_obj.get("face_selector").filter(|v| !v.is_null()).is_some()
+            || sec_obj.get("base").filter(|v| !v.is_null()).is_some()
+        {
+            parse_sketch_plane_value(item, k_to_m)?
+        } else if let Some(offset_raw) = parse_opt_f64_strict(item, "z_offset")?
+            .or(parse_opt_f64_strict(item, "offset")?)
+        {
+            SketchPlane::OffsetPrincipal {
+                base: PrincipalPlane::Xy,
+                offset: offset_raw * k_to_m,
+            }
+        } else if let Some(origin) = section_pos {
+            SketchPlane::Custom {
+                origin,
+                normal: [0.0, 0.0, 1.0],
+                u_axis: None,
+            }
+        } else {
+            SketchPlane::Xy
         };
         let twist_deg = parse_opt_f64_strict(item, "twist_deg")?.unwrap_or(0.0);
         let scale = parse_opt_f64_strict(item, "scale")?.unwrap_or(1.0);
@@ -1809,14 +1921,22 @@ pub fn sweep_profile(args: &Value, state: &mut EngineState) -> Result<Value, Ser
         .filter(|v| !v.is_null())
         .or_else(|| args.get("path").filter(|v| !v.is_null()))
         .ok_or_else(|| ServerError::InvalidArgument("Missing required argument 'path'".into()))?;
-    let path_kind = path_val
-        .get("kind")
-        .and_then(|v| v.as_str())
+    let path_obj = path_val.as_object().ok_or_else(|| {
+        ServerError::InvalidArgument("Invalid 'path': must be a JSON object".into())
+    })?;
+    let path_kind = parse_opt_str_strict(path_val, "kind")?
         .unwrap_or("spline")
         .trim()
         .to_ascii_lowercase();
     let path = match path_kind.as_str() {
         "polyline" => {
+            for key in path_obj.keys() {
+                if key != "kind" && key != "points" {
+                    return Err(ServerError::InvalidArgument(format!(
+                        "Unknown field '{key}' in sweep 'path' for kind 'polyline'. Supported fields: kind, points"
+                    )));
+                }
+            }
             let pts_val = path_val
                 .get("points")
                 .and_then(|v| v.as_array())
@@ -1828,6 +1948,13 @@ pub fn sweep_profile(args: &Value, state: &mut EngineState) -> Result<Value, Ser
             SweepPath::Polyline { points }
         }
         "spline" => {
+            for key in path_obj.keys() {
+                if key != "kind" && key != "points" {
+                    return Err(ServerError::InvalidArgument(format!(
+                        "Unknown field '{key}' in sweep 'path' for kind 'spline'. Supported fields: kind, points"
+                    )));
+                }
+            }
             let pts_val = path_val
                 .get("points")
                 .and_then(|v| v.as_array())
@@ -1839,6 +1966,22 @@ pub fn sweep_profile(args: &Value, state: &mut EngineState) -> Result<Value, Ser
             SweepPath::Spline { points }
         }
         "helix" => {
+            const ALLOWED_HELIX_PATH_KEYS: &[&str] = &[
+                "kind",
+                "radius",
+                "pitch",
+                "turns",
+                "center",
+                "axis",
+                "is_right_hand",
+            ];
+            for key in path_obj.keys() {
+                if !ALLOWED_HELIX_PATH_KEYS.contains(&key.as_str()) {
+                    return Err(ServerError::InvalidArgument(format!(
+                        "Unknown field '{key}' in sweep 'path' for kind 'helix'. Supported fields: kind, radius, pitch, turns, center, axis, is_right_hand"
+                    )));
+                }
+            }
             let radius = parse_opt_f64_strict(path_val, "radius")?.ok_or_else(|| {
                 ServerError::InvalidArgument("Sweep helix path requires 'radius'".into())
             })? * k_to_m;
@@ -1916,12 +2059,64 @@ pub fn sweep_profile(args: &Value, state: &mut EngineState) -> Result<Value, Ser
     let scale_end = parse_opt_f64_strict(params, "scale_end")?
         .or(parse_opt_f64_strict(args, "scale_end")?)
         .unwrap_or(1.0);
-    let path_segments = params
-        .get("path_segments")
-        .or_else(|| args.get("path_segments"))
-        .and_then(|v| v.as_u64())
+    if !scale_end.is_finite() || scale_end <= 1e-6 {
+        return Err(ServerError::InvalidArgument(
+            "Invalid 'scale_end': must be finite and > 0".into(),
+        ));
+    }
+    let scale_points = if let Some(sp_val) = params
+        .get("scale_points")
+        .filter(|v| !v.is_null())
+        .or_else(|| args.get("scale_points").filter(|v| !v.is_null()))
+    {
+        let arr = sp_val.as_array().ok_or_else(|| {
+            ServerError::InvalidArgument(
+                "Invalid 'scale_points': must be an array of [s, scale] pairs".into(),
+            )
+        })?;
+        let mut parsed = Vec::with_capacity(arr.len());
+        for (idx, item) in arr.iter().enumerate() {
+            let pair = item.as_array().ok_or_else(|| {
+                ServerError::InvalidArgument(format!(
+                    "Invalid 'scale_points[{idx}]': must be a 2-element array [s, scale]"
+                ))
+            })?;
+            if pair.len() != 2 {
+                return Err(ServerError::InvalidArgument(format!(
+                    "Invalid 'scale_points[{idx}]': must contain exactly 2 elements [s, scale]"
+                )));
+            }
+            let s = pair[0]
+                .as_f64()
+                .filter(|x| x.is_finite() && (0.0..=1.0).contains(x))
+                .ok_or_else(|| {
+                    ServerError::InvalidArgument(format!(
+                        "Invalid 'scale_points[{idx}][0]': position s must be finite and in [0.0, 1.0]"
+                    ))
+                })?;
+            let sc = pair[1]
+                .as_f64()
+                .filter(|x| x.is_finite() && *x > 1e-6)
+                .ok_or_else(|| {
+                    ServerError::InvalidArgument(format!(
+                        "Invalid 'scale_points[{idx}][1]': scale must be finite and > 1e-6"
+                    ))
+                })?;
+            parsed.push([s, sc]);
+        }
+        parsed
+    } else {
+        Vec::new()
+    };
+    let path_segments = parse_opt_u64_strict(params, "path_segments")?
+        .or(parse_opt_u64_strict(args, "path_segments")?)
         .map(|n| n as usize)
         .unwrap_or(48);
+    if path_segments < 4 {
+        return Err(ServerError::InvalidArgument(
+            "Invalid 'path_segments': must be >= 4".into(),
+        ));
+    }
     let operation = match parse_opt_str_strict(params, "operation")?
         .or(parse_opt_str_strict(args, "operation")?)
     {
@@ -1935,6 +2130,7 @@ pub fn sweep_profile(args: &Value, state: &mut EngineState) -> Result<Value, Ser
         .or(parse_opt_vec3_strict(args, "rotation_deg")?);
     let feature_name = parse_opt_feature_name(params, args)?;
 
+    let scale_points_count = scale_points.len();
     let op = FeatureOp::Sweep {
         params: SweepParams {
             profile: loops.profile,
@@ -1947,6 +2143,7 @@ pub fn sweep_profile(args: &Value, state: &mut EngineState) -> Result<Value, Ser
             orientation,
             twist_deg,
             scale_end,
+            scale_points,
             path_segments,
         },
         operation,
@@ -1959,6 +2156,9 @@ pub fn sweep_profile(args: &Value, state: &mut EngineState) -> Result<Value, Ser
         obj.insert("operation".into(), json!(operation.as_str()));
         obj.insert("twist_deg".into(), json!(twist_deg));
         obj.insert("scale_end".into(), json!(scale_end));
+        if scale_points_count > 0 {
+            obj.insert("scale_points_count".into(), json!(scale_points_count));
+        }
         obj.insert("path_segments".into(), json!(path_segments));
     }
     super::requirements::attach_auto_check_if_enabled(state, Some(&part_id), &mut resp);
@@ -2544,5 +2744,176 @@ mod tests {
         let rep_s = validate_mesh(enc.mesh(), Some(0));
         assert_eq!(rep_s.status, "PASS", "issues: {:?}", rep_s.issues);
         assert!(enc.mesh().faces.iter().any(|f| f.name == "shell_inner"));
+    }
+
+    #[test]
+    fn test_loft_profiles_shorthand_planes_and_unknown_key_rejection() {
+        let mut state = test_state();
+        let rect = json!([[-10.0, -10.0], [10.0, -10.0], [10.0, 10.0], [-10.0, 10.0]]);
+
+        // 1) {origin, normal, profile} + {center, normal, profile}
+        create_part(
+            &json!({ "part_id": "loft_origin_center", "name": "LoftOriginCenter", "material": "aluminum_6061_t6" }),
+            &mut state,
+        )
+        .unwrap();
+        let res1 = loft_profiles(
+            &json!({
+                "part_id": "loft_origin_center",
+                "sections": [
+                    { "origin": [0.0, 0.0, 0.0], "normal": [0.0, 0.0, 1.0], "profile": rect },
+                    { "center": [0.0, 0.0, 25.0], "normal": [0.0, 0.0, 1.0], "profile": rect, "scale": 0.7 }
+                ]
+            }),
+            &mut state,
+        )
+        .expect("loft_profiles with origin+normal and center+normal should succeed");
+        assert_eq!(res1["sections_count"], 2);
+        let rep1 = validate_mesh(state.parts.get("loft_origin_center").unwrap().mesh(), Some(0));
+        assert_eq!(rep1.status, "PASS", "issues: {:?}", rep1.issues);
+
+        // 2) {plane: "xy", position: [0,0,20], profile} and {offset: 20, profile}
+        create_part(
+            &json!({ "part_id": "loft_plane_pos", "name": "LoftPlanePos", "material": "aluminum_6061_t6" }),
+            &mut state,
+        )
+        .unwrap();
+        let res2 = loft_profiles(
+            &json!({
+                "part_id": "loft_plane_pos",
+                "sections": [
+                    { "plane": "xy", "profile": rect },
+                    { "plane": "xy", "position": [0.0, 0.0, 20.0], "profile": rect },
+                    { "offset": 40.0, "profile": rect, "scale": 0.8 }
+                ]
+            }),
+            &mut state,
+        )
+        .expect("loft_profiles with plane+position and offset should succeed");
+        assert_eq!(res2["sections_count"], 3);
+        let part2 = state.parts.get("loft_plane_pos").unwrap();
+        let rep2 = validate_mesh(part2.mesh(), Some(0));
+        assert_eq!(rep2.status, "PASS", "issues: {:?}", rep2.issues);
+        assert!((part2.bounding_box().max[2] - 0.04).abs() < 1e-6);
+
+        // 3) Unknown section key must return INVALID_ARGUMENT
+        let err_unknown = loft_profiles(
+            &json!({
+                "part_id": "loft_plane_pos",
+                "sections": [
+                    { "profile": rect, "bogus_key": 123 },
+                    { "z_offset": 20.0, "profile": rect }
+                ]
+            }),
+            &mut state,
+        )
+        .expect_err("unknown section key must fail");
+        assert_eq!(err_unknown.to_error_body().code, "INVALID_ARGUMENT");
+
+        // 4) origin without normal / normal without origin / position with non-principal plane must fail
+        let err_no_norm = loft_profiles(
+            &json!({
+                "part_id": "loft_plane_pos",
+                "sections": [
+                    { "origin": [0.0, 0.0, 0.0], "profile": rect },
+                    { "z_offset": 20.0, "profile": rect }
+                ]
+            }),
+            &mut state,
+        )
+        .expect_err("origin without normal must fail");
+        assert_eq!(err_no_norm.to_error_body().code, "INVALID_ARGUMENT");
+
+        let err_no_orig = loft_profiles(
+            &json!({
+                "part_id": "loft_plane_pos",
+                "sections": [
+                    { "normal": [0.0, 0.0, 1.0], "profile": rect },
+                    { "z_offset": 20.0, "profile": rect }
+                ]
+            }),
+            &mut state,
+        )
+        .expect_err("normal without origin must fail");
+        assert_eq!(err_no_orig.to_error_body().code, "INVALID_ARGUMENT");
+
+        let err_pos_non_principal = loft_profiles(
+            &json!({
+                "part_id": "loft_plane_pos",
+                "sections": [
+                    { "plane": { "base": "xy", "offset": 5.0 }, "position": [0.0, 0.0, 20.0], "profile": rect },
+                    { "z_offset": 40.0, "profile": rect }
+                ]
+            }),
+            &mut state,
+        )
+        .expect_err("position with non-principal plane must fail");
+        assert_eq!(err_pos_non_principal.to_error_body().code, "INVALID_ARGUMENT");
+    }
+
+    #[test]
+    fn test_sweep_profile_variable_scale_points_d_profile() {
+        let mut state = test_state();
+        create_part(
+            &json!({ "part_id": "d_sweep", "name": "DSweep", "material": "nylon_pa12" }),
+            &mut state,
+        )
+        .unwrap();
+
+        let res = sweep_profile(
+            &json!({
+                "part_id": "d_sweep",
+                "segments": [
+                    { "type": "move_to", "to": [0.0, -8.0] },
+                    { "type": "arc", "to": [0.0, 8.0], "center": [0.0, 0.0], "ccw": true },
+                    { "type": "line", "to": [0.0, -8.0] }
+                ],
+                "path": {
+                    "kind": "spline",
+                    "points": [
+                        [0.0, 0.0, 0.0],
+                        [35.0, 15.0, 30.0],
+                        [70.0, -12.0, 65.0],
+                        [105.0, 4.0, 100.0]
+                    ]
+                },
+                "twist_deg": 20.0,
+                "scale_points": [[0.9, 0.7], [0.1, 0.6], [0.45, 1.5], [0.7, 0.9]],
+                "path_segments": 40
+            }),
+            &mut state,
+        )
+        .expect("sweep_profile with variable scale_points should succeed");
+        assert_eq!(res["scale_points_count"], 4);
+        assert_eq!(res["path_segments"], 40);
+
+        let rep = validate_mesh(state.parts.get("d_sweep").unwrap().mesh(), Some(0));
+        assert_eq!(rep.status, "PASS", "issues: {:?}", rep.issues);
+        assert_eq!(rep.topology.boundary_edges_count, 0);
+        assert_eq!(rep.topology.non_manifold_edges_count, 0);
+
+        // Strict validation checks on sweep_profile
+        let err_bad_path_key = sweep_profile(
+            &json!({
+                "part_id": "d_sweep",
+                "profile": [[-5.0, -5.0], [5.0, -5.0], [5.0, 5.0], [-5.0, 5.0]],
+                "path": { "kind": "spline", "points": [[0.0, 0.0, 0.0], [0.0, 0.0, 20.0]], "bogus": 1 }
+            }),
+            &mut state,
+        )
+        .expect_err("unknown path key must fail");
+        assert_eq!(err_bad_path_key.to_error_body().code, "INVALID_ARGUMENT");
+
+        let err_bad_sp = sweep_profile(
+            &json!({
+                "part_id": "d_sweep",
+                "profile": [[-5.0, -5.0], [5.0, -5.0], [5.0, 5.0], [-5.0, 5.0]],
+                "path": { "kind": "polyline", "points": [[0.0, 0.0, 0.0], [0.0, 0.0, 20.0]] },
+                "scale_points": [[1.2, 1.0]]
+            }),
+            &mut state,
+        )
+        .expect_err("out-of-range scale_points s must fail");
+        assert_eq!(err_bad_sp.to_error_body().code, "INVALID_ARGUMENT");
     }
 }

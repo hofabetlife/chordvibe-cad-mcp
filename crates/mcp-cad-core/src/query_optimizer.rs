@@ -273,6 +273,7 @@ fn estimate_primitive_aabb(op: &FeatureOp) -> Option<BoundingBox> {
             points,
             radius,
             position,
+            cap_style: _,
             ..
         } => {
             if points.is_empty() {
@@ -483,6 +484,7 @@ fn estimate_primitive_aabb(op: &FeatureOp) -> Option<BoundingBox> {
             }
             Some(BoundingBox { min, max })
         }
+        FeatureOp::PrimitiveBoolean { inner, .. } => estimate_primitive_aabb(inner),
         _ => None,
     }
 }
@@ -893,7 +895,12 @@ pub fn estimate_dag_cost(
                     op_desc = format!("BspUnionJoin(sculpt_blank, depth={bsp_depth})");
                 }
             }
-            FeatureOp::AddCurveTube { points, segments, .. } => {
+            FeatureOp::AddCurveTube {
+                points,
+                segments,
+                cap_style: _,
+                ..
+            } => {
                 let prim_tris = points.len().saturating_sub(1).max(1) * 8 * (*segments).clamp(6, 48) * 2;
                 if current_tris == 0 {
                     current_tris = prim_tris;
@@ -1094,6 +1101,58 @@ pub fn estimate_dag_cost(
                 node_cost_ms = 1.3 + (current_tris as f64) * 0.0015;
                 op_desc = format!("SplitBody(tris={current_tris})");
             }
+            FeatureOp::PrimitiveBoolean { inner, operation } => {
+                let (inner_cost, _) = estimate_dag_cost(
+                    &[FeatureNode::new("inner", (**inner).clone())],
+                    settings,
+                    false,
+                );
+                let tool_tris = inner_cost.estimated_triangles.max(12);
+                if current_tris == 0 && *operation == crate::sketch::SketchBooleanOp::Add {
+                    current_tris = tool_tris;
+                    node_cost_ms = inner_cost.estimated_time_ms;
+                    full_mesh_passes += 1;
+                    op_desc = format!("PrimitiveBooleanAdd(tris={tool_tris})");
+                } else {
+                    bsp_depth += 1;
+                    full_mesh_passes += 2;
+                    match operation {
+                        crate::sketch::SketchBooleanOp::Add => {
+                            node_cost_ms = 2.4
+                                + ((current_tris.max(32) * tool_tris) as f64)
+                                    * 0.00020
+                                    * (1.0 + bsp_depth as f64 * 0.3);
+                            sliver_risk += 13.0 * (1.0 + bsp_depth as f64 * 0.4);
+                            current_tris = ((current_tris + tool_tris) as f64 * 1.22) as usize;
+                            op_desc = format!(
+                                "PrimitiveBooleanAdd(tool_tris={tool_tris}, depth={bsp_depth})"
+                            );
+                        }
+                        crate::sketch::SketchBooleanOp::Cut => {
+                            node_cost_ms = 2.6
+                                + ((current_tris.max(32) * tool_tris) as f64)
+                                    * 0.00022
+                                    * (1.0 + bsp_depth as f64 * 0.35);
+                            sliver_risk += 16.0 * (1.0 + bsp_depth as f64 * 0.45);
+                            current_tris = ((current_tris + tool_tris) as f64 * 1.25) as usize;
+                            op_desc = format!(
+                                "PrimitiveBooleanCut(tool_tris={tool_tris}, depth={bsp_depth})"
+                            );
+                        }
+                        crate::sketch::SketchBooleanOp::Intersect => {
+                            node_cost_ms = 2.5
+                                + ((current_tris.max(32) * tool_tris) as f64)
+                                    * 0.00021
+                                    * (1.0 + bsp_depth as f64 * 0.3);
+                            sliver_risk += 14.0 * (1.0 + bsp_depth as f64 * 0.4);
+                            current_tris = ((current_tris + tool_tris) as f64 * 0.9) as usize;
+                            op_desc = format!(
+                                "PrimitiveBooleanIntersect(tool_tris={tool_tris}, depth={bsp_depth})"
+                            );
+                        }
+                    }
+                }
+            }
         }
 
         total_time_ms += node_cost_ms;
@@ -1175,7 +1234,8 @@ fn apply_rule_r2_aabb_dead_op_culling(
                 | FeatureOp::ThickenSurface { .. }
                 | FeatureOp::DraftFaces { .. }
                 | FeatureOp::AddRib { .. }
-                | FeatureOp::SplitBody { .. } => {
+                | FeatureOp::SplitBody { .. }
+                | FeatureOp::PrimitiveBoolean { .. } => {
                     base_aabb = None;
                     seen_holes.clear();
                 }
@@ -1476,6 +1536,7 @@ fn apply_rule_r3_demorgan_csg_batch(
                 | FeatureOp::DraftFaces { .. }
                 | FeatureOp::AddRib { .. }
                 | FeatureOp::SplitBody { .. }
+                | FeatureOp::PrimitiveBoolean { .. }
         );
         if is_barrier {
             if !current_segment.is_empty() {
@@ -1556,6 +1617,7 @@ fn apply_rule_r3_demorgan_csg_batch(
                                 | FeatureOp::DraftFaces { .. }
                                 | FeatureOp::AddRib { .. }
                                 | FeatureOp::SplitBody { .. }
+                                | FeatureOp::PrimitiveBoolean { .. }
                         )
                 });
                 if has_intervening_barrier {
@@ -1727,6 +1789,7 @@ fn apply_rule_r4_coaxial_revolve_reduction(
                 | FeatureOp::DraftFaces { .. }
                 | FeatureOp::AddRib { .. }
                 | FeatureOp::SplitBody { .. }
+                | FeatureOp::PrimitiveBoolean { .. }
         ) {
             break;
         }
@@ -1918,6 +1981,7 @@ fn check_rule_r5_prism_thread_fusion(
                 | FeatureOp::DraftFaces { .. }
                 | FeatureOp::AddRib { .. }
                 | FeatureOp::SplitBody { .. }
+                | FeatureOp::PrimitiveBoolean { .. }
         ) {
             break;
         }
@@ -3982,5 +4046,55 @@ mod tests {
 
     fn make_valid_nodes<F: Fn() -> Vec<FeatureNode>>(f: &F) -> Vec<FeatureNode> {
         f()
+    }
+
+    #[test]
+    fn test_primitive_boolean_and_curve_tube_cap_style_cbo_barrier() {
+        let box_cut_op = FeatureOp::PrimitiveBoolean {
+            inner: Box::new(FeatureOp::AddBox {
+                width: 0.04,
+                height: 0.04,
+                depth: 0.12,
+                position: None,
+                rotation_deg: None,
+            }),
+            operation: crate::sketch::SketchBooleanOp::Cut,
+        };
+        let aabb = estimate_primitive_aabb(&box_cut_op).expect("Must estimate AABB via inner");
+        assert!((aabb.min[0] - (-0.02)).abs() < 1e-9);
+        assert!((aabb.max[2] - 0.06).abs() < 1e-9);
+
+        let tube_op = FeatureOp::AddCurveTube {
+            points: vec![[0.0, 0.0, 0.0], [0.0, 0.0, 0.1]],
+            radii: vec![],
+            radius: 0.01,
+            radius_end: None,
+            profile_flatten: 1.0,
+            segments: 12,
+            cap_style: crate::remesh::CurveTubeCapStyle::Flat,
+            position: None,
+            rotation_deg: None,
+        };
+        let tube_aabb = estimate_primitive_aabb(&tube_op).expect("Must estimate tube AABB");
+        assert!((tube_aabb.min[2] - (-0.01)).abs() < 1e-9);
+
+        let mut tree = FeatureTree::new();
+        tree.add_feature(
+            FeatureOp::AddBox {
+                width: 0.10,
+                height: 0.10,
+                depth: 0.10,
+                position: None,
+                rotation_deg: None,
+            },
+            None,
+        );
+        tree.add_feature(box_cut_op, None);
+        let settings = TessellationSettings::default();
+        let (report, optimized) =
+            optimize_feature_tree_dag("test_part", "Test", &tree, &settings, true)
+                .expect("CBO optimization must succeed");
+        assert!(report.equivalence_verification.passed);
+        assert_eq!(optimized.nodes.len(), 2);
     }
 }
