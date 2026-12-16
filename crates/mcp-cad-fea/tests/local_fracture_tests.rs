@@ -937,8 +937,9 @@ fn test_p5_t5_brittle_borosilicate_glass_sigma1_deep_rim_crack_propagation() {
         node_ids: bore_nodes,
         components: DofComponent::All,
     });
-    // Distribute 950 N tangential bending load across the outer flank/tip of tooth 0
-    let total_force_y = 950.0_f64;
+    // Distribute 1600 N tangential bending load across the outer flank/tip of tooth 0
+    // (purely elastic brittle Rankine cleavage without spurious J2 compressive yielding)
+    let total_force_y = 1600.0_f64;
     let per_node_fy = total_force_y / tooth0_nodes.len() as f64;
     for &nid in &tooth0_nodes {
         bc.neumann.push(NeumannLoad::NodalForce {
@@ -2210,6 +2211,8 @@ fn test_p5_t57_tet10_single_body_face_splitting_open_and_close() {
     let n_r = right_nodes.len() as f64;
 
     // Stage 1: Downward displacement-controlled bending opens interior T6 crack faces at the notch.
+    // Elastic TET10 peak σ_1 at the notch reaches σ_u = 120 MPa around uy ≈ -0.35 mm, so
+    // -0.42 mm initiates a partial Mode-I brittle crack while keeping the lower hinge intact.
     let mut bc_open = BoundaryConditions::new();
     bc_open.dirichlet.push(DirichletConstraint::FixedNodes {
         node_ids: left_nodes.clone(),
@@ -2218,7 +2221,7 @@ fn test_p5_t57_tet10_single_body_face_splitting_open_and_close() {
     for &nid in &right_nodes {
         bc_open.dirichlet.push(DirichletConstraint::FixedDof {
             dof_index: 3 * nid + 1,
-            prescribed_value: -0.00022,
+            prescribed_value: -0.00042,
         });
     }
 

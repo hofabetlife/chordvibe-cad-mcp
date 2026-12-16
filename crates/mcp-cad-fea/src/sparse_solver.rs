@@ -1365,16 +1365,18 @@ fn load_panel_lower_entries(
 #[inline]
 fn finish_panel_ldlt(
     p_j: &mut [f64],
+    col_start: usize,
     w: usize,
     h_total: usize,
     require_spd: bool,
-    pivot_tol: f64,
+    col_pivot_tol: &[f64],
     ws: &mut PanelWorkerScratch,
 ) -> Result<(), FeaError> {
     let d_off = h_total * w;
     let mut inv_d = [0.0_f64; SUPERNODE_MAX_W];
     for c in 0..w {
         let d_c = p_j[c * w + c];
+        let pivot_tol = col_pivot_tol[col_start + c];
         if !d_c.is_finite() || (require_spd && d_c <= pivot_tol) || d_c.abs() <= pivot_tol {
             return Err(FeaError::UnconstrainedModel);
         }
@@ -1451,7 +1453,7 @@ fn factorize_supernode_panel(
     lower_col_row: &[u32],
     lower_vals: &[f64],
     require_spd: bool,
-    pivot_tol: f64,
+    col_pivot_tol: &[f64],
     ws: &mut PanelWorkerScratch,
 ) -> Result<(), FeaError> {
     let meta_j = plan.meta[lv_id];
@@ -1484,7 +1486,7 @@ fn factorize_supernode_panel(
         ws,
     );
 
-    finish_panel_ldlt(p_j, w, h_total, require_spd, pivot_tol, ws)
+    finish_panel_ldlt(p_j, meta_j.col_start, w, h_total, require_spd, col_pivot_tol, ws)
 }
 
 impl SparseLdlt {
@@ -1537,15 +1539,18 @@ impl SparseLdlt {
             }
         }
 
-        let mut max_diag = 0.0_f64;
+        // Per-column equilibrated pivot tolerances prevent mixed stiffness scales
+        // (e.g. penalty DOFs at 1e15 next to soft DOFs at 1.0) from falsely rejecting
+        // valid positive pivots while still rejecting rigid-body / zero pivots cleanly.
+        let mut col_pivot_tol = vec![1e-28_f64; n];
         for k in 0..n {
             let start = sym.lower_col_ptr[k];
             let end = sym.lower_col_ptr[k + 1];
             if end > start && sym.lower_col_row[start] as usize == k {
-                max_diag = max_diag.max(scratch.lower_vals[start].abs());
+                let d_abs = scratch.lower_vals[start].abs();
+                col_pivot_tol[k] = (d_abs * 1e-13).max(1e-28);
             }
         }
-        let pivot_tol = (max_diag * 1e-14).max(1e-28);
 
         let num_snodes = sym.plan.num_snodes;
         let (mut panels, mut d) = match reuse {
@@ -1599,7 +1604,7 @@ impl SparseLdlt {
                                 &sym.lower_col_row,
                                 lower_vals,
                                 require_spd,
-                                pivot_tol,
+                                &col_pivot_tol,
                                 ws,
                             )?;
                         }
@@ -1659,10 +1664,11 @@ impl SparseLdlt {
                     }
                     finish_panel_ldlt(
                         p_j,
+                        meta_j.col_start,
                         w,
                         h_total,
                         require_spd,
-                        pivot_tol,
+                        &col_pivot_tol,
                         &mut scratch.workers[0],
                     )?;
                 } else {
@@ -1675,7 +1681,7 @@ impl SparseLdlt {
                         &sym.lower_col_row,
                         lower_vals,
                         require_spd,
-                        pivot_tol,
+                        &col_pivot_tol,
                         &mut scratch.workers[0],
                     )?;
                 }
@@ -1691,7 +1697,7 @@ impl SparseLdlt {
                         &sym.lower_col_row,
                         lower_vals,
                         require_spd,
-                        pivot_tol,
+                        &col_pivot_tol,
                         seq_ws,
                     )?;
                 }
@@ -2169,7 +2175,12 @@ pub fn solve_ic_pcg(
 ) -> Result<Vec<f64>, FeaError> {
     let n = matrix.nrows;
     let norm_b = norm(b);
-    if norm_b <= 1e-15 {
+    if !norm_b.is_finite() {
+        return Err(FeaError::General(
+            "Non-finite RHS vector in solve_ic_pcg".to_string(),
+        ));
+    }
+    if norm_b <= 1e-30 {
         return Ok(vec![0.0; n]);
     }
 
@@ -2193,21 +2204,64 @@ pub fn solve_ic_pcg(
     let max_iter = options.max_iterations.max(n);
     let tol = options.tolerance;
 
+    let true_rel_res = |x_vec: &[f64], buf: &mut [f64]| -> f64 {
+        matrix.spmv(x_vec, buf);
+        let mut s = 0.0_f64;
+        for i in 0..n {
+            let ri = b[i] - buf[i];
+            s += ri * ri;
+        }
+        s.sqrt() / norm_b
+    };
+
+    let mut restarts = 0usize;
     for iter in 0..max_iter {
         let norm_r = norm(&r);
-        if norm_r / norm_b < tol || norm_r < 1e-13 {
-            return Ok(x);
+        if norm_r / norm_b < tol {
+            let rel_true = true_rel_res(&x, &mut ap);
+            if rel_true <= tol {
+                return Ok(x);
+            }
+            if restarts < 2 {
+                restarts += 1;
+                // Refresh drifted recursive residual from true residual
+                for i in 0..n {
+                    r[i] = b[i] - ap[i];
+                }
+                ic.apply(&r, &mut y_tmp, &mut z);
+                p.copy_from_slice(&z);
+                rho = dot(&r, &z);
+                if rho <= 0.0 || !rho.is_finite() {
+                    if rel_true <= tol.max(1e-8) {
+                        return Ok(x);
+                    }
+                    return Err(FeaError::SolverConvergenceFailed {
+                        iterations: iter,
+                        residual: rel_true * norm_b,
+                        tolerance: tol,
+                    });
+                }
+            } else if rel_true <= tol.max(1e-8) {
+                return Ok(x);
+            } else {
+                return Err(FeaError::SolverConvergenceFailed {
+                    iterations: iter,
+                    residual: rel_true * norm_b,
+                    tolerance: tol,
+                });
+            }
         }
 
         matrix.spmv(&p, &mut ap);
         let p_ap = dot(&p, &ap);
         if p_ap <= 1e-300 || !p_ap.is_finite() {
-            if norm_r / norm_b < tol * 20.0 || norm_r < 1e-11 {
+            let rel_true = true_rel_res(&x, &mut ap);
+            if rel_true <= tol {
                 return Ok(x);
             }
             return Err(FeaError::SolverConvergenceFailed {
                 iterations: iter,
-                residual: norm_r,
+                residual: rel_true * norm_b,
                 tolerance: tol,
             });
         }
@@ -2221,13 +2275,13 @@ pub fn solve_ic_pcg(
         ic.apply(&r, &mut y_tmp, &mut z);
         let rho_new = dot(&r, &z);
         if rho_new <= 0.0 || !rho_new.is_finite() {
-            let cur_r = norm(&r);
-            if cur_r / norm_b < tol * 20.0 {
+            let rel_true = true_rel_res(&x, &mut ap);
+            if rel_true <= tol {
                 return Ok(x);
             }
             return Err(FeaError::SolverConvergenceFailed {
                 iterations: iter,
-                residual: cur_r,
+                residual: rel_true * norm_b,
                 tolerance: tol,
             });
         }
@@ -2238,13 +2292,13 @@ pub fn solve_ic_pcg(
         }
     }
 
-    let final_r = norm(&r);
-    if final_r / norm_b < tol * 20.0 {
+    let rel_true = true_rel_res(&x, &mut ap);
+    if rel_true <= tol {
         Ok(x)
     } else {
         Err(FeaError::SolverConvergenceFailed {
             iterations: max_iter,
-            residual: final_r,
+            residual: rel_true * norm_b,
             tolerance: tol,
         })
     }
@@ -2259,7 +2313,12 @@ pub fn solve_ssor_pcg(
 ) -> Result<Vec<f64>, FeaError> {
     let n = matrix.nrows;
     let norm_b = norm(b);
-    if norm_b <= 1e-15 {
+    if !norm_b.is_finite() {
+        return Err(FeaError::General(
+            "Non-finite RHS vector in solve_ssor_pcg".to_string(),
+        ));
+    }
+    if norm_b <= 1e-30 {
         return Ok(vec![0.0; n]);
     }
 
@@ -2319,21 +2378,63 @@ pub fn solve_ssor_pcg(
     let max_iter = options.max_iterations.max(n);
     let tol = options.tolerance;
 
+    let true_rel_res = |x_vec: &[f64], buf: &mut [f64]| -> f64 {
+        matrix.spmv(x_vec, buf);
+        let mut s = 0.0_f64;
+        for i in 0..n {
+            let ri = b[i] - buf[i];
+            s += ri * ri;
+        }
+        s.sqrt() / norm_b
+    };
+
+    let mut restarts = 0usize;
     for iter in 0..max_iter {
         let norm_r = norm(&r);
-        if norm_r / norm_b < tol || norm_r < 1e-13 {
-            return Ok(x);
+        if norm_r / norm_b < tol {
+            let rel_true = true_rel_res(&x, &mut ap);
+            if rel_true <= tol {
+                return Ok(x);
+            }
+            if restarts < 2 {
+                restarts += 1;
+                for i in 0..n {
+                    r[i] = b[i] - ap[i];
+                }
+                apply_ssor(&r, &mut y_tmp, &mut z);
+                p.copy_from_slice(&z);
+                rho = dot(&r, &z);
+                if rho <= 0.0 || !rho.is_finite() {
+                    if rel_true <= tol.max(1e-8) {
+                        return Ok(x);
+                    }
+                    return Err(FeaError::SolverConvergenceFailed {
+                        iterations: iter,
+                        residual: rel_true * norm_b,
+                        tolerance: tol,
+                    });
+                }
+            } else if rel_true <= tol.max(1e-8) {
+                return Ok(x);
+            } else {
+                return Err(FeaError::SolverConvergenceFailed {
+                    iterations: iter,
+                    residual: rel_true * norm_b,
+                    tolerance: tol,
+                });
+            }
         }
 
         matrix.spmv(&p, &mut ap);
         let p_ap = dot(&p, &ap);
         if p_ap <= 1e-300 || !p_ap.is_finite() {
-            if norm_r / norm_b < tol * 20.0 || norm_r < 1e-11 {
+            let rel_true = true_rel_res(&x, &mut ap);
+            if rel_true <= tol {
                 return Ok(x);
             }
             return Err(FeaError::SolverConvergenceFailed {
                 iterations: iter,
-                residual: norm_r,
+                residual: rel_true * norm_b,
                 tolerance: tol,
             });
         }
@@ -2347,13 +2448,13 @@ pub fn solve_ssor_pcg(
         apply_ssor(&r, &mut y_tmp, &mut z);
         let rho_new = dot(&r, &z);
         if rho_new <= 0.0 || !rho_new.is_finite() {
-            let cur_r = norm(&r);
-            if cur_r / norm_b < tol * 20.0 {
+            let rel_true = true_rel_res(&x, &mut ap);
+            if rel_true <= tol {
                 return Ok(x);
             }
             return Err(FeaError::SolverConvergenceFailed {
                 iterations: iter,
-                residual: cur_r,
+                residual: rel_true * norm_b,
                 tolerance: tol,
             });
         }
@@ -2364,13 +2465,13 @@ pub fn solve_ssor_pcg(
         }
     }
 
-    let final_r = norm(&r);
-    if final_r / norm_b < tol * 20.0 {
+    let rel_true = true_rel_res(&x, &mut ap);
+    if rel_true <= tol {
         Ok(x)
     } else {
         Err(FeaError::SolverConvergenceFailed {
             iterations: max_iter,
-            residual: final_r,
+            residual: rel_true * norm_b,
             tolerance: tol,
         })
     }
@@ -2413,7 +2514,12 @@ pub fn solve_static_spd(
         return Ok(Vec::new());
     }
     let norm_b = norm(rhs);
-    if norm_b <= 1e-15 {
+    if !norm_b.is_finite() {
+        return Err(FeaError::General(
+            "Non-finite RHS vector in solve_static_spd".to_string(),
+        ));
+    }
+    if norm_b <= 1e-30 {
         return Ok(vec![0.0; n]);
     }
 
@@ -2422,19 +2528,33 @@ pub fn solve_static_spd(
             let flops_ok = sym.estimated_flops() <= 2.5e9 || n <= 2_500;
             if flops_ok {
                 let mut scratch = SparseLdltScratch::default();
-                if let Ok(factor) = SparseLdlt::factorize_with_symbolic_into(
+                match SparseLdlt::factorize_with_symbolic_into(
                     &sym,
                     matrix,
                     true,
                     None,
                     &mut scratch,
                 ) {
-                    scratch.solve_work.resize(n, 0.0);
-                    let mut x = vec![0.0_f64; n];
-                    factor.solve_into(rhs, &mut x, &mut scratch.solve_work);
-                    if x.iter().all(|v| v.is_finite()) {
-                        return Ok(x);
+                    Ok(factor) => {
+                        scratch.solve_work.resize(n, 0.0);
+                        let mut x = vec![0.0_f64; n];
+                        factor.solve_into(rhs, &mut x, &mut scratch.solve_work);
+                        if x.iter().all(|v| v.is_finite()) {
+                            return Ok(x);
+                        }
+                        return Err(FeaError::General(
+                            "SparseLdlt produced non-finite displacement vector".to_string(),
+                        ));
                     }
+                    Err(err @ FeaError::UnconstrainedModel) => {
+                        // Exact SPD factorization proved the matrix is singular / indefinite;
+                        // never mask it with a Manteuffel-shifted IC(0)-PCG fallback.
+                        return Err(err);
+                    }
+                    Err(err @ FeaError::General(_)) => {
+                        return Err(err);
+                    }
+                    Err(_) => {}
                 }
             }
         }
@@ -2454,8 +2574,8 @@ pub fn solve_static_spd(
 }
 
 /// Solves a symmetric linear system $A x = b$ robustly using the requested [`LinearSolverKind`],
-/// with automatic fallback between sparse direct $LDL^T$, `IC(0)-PCG`, `SSOR-PCG`, and diagonal
-/// Levenberg–Marquardt regularization on severely ill-conditioned contact/softening matrices.
+/// with automatic fallback between sparse direct $LDL^T$, `IC(0)-PCG`, and `SSOR-PCG`.
+/// Never silently adds artificial diagonal ground-spring regularization on one-shot solves.
 pub fn solve_linear_robust(
     matrix: &CsrMatrix,
     rhs: &[f64],
@@ -2463,7 +2583,7 @@ pub fn solve_linear_robust(
     options: SolverOptions,
 ) -> Result<Vec<f64>, FeaError> {
     let mut cache = SparseSolverCache::default();
-    solve_linear_internal(matrix, rhs, kind, options, false, &mut cache)
+    solve_linear_internal(matrix, rhs, kind, options, false, false, &mut cache)
 }
 
 /// Solves a symmetric Newton tangent system $K_T \Delta u = r$ guaranteeing a strict descent
@@ -2476,7 +2596,7 @@ pub fn solve_spd_newton_robust(
     options: SolverOptions,
 ) -> Result<Vec<f64>, FeaError> {
     let mut cache = SparseSolverCache::default();
-    solve_linear_internal(matrix, rhs, kind, options, true, &mut cache)
+    solve_linear_internal(matrix, rhs, kind, options, true, true, &mut cache)
 }
 
 /// Cached variant of [`solve_spd_newton_robust`] that reuses symbolic $LDL^T$ analysis across
@@ -2488,7 +2608,7 @@ pub fn solve_spd_newton_cached(
     options: SolverOptions,
     cache: &mut SparseSolverCache,
 ) -> Result<Vec<f64>, FeaError> {
-    solve_linear_internal(matrix, rhs, kind, options, true, cache)
+    solve_linear_internal(matrix, rhs, kind, options, true, true, cache)
 }
 
 fn solve_linear_internal(
@@ -2497,6 +2617,7 @@ fn solve_linear_internal(
     kind: LinearSolverKind,
     options: SolverOptions,
     require_descent: bool,
+    allow_regularization: bool,
     cache: &mut SparseSolverCache,
 ) -> Result<Vec<f64>, FeaError> {
     let n = matrix.nrows;
@@ -2504,7 +2625,12 @@ fn solve_linear_internal(
         return Ok(Vec::new());
     }
     let norm_b = norm(rhs);
-    if norm_b <= 1e-15 {
+    if !norm_b.is_finite() {
+        return Err(FeaError::General(
+            "Non-finite RHS vector in sparse linear solve".to_string(),
+        ));
+    }
+    if norm_b <= 1e-30 {
         return Ok(vec![0.0; n]);
     }
 
@@ -2617,7 +2743,12 @@ fn solve_linear_internal(
         }
     }
 
-    // Regularized fallback for near-singular softened / contact-transition tangents
+    if !allow_regularization {
+        return Err(FeaError::UnconstrainedModel);
+    }
+
+    // Regularized LM fallback for near-singular softened / contact-transition Newton tangents
+    // (only used inside outer Newton iterations that check the true unregularized residual).
     let diag = matrix.get_diagonal();
     let max_diag = diag.iter().copied().map(f64::abs).fold(0.0_f64, f64::max);
     if max_diag <= 1e-24 || !max_diag.is_finite() {
@@ -2625,7 +2756,7 @@ fn solve_linear_internal(
     }
 
     for &reg in &[1e-8, 1e-6, 1e-4, 1e-2, 1e-1] {
-        let shift = (reg * max_diag).max(1.0);
+        let shift = (reg * max_diag).max(1e-24);
         let k_reg = add_diagonal_shift(matrix, shift);
         if n <= 12_000 {
             if let Ok(x) = try_direct_cached(&k_reg, require_descent, cache) {

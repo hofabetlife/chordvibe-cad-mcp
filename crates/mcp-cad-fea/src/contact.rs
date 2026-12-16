@@ -1313,6 +1313,9 @@ fn closest_point_on_triangle_with_feature(
     let ab = b - a;
     let ac = c - a;
     let ap = p - a;
+    let ab_sq = ab.norm_squared();
+    let ac_sq = ac.norm_squared();
+    let edge_denom_tol = (1e-24 * ab_sq.max(ac_sq)).max(f64::MIN_POSITIVE);
 
     let d1 = ab.dot(&ap);
     let d2 = ac.dot(&ap);
@@ -1330,7 +1333,11 @@ fn closest_point_on_triangle_with_feature(
     let vc = d1 * d4 - d3 * d2;
     if vc <= 0.0 && d1 >= 0.0 && d3 <= 0.0 {
         let denom = d1 - d3;
-        let v = if denom.abs() > 1e-18 { d1 / denom } else { 0.0 };
+        let v = if denom.abs() > edge_denom_tol {
+            d1 / denom
+        } else {
+            0.0
+        };
         return (a + ab * v, [1.0 - v, v, 0.0], ClosestFeature::Edge(0, 1));
     }
 
@@ -1344,14 +1351,18 @@ fn closest_point_on_triangle_with_feature(
     let vb = d5 * d2 - d1 * d6;
     if vb <= 0.0 && d2 >= 0.0 && d6 <= 0.0 {
         let denom = d2 - d6;
-        let w = if denom.abs() > 1e-18 { d2 / denom } else { 0.0 };
+        let w = if denom.abs() > edge_denom_tol {
+            d2 / denom
+        } else {
+            0.0
+        };
         return (a + ac * w, [1.0 - w, 0.0, w], ClosestFeature::Edge(2, 0));
     }
 
     let va = d3 * d6 - d5 * d4;
     if va <= 0.0 && (d4 - d3) >= 0.0 && (d5 - d6) >= 0.0 {
         let denom = (d4 - d3) + (d5 - d6);
-        let w = if denom.abs() > 1e-18 {
+        let w = if denom.abs() > edge_denom_tol {
             (d4 - d3) / denom
         } else {
             0.0
@@ -1363,8 +1374,11 @@ fn closest_point_on_triangle_with_feature(
         );
     }
 
+    // `denom = va + vb + vc = ||ab x ac||^2 = (2A)^2` has dimension m^4, so compare against
+    // the scale-invariant threshold `1e-24 * ||ab||^2 * ||ac||^2` instead of a dimensional 1e-18.
     let denom = va + vb + vc;
-    if denom.abs() > 1e-18 {
+    let area_sq_tol = (1e-24 * ab_sq * ac_sq).max(f64::MIN_POSITIVE);
+    if denom > area_sq_tol {
         let v = vb / denom;
         let w = vc / denom;
         let u = (1.0 - v - w).max(0.0);
@@ -4972,6 +4986,7 @@ impl MaskedContactSession {
             let mut lam_diff_sq = 0.0_f64;
             let mut lam_norm_sq = 0.0_f64;
             let mut any_active = false;
+            let mut worst_open_gap_with_traction = 0.0_f64;
 
             for cp in &last_contact_points {
                 let st = &mut self.stencils[cp.stencil_idx];
@@ -4999,6 +5014,10 @@ impl MaskedContactSession {
 
                 if new_ln > 0.0 {
                     any_active = true;
+                    if cp.signed_gap > 0.0 {
+                        worst_open_gap_with_traction =
+                            worst_open_gap_with_traction.max(cp.signed_gap);
+                    }
                 }
                 let d_ln = new_ln - old_ln;
                 let d_lt = new_lt - old_lt;
@@ -5032,9 +5051,15 @@ impl MaskedContactSession {
             };
 
             let pen_ok = worst_pen <= options.max_penetration_tol;
+            let signorini_ok = worst_open_gap_with_traction <= options.max_penetration_tol;
             let lam_ok = !any_active || rel_lam_change <= options.al_multiplier_tol;
-            last_pen_ok = pen_ok;
-            if newton_converged && pen_ok && lam_ok && (al_iter >= 1 || !any_active) {
+            last_pen_ok = pen_ok && signorini_ok;
+            if newton_converged
+                && pen_ok
+                && signorini_ok
+                && lam_ok
+                && (al_iter >= 1 || !any_active)
+            {
                 substep_converged = true;
                 break;
             }
@@ -5302,6 +5327,7 @@ impl MaskedContactSession {
         } else {
             let mut lambda_curr = 0.0_f64;
             let mut d_lambda = 1.0_f64;
+            let mut any_substep_unconverged = false;
             let min_dl = options.min_substep_fraction.clamp(1e-6, 0.5);
             type AlMultiplierSnapshot = Vec<(f64, Vector3<f64>, f64, f64)>;
             let mut fallback_full_step: Option<(
@@ -5361,7 +5387,7 @@ impl MaskedContactSession {
                         self.commit_substep(bodies, &sub_hubs, &res);
                         substeps_completed += 1;
                         lambda_curr = lambda_next;
-                        step_converged = true;
+                        step_converged = !any_substep_unconverged;
                         final_res_opt = Some(res);
 
                         if lambda_curr < 1.0 - 1e-12 {
@@ -5406,6 +5432,7 @@ impl MaskedContactSession {
                             self.commit_substep(bodies, &sub_hubs, &res);
                             substeps_completed += 1;
                             lambda_curr = lambda_next;
+                            any_substep_unconverged = true;
                             step_converged = false;
                             final_res_opt = Some(res);
                             if lambda_curr < 1.0 - 1e-12 {
@@ -5439,6 +5466,7 @@ impl MaskedContactSession {
                                     self.commit_substep(bodies, &target_hubs, &fb_res);
                                     substeps_completed = 1;
                                     lambda_curr = 1.0;
+                                    any_substep_unconverged = true;
                                     step_converged = false;
                                     final_res_opt = Some(fb_res);
                                 }
@@ -5446,6 +5474,7 @@ impl MaskedContactSession {
                                 self.commit_substep(bodies, &sub_hubs, &res);
                                 substeps_completed += 1;
                                 lambda_curr = lambda_next;
+                                any_substep_unconverged = true;
                                 step_converged = false;
                                 final_res_opt = Some(res);
                                 if lambda_curr < 1.0 - 1e-12 {
@@ -5481,6 +5510,7 @@ impl MaskedContactSession {
                             self.commit_substep(bodies, &sub_hubs, &res);
                             substeps_completed += 1;
                             lambda_curr = 1.0;
+                            any_substep_unconverged = true;
                             step_converged = false;
                             final_res_opt = Some(res);
                         } else if lambda_curr > 1e-12 {
@@ -5513,6 +5543,7 @@ impl MaskedContactSession {
                             self.commit_substep(bodies, &target_hubs, &fb_res);
                             substeps_completed = 1;
                             lambda_curr = 1.0;
+                            any_substep_unconverged = true;
                             step_converged = false;
                             final_res_opt = Some(fb_res);
                         } else {
@@ -6105,6 +6136,28 @@ mod tests {
             "Expected +Y normal pointing out of lower-arm top face, got {:?}",
             proj_pen.normal
         );
+    }
+
+    #[test]
+    fn test_c10_micro_scale_triangle_interior_projection_is_scale_invariant() {
+        // Triangle with edge length h = 20 um -> (2A)^2 = 1.6e-19 m^4 < 1e-18 (old bug forced Vertex(0)).
+        let h = 20e-6_f64;
+        let a = Vector3::new(0.0, 0.0, 0.0);
+        let b = Vector3::new(h, 0.0, 0.0);
+        let c = Vector3::new(0.0, h, 0.0);
+        let p = Vector3::new(0.25 * h, 0.25 * h, 5e-6);
+
+        let (q, bary, feat) = closest_point_on_triangle_with_feature(p, a, b, c);
+        assert!(
+            matches!(feat, ClosestFeature::Interior),
+            "Micro-scale 20 um triangle interior projection must not collapse to Vertex(0)"
+        );
+        assert!((q.x - 0.25 * h).abs() < 1e-18);
+        assert!((q.y - 0.25 * h).abs() < 1e-18);
+        assert!(q.z.abs() < 1e-18);
+        assert!((bary[0] - 0.5).abs() < 1e-12);
+        assert!((bary[1] - 0.25).abs() < 1e-12);
+        assert!((bary[2] - 0.25).abs() < 1e-12);
     }
 }
 

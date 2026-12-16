@@ -553,16 +553,79 @@ impl BoundaryConditions {
                             tolerance: *tolerance,
                         });
                     }
-                    let count = nodes.len() as f64;
-                    let f_per_node = [
-                        total_force[0] / count,
-                        total_force[1] / count,
-                        total_force[2] / count,
-                    ];
-                    for n in nodes {
-                        nodal_forces[n][0] += f_per_node[0];
-                        nodal_forces[n][1] += f_per_node[1];
-                        nodal_forces[n][2] += f_per_node[2];
+                    // Integrate consistent nodal area weights across exterior faces lying in the
+                    // plane (exact T6 weights for TET10, A/3 for TET4) so graded meshes and
+                    // quadratic mid-edge nodes receive physically consistent traction loads.
+                    let node_set: HashSet<usize> = nodes.iter().copied().collect();
+                    let mut node_weights: HashMap<usize, f64> = HashMap::new();
+                    let mut total_w = 0.0_f64;
+                    if mesh.is_tet10() {
+                        for (corners, mids) in mesh.extract_surface_tet10_faces() {
+                            if corners.iter().all(|n| node_set.contains(n))
+                                && mids.iter().all(|n| node_set.contains(n))
+                            {
+                                let (w6, area) = t6_consistent_area_weights(
+                                    mesh.nodes[corners[0]].position,
+                                    mesh.nodes[corners[1]].position,
+                                    mesh.nodes[corners[2]].position,
+                                    mesh.nodes[mids[0]].position,
+                                    mesh.nodes[mids[1]].position,
+                                    mesh.nodes[mids[2]].position,
+                                );
+                                if area > 1e-18 {
+                                    let nodes6 = [
+                                        corners[0], corners[1], corners[2], mids[0], mids[1],
+                                        mids[2],
+                                    ];
+                                    for k in 0..6 {
+                                        if w6[k] != 0.0 {
+                                            *node_weights.entry(nodes6[k]).or_insert(0.0) += w6[k];
+                                        }
+                                    }
+                                    total_w += area;
+                                }
+                            }
+                        }
+                    } else {
+                        for [n0, n1, n2] in mesh.extract_surface_triangles() {
+                            if node_set.contains(&n0)
+                                && node_set.contains(&n1)
+                                && node_set.contains(&n2)
+                            {
+                                let (area, _) = triangle_area_and_normal(
+                                    mesh.nodes[n0].position,
+                                    mesh.nodes[n1].position,
+                                    mesh.nodes[n2].position,
+                                );
+                                if area > 1e-18 {
+                                    let share = area / 3.0;
+                                    *node_weights.entry(n0).or_insert(0.0) += share;
+                                    *node_weights.entry(n1).or_insert(0.0) += share;
+                                    *node_weights.entry(n2).or_insert(0.0) += share;
+                                    total_w += area;
+                                }
+                            }
+                        }
+                    }
+                    if total_w > 1e-18 {
+                        for (nid, w) in node_weights {
+                            let frac = w / total_w;
+                            nodal_forces[nid][0] += total_force[0] * frac;
+                            nodal_forces[nid][1] += total_force[1] * frac;
+                            nodal_forces[nid][2] += total_force[2] * frac;
+                        }
+                    } else {
+                        let count = nodes.len() as f64;
+                        let f_per_node = [
+                            total_force[0] / count,
+                            total_force[1] / count,
+                            total_force[2] / count,
+                        ];
+                        for n in nodes {
+                            nodal_forces[n][0] += f_per_node[0];
+                            nodal_forces[n][1] += f_per_node[1];
+                            nodal_forces[n][2] += f_per_node[2];
+                        }
                     }
                 }
                 NeumannLoad::AabbFaceForce {
@@ -1842,13 +1905,49 @@ fn integrate_conforming_surface_pressure(
         .map(|t| triangle_area_and_normal(t[0], t[1], t[2]))
         .collect();
 
+    let mut weighted_normal = Vector3::<f64>::zeros();
+    let mut weighted_centroid = Vector3::<f64>::zeros();
+    let mut total_cad_area = 0.0_f64;
+    for (t, &(area, n)) in cad_triangles.iter().zip(tri_normals.iter()) {
+        if area > 1e-18 {
+            weighted_normal += Vector3::from(n) * area;
+            let c_vec = (Vector3::from(t[0]) + Vector3::from(t[1]) + Vector3::from(t[2])) / 3.0;
+            weighted_centroid += c_vec * area;
+            total_cad_area += area;
+        }
+    }
+    let avg_normal = if weighted_normal.norm() > 1e-12 {
+        weighted_normal.normalize()
+    } else {
+        Vector3::new(0.0, 0.0, 1.0)
+    };
+    let cad_centroid = if total_cad_area > 1e-16 {
+        weighted_centroid / total_cad_area
+    } else {
+        Vector3::from(cad_triangles[0][0])
+    };
+
     let steps = estimate_voxel_steps(mesh);
     let h_max = steps[0].max(steps[1]).max(steps[2]);
     let face_tol = user_tolerance.max(0.35 * h_max).max(1e-4);
 
+    let plane_coplanar_tol = 1e-4 * h_max.max(1.0);
+    let is_planar = total_cad_area > 1e-16
+        && cad_triangles.iter().zip(tri_normals.iter()).all(|(t, &(area, n))| {
+            if area <= 1e-16 {
+                return true;
+            }
+            if Vector3::from(n).dot(&avg_normal) < 0.998 {
+                return false;
+            }
+            t.iter().all(|v| {
+                ((Vector3::from(*v) - cad_centroid).dot(&avg_normal)).abs() <= plane_coplanar_tol
+            })
+        });
+
     if mesh.is_tet10() {
         let faces6 = mesh.extract_surface_tet10_faces();
-        let mut matched_faces = 0usize;
+        let mut matched: Vec<(f64, [usize; 6], [Vector3<f64>; 6])> = Vec::new();
 
         for (corners, mids) in faces6 {
             let p0 = mesh.nodes[corners[0]].position;
@@ -1881,9 +1980,11 @@ fn integrate_conforming_surface_pressure(
                 continue;
             }
 
+            // `extract_surface_tet10_faces()` guarantees outward CCW normals; require signed
+            // alignment with outward CAD normal so opposite faces of thin walls are rejected.
             let face_n_vec = Vector3::from(face_n);
             let cad_n_vec = Vector3::from(cad_n);
-            if face_n_vec.dot(&cad_n_vec).abs() < 0.35 {
+            if face_n_vec.dot(&cad_n_vec) < 0.35 {
                 continue;
             }
 
@@ -1906,18 +2007,26 @@ fn integrate_conforming_surface_pressure(
                 Vector3::from(p0),
                 Vector3::from(p1),
                 Vector3::from(p2),
-                Vector3::from(mesh.nodes[mids[0]].position),
-                Vector3::from(mesh.nodes[mids[1]].position),
-                Vector3::from(mesh.nodes[mids[2]].position),
+                Vector3::from(m0),
+                Vector3::from(m1),
+                Vector3::from(m2),
             ];
+            let nd = ((Vector3::from(quad_centroid) - cad_centroid).dot(&avg_normal)).abs();
+            matched.push((nd, nodes6, pos6));
+        }
 
-            // Determine consistent outward sign relative to CAD outward normal
-            let orient_sign = if face_n_vec.dot(&cad_n_vec) >= 0.0 {
-                1.0
-            } else {
-                -1.0
-            };
+        if matched.is_empty() {
+            return false;
+        }
+        if is_planar {
+            let min_nd = matched.iter().map(|m| m.0).fold(f64::INFINITY, f64::min);
+            let plane_tol = min_nd + user_tolerance.max(1e-4);
+            if matched.iter().any(|m| m.0 <= plane_tol) {
+                matched.retain(|m| m.0 <= plane_tol);
+            }
+        }
 
+        for (_, nodes6, pos6) in matched {
             for &([l0, l1, l2], w_q) in &T6_DUNAVANT_GP6 {
                 let n6 = [
                     l0 * (2.0 * l0 - 1.0),
@@ -1950,7 +2059,7 @@ fn integrate_conforming_surface_pressure(
                     dx_dxi += pos6[k] * dn_dxi[k];
                     dx_deta += pos6[k] * dn_deta[k];
                 }
-                let j_vec = dx_dxi.cross(&dx_deta) * orient_sign;
+                let j_vec = dx_dxi.cross(&dx_deta);
                 // Positive pressure acts inward against outward surface normal (-n)
                 let traction_da = j_vec * (-pressure_pa * w_q);
 
@@ -1962,16 +2071,14 @@ fn integrate_conforming_surface_pressure(
                     nodal_forces[nid][2] += f_k.z;
                 }
             }
-
-            matched_faces += 1;
         }
 
-        return matched_faces > 0;
+        return true;
     }
 
     // Boundary-conforming linear TET4 surface pressure integration
     let surf_tris = mesh.extract_surface_triangles();
-    let mut matched_faces = 0usize;
+    let mut matched: Vec<(f64, [usize; 3], Vector3<f64>, f64)> = Vec::new();
     for &[n0, n1, n2] in &surf_tris {
         let p0 = mesh.nodes[n0].position;
         let p1 = mesh.nodes[n1].position;
@@ -1998,7 +2105,7 @@ fn integrate_conforming_surface_pressure(
         }
         let face_n_vec = Vector3::from(face_n);
         let cad_n_vec = Vector3::from(cad_n);
-        if face_n_vec.dot(&cad_n_vec).abs() < 0.35 {
+        if face_n_vec.dot(&cad_n_vec) < 0.35 {
             continue;
         }
         let corners_close = [p0, p1, p2].iter().all(|&pt| {
@@ -2012,21 +2119,31 @@ fn integrate_conforming_surface_pressure(
             continue;
         }
 
-        let out_n = if face_n_vec.dot(&cad_n_vec) >= 0.0 {
-            face_n_vec
-        } else {
-            -face_n_vec
-        };
+        let nd = ((Vector3::from(centroid) - cad_centroid).dot(&avg_normal)).abs();
+        matched.push((nd, [n0, n1, n2], face_n_vec, area));
+    }
+
+    if matched.is_empty() {
+        return false;
+    }
+    if is_planar {
+        let min_nd = matched.iter().map(|m| m.0).fold(f64::INFINITY, f64::min);
+        let plane_tol = min_nd + user_tolerance.max(1e-4);
+        if matched.iter().any(|m| m.0 <= plane_tol) {
+            matched.retain(|m| m.0 <= plane_tol);
+        }
+    }
+
+    for (_, [n0, n1, n2], out_n, area) in matched {
         let f_per_node = out_n * (-pressure_pa * area / 3.0);
         for nid in [n0, n1, n2] {
             nodal_forces[nid][0] += f_per_node.x;
             nodal_forces[nid][1] += f_per_node.y;
             nodal_forces[nid][2] += f_per_node.z;
         }
-        matched_faces += 1;
     }
 
-    matched_faces > 0
+    true
 }
 
 /// Solves a $3 \times 3$ linear system $\mathbf{J}\boldsymbol{\theta} = \mathbf{M}$ using
@@ -2812,32 +2929,23 @@ pub fn match_joint_anchor_to_cad_face(
 }
 
 /// Solves a $3 \times 3$ symmetric linear system $\mathbf{J} \boldsymbol{\theta} = \boldsymbol{\tau}$
-/// using spectral pseudo-inversion so rank-deficient (e.g. collinear) node sets never produce NaNs.
+/// using SVD pseudo-inversion with one step of iterative refinement so axisymmetric/nearly-degenerate
+/// inertia tensors reach full `f64` precision while rank-deficient node sets never produce NaNs.
 fn solve_symmetric_3x3_pseudoinverse(
     j_mat: &nalgebra::Matrix3<f64>,
     rhs: &Vector3<f64>,
 ) -> Vector3<f64> {
     let sym = (*j_mat + j_mat.transpose()) * 0.5;
-    let eig = sym.symmetric_eigen();
-    let max_ev = eig
-        .eigenvalues
-        .iter()
-        .copied()
-        .map(f64::abs)
-        .fold(0.0_f64, f64::max);
-    if max_ev <= 1e-24 {
+    let Some(mut x) = solve_3x3_svd_pseudoinverse(&sym, rhs) else {
         return Vector3::zeros();
-    }
-    let cutoff = max_ev * 1e-9;
-    let mut result = Vector3::zeros();
-    for k in 0..3 {
-        let ev = eig.eigenvalues[k];
-        if ev.abs() > cutoff {
-            let v = eig.eigenvectors.column(k);
-            result += v * (v.dot(rhs) / ev);
+    };
+    let residual = rhs - sym * x;
+    if let Some(dx) = solve_3x3_svd_pseudoinverse(&sym, &residual) {
+        if dx.iter().all(|v| v.is_finite()) {
+            x += dx;
         }
     }
-    result
+    x
 }
 
 type ConsistentFaceMoment = (usize, f64, Vector3<f64>);
@@ -5665,6 +5773,42 @@ mod tests {
             rxn.norm() < 1e-5,
             "3-2-1 inertial relief support reactions must be negligible (< 1e-5 N), got {:.3e} N",
             rxn.norm()
+        );
+    }
+
+    #[test]
+    fn test_c2_thin_wall_conforming_pressure_does_not_double_force() {
+        // Thin plate: 40 mm x 40 mm x 0.4 mm (thickness t = 0.4 mm << 0.35 * h_xy).
+        // Applying 10 MPa pressure on the top (+Z) face must produce exactly -p*A along Z,
+        // never -2*p*A from grabbing the opposing bottom (-Z) face.
+        let lx = 0.040_f64;
+        let ly = 0.040_f64;
+        let lz = 0.0004_f64;
+        let mut mesh = TetrahedralMesh::from_box([0.0, 0.0, 0.0], [lx, ly, lz], 4, 4, 1)
+            .unwrap()
+            .to_tet10();
+        mesh.boundary_conforming = true;
+
+        let top_tris = vec![
+            [[0.0, 0.0, lz], [lx, 0.0, lz], [lx, ly, lz]],
+            [[0.0, 0.0, lz], [lx, ly, lz], [0.0, ly, lz]],
+        ];
+        let pressure_pa = 10.0e6_f64;
+        let mut bc = BoundaryConditions::new();
+        bc.dirichlet.push(DirichletConstraint::FixedAabbFace {
+            face: AabbFace::MinX,
+            tolerance: 1e-6,
+            components: DofComponent::All,
+        });
+        bc.add_surface_triangles_pressure(Some("top".to_string()), top_tris, 0.0, pressure_pa);
+
+        let resolved = bc.resolve(&mesh).expect("resolve thin-wall pressure");
+        let sum_fz: f64 = resolved.nodal_forces.iter().map(|f| f[2]).sum();
+        let expected_fz = -pressure_pa * lx * ly;
+        let rel_err = (sum_fz - expected_fz).abs() / expected_fz.abs();
+        assert!(
+            rel_err < 1e-6,
+            "Thin-wall conforming pressure force must equal -p*A = {expected_fz:.3} N, got {sum_fz:.3} N (rel_err={rel_err:.3e})"
         );
     }
 }

@@ -420,20 +420,51 @@ fn is_tet_mesh_surface_closed(mesh: &TetrahedralMesh) -> bool {
 }
 
 /// Returns `true` when `bc` has at most 6 fixed DOFs (3-2-1 kinematic datum) and the applied nodal
-/// forces are self-equilibrated ($\|\sum \mathbf{f}_n\| \le 10^{-4} \sum \|\mathbf{f}_n\|$),
-/// meaning the support carries zero reaction force and introduces no clamping singularity.
-fn is_zero_reaction_321_datum(bc: &ResolvedBoundary) -> bool {
+/// forces are self-equilibrated in both net force and net moment
+/// ($\|\sum \mathbf{f}_n\| \le 10^{-4} \sum \|\mathbf{f}_n\|$ and
+/// $\|\sum (\mathbf{x}_n - \mathbf{c}) \times \mathbf{f}_n\| \le 10^{-4} L_{\text{char}} \sum \|\mathbf{f}_n\|$),
+/// meaning the support carries zero reaction force/moment and introduces no clamping singularity.
+fn is_zero_reaction_321_datum(mesh: &TetrahedralMesh, bc: &ResolvedBoundary) -> bool {
     if bc.fixed_dofs.len() > 6 {
         return false;
     }
+    let aabb = mesh.bounding_box();
+    let center = Vector3::from(aabb.center());
+    let dims = aabb.dimensions();
+    let l_char = dims[0].max(dims[1]).max(dims[2]).max(1e-6);
+
     let mut f_sum = Vector3::<f64>::zeros();
+    let mut m_sum = Vector3::<f64>::zeros();
     let mut f_abs_sum = 0.0_f64;
-    for f in &bc.nodal_forces {
+    for (nid, f) in bc.nodal_forces.iter().enumerate().take(mesh.node_count()) {
         let fv = Vector3::from(*f);
         f_sum += fv;
         f_abs_sum += fv.norm();
+        m_sum += (mesh.nodes[nid].pos_vec() - center).cross(&fv);
     }
-    f_abs_sum > 1e-12 && f_sum.norm() <= 1e-4 * f_abs_sum
+    f_abs_sum > 1e-12
+        && f_sum.norm() <= 1e-4 * f_abs_sum
+        && m_sum.norm() <= 1e-4 * l_char * f_abs_sum
+}
+
+/// Collects nodes with multi-DOF clamping constraints (>= 2 fixed DOFs) that can induce
+/// boundary clamping singularities, excluding zero-reaction 3-2-1 kinematic datums and
+/// single-DOF symmetry/roller planes.
+fn collect_clamped_constraint_nodes(
+    mesh: &TetrahedralMesh,
+    bc: &ResolvedBoundary,
+) -> HashSet<usize> {
+    if is_zero_reaction_321_datum(mesh, bc) {
+        return HashSet::new();
+    }
+    let mut dof_counts: std::collections::HashMap<usize, u8> = std::collections::HashMap::new();
+    for &dof in bc.fixed_dofs.keys() {
+        *dof_counts.entry(dof / 3).or_insert(0) += 1;
+    }
+    dof_counts
+        .into_iter()
+        .filter_map(|(nid, cnt)| if cnt >= 2 { Some(nid) } else { None })
+        .collect()
 }
 
 /// Recovers strains, Cauchy stress tensors, and computes smoothed nodal von Mises stresses
@@ -517,14 +548,9 @@ pub fn compute_fea_results_with_boundary(
     }
 
     // Identify constrained nodes and 1-element constraint singularity zone
-    let mut constrained_nodes = HashSet::new();
-    if let Some(bc) = boundary {
-        if !is_zero_reaction_321_datum(bc) {
-            for &dof in bc.fixed_dofs.keys() {
-                constrained_nodes.insert(dof / 3);
-            }
-        }
-    }
+    let constrained_nodes = boundary
+        .map(|bc| collect_clamped_constraint_nodes(mesh, bc))
+        .unwrap_or_default();
     let mut constraint_zone_nodes = constrained_nodes.clone();
     if !constrained_nodes.is_empty() {
         for elem in elements {
@@ -598,7 +624,7 @@ pub fn compute_fea_results_with_boundary(
         min_quality = 1.0;
     }
 
-    let com = if total_vol > 1e-18 {
+    let com = if total_vol.is_finite() && total_vol > 0.0 {
         weighted_com / total_vol
     } else {
         let aabb = mesh.bounding_box();
@@ -612,7 +638,7 @@ pub fn compute_fea_results_with_boundary(
 
     for i in 0..num_nodes {
         let vol = accum_volume[i];
-        let smoothed_stress = if vol > 1e-15 {
+        let smoothed_stress = if vol.is_finite() && vol > 0.0 {
             accum_stresses[i] / vol
         } else {
             Vector6::zeros()
@@ -703,6 +729,7 @@ pub fn compute_fea_results_with_boundary(
         let mut m_f_sum = Vector3::<f64>::zeros();
         let mut m_r_sum = Vector3::<f64>::zeros();
         let mut f_abs_sum = 0.0_f64;
+        let mut r_abs_sum = 0.0_f64;
 
         for (n, &rn_arr) in reactions.iter().enumerate().take(num_nodes) {
             let fn_vec = Vector3::from(bc.nodal_forces[n]);
@@ -710,18 +737,23 @@ pub fn compute_fea_results_with_boundary(
             f_sum += fn_vec;
             r_sum += rn_vec;
             f_abs_sum += fn_vec.norm();
+            r_abs_sum += rn_vec.norm();
 
             let arm = mesh.nodes[n].pos_vec() - com;
             m_f_sum += arm.cross(&fn_vec);
             m_r_sum += arm.cross(&rn_vec);
         }
 
-        let f_ref = f_sum.norm().max(f_abs_sum).max(1e-12);
+        let f_ref = f_sum.norm().max(f_abs_sum).max(r_abs_sum).max(1e-12);
         let force_imb = (r_sum + f_sum).norm();
         let eq_rel = force_imb / f_ref;
         let eq_pct = eq_rel * 100.0;
 
-        let m_ref = m_f_sum.norm().max(f_ref * l_char).max(1e-12);
+        let m_ref = m_f_sum
+            .norm()
+            .max(m_r_sum.norm())
+            .max(f_ref * l_char)
+            .max(1e-12);
         let mom_imb = (m_r_sum + m_f_sum).norm();
         let mom_pct = (mom_imb / m_ref) * 100.0;
 
@@ -778,7 +810,18 @@ pub fn compute_fea_results_with_boundary(
         ));
     }
 
-    let confidence = if !mesh_closed
+    let results_finite = max_disp.is_finite()
+        && max_stress.is_finite()
+        && nodal_von_mises.iter().all(|v| v.is_finite());
+    if !results_finite {
+        notes.push(
+            "Warning [NON_FINITE_RESULT]: Non-finite displacement or stress encountered during FEA post-processing."
+                .to_string(),
+        );
+    }
+
+    let confidence = if !results_finite
+        || !mesh_closed
         || !constrained_rigid_body_modes_ok
         || equilibrium_error_pct > 1.0
         || critical_node_near_constraint
@@ -812,13 +855,15 @@ pub fn compute_fea_results_with_boundary(
     };
 
     // 5. Compute Factor of Safety (FoS) and verdict
-    let factor_of_safety = if max_stress > 1e-6 {
+    let factor_of_safety = if !results_finite {
+        0.0
+    } else if max_stress > 1e-6 {
         yield_strength_pa / max_stress
     } else {
         999.0
     };
 
-    let verdict = if factor_of_safety >= 1.0 {
+    let verdict = if results_finite && factor_of_safety >= 1.0 {
         "PASS".to_string()
     } else {
         "FAIL".to_string()
@@ -894,14 +939,9 @@ pub fn compute_fea_results_with_boundary_tet10(
     }
 
     // Identify constrained nodes and 1-element constraint singularity zone
-    let mut constrained_nodes = HashSet::new();
-    if let Some(bc) = boundary {
-        if !is_zero_reaction_321_datum(bc) {
-            for &dof in bc.fixed_dofs.keys() {
-                constrained_nodes.insert(dof / 3);
-            }
-        }
-    }
+    let constrained_nodes = boundary
+        .map(|bc| collect_clamped_constraint_nodes(mesh, bc))
+        .unwrap_or_default();
     let mut constraint_zone_nodes = constrained_nodes.clone();
     if !constrained_nodes.is_empty() {
         for elem in elements {
@@ -988,7 +1028,7 @@ pub fn compute_fea_results_with_boundary_tet10(
         min_quality = 1.0;
     }
 
-    let com = if total_vol > 1e-18 {
+    let com = if total_vol.is_finite() && total_vol > 0.0 {
         weighted_com / total_vol
     } else {
         let aabb = mesh.bounding_box();
@@ -996,19 +1036,32 @@ pub fn compute_fea_results_with_boundary_tet10(
     };
 
     // 3. Compute smoothed nodal stresses, von Mises equivalent, and maximum stress
+    let mut smoothed_stresses = vec![Vector6::zeros(); num_nodes];
+    for i in 0..num_nodes {
+        let vol = accum_volume[i];
+        if vol.is_finite() && vol > 0.0 {
+            smoothed_stresses[i] = accum_stresses[i] / vol;
+        }
+    }
+    // For quadratic TET10 elements, the recovered stress field is piecewise linear (P1) on each
+    // tetrahedron and uniquely determined by the full-patch-averaged corner vertices; interpolating
+    // mid-edge stresses from their incident corner vertices eliminates 1-2 element boundary-edge
+    // extrapolation spikes while remaining algebraically exact for linear stress fields.
+    for elem in elements {
+        for (e, &(la, lb)) in crate::element::TET10_EDGE_PAIRS.iter().enumerate() {
+            let na = elem.node_indices[la];
+            let nb = elem.node_indices[lb];
+            let nm = elem.node_indices[4 + e];
+            smoothed_stresses[nm] = (smoothed_stresses[na] + smoothed_stresses[nb]) * 0.5;
+        }
+    }
+
     let mut nodal_von_mises = Vec::with_capacity(num_nodes);
     let mut max_stress = 0.0;
     let mut critical_node_stress = 0;
 
-    for i in 0..num_nodes {
-        let vol = accum_volume[i];
-        let smoothed_stress = if vol > 1e-15 {
-            accum_stresses[i] / vol
-        } else {
-            Vector6::zeros()
-        };
-
-        let vm = Tet4Element::von_mises_stress(&smoothed_stress);
+    for (i, smoothed_stress) in smoothed_stresses.iter().enumerate() {
+        let vm = Tet4Element::von_mises_stress(smoothed_stress);
         if vm > max_stress {
             max_stress = vm;
             critical_node_stress = i;
@@ -1089,6 +1142,7 @@ pub fn compute_fea_results_with_boundary_tet10(
         let mut m_f_sum = Vector3::<f64>::zeros();
         let mut m_r_sum = Vector3::<f64>::zeros();
         let mut f_abs_sum = 0.0_f64;
+        let mut r_abs_sum = 0.0_f64;
 
         for (n, &rn_arr) in reactions.iter().enumerate().take(num_nodes) {
             let fn_vec = Vector3::from(bc.nodal_forces[n]);
@@ -1096,18 +1150,23 @@ pub fn compute_fea_results_with_boundary_tet10(
             f_sum += fn_vec;
             r_sum += rn_vec;
             f_abs_sum += fn_vec.norm();
+            r_abs_sum += rn_vec.norm();
 
             let arm = mesh.nodes[n].pos_vec() - com;
             m_f_sum += arm.cross(&fn_vec);
             m_r_sum += arm.cross(&rn_vec);
         }
 
-        let f_ref = f_sum.norm().max(f_abs_sum).max(1e-12);
+        let f_ref = f_sum.norm().max(f_abs_sum).max(r_abs_sum).max(1e-12);
         let force_imb = (r_sum + f_sum).norm();
         let eq_rel = force_imb / f_ref;
         let eq_pct = eq_rel * 100.0;
 
-        let m_ref = m_f_sum.norm().max(f_ref * l_char).max(1e-12);
+        let m_ref = m_f_sum
+            .norm()
+            .max(m_r_sum.norm())
+            .max(f_ref * l_char)
+            .max(1e-12);
         let mom_imb = (m_r_sum + m_f_sum).norm();
         let mom_pct = (mom_imb / m_ref) * 100.0;
 
@@ -1164,7 +1223,18 @@ pub fn compute_fea_results_with_boundary_tet10(
         ));
     }
 
-    let confidence = if !mesh_closed
+    let results_finite = max_disp.is_finite()
+        && max_stress.is_finite()
+        && nodal_von_mises.iter().all(|v| v.is_finite());
+    if !results_finite {
+        notes.push(
+            "Warning [NON_FINITE_RESULT]: Non-finite displacement or stress encountered during FEA post-processing."
+                .to_string(),
+        );
+    }
+
+    let confidence = if !results_finite
+        || !mesh_closed
         || !constrained_rigid_body_modes_ok
         || equilibrium_error_pct > 1.0
         || critical_node_near_constraint
@@ -1198,13 +1268,15 @@ pub fn compute_fea_results_with_boundary_tet10(
     };
 
     // 5. Compute Factor of Safety (FoS) and verdict
-    let factor_of_safety = if max_stress > 1e-6 {
+    let factor_of_safety = if !results_finite {
+        0.0
+    } else if max_stress > 1e-6 {
         yield_strength_pa / max_stress
     } else {
         999.0
     };
 
-    let verdict = if factor_of_safety >= 1.0 {
+    let verdict = if results_finite && factor_of_safety >= 1.0 {
         "PASS".to_string()
     } else {
         "FAIL".to_string()
@@ -1634,14 +1706,9 @@ pub fn compute_nonlinear_fea_results_tet4(
 ) -> NonlinearFeaReport {
     let num_nodes = mesh.node_count();
 
-    let mut constrained_nodes = HashSet::new();
-    if let Some(bc) = boundary {
-        if !is_zero_reaction_321_datum(bc) {
-            for &dof in bc.fixed_dofs.keys() {
-                constrained_nodes.insert(dof / 3);
-            }
-        }
-    }
+    let constrained_nodes = boundary
+        .map(|bc| collect_clamped_constraint_nodes(mesh, bc))
+        .unwrap_or_default();
     let mut constraint_zone_nodes = constrained_nodes.clone();
     if !constrained_nodes.is_empty() {
         for elem in elements {
@@ -1794,14 +1861,9 @@ pub fn compute_nonlinear_fea_results_tet10(
 ) -> NonlinearFeaReport {
     let num_nodes = mesh.node_count();
 
-    let mut constrained_nodes = HashSet::new();
-    if let Some(bc) = boundary {
-        if !is_zero_reaction_321_datum(bc) {
-            for &dof in bc.fixed_dofs.keys() {
-                constrained_nodes.insert(dof / 3);
-            }
-        }
-    }
+    let constrained_nodes = boundary
+        .map(|bc| collect_clamped_constraint_nodes(mesh, bc))
+        .unwrap_or_default();
     let mut constraint_zone_nodes = constrained_nodes.clone();
     if !constrained_nodes.is_empty() {
         for elem in elements {

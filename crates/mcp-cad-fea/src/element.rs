@@ -440,7 +440,7 @@ impl Tet10Element {
         node_indices: [usize; 10],
         positions: [[f64; 3]; 10],
     ) -> Result<Self, FeaError> {
-        // Verify corner tetrahedron orientation/volume first
+        // Verify corner tetrahedron orientation/volume first (scale-invariant)
         let c = Matrix4::new(
             1.0, positions[0][0], positions[0][1], positions[0][2],
             1.0, positions[1][0], positions[1][1], positions[1][2],
@@ -448,7 +448,8 @@ impl Tet10Element {
             1.0, positions[3][0], positions[3][1], positions[3][2],
         );
         let corner_vol = c.determinant() / 6.0;
-        if corner_vol <= 1e-15 {
+        let vol_tol = tet4_min_volume_threshold([positions[0], positions[1], positions[2], positions[3]]);
+        if !corner_vol.is_finite() || corner_vol <= vol_tol {
             return Err(FeaError::DegenerateElement {
                 id,
                 volume: corner_vol,
@@ -1164,6 +1165,36 @@ pub fn corotated_biot_strain_voigt(
     (r, u_stretch, e_voigt)
 }
 
+/// Computes a scale-invariant minimum positive volume threshold for a 4-corner tetrahedron.
+///
+/// For any non-degenerate tetrahedron with maximum edge length $L_{\max}$, its volume scales as
+/// $O(L_{\max}^3)$. Using $10^{-12} L_{\max}^3$ prevents rejecting valid micro-scale elements
+/// ($h \sim 10\,\mu\text{m}$, $V \sim 10^{-16}\,\text{m}^3$) while still catching degenerate/flat
+/// and non-finite elements at all geometric scales.
+#[inline]
+pub(crate) fn tet4_min_volume_threshold(p: [[f64; 3]; 4]) -> f64 {
+    let mut max_edge_sq = 0.0_f64;
+    for i in 0..4 {
+        for j in (i + 1)..4 {
+            let dx = p[j][0] - p[i][0];
+            let dy = p[j][1] - p[i][1];
+            let dz = p[j][2] - p[i][2];
+            let d2 = dx * dx + dy * dy + dz * dz;
+            if !d2.is_finite() {
+                return f64::INFINITY;
+            }
+            if d2 > max_edge_sq {
+                max_edge_sq = d2;
+            }
+        }
+    }
+    if max_edge_sq <= 0.0 {
+        return 0.0;
+    }
+    let l_max = max_edge_sq.sqrt();
+    (1e-12 * l_max * l_max * l_max).max(f64::MIN_POSITIVE)
+}
+
 /// Validates that a quadratic `TET10` element has strictly positive corner volume and
 /// strictly positive Jacobian determinants $\det J(\mathbf{L}^{(q)}) > 0$ at all 4 Gauss points.
 /// Returns the minimum Gauss-point Jacobian determinant on success.
@@ -1175,7 +1206,8 @@ pub fn check_tet10_gauss_jacobians(positions: &[[f64; 3]; 10]) -> Result<f64, Fe
         1.0, positions[3][0], positions[3][1], positions[3][2],
     );
     let corner_vol = c.determinant() / 6.0;
-    if !corner_vol.is_finite() || corner_vol <= 1e-15 {
+    let vol_tol = tet4_min_volume_threshold([positions[0], positions[1], positions[2], positions[3]]);
+    if !corner_vol.is_finite() || corner_vol <= vol_tol {
         return Err(FeaError::DegenerateElement {
             id: 0,
             volume: corner_vol,
@@ -1207,7 +1239,8 @@ pub fn tet10_min_gauss_jacobian_ratio(positions: &[[f64; 3]; 10]) -> f64 {
         1.0, positions[3][0], positions[3][1], positions[3][2],
     );
     let corner_det = c.determinant();
-    if !corner_det.is_finite() || corner_det <= 1e-15 {
+    let det_tol = 6.0 * tet4_min_volume_threshold([positions[0], positions[1], positions[2], positions[3]]);
+    if !corner_det.is_finite() || corner_det <= det_tol {
         return 0.0;
     }
 
@@ -1215,8 +1248,45 @@ pub fn tet10_min_gauss_jacobian_ratio(positions: &[[f64; 3]; 10]) -> f64 {
     for &l in &TET10_GAUSS_POINTS {
         let (j_mat, _) = tet10_jacobian_and_dn_dxi(positions, l);
         let det_j = j_mat.determinant();
-        if !det_j.is_finite() || det_j <= 1e-15 {
-            return det_j / corner_det;
+        if !det_j.is_finite() {
+            return 0.0;
+        }
+        if det_j < min_det {
+            min_det = det_j;
+        }
+    }
+    min_det / corner_det
+}
+
+/// Computes the minimum Jacobian ratio $\min_{v \in 0..4} \frac{\det J(\mathbf{L}_v)}{\det J_{\text{corner}}}$
+/// evaluated at the 4 corner vertices of a quadratic `TET10` element.
+///
+/// Prevents mid-edge node displacements that remain positive at interior Gauss points from
+/// inverting the isoparametric mapping at element corners.
+pub fn tet10_min_corner_jacobian_ratio(positions: &[[f64; 3]; 10]) -> f64 {
+    const CORNER_BARY: [[f64; 4]; 4] = [
+        [1.0, 0.0, 0.0, 0.0],
+        [0.0, 1.0, 0.0, 0.0],
+        [0.0, 0.0, 1.0, 0.0],
+        [0.0, 0.0, 0.0, 1.0],
+    ];
+    let c = Matrix4::new(
+        1.0, positions[0][0], positions[0][1], positions[0][2],
+        1.0, positions[1][0], positions[1][1], positions[1][2],
+        1.0, positions[2][0], positions[2][1], positions[2][2],
+        1.0, positions[3][0], positions[3][1], positions[3][2],
+    );
+    let corner_det = c.determinant();
+    let det_tol = 6.0 * tet4_min_volume_threshold([positions[0], positions[1], positions[2], positions[3]]);
+    if !corner_det.is_finite() || corner_det <= det_tol {
+        return 0.0;
+    }
+    let mut min_det = f64::INFINITY;
+    for &l in &CORNER_BARY {
+        let (j_mat, _) = tet10_jacobian_and_dn_dxi(positions, l);
+        let det_j = j_mat.determinant();
+        if !det_j.is_finite() {
+            return 0.0;
         }
         if det_j < min_det {
             min_det = det_j;
@@ -1277,7 +1347,8 @@ fn compute_tet10_jacobian_and_gradients(
     let (j_mat, dn_dxi) = tet10_jacobian_and_dn_dxi(positions, l);
 
     let det_j = j_mat.determinant();
-    if det_j <= 1e-15 {
+    let det_tol = 6.0 * tet4_min_volume_threshold([positions[0], positions[1], positions[2], positions[3]]);
+    if !det_j.is_finite() || det_j <= det_tol {
         return Err(FeaError::DegenerateElement {
             id: elem_id,
             volume: det_j / 6.0,
@@ -1369,8 +1440,9 @@ pub fn compute_volume_and_b_matrix(
 
     let det = c.determinant();
     let volume = det / 6.0;
+    let vol_tol = tet4_min_volume_threshold(p);
 
-    if volume <= 1e-15 {
+    if !volume.is_finite() || volume <= vol_tol {
         return Err(FeaError::DegenerateElement {
             id: elem_id,
             volume,
@@ -1809,6 +1881,50 @@ mod tests {
         assert!(
             rel_err < 1e-3,
             "Co-rotated elastoplastic tangent mismatch vs FD: rel_err = {rel_err:.3e}"
+        );
+    }
+
+    #[test]
+    fn test_micro_scale_elements_and_corner_jacobian_inversion_guard() {
+        // Major #1: 20 um tetrahedron has volume ~ 1.33e-15 m^3 < 1e-15 (must NOT be rejected)
+        let h = 20e-6_f64;
+        let micro_corners = [
+            [0.0, 0.0, 0.0],
+            [h, 0.0, 0.0],
+            [0.0, h, 0.0],
+            [0.0, 0.0, h],
+        ];
+        let tet4 = Tet4Element::new(0, [0, 1, 2, 3], micro_corners)
+            .expect("Valid 20 um micro-scale TET4 must be accepted");
+        assert!((tet4.volume - h.powi(3) / 6.0).abs() < 1e-24);
+
+        let micro_tet10_pos = make_straight_tet10(micro_corners);
+        let tet10 = Tet10Element::new(0, [0, 1, 2, 3, 4, 5, 6, 7, 8, 9], micro_tet10_pos)
+            .expect("Valid 20 um micro-scale TET10 must be accepted");
+        assert!((tet10.volume - h.powi(3) / 6.0).abs() < 1e-24);
+
+        // NaN coordinates must be rejected (never slip past `NaN <= tol == false`)
+        let mut nan_corners = micro_corners;
+        nan_corners[1][0] = f64::NAN;
+        assert!(Tet4Element::new(1, [0, 1, 2, 3], nan_corners).is_err());
+
+        // Major #3: Shifting mid-edge node (0-1) by +0.28*L towards vertex 1 keeps all 4
+        // interior Gauss Jacobians positive (~0.50) while inverting the corner Jacobian at v1 (-0.12).
+        let unit_corners = [
+            [0.0, 0.0, 0.0],
+            [1.0, 0.0, 0.0],
+            [0.0, 1.0, 0.0],
+            [0.0, 0.0, 1.0],
+        ];
+        let mut bent = make_straight_tet10(unit_corners);
+        bent[4][0] = 0.5 + 0.28; // mid-edge 0-1 shifted 28% toward v1
+        assert!(
+            tet10_min_gauss_jacobian_ratio(&bent) > 0.3,
+            "Gauss ratio alone stays positive for 28% mid-edge shift"
+        );
+        assert!(
+            tet10_min_corner_jacobian_ratio(&bent) < 0.0,
+            "Corner Jacobian check must catch negative det(J) at vertex 1"
         );
     }
 }

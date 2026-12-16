@@ -370,7 +370,8 @@ impl TetrahedralMesh {
     }
 
     /// Extracts the external 6-node quadratic boundary faces `([c0, c1, c2], [m01, m12, m20])`
-    /// when `self.is_tet10()` is `true`. Returns an empty vector for linear `TET4` meshes.
+    /// with outward-pointing CCW winding when `self.is_tet10()` is `true`.
+    /// Returns an empty vector for linear `TET4` meshes.
     pub fn extract_surface_tet10_faces(&self) -> Vec<([usize; 3], [usize; 3])> {
         if !self.is_tet10() {
             return Vec::new();
@@ -380,12 +381,22 @@ impl TetrahedralMesh {
             HashMap::with_capacity(self.elements.len() * 2);
 
         for ten in &self.tet10_elements {
-            let [n0, n1, n2, n3, m01, m12, m20, m03, m13, m23] = *ten;
+            let [n0, mut n1, mut n2, n3, mut m01, m12, mut m20, m03, mut m13, mut m23] = *ten;
+            let p0 = self.nodes[n0].pos_vec();
+            let det = (self.nodes[n1].pos_vec() - p0)
+                .dot(&(self.nodes[n2].pos_vec() - p0).cross(&(self.nodes[n3].pos_vec() - p0)));
+            if det < 0.0 {
+                std::mem::swap(&mut n1, &mut n2);
+                std::mem::swap(&mut m01, &mut m20);
+                std::mem::swap(&mut m13, &mut m23);
+            }
+            // Outward CCW faces for positive-det tet (n0, n1, n2, n3):
+            // each face normal (c1 - c0) x (c2 - c0) points away from the opposite vertex.
             let faces = [
-                ([n0, n1, n2], [m01, m12, m20]),
-                ([n0, n2, n3], [m20, m23, m03]),
-                ([n0, n3, n1], [m03, m13, m01]),
-                ([n1, n3, n2], [m13, m23, m12]),
+                ([n0, n2, n1], [m20, m12, m01]),
+                ([n0, n3, n2], [m03, m23, m20]),
+                ([n0, n1, n3], [m01, m13, m03]),
+                ([n1, n2, n3], [m12, m23, m13]),
             ];
 
             for (corners, mids) in faces {
@@ -396,14 +407,17 @@ impl TetrahedralMesh {
             }
         }
 
-        face_count
-            .into_values()
-            .filter(|(count, _, _)| *count == 1)
-            .map(|(_, corners, mids)| (corners, mids))
-            .collect()
+        let mut out: Vec<([usize; 3], [usize; 3], [usize; 3])> = face_count
+            .into_iter()
+            .filter(|(_, (count, _, _))| *count == 1)
+            .map(|(sorted, (_, corners, mids))| (sorted, corners, mids))
+            .collect();
+        out.sort_unstable_by_key(|(sorted, _, _)| *sorted);
+        out.into_iter().map(|(_, corners, mids)| (corners, mids)).collect()
     }
 
-    /// Extracts the external triangular boundary surface faces of the tetrahedral mesh.
+    /// Extracts the external triangular boundary surface faces of the tetrahedral mesh
+    /// with outward-pointing CCW winding.
     /// Faces shared by exactly one tetrahedron form the exterior skin.
     ///
     /// For quadratic `TET10` meshes (`is_tet10() == true`), each 6-node exterior face is
@@ -422,16 +436,23 @@ impl TetrahedralMesh {
             return tris;
         }
 
-        // Map from canonical face (sorted node indices) to original face orientation and count
+        // Map from canonical face (sorted node indices) to outward face orientation and count
         let mut face_count: HashMap<[usize; 3], (usize, [usize; 3])> = HashMap::new();
 
         for elem in &self.elements {
-            let [n0, n1, n2, n3] = elem.node_indices;
+            let [n0, mut n1, mut n2, n3] = elem.node_indices;
+            let p0 = self.nodes[n0].pos_vec();
+            let det = (self.nodes[n1].pos_vec() - p0)
+                .dot(&(self.nodes[n2].pos_vec() - p0).cross(&(self.nodes[n3].pos_vec() - p0)));
+            if det < 0.0 {
+                std::mem::swap(&mut n1, &mut n2);
+            }
+            // Outward CCW faces for positive-det tet (n0, n1, n2, n3)
             let faces = [
-                [n0, n1, n2],
-                [n0, n2, n3],
-                [n0, n3, n1],
-                [n1, n3, n2],
+                [n0, n2, n1],
+                [n0, n3, n2],
+                [n0, n1, n3],
+                [n1, n2, n3],
             ];
 
             for face in faces {
@@ -442,12 +463,14 @@ impl TetrahedralMesh {
             }
         }
 
-        // Exterior faces have count == 1
-        face_count
-            .into_values()
-            .filter(|(count, _)| *count == 1)
-            .map(|(_, face)| face)
-            .collect()
+        // Exterior faces have count == 1, sorted deterministically by canonical key
+        let mut out: Vec<([usize; 3], [usize; 3])> = face_count
+            .into_iter()
+            .filter(|(_, (count, _))| *count == 1)
+            .map(|(sorted, (_, face))| (sorted, face))
+            .collect();
+        out.sort_unstable_by_key(|(sorted, _)| *sorted);
+        out.into_iter().map(|(_, face)| face).collect()
     }
 
     /// Generates a structured tetrahedral mesh of a rectangular box:
@@ -742,8 +765,10 @@ impl TetrahedralMesh {
         let mut kept_tets: Vec<[usize; 4]> = strips.into_iter().flatten().collect();
 
         if kept_tets.is_empty() {
-            // Fallback: If no voxel centers were strictly inside, fallback to AABB mesh
-            return Self::from_box(aabb.min, aabb.max, nx, ny, nz);
+            return Err(FeaError::MeshGenerationFailed(format!(
+                "No interior voxels found inside closed surface mesh at grid resolution {}x{}x{} (part may be thinner than element size or open/non-manifold); refine mesh_density",
+                nx, ny, nz
+            )));
         }
 
         // For additive helical wires, retain only the largest face-connected component
@@ -1076,4 +1101,91 @@ pub fn refine_mesh_max_edge_length(mesh: &TriangleMesh, max_edge_len: f64) -> Tr
     }
 
     current
+}
+
+#[cfg(test)]
+mod review_regression_tests {
+    use super::*;
+
+    #[test]
+    fn test_c1_extract_surface_faces_have_outward_normals_and_positive_volume() {
+        let tet4 = TetrahedralMesh::from_box([0.0, 0.0, 0.0], [0.04, 0.02, 0.01], 2, 2, 1).unwrap();
+        let expected_vol = 0.04 * 0.02 * 0.01;
+        let center = Vector3::new(0.02, 0.01, 0.005);
+
+        // TET4 outward winding and positive signed volume
+        let tris = tet4.extract_surface_triangles();
+        assert!(!tris.is_empty());
+        let mut signed_vol4 = 0.0_f64;
+        for [i0, i1, i2] in &tris {
+            let p0 = tet4.nodes[*i0].pos_vec();
+            let p1 = tet4.nodes[*i1].pos_vec();
+            let p2 = tet4.nodes[*i2].pos_vec();
+            let n = (p1 - p0).cross(&(p2 - p0));
+            let c = (p0 + p1 + p2) / 3.0;
+            assert!(
+                n.dot(&(c - center)) > 0.0,
+                "TET4 exterior face must have outward CCW normal"
+            );
+            signed_vol4 += p0.dot(&p1.cross(&p2)) / 6.0;
+        }
+        assert!(
+            (signed_vol4 - expected_vol).abs() < 1e-12,
+            "TET4 signed surface volume mismatch: {signed_vol4} vs {expected_vol}"
+        );
+
+        // TET10 outward winding and positive signed volume
+        let tet10 = tet4.to_tet10();
+        let faces6 = tet10.extract_surface_tet10_faces();
+        assert!(!faces6.is_empty());
+        let mut signed_vol10 = 0.0_f64;
+        for (corners, mids) in &faces6 {
+            let p0 = tet10.nodes[corners[0]].pos_vec();
+            let p1 = tet10.nodes[corners[1]].pos_vec();
+            let p2 = tet10.nodes[corners[2]].pos_vec();
+            let n = (p1 - p0).cross(&(p2 - p0));
+            let c = (p0 + p1 + p2) / 3.0;
+            assert!(
+                n.dot(&(c - center)) > 0.0,
+                "TET10 exterior T6 face must have outward CCW normal"
+            );
+            // Verify mid-edge nodes match the corner edge ordering (c0-c1, c1-c2, c2-c0)
+            let m01 = tet10.nodes[mids[0]].pos_vec();
+            let m12 = tet10.nodes[mids[1]].pos_vec();
+            let m20 = tet10.nodes[mids[2]].pos_vec();
+            assert!((m01 - (p0 + p1) * 0.5).norm() < 1e-12);
+            assert!((m12 - (p1 + p2) * 0.5).norm() < 1e-12);
+            assert!((m20 - (p2 + p0) * 0.5).norm() < 1e-12);
+            signed_vol10 += p0.dot(&p1.cross(&p2)) / 6.0;
+        }
+        assert!(
+            (signed_vol10 - expected_vol).abs() < 1e-12,
+            "TET10 signed surface volume mismatch: {signed_vol10} vs {expected_vol}"
+        );
+    }
+
+    #[test]
+    fn test_c3_empty_voxelization_returns_error_instead_of_solid_aabb() {
+        use mcp_cad_core::primitives::{create_cylinder, cut_hole};
+
+        // Thin-walled hollow pipe (R = 50 mm, r = 49.95 mm, wall thickness = 0.05 mm)
+        // meshed on a coarse 8x8x8 voxel grid where no voxel center falls inside the thin wall;
+        // must return Err(MeshGenerationFailed), never silently substitute a solid AABB brick.
+        let outer = create_cylinder(0.050, 0.100, 32);
+        let thin_pipe = cut_hole(
+            &outer,
+            [0.0, 0.0, -0.06],
+            [0.0, 0.0, 1.0],
+            0.04995,
+            0.12,
+            None,
+            None,
+        );
+        let res = TetrahedralMesh::from_mesh(&thin_pipe, MeshDensity::Coarse);
+        assert!(
+            matches!(res, Err(FeaError::MeshGenerationFailed(_))),
+            "Empty voxelization of thin-walled pipe must return MeshGenerationFailed, got {:?}",
+            res.map(|m| m.element_count())
+        );
+    }
 }

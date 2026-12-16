@@ -454,6 +454,8 @@ impl SpatialQueryScratch {
 #[derive(Debug, Clone)]
 pub struct SurfaceSpatialIndex<'a> {
     surface: &'a TriangleMesh,
+    indexed_tris: Vec<usize>,
+    large_tris: Vec<usize>,
     cell_size: f64,
     inv_cell: f64,
     min_bound: [f64; 3],
@@ -498,6 +500,7 @@ impl<'a> SurfaceSpatialIndex<'a> {
         let inv_cell = 1.0 / cell_size;
 
         let mut grid: HashMap<(i32, i32, i32), Vec<usize>> = HashMap::with_capacity(n_tri * 2);
+        let mut large_tris: Vec<usize> = Vec::new();
         for &idx in tri_indices {
             let tri = &surface.indices[idx];
             let a = surface.vertices[tri[0] as usize].position;
@@ -517,7 +520,8 @@ impl<'a> SurfaceSpatialIndex<'a> {
             let k0 = ((min_z - min_b[2]) * inv_cell).floor() as i32;
             let k1 = ((max_z - min_b[2]) * inv_cell).floor() as i32;
 
-            // Guard against huge spanning triangles blowing up the hash map
+            // Guard against huge spanning triangles blowing up the hash map while still
+            // checking them on every query via `large_tris`.
             if (i1 - i0) <= 24 && (j1 - j0) <= 24 && (k1 - k0) <= 24 {
                 for i in i0..=i1 {
                     for j in j0..=j1 {
@@ -527,27 +531,14 @@ impl<'a> SurfaceSpatialIndex<'a> {
                     }
                 }
             } else {
-                // Coarsely clamp huge triangles to centroid + vertex cells; fallback scan handles far queries
-                for pt in [
-                    a,
-                    b,
-                    c,
-                    [
-                        (a[0] + b[0] + c[0]) / 3.0,
-                        (a[1] + b[1] + c[1]) / 3.0,
-                        (a[2] + b[2] + c[2]) / 3.0,
-                    ],
-                ] {
-                    let ci = ((pt[0] - min_b[0]) * inv_cell).floor() as i32;
-                    let cj = ((pt[1] - min_b[1]) * inv_cell).floor() as i32;
-                    let ck = ((pt[2] - min_b[2]) * inv_cell).floor() as i32;
-                    grid.entry((ci, cj, ck)).or_default().push(idx);
-                }
+                large_tris.push(idx);
             }
         }
 
         Self {
             surface,
+            indexed_tris: tri_indices.to_vec(),
+            large_tris,
             cell_size,
             inv_cell,
             min_bound: min_b,
@@ -583,6 +574,22 @@ impl<'a> SurfaceSpatialIndex<'a> {
         let mut best_idx = 0usize;
         let mut best_normal = [0.0, 0.0, 1.0];
 
+        for &idx in &self.large_tris {
+            if scratch.mark(idx, stamp) {
+                let tri = &self.surface.indices[idx];
+                let a = self.surface.vertices[tri[0] as usize].position;
+                let b = self.surface.vertices[tri[1] as usize].position;
+                let c = self.surface.vertices[tri[2] as usize].position;
+                let (q, d, n) = closest_point_on_triangle_3d(p, a, b, c);
+                if d < best_dist {
+                    best_dist = d;
+                    best_pt = q;
+                    best_idx = idx;
+                    best_normal = n;
+                }
+            }
+        }
+
         for r in 0_i32..=5_i32 {
             for di in -r..=r {
                 for dj in -r..=r {
@@ -615,10 +622,11 @@ impl<'a> SurfaceSpatialIndex<'a> {
             }
         }
 
-        // Exact fallback if query point was far from indexed cells
+        // Exact fallback over indexed subset if query point was far from indexed cells
         if !best_dist.is_finite() || best_dist >= 4.0 * self.cell_size {
-            for (idx, tri) in self.surface.indices.iter().enumerate() {
+            for &idx in &self.indexed_tris {
                 if scratch.mark(idx, stamp) {
+                    let tri = &self.surface.indices[idx];
                     let a = self.surface.vertices[tri[0] as usize].position;
                     let b = self.surface.vertices[tri[1] as usize].position;
                     let c = self.surface.vertices[tri[2] as usize].position;
@@ -684,6 +692,29 @@ impl<'a> SurfaceSpatialIndex<'a> {
         let mut best_cmp_idx = 0usize;
         let mut best_cmp_normal = [0.0, 0.0, 1.0];
 
+        for &idx in &self.large_tris {
+            if scratch.mark(idx, stamp) {
+                let tri = &self.surface.indices[idx];
+                let a = self.surface.vertices[tri[0] as usize].position;
+                let b = self.surface.vertices[tri[1] as usize].position;
+                let c = self.surface.vertices[tri[2] as usize].position;
+                let (q, d, n) = closest_point_on_triangle_3d(p, a, b, c);
+                if d < best_any_dist {
+                    best_any_dist = d;
+                    best_any_pt = q;
+                    best_any_idx = idx;
+                    best_any_normal = n;
+                }
+                let dot = n[0] * mn[0] + n[1] * mn[1] + n[2] * mn[2];
+                if dot >= min_normal_dot && d < best_cmp_dist {
+                    best_cmp_dist = d;
+                    best_cmp_pt = q;
+                    best_cmp_idx = idx;
+                    best_cmp_normal = n;
+                }
+            }
+        }
+
         for r in 0_i32..=5_i32 {
             for di in -r..=r {
                 for dj in -r..=r {
@@ -724,8 +755,9 @@ impl<'a> SurfaceSpatialIndex<'a> {
         }
 
         if !best_cmp_dist.is_finite() || best_cmp_dist >= 4.0 * self.cell_size {
-            for (idx, tri) in self.surface.indices.iter().enumerate() {
+            for &idx in &self.indexed_tris {
                 if scratch.mark(idx, stamp) {
+                    let tri = &self.surface.indices[idx];
                     let a = self.surface.vertices[tri[0] as usize].position;
                     let b = self.surface.vertices[tri[1] as usize].position;
                     let c = self.surface.vertices[tri[2] as usize].position;
@@ -762,7 +794,7 @@ impl<'a> SurfaceSpatialIndex<'a> {
         max_search_dist: f64,
         scratch: &mut SpatialQueryScratch,
     ) -> f64 {
-        if self.grid.is_empty() {
+        if self.grid.is_empty() && self.large_tris.is_empty() {
             return f64::INFINITY;
         }
         let stamp = scratch.next_stamp(self.surface.indices.len());
@@ -772,6 +804,19 @@ impl<'a> SurfaceSpatialIndex<'a> {
         let ck = ((p[2] - self.min_bound[2]) * self.inv_cell).floor() as i32;
 
         let mut best_dist = f64::INFINITY;
+
+        for &idx in &self.large_tris {
+            if scratch.mark(idx, stamp) {
+                let tri = &self.surface.indices[idx];
+                let a = self.surface.vertices[tri[0] as usize].position;
+                let b = self.surface.vertices[tri[1] as usize].position;
+                let c = self.surface.vertices[tri[2] as usize].position;
+                let d = point_to_triangle_distance_3d(p, a, b, c);
+                if d < best_dist {
+                    best_dist = d;
+                }
+            }
+        }
 
         for r in 0_i32..=r_max {
             for di in -r..=r {
@@ -810,6 +855,7 @@ struct SharpFeatureIndex {
     edges: Vec<([f64; 3], [f64; 3])>,
     edge_face_normals: Vec<(Vector3<f64>, Vector3<f64>)>,
     corners: Vec<[f64; 3]>,
+    large_edges: Vec<usize>,
     cell_size: f64,
     inv_cell: f64,
     min_bound: [f64; 3],
@@ -927,6 +973,7 @@ impl SharpFeatureIndex {
         let min_bound = aabb.min;
 
         let mut edge_grid: HashMap<(i32, i32, i32), Vec<usize>> = HashMap::new();
+        let mut large_edges: Vec<usize> = Vec::new();
         for (e_idx, &(pa, pb)) in edges.iter().enumerate() {
             let i0 = ((pa[0].min(pb[0]) - min_bound[0]) * inv_cell).floor() as i32;
             let i1 = ((pa[0].max(pb[0]) - min_bound[0]) * inv_cell).floor() as i32;
@@ -943,20 +990,7 @@ impl SharpFeatureIndex {
                     }
                 }
             } else {
-                for pt in [
-                    pa,
-                    pb,
-                    [
-                        0.5 * (pa[0] + pb[0]),
-                        0.5 * (pa[1] + pb[1]),
-                        0.5 * (pa[2] + pb[2]),
-                    ],
-                ] {
-                    let ci = ((pt[0] - min_bound[0]) * inv_cell).floor() as i32;
-                    let cj = ((pt[1] - min_bound[1]) * inv_cell).floor() as i32;
-                    let ck = ((pt[2] - min_bound[2]) * inv_cell).floor() as i32;
-                    edge_grid.entry((ci, cj, ck)).or_default().push(e_idx);
-                }
+                large_edges.push(e_idx);
             }
         }
 
@@ -964,6 +998,7 @@ impl SharpFeatureIndex {
             edges,
             edge_face_normals,
             corners,
+            large_edges,
             cell_size,
             inv_cell,
             min_bound,
@@ -1008,6 +1043,27 @@ impl SharpFeatureIndex {
         let mut best_any_dist = max_dist;
         let mut best_any_tang = [1.0, 0.0, 0.0];
         let mut found_any = false;
+
+        for &e_idx in &self.large_edges {
+            if scratch.mark(e_idx, stamp) {
+                let (a, b) = self.edges[e_idx];
+                let (q, d, t) = closest_point_on_segment_3d(p, a, b);
+                if d <= best_any_dist {
+                    best_any_dist = d;
+                    best_any_pt = q;
+                    best_any_tang = t;
+                    found_any = true;
+                }
+                let (na, nb) = self.edge_face_normals[e_idx];
+                let bisector = (na + nb) * cad_normal_sign;
+                if bisector.dot(&en) > -0.10 && d <= best_orient_dist {
+                    best_orient_dist = d;
+                    best_orient_pt = q;
+                    best_orient_tang = t;
+                    found_orient = true;
+                }
+            }
+        }
 
         for r in 0_i32..=r_max {
             for di in -r..=r {
@@ -1075,6 +1131,20 @@ impl SharpFeatureIndex {
         let mut best_tang = [1.0, 0.0, 0.0];
         let mut best_normals = (Vector3::new(1.0, 0.0, 0.0), Vector3::new(0.0, 1.0, 0.0));
         let mut found = false;
+
+        for &e_idx in &self.large_edges {
+            if scratch.mark(e_idx, stamp) {
+                let (a, b) = self.edges[e_idx];
+                let (q, d, t) = closest_point_on_segment_3d(p, a, b);
+                if d <= best_dist {
+                    best_dist = d;
+                    best_pt = q;
+                    best_tang = t;
+                    best_normals = self.edge_face_normals[e_idx];
+                    found = true;
+                }
+            }
+        }
 
         for r in 0_i32..=r_max {
             for di in -r..=r {
@@ -2092,20 +2162,25 @@ pub(crate) fn build_octree_conforming_tet4(
 
     if let (None, Some(thin_ax)) = (helical_wire_diam, sole_thin_idx) {
         let d_thin = dims[thin_ax];
-        let thin_n = if d_thin < 0.15 * max_dim {
-            ((d_thin / h0).round() as usize).clamp(1, max_thin_root)
-        } else if d_thin < 0.70 * max_dim {
-            ((d_thin / (1.50 * h0)).round() as usize).clamp(2, max_root_axis)
+        if d_thin < 0.40 * max_dim {
+            let thin_n = if d_thin < 0.15 * max_dim {
+                ((d_thin / h0).round() as usize).clamp(1, max_thin_root)
+            } else {
+                ((d_thin / (1.50 * h0)).round() as usize).clamp(2, max_root_axis)
+            };
+            counts[thin_ax] = thin_n;
+            let other_axes: Vec<usize> = (0..3).filter(|&a| a != thin_ax).collect();
+            let area_other = (dims[other_axes[0]] * dims[other_axes[1]]).max(1e-18);
+            let target_inplane = (target_root_cells / (thin_n as f64)).max(16.0);
+            let h_inplane = (area_other / target_inplane).sqrt().max(1e-5);
+            for &ax in &other_axes {
+                counts[ax] = ((dims[ax] / h_inplane).round() as usize).clamp(4, max_root_axis);
+            }
         } else {
-            ((d_thin / h0).round() as usize).clamp(4, max_root_axis)
-        };
-        counts[thin_ax] = thin_n;
-        let other_axes: Vec<usize> = (0..3).filter(|&a| a != thin_ax).collect();
-        let area_other = (dims[other_axes[0]] * dims[other_axes[1]]).max(1e-18);
-        let target_inplane = (target_root_cells / (thin_n as f64)).max(16.0);
-        let h_inplane = (area_other / target_inplane).sqrt().max(1e-5);
-        for &ax in &other_axes {
-            counts[ax] = ((dims[ax] / h_inplane).round() as usize).clamp(4, max_root_axis);
+            // Compact 3D solid (aspect ratio <= 2.5): keep isotropic cubic root cells
+            for (ax, &d) in dims.iter().enumerate() {
+                counts[ax] = ((d / h0).round() as usize).clamp(4, max_root_axis);
+            }
         }
     } else {
         for (ax, &d) in dims.iter().enumerate() {
@@ -2113,7 +2188,7 @@ pub(crate) fn build_octree_conforming_tet4(
             let raw = (d / h0).round() as usize;
             counts[ax] = if is_sole_min && d < 0.15 * max_dim {
                 raw.clamp(1, max_thin_root)
-            } else if is_sole_min && d < 0.70 * max_dim {
+            } else if is_sole_min && d < 0.40 * max_dim {
                 ((d / (1.50 * h0)).round() as usize).clamp(2, max_root_axis)
             } else {
                 raw.clamp(4, max_root_axis)
@@ -2323,7 +2398,10 @@ pub(crate) fn build_octree_conforming_tet4(
         .collect();
 
     if active_set.is_empty() {
-        return TetrahedralMesh::from_mesh(surface, density);
+        return Err(FeaError::MeshGenerationFailed(format!(
+            "Conforming octree mesher found no interior cells inside CAD surface at coarse grid {}x{}x{} (max_depth={}); increase mesh_density or check that the surface is closed",
+            nx0, ny0, nz0, max_depth
+        )));
     }
 
     // Repair non-manifold edge pinches (2D checkerboard) and vertex pinches (3D checkerboard)
@@ -2345,7 +2423,9 @@ pub(crate) fn build_octree_conforming_tet4(
     );
 
     if active_set.is_empty() {
-        return TetrahedralMesh::from_mesh(surface, density);
+        return Err(FeaError::MeshGenerationFailed(
+            "Conforming octree mesher retained zero active cells after non-manifold repair; increase mesh_density".to_string(),
+        ));
     }
 
     let mut active_leaves: Vec<OctreeCellKey> = active_set.into_iter().collect();
@@ -4231,7 +4311,11 @@ pub fn to_tet10_boundary_snapped(
                         };
                     }
                     let ratio = tet10_min_gauss_jacobian_ratio(&pos);
-                    if ratio < min_ratio || check_tet10_gauss_jacobians(&pos).is_err() {
+                    let corner_ratio = crate::element::tet10_min_corner_jacobian_ratio(&pos);
+                    if ratio < min_ratio
+                        || corner_ratio < 0.05
+                        || check_tet10_gauss_jacobians(&pos).is_err()
+                    {
                         all_valid = false;
                         break;
                     }

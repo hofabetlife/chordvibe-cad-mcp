@@ -2844,6 +2844,11 @@ pub fn get_fea_heatmap_image(args: &Value, state: &mut EngineState) -> Result<Va
         mcp_cad_viewer::offscreen::ViewportLayoutMode::Multiview2x2 => "multiview_2x2",
     };
 
+    let fea_rev = state.fea.revisions.get(part_id).copied().unwrap_or(0);
+    let part_rev = state.parts.get(part_id).map(|p| p.revision).unwrap_or(0);
+    let stale = fea_rev != part_rev;
+    let freshness = if stale { "STALE" } else { "FRESH" };
+
     Ok(json!({
         "image_base64": image_base64,
         "colormap_legend": legend,
@@ -2854,6 +2859,10 @@ pub fn get_fea_heatmap_image(args: &Value, state: &mut EngineState) -> Result<Va
         "annotations_count": options.annotations.len(),
         "width": width,
         "height": height,
+        "stale": stale,
+        "freshness": freshness,
+        "fea_revision": fea_rev,
+        "part_revision": part_rev,
         "length_unit": unit.as_str(),
         "units": unit.units_metadata(),
     }))

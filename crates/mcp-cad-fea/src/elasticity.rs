@@ -28,8 +28,8 @@ pub fn isotropic_elasticity_matrix(
     if !youngs_modulus_pa.is_finite()
         || !poissons_ratio.is_finite()
         || youngs_modulus_pa <= 0.0
-        || poissons_ratio <= 0.0
-        || poissons_ratio >= 0.5
+        || poissons_ratio < 0.0
+        || poissons_ratio >= 0.4999
     {
         return Err(FeaError::InvalidMaterial {
             youngs_modulus_pa,
@@ -238,6 +238,18 @@ impl J2MaterialParams {
             },
             elastic_matrix,
         })
+    }
+
+    /// Returns a purely linear-elastic copy of these constitutive parameters so brittle
+    /// Rankine fracture evaluates undamaged elastic principal stress without $J_2$ yield capping.
+    #[inline]
+    pub fn purely_elastic(&self) -> Self {
+        let mut out = *self;
+        out.yield_strength_pa = 1.0e30;
+        out.hardening = HardeningLaw::Linear {
+            hardening_modulus_pa: 0.0,
+        };
+        out
     }
 
     /// Replaces the isotropic hardening law.

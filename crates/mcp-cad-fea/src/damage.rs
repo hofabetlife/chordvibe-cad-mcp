@@ -232,14 +232,27 @@ pub struct DamageUpdateResult {
 /// independent of mesh refinement.
 #[inline]
 pub fn characteristic_element_length(volume_m3: f64) -> f64 {
-    volume_m3.max(1e-24).cbrt()
+    if !volume_m3.is_finite() || volume_m3 <= 1e-24 {
+        1e-8
+    } else {
+        volume_m3.cbrt()
+    }
 }
 
 /// Returns the positive Kachanov effective stiffness factor $(1 - D_{\text{eff}})$ bounded below by `min_residual_stiffness`.
 #[inline]
 pub fn effective_stiffness_factor(damage: f64, min_residual_stiffness: f64) -> f64 {
-    let floor = min_residual_stiffness.clamp(1e-6, 0.5);
-    (1.0 - damage.clamp(0.0, 1.0)).max(floor)
+    let floor = if min_residual_stiffness.is_finite() {
+        min_residual_stiffness.clamp(1e-6, 0.5)
+    } else {
+        1e-3
+    };
+    let d = if damage.is_finite() {
+        damage.clamp(0.0, 1.0)
+    } else {
+        1.0
+    };
+    (1.0 - d).max(floor)
 }
 
 /// Computes the 3 principal stresses $\sigma_1 \ge \sigma_2 \ge \sigma_3$ (Pa) and their corresponding
@@ -316,7 +329,12 @@ pub fn evaluate_element_damage(
 ) -> DamageUpdateResult {
     let h_e = characteristic_element_length(volume_m3);
 
-    if prev.eroded {
+    if prev.eroded
+        || !effective_stress_world.iter().all(|v| v.is_finite())
+        || !eq_plastic_strain.is_finite()
+        || !delta_eq_plastic_strain.is_finite()
+        || !volume_m3.is_finite()
+    {
         return DamageUpdateResult {
             state: *prev,
             delta_damage: 0.0,
@@ -395,11 +413,14 @@ pub fn evaluate_element_damage(
                         .onset_stress_pa
                         .max(params.yield_strength_pa)
                         .max(1.0);
+                    // Account for continued hardening (H > 0) using effective flow stress so
+                    // Bažant crack-band energy ∫ σ dε_p stays objective across mesh sizes.
+                    let sigma_eff = 0.5 * (sigma_onset + vm.max(sigma_onset));
                     // Bažant crack-band softening strain to complete rupture (D = 1):
-                    //   u_f = 2 * G_f / σ_onset   =>   Δε_band = u_f / h_e = 2 * G_f / (σ_onset * h_e)
-                    // Ensures ∫_{V_e} (1/2 * σ_onset * Δε_band) dV = G_f * (V_e / h_e) = G_f * A_crack
+                    //   u_f = 2 * G_f / σ_eff   =>   Δε_band = u_f / h_e = 2 * G_f / (σ_eff * h_e)
+                    // Ensures ∫_{V_e} (1/2 * σ_eff * Δε_band) dV = G_f * (V_e / h_e) = G_f * A_crack
                     let delta_eps_band = ((2.0 * params.fracture_energy_j_m2)
-                        / (sigma_onset * h_e))
+                        / (sigma_eff * h_e))
                         .max(1e-6);
                     let d_inc = post_onset_dep / delta_eps_band;
                     next.damage = (prev.damage + d_inc).clamp(prev.damage, 1.0);

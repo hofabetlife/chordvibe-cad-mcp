@@ -294,6 +294,7 @@ fn compute_richardson_value(
     vals: &[f64],
     elem_counts: &[usize],
     allow_extrapolation: bool,
+    theoretical_order: f64,
 ) -> Option<f64> {
     if !allow_extrapolation || vals.len() < 2 || elem_counts.len() != vals.len() {
         return None;
@@ -322,27 +323,35 @@ fn compute_richardson_value(
         let r_prev = (e_prev / e_first).cbrt();
         let delta_prev = f_prev - f_first;
 
-        // Require same sign (monotonicity) and shrinking step increments (asymptotic convergence)
-        if delta_prev * delta_last <= 0.0 || delta_last.abs() >= delta_prev.abs() || r_prev <= 1.05 {
+        // Require same sign (monotonicity) and strictly positive observed convergence order (p > 0).
+        // For non-uniform refinement ratios r_prev != r_last, lim_{p->0+} phi(p) = ln(r_prev) / ln(r_last).
+        if delta_prev * delta_last <= 0.0 || r_prev <= 1.05 {
             return None;
         }
 
         let target_ratio = delta_prev.abs() / delta_last.abs();
+        let zero_order_limit = r_prev.ln() / r_last.ln();
+        if !target_ratio.is_finite() || target_ratio <= zero_order_limit {
+            return None;
+        }
+
         let phi = |p: f64| -> f64 {
             let num = r_last.powf(p) * (r_prev.powf(p) - 1.0);
             let den = (r_last.powf(p) - 1.0).max(1e-12);
             num / den
         };
 
-        // Bisection for observed order p in [1.0, 2.5] (linear TET4 theoretical order p >= 1.0)
+        // Bisection for observed order p in [1.0, 3.0] (covers TET4 p~1-2 and TET10 p~2-3).
+        // Sub-linear pre-asymptotic convergence (0 < p_obs < 1, e.g. coarse TET4 bending) is
+        // conservatively clamped at p = 1.0 to avoid overshoot while still rejecting p <= 0 above.
         let mut lo = 1.0_f64;
-        let mut hi = 2.5_f64;
+        let mut hi = 3.0_f64;
         let p = if target_ratio <= phi(lo) {
             lo
         } else if target_ratio >= phi(hi) {
             hi
         } else {
-            for _ in 0..32 {
+            for _ in 0..40 {
                 let mid = 0.5 * (lo + hi);
                 if phi(mid) < target_ratio {
                     lo = mid;
@@ -356,8 +365,9 @@ fn compute_richardson_value(
         let denom = (r_last.powf(p) - 1.0).max(1e-9);
         Some(f_last + delta_last / denom)
     } else {
-        // 2-level fallback using theoretical linear TET4 convergence order p = 1.0
-        let denom = (r_last - 1.0).max(1e-9);
+        // 2-level fallback using theoretical convergence order (1.0 for TET4, 2.0 for TET10)
+        let p_th = theoretical_order.clamp(1.0, 3.0);
+        let denom = (r_last.powf(p_th) - 1.0).max(1e-9);
         Some(f_last + delta_last / denom)
     }
 }
@@ -391,12 +401,31 @@ fn finalize_convergence_report(
     let grid_clamped_detected =
         steps.len() >= 2 && effective_refinement_ratio < MIN_EFFECTIVE_REFINEMENT_RATIO;
 
-    // Singularity check: displacement has stabilized (< 5% change) while peak stress grows rapidly (> 15% per step)
+    // Singularity check: displacement has stabilized while peak stress either grows rapidly
+    // per unit mesh refinement or accelerates with non-decreasing increments (observed order p <= 0).
     let singularity_detected = if steps.len() >= 3 {
-        let s1 = steps[steps.len() - 2].stress_change_pct;
-        let s2 = steps[steps.len() - 1].stress_change_pct;
-        let d2 = steps[steps.len() - 1].displacement_change_pct.abs();
-        s1 > 15.0 && s2 > 15.0 && d2 < CONVERGENCE_DISP_TOLERANCE_PCT
+        let n = steps.len();
+        let s1 = steps[n - 2].stress_change_pct;
+        let s2 = steps[n - 1].stress_change_pct;
+        let d2 = steps[n - 1].displacement_change_pct.abs();
+        let r12 = (steps[n - 2].element_count.max(1) as f64
+            / steps[n - 3].element_count.max(1) as f64)
+            .cbrt();
+        let r23 = (steps[n - 1].element_count.max(1) as f64
+            / steps[n - 2].element_count.max(1) as f64)
+            .cbrt();
+        let rate1 = s1 / (r12 - 1.0).max(0.1);
+        let rate2 = s2 / (r23 - 1.0).max(0.1);
+        let delta_s1 = steps[n - 2].max_stress_von_mises_pa - steps[n - 3].max_stress_von_mises_pa;
+        let delta_s2 = steps[n - 1].max_stress_von_mises_pa - steps[n - 2].max_stress_von_mises_pa;
+        let accelerating_growth = s1 > 2.0
+            && s2 > 2.0
+            && r12 > 1.05
+            && r23 > 1.05
+            && delta_s1 > 0.0
+            && delta_s2 > 0.0
+            && (delta_s2 / r23.ln()) >= (delta_s1 / r12.ln());
+        d2 < disp_tol_pct && ((rate1 > 15.0 && rate2 > 15.0) || accelerating_growth)
     } else {
         false
     };
@@ -443,8 +472,13 @@ fn finalize_convergence_report(
         && !grid_clamped_detected
         && !voxel_staircase_detected;
 
-    let richardson_stress_mpa = compute_richardson_value(&stress_vals_mpa, &elem_counts, allow_extrap);
-    let richardson_displacement_mm = compute_richardson_value(&disp_vals_mm, &elem_counts, allow_extrap);
+    let theoretical_order = last_report
+        .map(|r| if r.element_order >= 2 { 2.0 } else { 1.0 })
+        .unwrap_or(1.0);
+    let richardson_stress_mpa =
+        compute_richardson_value(&stress_vals_mpa, &elem_counts, allow_extrap, theoretical_order);
+    let richardson_displacement_mm =
+        compute_richardson_value(&disp_vals_mm, &elem_counts, allow_extrap, theoretical_order);
     let richardson_applicable = richardson_stress_mpa.is_some() || richardson_displacement_mm.is_some();
 
     let asymptotic_stress_pa = if let Some(s_mpa) = richardson_stress_mpa {
@@ -1076,4 +1110,84 @@ where
         None,
         study_start.elapsed().as_secs_f64() * 1000.0,
     ))
+}
+
+#[cfg(test)]
+mod review_regression_tests {
+    use super::*;
+
+    #[test]
+    fn test_c11_accelerating_stress_singularity_is_not_converged() {
+        // Exact cantilever TET10 sequence from docs/FEA_ACCURACY.md:
+        // stress grows at an accelerating rate (+4.87% -> +8.54%) while displacement stabilizes.
+        let steps = vec![
+            MeshConvergenceStep {
+                step_index: 0,
+                density: "Coarse".to_string(),
+                density_label: "Coarse".to_string(),
+                max_edge_length: 0.020,
+                node_count: 500,
+                element_count: 300,
+                max_displacement_m: 1.000e-3,
+                max_displacement_mm: 1.000,
+                max_stress_von_mises_pa: 149.52e6,
+                max_von_mises_mpa: 149.52,
+                stress_change_pct: 0.0,
+                displacement_change_pct: 0.0,
+                computation_time_ms: 10.0,
+            },
+            MeshConvergenceStep {
+                step_index: 1,
+                density: "Medium".to_string(),
+                density_label: "Medium".to_string(),
+                max_edge_length: 0.012,
+                node_count: 1500,
+                element_count: 1000,
+                max_displacement_m: 1.002e-3,
+                max_displacement_mm: 1.002,
+                max_stress_von_mises_pa: 156.80e6,
+                max_von_mises_mpa: 156.80,
+                stress_change_pct: 4.87,
+                displacement_change_pct: 0.20,
+                computation_time_ms: 20.0,
+            },
+            MeshConvergenceStep {
+                step_index: 2,
+                density: "Fine".to_string(),
+                density_label: "Fine".to_string(),
+                max_edge_length: 0.008,
+                node_count: 4500,
+                element_count: 3200,
+                max_displacement_m: 1.003e-3,
+                max_displacement_mm: 1.003,
+                max_stress_von_mises_pa: 170.19e6,
+                max_von_mises_mpa: 170.19,
+                stress_change_pct: 8.54,
+                displacement_change_pct: 0.10,
+                computation_time_ms: 40.0,
+            },
+        ];
+
+        let report = finalize_convergence_report(
+            "cantilever_singularity".to_string(),
+            steps,
+            CONVERGENCE_DISP_TOLERANCE_PCT,
+            10.0, // even with a loose 10% tolerance, accelerating stress growth is NOT converged
+            false,
+            false,
+            None,
+            false,
+            None,
+            70.0,
+        );
+        assert!(
+            report.singularity_detected,
+            "Accelerating stress growth on converged displacement must trigger singularity_detected"
+        );
+        assert!(
+            !report.is_converged,
+            "Diverging stress singularity must never be reported as converged"
+        );
+        assert_eq!(report.verdict, "NOT_CONVERGED");
+    }
 }

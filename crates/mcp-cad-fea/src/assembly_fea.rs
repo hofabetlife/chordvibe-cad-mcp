@@ -472,12 +472,14 @@ fn resolve_interface_nodes_and_triangles(
 /// Projects nodes `nodes_src` of `mesh_src` onto surface triangles `tris_dst` of `mesh_dst`
 /// within `cross_tol_m`, emitting barycentric tied-contact constraints.
 #[allow(clippy::too_many_arguments)]
+#[allow(clippy::too_many_arguments)]
 fn project_side_onto_triangles(
     interface_idx: usize,
     src_part: usize,
     src_offset: usize,
     mesh_src: &TetrahedralMesh,
     nodes_src: &[usize],
+    src_node_normals: Option<&HashMap<usize, Vector3<f64>>>,
     dst_offset: usize,
     mesh_dst: &TetrahedralMesh,
     tris_dst: &[[usize; 3]],
@@ -493,12 +495,28 @@ fn project_side_onto_triangles(
         .iter()
         .map(|&tri| triangle_aabb_expanded(mesh_dst, tri, cross_tol_m))
         .collect();
+    let tri_normals: Vec<Vector3<f64>> = tris_dst
+        .iter()
+        .map(|&tri| {
+            let a = mesh_dst.nodes[tri[0]].pos_vec();
+            let b = mesh_dst.nodes[tri[1]].pos_vec();
+            let c = mesh_dst.nodes[tri[2]].pos_vec();
+            let cross = (b - a).cross(&(c - a));
+            let nrm = cross.norm();
+            if nrm > 1e-18 {
+                cross / nrm
+            } else {
+                Vector3::zeros()
+            }
+        })
+        .collect();
 
     let mut matched_count = 0usize;
     let mut max_gap = 0.0_f64;
 
     for &ns in nodes_src {
         let p = mesh_src.nodes[ns].position;
+        let src_n = src_node_normals.and_then(|map| map.get(&ns).copied());
         let mut best_dist = f64::INFINITY;
         let mut best_tri = [0usize; 3];
         let mut best_w = [0.0f64; 3];
@@ -507,6 +525,14 @@ fn project_side_onto_triangles(
             let (tmin, tmax) = tri_aabbs[t_idx];
             if !point_in_aabb(p, tmin, tmax) {
                 continue;
+            }
+            // In auto-detect mode, reject mating triangles whose outward normal is not opposing
+            // the source node's outward normal (prevents gluing perpendicular side walls).
+            if let Some(sn) = src_n {
+                let tn = tri_normals[t_idx];
+                if tn.norm_squared() > 0.5 && sn.dot(&tn) > -0.15 {
+                    continue;
+                }
             }
             let a = mesh_dst.nodes[tri[0]].position;
             let b = mesh_dst.nodes[tri[1]].position;
@@ -823,6 +849,7 @@ pub fn solve_multi_part_static_fea(
                 node_offsets[idx_a],
                 &tet_meshes[idx_a],
                 &nodes_a,
+                None,
                 node_offsets[idx_b],
                 &tet_meshes[idx_b],
                 &tris_b,
@@ -836,6 +863,7 @@ pub fn solve_multi_part_static_fea(
                 node_offsets[idx_b],
                 &tet_meshes[idx_b],
                 &nodes_b,
+                None,
                 node_offsets[idx_a],
                 &tet_meshes[idx_a],
                 &tris_a,
@@ -937,12 +965,46 @@ pub fn solve_multi_part_static_fea(
                 let iface_idx = interface_specs_meta.len();
                 let before_len = tied_constraints.len();
 
+                let mut normals_i: HashMap<usize, Vector3<f64>> = HashMap::new();
+                for &[a, b, c] in &tris_i {
+                    let pa = tet_meshes[i].nodes[a].pos_vec();
+                    let pb = tet_meshes[i].nodes[b].pos_vec();
+                    let pc = tet_meshes[i].nodes[c].pos_vec();
+                    let cross = (pb - pa).cross(&(pc - pa));
+                    for nid in [a, b, c] {
+                        *normals_i.entry(nid).or_insert_with(Vector3::zeros) += cross;
+                    }
+                }
+                for n in normals_i.values_mut() {
+                    let len = n.norm();
+                    if len > 1e-18 {
+                        *n /= len;
+                    }
+                }
+                let mut normals_j: HashMap<usize, Vector3<f64>> = HashMap::new();
+                for &[a, b, c] in &tris_j {
+                    let pa = tet_meshes[j].nodes[a].pos_vec();
+                    let pb = tet_meshes[j].nodes[b].pos_vec();
+                    let pc = tet_meshes[j].nodes[c].pos_vec();
+                    let cross = (pb - pa).cross(&(pc - pa));
+                    for nid in [a, b, c] {
+                        *normals_j.entry(nid).or_insert_with(Vector3::zeros) += cross;
+                    }
+                }
+                for n in normals_j.values_mut() {
+                    let len = n.norm();
+                    if len > 1e-18 {
+                        *n /= len;
+                    }
+                }
+
                 let (cnt_ij, _) = project_side_onto_triangles(
                     iface_idx,
                     i,
                     node_offsets[i],
                     &tet_meshes[i],
                     &nodes_i,
+                    Some(&normals_i),
                     node_offsets[j],
                     &tet_meshes[j],
                     &tris_j,
@@ -956,6 +1018,7 @@ pub fn solve_multi_part_static_fea(
                     node_offsets[j],
                     &tet_meshes[j],
                     &nodes_j,
+                    Some(&normals_j),
                     node_offsets[i],
                     &tet_meshes[i],
                     &tris_i,
@@ -1353,6 +1416,9 @@ pub fn solve_multi_part_static_fea(
         let mut part_f_sum = Vector3::<f64>::zeros();
         let mut part_r_sum = Vector3::<f64>::zeros();
         let mut part_iface_on_p = Vector3::<f64>::zeros();
+        let mut part_mf_sum = Vector3::<f64>::zeros();
+        let mut part_mr_sum = Vector3::<f64>::zeros();
+        let mut part_miface_on_p = Vector3::<f64>::zeros();
         let mut part_f_abs_sum = 0.0_f64;
         let mut part_iface_abs_sum = 0.0_f64;
 
@@ -1365,6 +1431,8 @@ pub fn solve_multi_part_static_fea(
             part_f_abs_sum += fn_vec.norm();
             part_iface_on_p -= tie_vec;
             part_iface_abs_sum += tie_vec.norm();
+            part_mf_sum += arm.cross(&fn_vec);
+            part_miface_on_p -= arm.cross(&tie_vec);
 
             global_f_sum += fn_vec;
             global_f_abs_sum += fn_vec.norm();
@@ -1378,6 +1446,7 @@ pub fn solve_multi_part_static_fea(
                 }
             }
             part_r_sum += r_node;
+            part_mr_sum += arm.cross(&r_node);
             global_r_sum += r_node;
             global_mr_sum += arm.cross(&r_node);
         }
@@ -1392,10 +1461,24 @@ pub fn solve_multi_part_static_fea(
         let part_eq_rel = part_imb / part_f_ref;
         let part_eq_pct = part_eq_rel * 100.0;
 
+        let part_dims = mesh.bounding_box().dimensions();
+        let part_l_char = part_dims[0].max(part_dims[1]).max(part_dims[2]).max(1e-6);
+        let part_m_ref = part_mf_sum
+            .norm()
+            .max(part_mr_sum.norm())
+            .max(part_miface_on_p.norm())
+            .max(part_f_ref * part_l_char)
+            .max(1e-12);
+        let part_mom_imb = (part_mr_sum + part_mf_sum + part_miface_on_p).norm();
+        let part_mom_pct = (part_mom_imb / part_m_ref) * 100.0;
+
         report.diagnostics.applied_total = [part_f_sum.x, part_f_sum.y, part_f_sum.z];
         report.diagnostics.reaction_total = [part_r_sum.x, part_r_sum.y, part_r_sum.z];
+        report.diagnostics.applied_moment_total = [part_mf_sum.x, part_mf_sum.y, part_mf_sum.z];
+        report.diagnostics.reaction_moment_total = [part_mr_sum.x, part_mr_sum.y, part_mr_sum.z];
         report.diagnostics.equilibrium_relative_error = part_eq_rel;
         report.diagnostics.equilibrium_error_pct = part_eq_pct;
+        report.diagnostics.moment_equilibrium_error_pct = part_mom_pct;
         report.diagnostics.constrained_rigid_body_modes_ok = global_rbm_ok;
         report.diagnostics.notes.retain(|n| {
             !n.contains("[EQUILIBRIUM_RESIDUAL]") && !n.contains("[RIGID_BODY_MODES]")

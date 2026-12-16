@@ -738,10 +738,31 @@ pub fn extract_component_surface_mesh(
                 (p[1] * def_weld_scale).round() as i64,
                 (p[2] * def_weld_scale).round() as i64,
             ];
-            let local_id = if let Some(&id) = ref_quant_to_local.get(&rq) {
+            // Weld coincident deformed nodes AND closed crack banks (same undeformed `rq` whose
+            // deformed positions are still within closed contact tolerance), while never welding
+            // opposing banks of a physically open crack that have separated in deformed space.
+            let closed_crack_tol_sq = (2.0e-4_f64).powi(2);
+            let shifted_p = [p[0] - shift[0], p[1] - shift[1], p[2] - shift[2]];
+            let local_id = if let Some(&id) = def_quant_to_local.get(&dq) {
                 id
-            } else if let Some(&id) = def_quant_to_local.get(&dq) {
-                id
+            } else if let Some(&id) = ref_quant_to_local.get(&rq) {
+                let idx = id as usize;
+                let inv_c = 1.0 / (pos_counts[idx].max(1) as f64);
+                let mx = pos_sums[idx][0] * inv_c;
+                let my = pos_sums[idx][1] * inv_c;
+                let mz = pos_sums[idx][2] * inv_c;
+                let dx = shifted_p[0] - mx;
+                let dy = shifted_p[1] - my;
+                let dz = shifted_p[2] - mz;
+                if dx * dx + dy * dy + dz * dz <= closed_crack_tol_sq {
+                    id
+                } else {
+                    let next_id = pos_sums.len() as u32;
+                    pos_sums.push([0.0; 3]);
+                    pos_counts.push(0);
+                    def_quant_to_local.insert(dq, next_id);
+                    next_id
+                }
             } else {
                 let next_id = pos_sums.len() as u32;
                 pos_sums.push([0.0; 3]);
@@ -1719,18 +1740,26 @@ fn apply_face_splitting_step(
 // Internal Helpers for Stress Extraction & Single-Body Masked Nonlinear Solve
 // ============================================================================
 
-/// Extracts effective world-frame Voigt Cauchy stress and equivalent plastic strain for element `e_idx`.
+/// Extracts effective world-frame Voigt Cauchy stress and equivalent plastic strain from a
+/// single critical Gauss point of element `e_idx` selected strictly according to `failure_mode`.
+///
+/// - `FailureMode::Brittle`: selects the GP with highest principal tensile stress $\sigma_1$ so
+///   compressive Gauss points never mask tensile Rankine cleavage.
+/// - `FailureMode::Ductile`: selects the GP with highest equivalent plastic strain $\bar\varepsilon_p$
+///   (breaking ties by von Mises stress) and returns $(\boldsymbol{\sigma}, \bar\varepsilon_p)$
+///   from that exact same Gauss point so triaxiality $\eta$ is never mixed across GPs.
 fn extract_element_world_stress_and_ep(
     state: &NonlinearState,
     e_idx: usize,
     is_tet10: bool,
+    failure_mode: mcp_cad_core::material::FailureMode,
 ) -> (Vector6<f64>, f64) {
     if is_tet10 {
         let base = e_idx * 4;
-        // Pick the most critical Gauss point (highest max(σ_1, σ_vM)) for crack initiation
         let mut best_stress = Vector6::zeros();
-        let mut best_score = -1.0_f64;
-        let mut max_ep = 0.0_f64;
+        let mut best_ep = 0.0_f64;
+        let mut best_primary = f64::NEG_INFINITY;
+        let mut best_secondary = f64::NEG_INFINITY;
         for q in 0..4 {
             let gp = &state.gauss_states[base + q];
             let s_loc = Vector6::new(
@@ -1753,15 +1782,21 @@ fn extract_element_world_stress_and_ep(
             );
             let s_world = rotate_voigt_stress(&r_mat, &s_loc);
             let vm = von_mises_from_voigt(&s_world);
-            let (p, _) = crate::damage::principal_stresses_and_directions(&s_world);
-            let score = vm.max(p[0].max(0.0));
-            if score > best_score {
-                best_score = score;
+            let (primary, secondary) = match failure_mode {
+                mcp_cad_core::material::FailureMode::Brittle => {
+                    let (p, _) = crate::damage::principal_stresses_and_directions(&s_world);
+                    (p[0], vm)
+                }
+                mcp_cad_core::material::FailureMode::Ductile => (gp.equivalent_plastic_strain, vm),
+            };
+            if primary > best_primary || (primary == best_primary && secondary > best_secondary) {
+                best_primary = primary;
+                best_secondary = secondary;
                 best_stress = s_world;
+                best_ep = gp.equivalent_plastic_strain;
             }
-            max_ep = max_ep.max(gp.equivalent_plastic_strain);
         }
-        (best_stress, max_ep)
+        (best_stress, best_ep)
     } else {
         let gp = &state.gauss_states[e_idx];
         let s_loc = Vector6::new(
@@ -2237,20 +2272,44 @@ fn solve_single_body_masked_equilibrium(
     let mut prev_rel_lam_change = f64::INFINITY;
     let mut last_pen = 0.0_f64;
     let mut last_crack_force = 0.0_f64;
+    let mut al_converged = false;
+    let mut last_newton_converged = false;
+    let mut last_pen_ok = true;
+    let mut last_res_norm = f64::INFINITY;
+    let mut last_tol = opts.force_tolerance;
+    let mut total_newton_iters = 0usize;
 
     for al_iter in 0..max_al_iters {
         let mut newton_converged = false;
 
         for _iter in 0..opts.max_newton_iterations.max(1) {
+            total_newton_iters += 1;
             let (res, k_opt, new_gp, new_rots, int_norm, _) =
                 evaluate(&u_cur, crack_stencils, true);
             let res_norm = res.iter().map(|v| v * v).sum::<f64>().sqrt();
             let scale = ext_norm.max(int_norm).max(1.0);
             let tol = (opts.force_tolerance * scale).max(1e-8);
+            last_res_norm = res_norm;
+            last_tol = tol;
+
+            if !res_norm.is_finite() {
+                return Err(FeaError::NewtonConvergenceFailed {
+                    iterations: total_newton_iters,
+                    residual: res_norm,
+                    tolerance: tol,
+                });
+            }
 
             if res_norm <= tol {
                 newton_converged = true;
                 if !has_crack_contact {
+                    if !u_cur.iter().all(|v| v.is_finite()) {
+                        return Err(FeaError::NewtonConvergenceFailed {
+                            iterations: total_newton_iters,
+                            residual: res_norm,
+                            tolerance: tol,
+                        });
+                    }
                     state.displacements = u_cur;
                     state.gauss_states = new_gp;
                     state.gauss_rotations = new_rots;
@@ -2342,9 +2401,12 @@ fn solve_single_body_masked_equilibrium(
             lam_diff_sq.sqrt()
         };
 
+        last_newton_converged = newton_converged;
         let pen_ok = worst_pen <= contact_opts.max_penetration_tol;
+        last_pen_ok = pen_ok;
         let lam_ok = !any_active || rel_lam_change <= contact_opts.al_multiplier_tol;
         if newton_converged && pen_ok && lam_ok && (al_iter >= 1 || !any_active) {
+            al_converged = true;
             break;
         }
 
@@ -2366,6 +2428,17 @@ fn solve_single_body_masked_equilibrium(
         }
         prev_al_pen = worst_pen;
         prev_rel_lam_change = rel_lam_change;
+    }
+
+    if !(al_converged || (last_newton_converged && last_pen_ok))
+        || !last_res_norm.is_finite()
+        || !u_cur.iter().all(|v| v.is_finite())
+    {
+        return Err(FeaError::NewtonConvergenceFailed {
+            iterations: total_newton_iters,
+            residual: last_res_norm,
+            tolerance: last_tol,
+        });
     }
 
     let (_, _, new_gp, new_rots, _, final_crack_pts) = evaluate(&u_cur, crack_stencils, false);
@@ -2403,6 +2476,13 @@ pub fn solve_nonlinear_with_fracture(
     if mesh.is_empty() {
         return Err(FeaError::EmptyMesh);
     }
+
+    // Brittle Rankine fracture must evaluate undamaged linear-elastic principal stress without
+    // J2 yield capping (which would block softening, shear cleavage, and cause compressive yielding).
+    let effective_j2 = match damage_params.failure_mode {
+        mcp_cad_core::material::FailureMode::Brittle => j2_params.purely_elastic(),
+        mcp_cad_core::material::FailureMode::Ductile => *j2_params,
+    };
 
     let mut work_mesh = mesh.clone();
     let is_tet10 = work_mesh.is_tet10();
@@ -2519,7 +2599,7 @@ pub fn solve_nonlinear_with_fracture(
                 let (c_pen, c_force) = solve_single_body_masked_equilibrium(
                     &work_mesh,
                     &elems,
-                    j2_params,
+                    &effective_j2,
                     &step_fixed,
                     &step_forces,
                     &mut state,
@@ -2568,8 +2648,12 @@ pub fn solve_nonlinear_with_fracture(
                     if !active_elements[e_idx] {
                         continue;
                     }
-                    let (s_world, ep) =
-                        extract_element_world_stress_and_ep(&state, e_idx, is_tet10);
+                    let (s_world, ep) = extract_element_world_stress_and_ep(
+                        &state,
+                        e_idx,
+                        is_tet10,
+                        damage_params.failure_mode,
+                    );
                     let dep = (ep - prev_elem_ep[e_idx]).max(0.0);
                     prev_elem_ep[e_idx] = ep;
 
@@ -2583,7 +2667,7 @@ pub fn solve_nonlinear_with_fracture(
                     );
                     damage_states[e_idx] = upd.state;
                     total_fracture_energy_j += upd.delta_fracture_energy_j;
-                    if upd.delta_damage > 0.05 {
+                    if upd.delta_damage > 0.01 {
                         significant_softening = true;
                     }
                     if upd.newly_eroded {
@@ -2733,7 +2817,12 @@ pub fn solve_nonlinear_with_fracture(
                 max_s1 = max_s1.max(damage_states[e_idx].max_principal_stress_pa);
                 if active_elements[e_idx] {
                     active_cnt += 1;
-                    let (sw, ep) = extract_element_world_stress_and_ep(&state, e_idx, is_tet10);
+                    let (sw, ep) = extract_element_world_stress_and_ep(
+                        &state,
+                        e_idx,
+                        is_tet10,
+                        damage_params.failure_mode,
+                    );
                     max_vm = max_vm.max(von_mises_from_voigt(&sw));
                     max_ep = max_ep.max(ep);
                 }
@@ -2962,6 +3051,13 @@ pub fn solve_deformable_contact_with_fracture(
     }
 
     let mut work_bodies: Vec<ContactBody> = bodies.to_vec();
+    for (b, body) in work_bodies.iter_mut().enumerate() {
+        if body_damage_params[b].is_some_and(|p| {
+            p.failure_mode == mcp_cad_core::material::FailureMode::Brittle
+        }) {
+            body.material = body.material.purely_elastic();
+        }
+    }
     let mut work_pairs: Vec<ContactPairSpec> = pairs.to_vec();
     let mut work_steps: Vec<ContactStepSpec> = if steps.is_empty() {
         vec![ContactStepSpec::new("step_0")]
@@ -3060,7 +3156,28 @@ pub fn solve_deformable_contact_with_fracture(
                 &stiffness_scales,
                 prop_iter == 0,
             )?;
+            let all_states_finite = session
+                .body_states()
+                .iter()
+                .all(|st| st.displacements.iter().all(|v| v.is_finite()));
+            if !all_states_finite
+                || !contact_rep.final_residual_norm.is_finite()
+                || (!contact_rep.converged
+                    && contact_rep.max_penetration_m > options.contact.max_penetration_tol * 2.0)
+            {
+                return Err(FeaError::NewtonConvergenceFailed {
+                    iterations: contact_rep.total_newton_iterations,
+                    residual: contact_rep.final_residual_norm,
+                    tolerance: options.contact.newton_rel_tol,
+                });
+            }
+            let step_converged_for_damage = contact_rep.converged
+                || (contact_rep.max_penetration_m <= options.contact.max_penetration_tol
+                    && contact_rep.final_residual_norm.is_finite());
             last_contact_report = Some(contact_rep);
+            if !step_converged_for_damage {
+                break;
+            }
 
             let mut any_topology_change = false;
             let mut any_significant_softening = false;
@@ -3087,6 +3204,7 @@ pub fn solve_deformable_contact_with_fracture(
                         &session.body_states()[b],
                         e_idx,
                         is_tet10,
+                        dparams.failure_mode,
                     );
                     let dep = (ep - body_prev_ep[b][e_idx]).max(0.0);
                     body_prev_ep[b][e_idx] = ep;
@@ -3101,7 +3219,7 @@ pub fn solve_deformable_contact_with_fracture(
                     );
                     body_damage[b][e_idx] = upd.state;
                     body_fracture_energy[b] += upd.delta_fracture_energy_j;
-                    if upd.delta_damage > 0.05 {
+                    if upd.delta_damage > 0.01 {
                         any_significant_softening = true;
                     }
                     if upd.newly_eroded {
@@ -4132,6 +4250,112 @@ mod tests {
         assert_eq!(
             active_mid_count, 6,
             "All 6 symmetric T6 mid-edge stencils must activate under mid-edge bulge"
+        );
+    }
+
+    #[test]
+    fn test_c6_brittle_pure_shear_cleaves_and_compression_stays_elastic() {
+        use crate::boundary::{BoundaryConditions, DirichletConstraint};
+        use crate::solver::NonlinearSolverOptions;
+        use mcp_cad_core::material::MaterialRegistry;
+
+        let reg = MaterialRegistry::new();
+        let glass = reg.get("borosilicate_glass").expect("borosilicate_glass");
+        let j2 = J2MaterialParams::from_material(glass).unwrap();
+        let dmg = DamageMaterialParams::from_material(glass).unwrap();
+
+        // Single cube (6 TET4 elements) of borosilicate_glass (E = 64 GPa, nu = 0.20, sigma_u = 120 MPa)
+        let mesh = TetrahedralMesh::from_box([0.0, 0.0, 0.0], [0.01, 0.01, 0.01], 1, 1, 1).unwrap();
+
+        // 1. Pure shear gamma_xy = 0.0055 => tau_xy = G * gamma = 26.67 GPa * 0.0055 = 146.7 MPa > 120 MPa
+        //    (Under the old J2-coupled bug, sqrt(3)*tau was capped at 120 MPa => sigma_1 <= 69.3 MPa < 120 MPa!)
+        let mut bc_shear = BoundaryConditions::new();
+        for n in &mesh.nodes {
+            let [x, y, _z] = n.position;
+            let ux = 0.5 * 0.0055 * y;
+            let uy = 0.5 * 0.0055 * x;
+            bc_shear.dirichlet.push(DirichletConstraint::FixedDof {
+                dof_index: 3 * n.id,
+                prescribed_value: ux,
+            });
+            bc_shear.dirichlet.push(DirichletConstraint::FixedDof {
+                dof_index: 3 * n.id + 1,
+                prescribed_value: uy,
+            });
+            bc_shear.dirichlet.push(DirichletConstraint::FixedDof {
+                dof_index: 3 * n.id + 2,
+                prescribed_value: 0.0,
+            });
+        }
+        let rep_shear = solve_nonlinear_with_fracture(
+            "glass_shear",
+            &mesh,
+            &j2,
+            &dmg,
+            &[NonlinearLoadStage::new(bc_shear).with_steps(2)],
+            FractureSolverOptions {
+                nonlinear: NonlinearSolverOptions {
+                    corotated: false,
+                    ..NonlinearSolverOptions::default()
+                },
+                ..FractureSolverOptions::default()
+            },
+        )
+        .expect("brittle shear solve");
+        assert!(
+            rep_shear.total_eroded_elements > 0,
+            "Pure shear above sigma_u = 120 MPa must cleave brittle glass without J2 capping"
+        );
+
+        // 2. Uniaxial compression -250 MPa (> 2x sigma_u in magnitude) must stay purely elastic with D = 0, ep = 0
+        let mut bc_comp = BoundaryConditions::new();
+        for n in &mesh.nodes {
+            if n.position[0] <= 1e-9 {
+                bc_comp.dirichlet.push(DirichletConstraint::FixedDof {
+                    dof_index: 3 * n.id,
+                    prescribed_value: 0.0,
+                });
+            }
+            if n.position[1] <= 1e-9 {
+                bc_comp.dirichlet.push(DirichletConstraint::FixedDof {
+                    dof_index: 3 * n.id + 1,
+                    prescribed_value: 0.0,
+                });
+            }
+            if n.position[2] <= 1e-9 {
+                bc_comp.dirichlet.push(DirichletConstraint::FixedDof {
+                    dof_index: 3 * n.id + 2,
+                    prescribed_value: 0.0,
+                });
+            }
+            if (n.position[0] - 0.01).abs() <= 1e-9 {
+                // eps_x = -250 MPa / 64 GPa = -0.00390625 => ux = -3.90625e-5 m
+                bc_comp.dirichlet.push(DirichletConstraint::FixedDof {
+                    dof_index: 3 * n.id,
+                    prescribed_value: -3.90625e-5,
+                });
+            }
+        }
+        let rep_comp = solve_nonlinear_with_fracture(
+            "glass_comp",
+            &mesh,
+            &j2,
+            &dmg,
+            &[NonlinearLoadStage::new(bc_comp).with_steps(2)],
+            FractureSolverOptions::default(),
+        )
+        .expect("brittle compression solve");
+        assert_eq!(rep_comp.total_eroded_elements, 0, "Compression must not erode brittle glass");
+        let last_comp = rep_comp.steps.last().unwrap();
+        assert!(
+            last_comp.max_equiv_plastic_strain < 1e-12,
+            "Brittle glass under compression must not exhibit spurious J2 plasticity, got ep={:.3e}",
+            last_comp.max_equiv_plastic_strain
+        );
+        assert!(
+            last_comp.max_von_mises_pa > 200e6,
+            "Elastic compressive stress must exceed 120 MPa uncapped (got {:.1} MPa)",
+            last_comp.max_von_mises_pa * 1e-6
         );
     }
 }

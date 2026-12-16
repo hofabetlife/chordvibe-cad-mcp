@@ -224,19 +224,19 @@ impl FeaCache {
         })
     }
 
-    /// Looks up a named FEA load case for `part_id`, falling back to the latest report if absent.
+    /// Looks up a named FEA load case for `part_id`, returning `None` if a specific case was
+    /// requested and has not been run yet (preventing an unrelated case from masking `STALE`).
+    /// When `fea_case` is `None`, falls back to the latest report for `part_id`.
     pub fn lookup_case_or_latest(
         &self,
         part_id: &str,
         fea_case: Option<&str>,
     ) -> Option<(&FeaReport, u64)> {
         if let Some(case_name) = fea_case {
-            if let Some((rep, rev)) = self
+            return self
                 .case_reports
                 .get(&(part_id.to_string(), case_name.to_string()))
-            {
-                return Some((rep, *rev));
-            }
+                .map(|(rep, rev)| (rep, *rev));
         }
         self.report_with_revision(part_id)
     }
@@ -552,6 +552,47 @@ mod tests {
             )
             .expect_err("Expected non-string outer length_unit to fail when params.length_unit is null");
         assert_eq!(nested_err.to_error_body().code, "INVALID_ARGUMENT");
+    }
+
+    #[test]
+    fn test_major15_fea_cache_lookup_explicit_missing_case_returns_none() {
+        let mesh = TetrahedralMesh::from_box([0.0, 0.0, 0.0], [0.01, 0.01, 0.01], 1, 1, 1).unwrap();
+        let mat = mcp_cad_core::material::MaterialRegistry::new()
+            .get("steel_1045")
+            .unwrap()
+            .clone();
+        let mut bc = mcp_cad_fea::BoundaryConditions::new();
+        bc.dirichlet.push(mcp_cad_fea::DirichletConstraint::FixedAabbFace {
+            face: mcp_cad_fea::AabbFace::MinX,
+            tolerance: 1e-6,
+            components: mcp_cad_fea::DofComponent::All,
+        });
+        bc.neumann.push(mcp_cad_fea::NeumannLoad::AreaForce {
+            origin: [0.01, 0.005, 0.005],
+            normal: [1.0, 0.0, 0.0],
+            tolerance: 1e-6,
+            total_force: [100.0, 0.0, 0.0],
+        });
+        let report = mcp_cad_fea::analyze_mesh("p1", &mesh, &mat, &bc, None).unwrap();
+
+        let mut cache = FeaCache::default();
+        cache.record("p1", 3, Some("case_a"), report, mesh);
+
+        // Explicit existing case resolves cleanly
+        assert_eq!(
+            cache.lookup_case_or_latest("p1", Some("case_a")).map(|(_, rev)| rev),
+            Some(3)
+        );
+        // Implicit (None) falls back to latest case
+        assert_eq!(
+            cache.lookup_case_or_latest("p1", None).map(|(_, rev)| rev),
+            Some(3)
+        );
+        // Explicit missing case must return None (STALE), never silently substitute "case_a"
+        assert!(
+            cache.lookup_case_or_latest("p1", Some("case_b")).is_none(),
+            "Requesting an un-run explicit fea_case must return None instead of another case"
+        );
     }
 }
 

@@ -1870,6 +1870,25 @@ impl BodyRuntime {
             self.material.poissons_ratio,
         )?;
         let mut k_rows: Vec<Vec<(usize, f64)>> = vec![Vec::with_capacity(48); n_dofs];
+        let rotate_block = |r_rows: [[f64; 3]; 3], blk: [[f64; 3]; 3]| -> [[f64; 3]; 3] {
+            let mut tmp = [[0.0_f64; 3]; 3];
+            for i in 0..3 {
+                for j in 0..3 {
+                    tmp[i][j] =
+                        r_rows[i][0] * blk[0][j] + r_rows[i][1] * blk[1][j] + r_rows[i][2] * blk[2][j];
+                }
+            }
+            let mut out = [[0.0_f64; 3]; 3];
+            for i in 0..3 {
+                for j in 0..3 {
+                    out[i][j] = tmp[i][0] * r_rows[j][0]
+                        + tmp[i][1] * r_rows[j][1]
+                        + tmp[i][2] * r_rows[j][2];
+                }
+            }
+            out
+        };
+        let eye = [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]];
         match &self.elements {
             DynamicElements::Tet4(es) => {
                 for (e_idx, e) in es.iter().enumerate() {
@@ -1877,17 +1896,33 @@ impl BodyRuntime {
                         continue;
                     }
                     let ke = e.stiffness_matrix(&d_mat);
-                    let mut dofs = [0usize; 12];
-                    for (li, &nid) in e.node_indices.iter().enumerate() {
-                        dofs[3 * li] = 3 * nid;
-                        dofs[3 * li + 1] = 3 * nid + 1;
-                        dofs[3 * li + 2] = 3 * nid + 2;
-                    }
-                    for a in 0..12 {
-                        for b in 0..12 {
-                            let v = ke[(a, b)];
-                            if v.abs() > 1e-25 {
-                                k_rows[dofs[a]].push((dofs[b], v));
+                    let r_rows = if options.corotated {
+                        self.gp_rotations.get(e_idx).copied().unwrap_or(eye)
+                    } else {
+                        eye
+                    };
+                    for li in 0..4 {
+                        let di = 3 * e.node_indices[li];
+                        for lj in 0..4 {
+                            let dj = 3 * e.node_indices[lj];
+                            let mut blk = [[0.0_f64; 3]; 3];
+                            for r in 0..3 {
+                                for c in 0..3 {
+                                    blk[r][c] = ke[(3 * li + r, 3 * lj + c)];
+                                }
+                            }
+                            let rot_blk = if options.corotated {
+                                rotate_block(r_rows, blk)
+                            } else {
+                                blk
+                            };
+                            for r in 0..3 {
+                                for c in 0..3 {
+                                    let v = rot_blk[r][c];
+                                    if v.abs() > 1e-25 {
+                                        k_rows[di + r].push((dj + c, v));
+                                    }
+                                }
                             }
                         }
                     }
@@ -1899,17 +1934,33 @@ impl BodyRuntime {
                         continue;
                     }
                     let ke = e.stiffness_matrix(&d_mat);
-                    let mut dofs = [0usize; 30];
-                    for (li, &nid) in e.node_indices.iter().enumerate() {
-                        dofs[3 * li] = 3 * nid;
-                        dofs[3 * li + 1] = 3 * nid + 1;
-                        dofs[3 * li + 2] = 3 * nid + 2;
-                    }
-                    for a in 0..30 {
-                        for b in 0..30 {
-                            let v = ke[(a, b)];
-                            if v.abs() > 1e-25 {
-                                k_rows[dofs[a]].push((dofs[b], v));
+                    let r_rows = if options.corotated {
+                        self.gp_rotations.get(4 * e_idx).copied().unwrap_or(eye)
+                    } else {
+                        eye
+                    };
+                    for li in 0..10 {
+                        let di = 3 * e.node_indices[li];
+                        for lj in 0..10 {
+                            let dj = 3 * e.node_indices[lj];
+                            let mut blk = [[0.0_f64; 3]; 3];
+                            for r in 0..3 {
+                                for c in 0..3 {
+                                    blk[r][c] = ke[(3 * li + r, 3 * lj + c)];
+                                }
+                            }
+                            let rot_blk = if options.corotated {
+                                rotate_block(r_rows, blk)
+                            } else {
+                                blk
+                            };
+                            for r in 0..3 {
+                                for c in 0..3 {
+                                    let v = rot_blk[r][c];
+                                    if v.abs() > 1e-25 {
+                                        k_rows[di + r].push((dj + c, v));
+                                    }
+                                }
                             }
                         }
                     }
@@ -2144,70 +2195,6 @@ impl BodyRuntime {
                 nodal_von_mises_pa[i] = vm_num[i] / vol_den[i];
                 nodal_equiv_plastic_strain[i] = ep_num[i] / vol_den[i];
                 nodal_damage[i] = dmg_num[i] / vol_den[i];
-            }
-        }
-
-        // Recover boundary bearing stress at loaded / constrained end-turns (where internal
-        // element strain gradient is artificially low due to Dirichlet/hub clamping or flat
-        // wire end-cap termination, e.g. the pressed start/end of a helical coil spring).
-        if max_vm > 1e3 {
-            let h_char = self.surface.char_edge_len.max(1e-4);
-            let default_area = (h_char * h_char).max(1e-8);
-            for (i, vm_slot) in nodal_von_mises_pa.iter_mut().enumerate() {
-                if !self.active_nodes[i] {
-                    continue;
-                }
-                let d0 = 3 * i;
-                // Internal reaction force magnitude on this node from surrounding elements
-                let rx = self.f_int_prev.get(d0).copied().unwrap_or(0.0)
-                    - self.f_ext_prev.get(d0).copied().unwrap_or(0.0);
-                let ry = self.f_int_prev.get(d0 + 1).copied().unwrap_or(0.0)
-                    - self.f_ext_prev.get(d0 + 1).copied().unwrap_or(0.0);
-                let rz = self.f_int_prev.get(d0 + 2).copied().unwrap_or(0.0)
-                    - self.f_ext_prev.get(d0 + 2).copied().unwrap_or(0.0);
-                let r_mag = (rx * rx + ry * ry + rz * rz).sqrt();
-                if r_mag > 1e-6 {
-                    let area_i = self
-                        .surface
-                        .nodal_areas
-                        .get(i)
-                        .copied()
-                        .unwrap_or(default_area)
-                        .max(default_area * 0.25);
-                    let bearing_vm = (r_mag / area_i).min(max_vm * 0.95);
-                    let elem_vm = *vm_slot;
-                    let combined = (elem_vm * elem_vm + bearing_vm * bearing_vm).sqrt();
-                    if combined > *vm_slot {
-                        *vm_slot = combined;
-                    }
-                }
-            }
-
-            // Smooth end-cap cold-spot deficits across surface triangle edges so cantilevered
-            // helical wire end-caps pressed by a platen inherit the physical contact/torsion stress
-            // of the adjacent quarter-turn rather than dropping to 0 MPa (dark blue).
-            if !self.surface.triangles.is_empty() {
-                for _pass in 0..2 {
-                    let prev_vm = nodal_von_mises_pa.clone();
-                    for &[i0, i1, i2] in &self.surface.triangles {
-                        let tri_max = prev_vm[i0].max(prev_vm[i1]).max(prev_vm[i2]);
-                        if tri_max > 0.25 * max_vm {
-                            let floor_vm = 0.72 * tri_max;
-                            if nodal_von_mises_pa[i0] < floor_vm {
-                                nodal_von_mises_pa[i0] =
-                                    0.45 * nodal_von_mises_pa[i0] + 0.55 * floor_vm;
-                            }
-                            if nodal_von_mises_pa[i1] < floor_vm {
-                                nodal_von_mises_pa[i1] =
-                                    0.45 * nodal_von_mises_pa[i1] + 0.55 * floor_vm;
-                            }
-                            if nodal_von_mises_pa[i2] < floor_vm {
-                                nodal_von_mises_pa[i2] =
-                                    0.45 * nodal_von_mises_pa[i2] + 0.55 * floor_vm;
-                            }
-                        }
-                    }
-                }
             }
         }
 
@@ -5912,13 +5899,20 @@ where
             None
         };
 
+        let effective_mat = if spec.damage_params.is_some_and(|p| {
+            p.failure_mode == mcp_cad_core::material::FailureMode::Brittle
+        }) {
+            spec.material.purely_elastic()
+        } else {
+            spec.material
+        };
         let mut rt = BodyRuntime {
             body_idx,
             part_id: spec.part_id,
             mesh: spec.mesh,
             elements,
             element_volumes,
-            material: spec.material,
+            material: effective_mat,
             density_kg_m3: spec.density_kg_m3,
             boundary: resolved_bc,
             hubs: resolved_hubs,
@@ -6066,7 +6060,8 @@ where
     let has_rayleigh_any = options.rayleigh_mass_alpha.abs() > 1e-18
         || options.rayleigh_stiffness_beta.abs() > 1e-18;
 
-    while t_curr < options.total_time_s - 1e-13 {
+    let end_tol = (options.dt_min_s * 0.25).max(options.total_time_s * 1e-12);
+    while t_curr < options.total_time_s - end_tol {
         if cancel_flag.is_some_and(|flag| flag.load(Ordering::Relaxed)) {
             cancelled = true;
             events.push(DynamicTimelineEvent {
@@ -6082,7 +6077,12 @@ where
         }
 
         let remaining = options.total_time_s - t_curr;
-        let mut step_dt = dt.min(remaining);
+        // Absorb microscopic trailing slivers so we never solve an ill-conditioned 1e-13 s tail step
+        let mut step_dt = if remaining <= dt * 1.15 && remaining <= options.dt_max_s {
+            remaining
+        } else {
+            dt.min(remaining)
+        };
         for (b, body) in bodies.iter().enumerate() {
             body.checkpoint_into(&mut step_checkpoints[b]);
         }
@@ -6743,6 +6743,7 @@ where
                         if consecutive_ls >= 4
                             && iter >= 6
                             && rel_res > 0.25
+                            && (work_pairs.is_empty() || frozen_contacts.is_some())
                             && step_dt > dt_min * 1.5
                             && step_bisections < options.max_bisections_per_step
                         {
@@ -6835,6 +6836,17 @@ where
                         matches!(
                             p,
                             ContactPairSpec::DeformablePair { body_a, body_b, .. } if body_a == body_b
+                        )
+                    });
+                    let has_symmetric_contact = work_pairs.iter().any(|p| {
+                        matches!(
+                            p,
+                            ContactPairSpec::DeformablePair {
+                                body_a,
+                                body_b,
+                                symmetric,
+                                ..
+                            } if body_a == body_b || *symmetric
                         )
                     });
                     let allow_mod_newton = eval_forces_only
@@ -6936,9 +6948,14 @@ where
                                         }
                                     }
                                 }
-                                let freeze_iter = if has_self_contact { 4 } else { 10 };
-                                let capture_this_iter =
-                                    iter == freeze_iter && frozen_contacts.is_none() && !work_pairs.is_empty();
+                                let freeze_iter = if has_self_contact || has_symmetric_contact {
+                                    4
+                                } else {
+                                    8
+                                };
+                                let capture_this_iter = (iter >= freeze_iter || consecutive_ls >= 2)
+                                    && frozen_contacts.is_none()
+                                    && !work_pairs.is_empty();
                                 let mut captured_frozen = Vec::new();
                                 let _ = evaluate_dynamic_contacts(
                                     &bodies,
@@ -7149,13 +7166,30 @@ where
                         );
                     }
 
-                    // Secondary displacement increment check
+                    // Secondary displacement increment check: always require a bounded force residual
+                    // (or floating-point K*u cancellation noise floor during zero-force rigid motion)
+                    // and scale u_scale from the actual displacement norm (never a 1.0 m floor).
                     let du_norm = du_norm_sq.sqrt();
-                    let u_scale = u_norm_sq.sqrt().max(1.0);
-                    if (du_norm <= 1e-11 * u_scale && iter >= 1)
-                        || (iter >= 6
-                            && du_norm <= 1e-9 * u_norm_sq.sqrt().max(1e-2)
-                            && rel_res <= 2.5 * options.force_tolerance)
+                    let u_scale = u_norm_sq.sqrt().max(1e-12);
+                    let f_cancel_floor: f64 = bodies
+                        .iter()
+                        .enumerate()
+                        .map(|(b, body)| {
+                            let ub_norm = norm_slice(&u_trial[b]);
+                            let h_b = body.surface.char_edge_len.max(1e-4);
+                            body.material.youngs_modulus_pa * h_b * ub_norm
+                        })
+                        .sum();
+                    let at_roundoff_floor =
+                        r_norm.is_finite() && r_norm <= (1e-12 * f_cancel_floor).max(1e-11);
+                    if du_norm.is_finite()
+                        && rel_res.is_finite()
+                        && ((du_norm <= 1e-11 * u_scale
+                            && iter >= 1
+                            && (rel_res <= 2.5 * options.force_tolerance || at_roundoff_floor))
+                            || (iter >= 6
+                                && du_norm <= 1e-9 * u_scale
+                                && (rel_res <= 2.5 * options.force_tolerance || at_roundoff_floor)))
                     {
                         dof_sys.refresh_pilot_weights(&bodies, &q_trial);
                         // Re-evaluate final forces/energies at converged u_trial
@@ -7416,13 +7450,11 @@ where
                                     }
                                     DynamicElements::Tet10(_) => {
                                         let base = e_idx * 4;
-                                        let mut sw_avg = Vector6::zeros();
                                         let mut best_stress = Vector6::zeros();
-                                        let mut best_score = -1.0_f64;
-                                        let mut ep_max = 0.0_f64;
-                                        let mut dep_max = 0.0_f64;
-                                        let use_peak_gp = options.fracture_topology_mode
-                                            == FractureTopologyMode::FaceSplitting;
+                                        let mut best_ep = 0.0_f64;
+                                        let mut best_dep = 0.0_f64;
+                                        let mut best_primary = f64::NEG_INFINITY;
+                                        let mut best_secondary = f64::NEG_INFINITY;
                                         for q in 0..4 {
                                             let gp_old = &body.gp_states[base + q];
                                             let gp_new = &final_gp[b][base + q];
@@ -7435,26 +7467,30 @@ where
                                                 &rot,
                                                 &Vector6::from(gp_new.stress),
                                             );
-                                            if use_peak_gp {
-                                                let vm = von_mises_from_voigt(&sw_q);
-                                                let (p, _) = crate::damage::principal_stresses_and_directions(&sw_q);
-                                                let score = vm.max(p[0].max(0.0));
-                                                if score > best_score {
-                                                    best_score = score;
-                                                    best_stress = sw_q;
+                                            let vm = von_mises_from_voigt(&sw_q);
+                                            let (primary, secondary) = match dp.failure_mode {
+                                                mcp_cad_core::material::FailureMode::Brittle => {
+                                                    let (p, _) = crate::damage::principal_stresses_and_directions(&sw_q);
+                                                    (p[0], vm)
                                                 }
-                                            } else {
-                                                sw_avg += sw_q * 0.25;
-                                            }
-                                            ep_max = ep_max.max(gp_new.equivalent_plastic_strain);
-                                            dep_max = dep_max.max(
-                                                (gp_new.equivalent_plastic_strain
+                                                mcp_cad_core::material::FailureMode::Ductile => {
+                                                    (gp_new.equivalent_plastic_strain, vm)
+                                                }
+                                            };
+                                            if primary > best_primary
+                                                || (primary == best_primary
+                                                    && secondary > best_secondary)
+                                            {
+                                                best_primary = primary;
+                                                best_secondary = secondary;
+                                                best_stress = sw_q;
+                                                best_ep = gp_new.equivalent_plastic_strain;
+                                                best_dep = (gp_new.equivalent_plastic_strain
                                                     - gp_old.equivalent_plastic_strain)
-                                                    .max(0.0),
-                                            );
+                                                    .max(0.0);
+                                            }
                                         }
-                                        let sw_out = if use_peak_gp { best_stress } else { sw_avg };
-                                        (sw_out, ep_max, dep_max)
+                                        (best_stress, best_ep, best_dep)
                                     }
                                 };
                                 let upd = evaluate_element_damage(
@@ -7631,6 +7667,9 @@ where
                 if !work_pairs.is_empty() {
                     body.surface.update_from_displacements(&body.mesh, &body.u);
                 }
+                if options.corotated && options.rayleigh_stiffness_beta.abs() > 1e-18 {
+                    body.rebuild_rayleigh_k0(&options)?;
+                }
 
                 // Log first plastic yield event
                 if !body.plastic_yield_logged
@@ -7752,6 +7791,10 @@ where
                         );
                         body.surface.update_from_displacements(&body.mesh, &body.u);
                     }
+                    // Refresh HHT previous-step force vectors after element erosion so
+                    // -alpha * (f_ext_prev - f_int_prev) carries no phantom forces from removed elements.
+                    body.f_ext_prev = body.external_force_at(t_next);
+                    body.f_int_prev = evaluate_body_continuum_forces(body, &body.u, &options).0;
                     cached_single_dof_sys = None;
                     cached_single_csr = None;
                     linear_cache.last_ldlt = None;

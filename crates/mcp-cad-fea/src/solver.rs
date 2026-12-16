@@ -111,7 +111,7 @@ impl CsrMatrix {
     pub fn from_triplets(nrows: usize, ncols: usize, triplets: &[(usize, usize, f64)]) -> Self {
         let mut row_entries: Vec<Vec<(usize, f64)>> = vec![Vec::new(); nrows];
         for &(r, c, val) in triplets {
-            if r < nrows && c < ncols && val.abs() > 1e-25 {
+            if r < nrows && c < ncols && (!val.is_finite() || val.abs() > 1e-25) {
                 row_entries[r].push((c, val));
             }
         }
@@ -183,9 +183,14 @@ pub fn solve_pcg(
 ) -> Result<Vec<f64>, FeaError> {
     let n = matrix.nrows;
     let norm_b = dot(b, b).sqrt();
+    if !norm_b.is_finite() {
+        return Err(FeaError::General(
+            "Non-finite RHS vector in solve_pcg".to_string(),
+        ));
+    }
 
     // If RHS is effectively zero, solution is zero
-    if norm_b <= 1e-15 {
+    if norm_b <= 1e-30 {
         return Ok(vec![0.0; n]);
     }
 
@@ -193,7 +198,7 @@ pub fn solve_pcg(
     let diag = matrix.get_diagonal();
     let mut inv_diag = vec![0.0; n];
     for (i, &d) in diag.iter().enumerate() {
-        if d <= 1e-14 {
+        if !d.is_finite() || d <= 1e-14 {
             return Err(FeaError::UnconstrainedModel);
         }
         inv_diag[i] = 1.0 / d;
@@ -216,22 +221,64 @@ pub fn solve_pcg(
         options.tolerance
     };
 
+    let true_rel_res = |x_vec: &[f64], buf: &mut [f64]| -> f64 {
+        matrix.spmv(x_vec, buf);
+        let mut s = 0.0_f64;
+        for i in 0..n {
+            let ri = b[i] - buf[i];
+            s += ri * ri;
+        }
+        s.sqrt() / norm_b
+    };
+
+    let mut restarts = 0usize;
     for iter in 0..max_iter {
         let norm_r = dot(&r, &r).sqrt();
-        if norm_r / norm_b < effective_tol || norm_r < 1e-14 {
-            return Ok(x);
+        if norm_r / norm_b < effective_tol {
+            let rel_true = true_rel_res(&x, &mut ap);
+            if rel_true <= options.tolerance {
+                return Ok(x);
+            }
+            if restarts < 2 {
+                restarts += 1;
+                for i in 0..n {
+                    r[i] = b[i] - ap[i];
+                    z[i] = r[i] * inv_diag[i];
+                }
+                p.copy_from_slice(&z);
+                rho = dot(&r, &z);
+                if rho <= 0.0 || !rho.is_finite() {
+                    if rel_true <= options.tolerance.max(1e-8) {
+                        return Ok(x);
+                    }
+                    return Err(FeaError::SolverConvergenceFailed {
+                        iterations: iter,
+                        residual: rel_true * norm_b,
+                        tolerance: options.tolerance,
+                    });
+                }
+            } else if rel_true <= options.tolerance.max(1e-8) {
+                return Ok(x);
+            } else {
+                return Err(FeaError::SolverConvergenceFailed {
+                    iterations: iter,
+                    residual: rel_true * norm_b,
+                    tolerance: options.tolerance,
+                });
+            }
         }
 
         matrix.spmv(&p, &mut ap);
         let p_ap = dot(&p, &ap);
 
         if p_ap <= 1e-300 || !p_ap.is_finite() {
-            if norm_r / norm_b < options.tolerance * 5.0 || norm_r < 1e-12 {
+            let rel_true = true_rel_res(&x, &mut ap);
+            if rel_true <= options.tolerance {
                 return Ok(x);
             }
             return Err(FeaError::SolverConvergenceFailed {
                 iterations: iter,
-                residual: norm_r,
+                residual: rel_true * norm_b,
                 tolerance: options.tolerance,
             });
         }
@@ -244,7 +291,7 @@ pub fn solve_pcg(
         }
 
         let rho_new = dot(&r, &z);
-        if rho.abs() <= 1e-300 {
+        if rho.abs() <= 1e-300 || !rho_new.is_finite() {
             break;
         }
         let beta = rho_new / rho;
@@ -255,14 +302,14 @@ pub fn solve_pcg(
         }
     }
 
-    // Check final convergence
-    let final_norm_r = dot(&r, &r).sqrt();
-    if final_norm_r / norm_b < options.tolerance * 5.0 {
+    // Check final true residual against requested tolerance
+    let rel_true = true_rel_res(&x, &mut ap);
+    if rel_true <= options.tolerance {
         Ok(x)
     } else {
         Err(FeaError::SolverConvergenceFailed {
             iterations: max_iter,
-            residual: final_norm_r,
+            residual: rel_true * norm_b,
             tolerance: options.tolerance,
         })
     }
@@ -369,6 +416,11 @@ pub fn assemble_and_solve(
                     if let Some(free_b) = global_to_free[db] {
                         row_vec.push((free_b, val));
                     } else if let Some(&u_prescribed) = boundary.fixed_dofs.get(&db) {
+                        if !u_prescribed.is_finite() {
+                            return Err(FeaError::General(format!(
+                                "Non-finite prescribed Dirichlet displacement on DOF {db}"
+                            )));
+                        }
                         // Prescribed displacement adjustment to RHS
                         if u_prescribed.abs() > 1e-15 {
                             f_free[free_a] -= val * u_prescribed;
@@ -495,6 +547,11 @@ pub fn assemble_and_solve_tet10(
                     if let Some(free_b) = global_to_free[db] {
                         row_vec.push((free_b, val));
                     } else if let Some(&u_prescribed) = boundary.fixed_dofs.get(&db) {
+                        if !u_prescribed.is_finite() {
+                            return Err(FeaError::General(format!(
+                                "Non-finite prescribed Dirichlet displacement on DOF {db}"
+                            )));
+                        }
                         if u_prescribed.abs() > 1e-15 {
                             f_free[free_a] -= val * u_prescribed;
                         }

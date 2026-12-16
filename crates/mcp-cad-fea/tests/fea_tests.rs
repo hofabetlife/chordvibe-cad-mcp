@@ -181,6 +181,24 @@ fn test_axial_tension_analytical() {
             components: mcp_cad_fea::boundary::DofComponent::Z,
         });
     }
+    // Remove rigid-body axial twist R_x without constraining lateral Poisson contraction:
+    // fix Uz = 0 on one off-center node at (0, 0.10, 0.05).
+    let anti_twist_node = mesh
+        .nodes
+        .iter()
+        .enumerate()
+        .filter(|(_, n)| n.position[0].abs() <= 1e-4)
+        .min_by(|(_, a), (_, b)| {
+            let da = (a.position[1] - 0.10).powi(2) + (a.position[2] - 0.05).powi(2);
+            let db = (b.position[1] - 0.10).powi(2) + (b.position[2] - 0.05).powi(2);
+            da.total_cmp(&db)
+        })
+        .map(|(idx, _)| idx)
+        .expect("MinX face must have an anti-twist node");
+    bc.dirichlet.push(mcp_cad_fea::boundary::DirichletConstraint::FixedNodes {
+        node_ids: vec![anti_twist_node],
+        components: mcp_cad_fea::boundary::DofComponent::Z,
+    });
     // Tensile load at x = L
     bc.add_aabb_face_force(AabbFace::MaxX, 1e-4, [force_x, 0.0, 0.0]);
 
