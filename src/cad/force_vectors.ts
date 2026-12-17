@@ -8,7 +8,10 @@ import type {
   FeaSimulationResult,
   KinematicJoint,
 } from '../types/cad';
-import type { LivePhysicsSimulation } from './live_sync_adapter';
+import type {
+  LivePhysicsJointReactionSeries,
+  LivePhysicsSimulation,
+} from './live_sync_adapter';
 
 export type ForceVectorCategory =
   | 'applied_fea'
@@ -16,12 +19,21 @@ export type ForceVectorCategory =
   | 'reaction'
   | 'motor_drive';
 
+export type ForceVectorShape = 'arrow' | 'torque_arc';
+
 export interface ForceVectorVisual {
   id: string;
   category: ForceVectorCategory;
+  /** Visual geometry type: straight 3D force arrow (default) or curved 3D rotational torque/spin arc around `force` axis. */
+  shape?: ForceVectorShape;
   origin: [number, number, number];
+  /** For 'arrow': 3D force vector [Fx, Fy, Fz] (N). For 'torque_arc': right-hand-rule signed rotation/torque axis vector. */
   force: [number, number, number];
   magnitudeN: number;
+  /** Radius of curved 3D torque arc in meters (only for `shape === 'torque_arc'`). */
+  arcRadius?: number;
+  /** Angular sweep of curved 3D torque arc in radians (default ~225 deg). */
+  arcSweepRad?: number;
   label?: string;
   colorHex: number;
   /** When true, arrow tip touches `origin` (shaft extends opposite to force direction). Ideal for compressive surface loads. */
@@ -88,6 +100,16 @@ export function formatTorqueMagnitudeRu(torqueNm: number): string {
   if (!Number.isFinite(abs) || abs < 1e-6) return '0 Н·м';
   const val = abs >= 10 ? Math.round(abs).toString() : trimTrailingZeros(abs.toFixed(1));
   return `${val} Н·м`;
+}
+
+/**
+ * Formats an angular speed (rad/s) into concise Russian RPM (`об/мин`).
+ */
+export function formatAngularSpeedRpmRu(omegaRadSec: number): string {
+  const rpm = (Math.abs(omegaRadSec) * 60) / (2 * Math.PI);
+  if (!Number.isFinite(rpm) || rpm < 0.05) return '0 об/мин';
+  const val = rpm >= 10 ? Math.round(rpm).toString() : trimTrailingZeros(rpm.toFixed(1));
+  return `${val} об/мин`;
 }
 
 /**
@@ -468,21 +490,19 @@ function getWorldJointAnchorAndAxis(
   joint: KinematicJoint,
   partsById: Map<string, CadPart>
 ): { origin: [number, number, number]; axis: [number, number, number] } {
-  const partA = partsById.get(joint.partA);
-  const partB = partsById.get(joint.partB);
-  const origin =
-    partA && joint.partA !== 'ground' && joint.partA !== 'world'
-      ? transformPartLocalPoint(partA, joint.anchor)
-      : joint.anchor;
+  const isPartAGround = joint.partA === 'ground' || joint.partA === 'world';
+  const partA = isPartAGround ? undefined : partsById.get(joint.partA);
+  const origin = partA
+    ? transformPartLocalPoint(partA, joint.anchor)
+    : joint.anchor;
 
-  const axisSource = partA && joint.partA !== 'ground' && joint.partA !== 'world' ? partA : partB;
   const rawAxis = new THREE.Vector3(joint.axis[0], joint.axis[1], joint.axis[2]);
-  if (axisSource) {
+  if (partA) {
     rawAxis.applyEuler(
       new THREE.Euler(
-        axisSource.rotation[0],
-        axisSource.rotation[1],
-        axisSource.rotation[2],
+        partA.rotation[0],
+        partA.rotation[1],
+        partA.rotation[2],
         'XYZ'
       )
     );
@@ -496,72 +516,296 @@ function getWorldJointAnchorAndAxis(
   };
 }
 
-function buildTorqueCoupleVectors(params: {
-  idPrefix: string;
+function computePartLocalAxisExtents(
+  part: CadPart,
+  localAxis: [number, number, number]
+): {
+  worldCenter: [number, number, number];
+  radialRadius: number;
+  axialHalf: number;
+} {
+  const bb = part.mesh?.boundingBox;
+  if (!bb) {
+    return {
+      worldCenter: [...part.position],
+      radialRadius: 0.016,
+      axialHalf: 0.005,
+    };
+  }
+  const scale = part.scale ?? [1, 1, 1];
+  const sx = Math.abs(scale[0] || 1);
+  const sy = Math.abs(scale[1] || 1);
+  const sz = Math.abs(scale[2] || 1);
+
+  const localCenter: [number, number, number] = [
+    (bb.min[0] + bb.max[0]) * 0.5,
+    (bb.min[1] + bb.max[1]) * 0.5,
+    (bb.min[2] + bb.max[2]) * 0.5,
+  ];
+  const worldCenter = transformPartLocalPoint(part, localCenter);
+
+  const hx = Math.max(1e-5, (bb.max[0] - bb.min[0]) * 0.5 * sx);
+  const hy = Math.max(1e-5, (bb.max[1] - bb.min[1]) * 0.5 * sy);
+  const hz = Math.max(1e-5, (bb.max[2] - bb.min[2]) * 0.5 * sz);
+
+  const a = new THREE.Vector3(localAxis[0], localAxis[1], localAxis[2]);
+  if (a.lengthSq() < 1e-9) a.set(0, 0, 1);
+  a.normalize();
+  const ref = Math.abs(a.y) < 0.85 ? new THREE.Vector3(0, 1, 0) : new THREE.Vector3(1, 0, 0);
+  const u = new THREE.Vector3().crossVectors(ref, a).normalize();
+  const v = new THREE.Vector3().crossVectors(a, u).normalize();
+
+  const axialHalf = Math.abs(a.x) * hx + Math.abs(a.y) * hy + Math.abs(a.z) * hz;
+  const ru = Math.abs(u.x) * hx + Math.abs(u.y) * hy + Math.abs(u.z) * hz;
+  const rv = Math.abs(v.x) * hx + Math.abs(v.y) * hy + Math.abs(v.z) * hz;
+
+  return {
+    worldCenter,
+    radialRadius: Math.max(0.006, Math.min(ru, rv)),
+    axialHalf: Math.max(0.001, axialHalf),
+  };
+}
+
+function buildTorqueArcVisual(params: {
+  id: string;
+  category?: ForceVectorCategory;
   center: [number, number, number];
   axis: [number, number, number];
-  leverRadius: number;
-  torqueNm: number;
+  partExtents?: {
+    worldCenter: [number, number, number];
+    radialRadius: number;
+    axialHalf: number;
+  };
+  arcRadius?: number;
+  magnitudeProxy: number;
   signedDirection: number;
   colorHex: number;
   label: string;
-}): ForceVectorVisual[] {
-  const { idPrefix, center, axis, leverRadius, torqueNm, signedDirection, colorHex, label } = params;
-  const magTorque = Math.abs(torqueNm);
-  if (magTorque <= 1e-6 || leverRadius <= 1e-6) return [];
+}): ForceVectorVisual | null {
+  const {
+    id,
+    category = 'motor_drive',
+    center,
+    axis,
+    partExtents,
+    arcRadius: explicitRadius,
+    magnitudeProxy,
+    signedDirection,
+    colorHex,
+    label,
+  } = params;
 
-  const aVec = new THREE.Vector3(axis[0], axis[1], axis[2]).normalize();
-  const ref = Math.abs(aVec.x) < 0.8 ? new THREE.Vector3(1, 0, 0) : new THREE.Vector3(0, 1, 0);
-  const radial = new THREE.Vector3().crossVectors(aVec, ref).normalize();
-  const tangent = new THREE.Vector3().crossVectors(aVec, radial).normalize();
+  const mag = Math.abs(magnitudeProxy);
+  if (!Number.isFinite(mag) || mag <= 1e-6) return null;
+
+  const aVec = new THREE.Vector3(axis[0], axis[1], axis[2]);
+  if (aVec.lengthSq() < 1e-9) aVec.set(0, 0, 1);
+  aVec.normalize();
+
   const dirSign = signedDirection >= 0 ? 1 : -1;
-  const equivForceN = magTorque / Math.max(0.005, leverRadius);
 
-  const p1: [number, number, number] = [
-    center[0] + radial.x * leverRadius,
-    center[1] + radial.y * leverRadius,
-    center[2] + radial.z * leverRadius,
-  ];
-  const f1: [number, number, number] = [
-    tangent.x * equivForceN * dirSign,
-    tangent.y * equivForceN * dirSign,
-    tangent.z * equivForceN * dirSign,
-  ];
+  let arcRadius = explicitRadius ?? 0.016;
+  let arcCenter: [number, number, number] = [...center];
 
-  const p2: [number, number, number] = [
-    center[0] - radial.x * leverRadius,
-    center[1] - radial.y * leverRadius,
-    center[2] - radial.z * leverRadius,
-  ];
-  const f2: [number, number, number] = [-f1[0], -f1[1], -f1[2]];
+  if (partExtents) {
+    const { worldCenter, radialRadius, axialHalf } = partExtents;
+    if (explicitRadius === undefined) {
+      arcRadius = Math.max(0.008, Math.min(radialRadius * 0.9, radialRadius * 0.72));
+    }
+    // Position the curved arc cleanly on the +axis front face of the rotating part
+    const deltaX = worldCenter[0] - center[0];
+    const deltaY = worldCenter[1] - center[1];
+    const deltaZ = worldCenter[2] - center[2];
+    const centerOffsetAlongAxis =
+      deltaX * aVec.x + deltaY * aVec.y + deltaZ * aVec.z;
+    const clearance = Math.max(0.0018, radialRadius * 0.08);
+    const faceOffset = centerOffsetAlongAxis + axialHalf + clearance;
+    arcCenter = [
+      center[0] + aVec.x * faceOffset,
+      center[1] + aVec.y * faceOffset,
+      center[2] + aVec.z * faceOffset,
+    ];
+  }
 
-  return [
-    {
-      id: `${idPrefix}_t1`,
-      category: 'motor_drive',
-      origin: p1,
-      force: f1,
-      magnitudeN: equivForceN,
-      label,
-      colorHex,
-      tipAtOrigin: false,
-      alwaysOnTop: true,
-      radiusScale: 0.82,
-      lengthScale: 0.85,
-    },
-    {
-      id: `${idPrefix}_t2`,
-      category: 'motor_drive',
-      origin: p2,
-      force: f2,
-      magnitudeN: equivForceN,
-      colorHex,
-      tipAtOrigin: false,
-      alwaysOnTop: true,
-      radiusScale: 0.82,
-      lengthScale: 0.85,
-    },
-  ];
+  return {
+    id,
+    category,
+    shape: 'torque_arc',
+    origin: arcCenter,
+    force: [
+      aVec.x * mag * dirSign,
+      aVec.y * mag * dirSign,
+      aVec.z * mag * dirSign,
+    ],
+    magnitudeN: mag,
+    arcRadius,
+    arcSweepRad: Math.PI * 1.25,
+    label,
+    colorHex,
+    tipAtOrigin: false,
+    alwaysOnTop: true,
+    radiusScale: 0.9,
+    lengthScale: 1,
+  };
+}
+
+function sampleLivePartAngularVelocity(
+  sim: LivePhysicsSimulation | null | undefined,
+  partId: string,
+  timeSec: number
+): [number, number, number] | null {
+  if (!sim || !Array.isArray(sim.trajectories)) return null;
+  const traj = sim.trajectories.find((t) => t.part_id === partId);
+  if (!traj || traj.samples.length === 0) return null;
+  const samples = traj.samples;
+
+  const pickAtTime = (): [number, number, number] => {
+    if (samples.length === 1 || timeSec <= samples[0].time_s) {
+      return samples[0].angular_velocity_rad_s;
+    }
+    const last = samples.length - 1;
+    if (timeSec >= samples[last].time_s) {
+      return samples[last].angular_velocity_rad_s;
+    }
+    let lo = 0;
+    let hi = last - 1;
+    while (lo <= hi) {
+      const mid = (lo + hi) >> 1;
+      if (samples[mid + 1].time_s < timeSec) {
+        lo = mid + 1;
+      } else if (samples[mid].time_s > timeSec) {
+        hi = mid - 1;
+      } else {
+        lo = mid;
+        break;
+      }
+    }
+    const idx = Math.max(0, Math.min(last - 1, lo));
+    const s0 = samples[idx];
+    const s1 = samples[idx + 1];
+    const span = s1.time_s - s0.time_s;
+    const alpha = span > 1e-12 ? Math.max(0, Math.min(1, (timeSec - s0.time_s) / span)) : 0;
+    return [
+      s0.angular_velocity_rad_s[0] + (s1.angular_velocity_rad_s[0] - s0.angular_velocity_rad_s[0]) * alpha,
+      s0.angular_velocity_rad_s[1] + (s1.angular_velocity_rad_s[1] - s0.angular_velocity_rad_s[1]) * alpha,
+      s0.angular_velocity_rad_s[2] + (s1.angular_velocity_rad_s[2] - s0.angular_velocity_rad_s[2]) * alpha,
+    ];
+  };
+
+  const wNow = pickAtTime();
+  if (Math.hypot(wNow[0], wNow[1], wNow[2]) > 1e-3) {
+    return wNow;
+  }
+
+  // Fallback for t=0 startup frame: return representative steady/peak angular velocity
+  let best: [number, number, number] = wNow;
+  let bestSq = 0;
+  for (const s of samples) {
+    const w = s.angular_velocity_rad_s;
+    const sq = w[0] * w[0] + w[1] * w[1] + w[2] * w[2];
+    if (sq > bestSq) {
+      bestSq = sq;
+      best = w;
+    }
+  }
+  return bestSq > 1e-6 ? best : null;
+}
+
+function sampleLiveJointReaction(
+  seriesById: Map<string, LivePhysicsJointReactionSeries>,
+  jointId: string,
+  timeSec: number
+): { forceOnA: [number, number, number]; torqueOnA: [number, number, number] } | null {
+  const series = seriesById.get(jointId);
+  if (!series) return null;
+  const samples = series.samples;
+  if (!samples || samples.length === 0) {
+    return {
+      forceOnA: series.peak_force_on_a_n,
+      torqueOnA: series.peak_torque_on_a_nm,
+    };
+  }
+
+  let fNow: [number, number, number];
+  let tNow: [number, number, number];
+  if (samples.length === 1 || timeSec <= samples[0].time_s) {
+    fNow = samples[0].force_on_a_n;
+    tNow = samples[0].torque_on_a_nm;
+  } else if (timeSec >= samples[samples.length - 1].time_s) {
+    const last = samples[samples.length - 1];
+    fNow = last.force_on_a_n;
+    tNow = last.torque_on_a_nm;
+  } else {
+    let lo = 0;
+    let hi = samples.length - 2;
+    while (lo <= hi) {
+      const mid = (lo + hi) >> 1;
+      if (samples[mid + 1].time_s < timeSec) {
+        lo = mid + 1;
+      } else if (samples[mid].time_s > timeSec) {
+        hi = mid - 1;
+      } else {
+        lo = mid;
+        break;
+      }
+    }
+    const idx = Math.max(0, Math.min(samples.length - 2, lo));
+    const s0 = samples[idx];
+    const s1 = samples[idx + 1];
+    const span = s1.time_s - s0.time_s;
+    const alpha = span > 1e-12 ? Math.max(0, Math.min(1, (timeSec - s0.time_s) / span)) : 0;
+    fNow = [
+      s0.force_on_a_n[0] + (s1.force_on_a_n[0] - s0.force_on_a_n[0]) * alpha,
+      s0.force_on_a_n[1] + (s1.force_on_a_n[1] - s0.force_on_a_n[1]) * alpha,
+      s0.force_on_a_n[2] + (s1.force_on_a_n[2] - s0.force_on_a_n[2]) * alpha,
+    ];
+    tNow = [
+      s0.torque_on_a_nm[0] + (s1.torque_on_a_nm[0] - s0.torque_on_a_nm[0]) * alpha,
+      s0.torque_on_a_nm[1] + (s1.torque_on_a_nm[1] - s0.torque_on_a_nm[1]) * alpha,
+      s0.torque_on_a_nm[2] + (s1.torque_on_a_nm[2] - s0.torque_on_a_nm[2]) * alpha,
+    ];
+  }
+
+  const fMag = Math.hypot(fNow[0], fNow[1], fNow[2]);
+  const tMag = Math.hypot(tNow[0], tNow[1], tNow[2]);
+  return {
+    forceOnA: fMag > 1e-4 ? fNow : series.peak_force_on_a_n,
+    torqueOnA: tMag > 1e-5 ? tNow : series.peak_torque_on_a_nm,
+  };
+}
+
+function inferGearTrainAngularVelocities(
+  joints: readonly KinematicJoint[]
+): Map<string, number> {
+  const omegaByPart = new Map<string, number>();
+  for (const j of joints) {
+    if (j.type === 'revolute' && j.motorEnabled && Math.abs(j.motorSpeedRpm) > 1e-4) {
+      const targetPartId =
+        j.partB !== 'ground' && j.partB !== 'world' ? j.partB : j.partA;
+      if (targetPartId && targetPartId !== 'ground' && targetPartId !== 'world') {
+        omegaByPart.set(targetPartId, (j.motorSpeedRpm * 2 * Math.PI) / 60);
+      }
+    }
+  }
+  const gearJoints = joints.filter((j) => j.type === 'gear' && j.gearRatio && Math.abs(j.gearRatio) > 1e-6);
+  for (let pass = 0; pass < gearJoints.length; pass++) {
+    let changed = false;
+    for (const g of gearJoints) {
+      const r = g.gearRatio!;
+      const wA = omegaByPart.get(g.partA);
+      const wB = omegaByPart.get(g.partB);
+      if (wA !== undefined && wB === undefined) {
+        // External spur gear mesh: omega_b = -ratio * omega_a
+        omegaByPart.set(g.partB, -r * wA);
+        changed = true;
+      } else if (wB !== undefined && wA === undefined) {
+        omegaByPart.set(g.partA, -wB / r);
+        changed = true;
+      }
+    }
+    if (!changed) break;
+  }
+  return omegaByPart;
 }
 
 /**
@@ -684,25 +928,27 @@ export function buildDestructionForceVisuals(params: {
     });
   }
 
-  // 4. Driving motor torque couple on motorized gears/shafts when in gear clash / overload
+  // 4. Driving motor torque arc on motorized gears/shafts when in gear clash / overload
   if (cache.config.scenarioMode !== 'impact_crush' && cache.config.impactTorqueNm > 0) {
     const activeNonFixed = parts.filter((p) => p.visible && !p.isFixed);
     const leftPart = activeNonFixed[0];
     if (leftPart && Math.abs(cache.config.motorRpmLeft) > 1e-3) {
-      const bounds = computePartWorldAabb(leftPart, frame.partStates[leftPart.id]);
-      const lever = Math.max(0.012, Math.min(bounds.size[0], bounds.size[1]) * 0.36);
-      visuals.push(
-        ...buildTorqueCoupleVectors({
-          idPrefix: 'destr_drive_0',
-          center: bounds.center,
-          axis: [0, 0, 1],
-          leverRadius: lever,
-          torqueNm: cache.config.impactTorqueNm,
-          signedDirection: cache.config.motorRpmLeft,
-          colorHex: 0x10b981,
-          label: `M = ${formatTorqueMagnitudeRu(cache.config.impactTorqueNm)}`,
-        })
-      );
+      const partState = frame.partStates[leftPart.id];
+      const posePart: CadPart = partState
+        ? { ...leftPart, position: partState.position, rotation: partState.rotation }
+        : leftPart;
+      const partExtents = computePartLocalAxisExtents(posePart, [0, 0, 1]);
+      const arc = buildTorqueArcVisual({
+        id: 'destr_drive_0',
+        center: partExtents.worldCenter,
+        axis: [0, 0, 1],
+        partExtents,
+        magnitudeProxy: cache.config.impactTorqueNm,
+        signedDirection: cache.config.motorRpmLeft,
+        colorHex: 0x10b981,
+        label: `M = ${formatTorqueMagnitudeRu(cache.config.impactTorqueNm)}`,
+      });
+      if (arc) visuals.push(arc);
     }
   }
 
@@ -732,7 +978,9 @@ export function buildKinematicsForceVisuals(params: {
   const hasLivePhysics = Boolean(
     livePhysicsSimulation &&
       (Object.keys(livePhysicsSimulation.peak_joint_forces ?? {}).length > 0 ||
-        (livePhysicsSimulation.collisions?.length ?? 0) > 0)
+        (livePhysicsSimulation.joint_reactions?.length ?? 0) > 0 ||
+        (livePhysicsSimulation.collisions?.length ?? 0) > 0 ||
+        (livePhysicsSimulation.trajectories?.some((t) => t.samples.length > 1) ?? false))
   );
 
   if (activeWorkbench !== 'simulation' && !isSimulatingPhysics && !hasLivePhysics) {
@@ -741,61 +989,239 @@ export function buildKinematicsForceVisuals(params: {
 
   const visuals: ForceVectorVisual[] = [];
   const partsById = new Map(parts.map((p) => [p.id, p]));
+  const reactionsByJointId = new Map<string, LivePhysicsJointReactionSeries>();
+  for (const r of livePhysicsSimulation?.joint_reactions ?? []) {
+    reactionsByJointId.set(r.joint_id, r);
+  }
+  const inferredOmegas = inferGearTrainAngularVelocities(joints);
 
   for (const j of joints) {
     const { origin, axis } = getWorldJointAnchorAndAxis(j, partsById);
     const peakForceN = livePhysicsSimulation?.peak_joint_forces?.[j.id];
+    const partA = j.partA !== 'ground' && j.partA !== 'world' ? partsById.get(j.partA) : undefined;
+    const partB = j.partB !== 'ground' && j.partB !== 'world' ? partsById.get(j.partB) : undefined;
+    const isPartAFixedOrGround =
+      j.partA === 'ground' || j.partA === 'world' || Boolean(partA?.isFixed);
     const targetPart =
-      (j.partB !== 'ground' && j.partB !== 'world' ? partsById.get(j.partB) : undefined) ||
-      (j.partA !== 'ground' && j.partA !== 'world' ? partsById.get(j.partA) : undefined);
-    const bounds = targetPart ? computePartWorldAabb(targetPart) : DEFAULT_PART_AABB;
+      (partB && !partB.isFixed ? partB : undefined) ||
+      (partA && !partA.isFixed ? partA : undefined) ||
+      partB ||
+      partA;
+    const partExtents = targetPart
+      ? computePartLocalAxisExtents(targetPart, j.axis)
+      : undefined;
 
-    if (j.type === 'prismatic' && (j.motorEnabled || (peakForceN && peakForceN > 1e-3))) {
-      const mag = peakForceN && peakForceN > 1e-3 ? peakForceN : Math.max(1, Math.abs(j.motorTorqueNm));
+    // Sample true 3D reaction wrench acting ON the moving body when exported by Rust solver
+    const liveReaction = sampleLiveJointReaction(reactionsByJointId, j.id, livePhysicsTimeSec);
+    const reactionSignOnMoving = isPartAFixedOrGround ? -1 : 1;
+    const trueReactionForce: [number, number, number] | null = liveReaction
+      ? [
+          liveReaction.forceOnA[0] * reactionSignOnMoving,
+          liveReaction.forceOnA[1] * reactionSignOnMoving,
+          liveReaction.forceOnA[2] * reactionSignOnMoving,
+        ]
+      : null;
+    const trueReactionTorque: [number, number, number] | null = liveReaction
+      ? [
+          liveReaction.torqueOnA[0] * reactionSignOnMoving,
+          liveReaction.torqueOnA[1] * reactionSignOnMoving,
+          liveReaction.torqueOnA[2] * reactionSignOnMoving,
+        ]
+      : null;
+    const trueForceMag = trueReactionForce
+      ? Math.hypot(trueReactionForce[0], trueReactionForce[1], trueReactionForce[2])
+      : 0;
+
+    if (j.type === 'prismatic' && (j.motorEnabled || (peakForceN && peakForceN > 1e-3) || trueForceMag > 1e-3)) {
+      const mag =
+        trueForceMag > 1e-3
+          ? trueForceMag
+          : peakForceN && peakForceN > 1e-3
+            ? peakForceN
+            : Math.max(1, Math.abs(j.motorTorqueNm));
       const sign = (j.motorLinearSpeedMs ?? 0) < 0 ? -1 : 1;
+      const forceVec: [number, number, number] =
+        !j.motorEnabled && trueReactionForce && trueForceMag > 1e-3
+          ? trueReactionForce
+          : [axis[0] * mag * sign, axis[1] * mag * sign, axis[2] * mag * sign];
       visuals.push({
         id: `kin_prism_${j.id}`,
-        category: 'motor_drive',
+        category: j.motorEnabled ? 'motor_drive' : 'reaction',
+        shape: 'arrow',
         origin,
-        force: [axis[0] * mag * sign, axis[1] * mag * sign, axis[2] * mag * sign],
+        force: forceVec,
         magnitudeN: mag,
-        label: `F = ${formatForceMagnitudeRu(mag)}`,
-        colorHex: 0x10b981,
+        label: `${j.motorEnabled ? 'F' : 'R'} = ${formatForceMagnitudeRu(mag)}`,
+        colorHex: j.motorEnabled ? 0x10b981 : 0x22d3ee,
         tipAtOrigin: false,
         alwaysOnTop: true,
         radiusScale: 0.95,
         lengthScale: 0.95,
       });
-    } else if (
-      (j.type === 'revolute' || j.type === 'gear') &&
-      j.motorEnabled &&
-      Math.abs(j.motorTorqueNm) > 1e-4
-    ) {
-      const lever = Math.max(0.012, Math.min(bounds.size[0], bounds.size[1], bounds.diag * 0.5) * 0.38);
-      const label =
-        peakForceN && peakForceN > 1e-3
-          ? `M = ${formatTorqueMagnitudeRu(j.motorTorqueNm)} · ${formatForceMagnitudeRu(peakForceN)}`
-          : `M = ${formatTorqueMagnitudeRu(j.motorTorqueNm)}`;
-      visuals.push(
-        ...buildTorqueCoupleVectors({
-          idPrefix: `kin_rev_${j.id}`,
+    } else if (j.type === 'revolute') {
+      const liveOmegaVec = targetPart
+        ? sampleLivePartAngularVelocity(livePhysicsSimulation, targetPart.id, livePhysicsTimeSec)
+        : null;
+      const liveOmegaAxis = liveOmegaVec
+        ? liveOmegaVec[0] * axis[0] + liveOmegaVec[1] * axis[1] + liveOmegaVec[2] * axis[2]
+        : undefined;
+      const inferredOmega = targetPart ? inferredOmegas.get(targetPart.id) : undefined;
+      const effectiveOmega =
+        liveOmegaAxis !== undefined && Math.abs(liveOmegaAxis) > 0.02
+          ? liveOmegaAxis
+          : inferredOmega !== undefined && Math.abs(inferredOmega) > 0.02
+            ? inferredOmega
+            : j.motorEnabled
+              ? (j.motorSpeedRpm * 2 * Math.PI) / 60
+              : 0;
+
+      const axialTorqueNm = trueReactionTorque
+        ? trueReactionTorque[0] * axis[0] +
+          trueReactionTorque[1] * axis[1] +
+          trueReactionTorque[2] * axis[2]
+        : 0;
+
+      if (j.motorEnabled && (Math.abs(j.motorTorqueNm) > 1e-4 || Math.abs(effectiveOmega) > 0.02)) {
+        const dirSign =
+          Math.abs(effectiveOmega) > 0.02
+            ? effectiveOmega >= 0
+              ? 1
+              : -1
+            : j.motorSpeedRpm >= 0
+              ? 1
+              : -1;
+        const displayTorque =
+          Math.abs(axialTorqueNm) > 0.05 ? Math.abs(axialTorqueNm) : Math.abs(j.motorTorqueNm);
+        const rpmPart =
+          Math.abs(effectiveOmega) > 0.05 ? ` · ${formatAngularSpeedRpmRu(effectiveOmega)}` : '';
+        const label =
+          displayTorque > 1e-4
+            ? `M = ${formatTorqueMagnitudeRu(displayTorque)}${rpmPart}`
+            : `ω = ${formatAngularSpeedRpmRu(effectiveOmega)}`;
+        const arc = buildTorqueArcVisual({
+          id: `kin_rev_${j.id}`,
+          category: 'motor_drive',
           center: origin,
           axis,
-          leverRadius: lever,
-          torqueNm: j.motorTorqueNm,
-          signedDirection: j.motorSpeedRpm >= 0 ? 1 : -1,
+          partExtents,
+          magnitudeProxy: Math.max(1, displayTorque || Math.abs(effectiveOmega)),
+          signedDirection: dirSign,
           colorHex: 0x10b981,
           label,
-        })
-      );
-    } else if (peakForceN && peakForceN > 1e-3) {
+        });
+        if (arc) visuals.push(arc);
+      } else if (Math.abs(effectiveOmega) > 0.05) {
+        const dirSign = effectiveOmega >= 0 ? 1 : -1;
+        const label =
+          Math.abs(axialTorqueNm) > 0.05
+            ? `M = ${formatTorqueMagnitudeRu(axialTorqueNm)} · ${formatAngularSpeedRpmRu(effectiveOmega)}`
+            : `ω = ${formatAngularSpeedRpmRu(effectiveOmega)}`;
+        const arc = buildTorqueArcVisual({
+          id: `kin_spin_${j.id}`,
+          category: 'motor_drive',
+          center: origin,
+          axis,
+          partExtents,
+          magnitudeProxy: Math.max(1, Math.abs(axialTorqueNm) || Math.abs(effectiveOmega)),
+          signedDirection: dirSign,
+          colorHex: 0x38bdf8,
+          label,
+        });
+        if (arc) visuals.push(arc);
+      }
+
+      // Draw bearing reaction arrow ONLY when we have the true 3D force vector from the physics solver
+      // (never fabricate a fake arrow pointing along the shaft axis from a scalar peak value).
+      if (trueReactionForce && trueForceMag > 1e-3) {
+        visuals.push({
+          id: `kin_react_${j.id}`,
+          category: 'reaction',
+          shape: 'arrow',
+          origin,
+          force: trueReactionForce,
+          magnitudeN: trueForceMag,
+          label: `R = ${formatForceMagnitudeRu(trueForceMag)}`,
+          colorHex: 0x22d3ee,
+          tipAtOrigin: false,
+          alwaysOnTop: true,
+          radiusScale: 0.8,
+          lengthScale: 0.72,
+        });
+      }
+    } else if (j.type === 'gear') {
+      const axialMeshTorque = trueReactionTorque
+        ? trueReactionTorque[0] * axis[0] +
+          trueReactionTorque[1] * axis[1] +
+          trueReactionTorque[2] * axis[2]
+        : 0;
+      if (j.motorEnabled && Math.abs(j.motorTorqueNm) > 1e-4) {
+        const arc = buildTorqueArcVisual({
+          id: `kin_gear_motor_${j.id}`,
+          category: 'motor_drive',
+          center: partExtents?.worldCenter ?? origin,
+          axis,
+          partExtents,
+          magnitudeProxy: Math.abs(j.motorTorqueNm),
+          signedDirection: j.motorSpeedRpm >= 0 ? 1 : -1,
+          colorHex: 0x10b981,
+          label: `M = ${formatTorqueMagnitudeRu(j.motorTorqueNm)}`,
+        });
+        if (arc) visuals.push(arc);
+      } else if (partA && partB && Math.abs(axialMeshTorque) > 1e-3) {
+        const cA = computePartLocalAxisExtents(partA, j.axis).worldCenter;
+        const cB = computePartLocalAxisExtents(partB, j.axisB ?? j.axis).worldCenter;
+        const rRatio = j.gearRatio && j.gearRatio > 1e-4 ? j.gearRatio : 1;
+        const fracA = rRatio / (1 + rRatio);
+        const pitchPt: [number, number, number] = [
+          cA[0] + (cB[0] - cA[0]) * fracA,
+          cA[1] + (cB[1] - cA[1]) * fracA,
+          cA[2] + (cB[2] - cA[2]) * fracA,
+        ];
+        const radialVec = new THREE.Vector3(
+          cB[0] - cA[0],
+          cB[1] - cA[1],
+          cB[2] - cA[2]
+        );
+        const dist = radialVec.length();
+        const rA = Math.max(0.005, dist * fracA);
+        if (dist > 1e-5) {
+          radialVec.divideScalar(dist);
+          const aVec = new THREE.Vector3(axis[0], axis[1], axis[2]).normalize();
+          const tang = new THREE.Vector3().crossVectors(aVec, radialVec);
+          if (tang.lengthSq() > 1e-6) {
+            tang.normalize();
+            const fTangN = Math.abs(axialMeshTorque) / rA;
+            const sign = axialMeshTorque >= 0 ? 1 : -1;
+            visuals.push({
+              id: `kin_gear_mesh_${j.id}`,
+              category: 'contact',
+              shape: 'arrow',
+              origin: pitchPt,
+              force: [
+                tang.x * fTangN * sign,
+                tang.y * fTangN * sign,
+                tang.z * fTangN * sign,
+              ],
+              magnitudeN: fTangN,
+              label: `F_t = ${formatForceMagnitudeRu(fTangN)}`,
+              colorHex: 0xf97316,
+              tipAtOrigin: false,
+              alwaysOnTop: true,
+              radiusScale: 0.9,
+              lengthScale: 0.85,
+            });
+          }
+        }
+      }
+    } else if (trueReactionForce && trueForceMag > 1e-3) {
       visuals.push({
         id: `kin_react_${j.id}`,
         category: 'reaction',
+        shape: 'arrow',
         origin,
-        force: [axis[0] * peakForceN, axis[1] * peakForceN, axis[2] * peakForceN],
-        magnitudeN: peakForceN,
-        label: `R = ${formatForceMagnitudeRu(peakForceN)}`,
+        force: trueReactionForce,
+        magnitudeN: trueForceMag,
+        label: `R = ${formatForceMagnitudeRu(trueForceMag)}`,
         colorHex: 0x22d3ee,
         tipAtOrigin: false,
         alwaysOnTop: true,

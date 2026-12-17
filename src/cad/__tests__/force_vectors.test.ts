@@ -10,7 +10,10 @@ import {
   formatTorqueMagnitudeRu,
 } from '../force_vectors';
 import { extractFrameForceTelemetry } from '../field_colormaps';
-import { mapRustFeaAnnotationsToConditions } from '../live_sync_adapter';
+import {
+  mapRustFeaAnnotationsToConditions,
+  type LivePhysicsSimulation,
+} from '../live_sync_adapter';
 import { DEFAULT_DESTRUCTION_CONFIG } from '../destruction_ui_config';
 import { computeMeshMetrics } from '../mesh_metrics';
 import type {
@@ -281,4 +284,183 @@ test('buildKinematicsForceVisuals and mapRustFeaAnnotationsToConditions produce 
   assert.equal(mapped[0].type, 'fixed');
   assert.equal(mapped[1].type, 'force');
   assert.deepEqual(mapped[1].forceVector, [0, -500, 0]);
+});
+
+test('buildKinematicsForceVisuals renders curved right-hand-rule torque arcs on 3-gear train and true 3D reactions', () => {
+  const base: CadPart = { ...makeBoxPart('base_frame', [0.18, 0.09, 0.008], [0, 0, 0]), isFixed: true };
+  const g1 = makeBoxPart('gear_1', [0.036, 0.036, 0.012], [0, 0, 0.015]);
+  const g2 = makeBoxPart('gear_2', [0.052, 0.052, 0.012], [0.0402, 0, 0.015]);
+  const g3 = makeBoxPart('gear_3', [0.068, 0.068, 0.012], [0.0964, 0, 0.015]);
+
+  const joints: KinematicJoint[] = [
+    {
+      id: 'rev_gear_1',
+      name: 'rev_gear_1',
+      type: 'revolute',
+      partA: 'base_frame',
+      partB: 'gear_1',
+      anchor: [0, 0, 0.015],
+      axis: [0, 0, 1],
+      motorSpeedRpm: 60,
+      motorTorqueNm: 50,
+      motorEnabled: true,
+      currentAngleRad: 0,
+    },
+    {
+      id: 'rev_gear_2',
+      name: 'rev_gear_2',
+      type: 'revolute',
+      partA: 'base_frame',
+      partB: 'gear_2',
+      anchor: [0.0402, 0, 0.015],
+      axis: [0, 0, 1],
+      motorSpeedRpm: 0,
+      motorTorqueNm: 0,
+      motorEnabled: false,
+      currentAngleRad: 0,
+    },
+    {
+      id: 'rev_gear_3',
+      name: 'rev_gear_3',
+      type: 'revolute',
+      partA: 'base_frame',
+      partB: 'gear_3',
+      anchor: [0.0964, 0, 0.015],
+      axis: [0, 0, 1],
+      motorSpeedRpm: 0,
+      motorTorqueNm: 0,
+      motorEnabled: false,
+      currentAngleRad: 0,
+    },
+    {
+      id: 'gear_mesh_1_2',
+      name: 'gear_mesh_1_2',
+      type: 'gear',
+      partA: 'gear_1',
+      partB: 'gear_2',
+      anchor: [0, 0, 0],
+      axis: [0, 0, 1],
+      axisB: [0, 0, 1],
+      gearRatio: 16 / 24,
+      motorSpeedRpm: 0,
+      motorTorqueNm: 0,
+      motorEnabled: false,
+      currentAngleRad: 0,
+    },
+    {
+      id: 'gear_mesh_2_3',
+      name: 'gear_mesh_2_3',
+      type: 'gear',
+      partA: 'gear_2',
+      partB: 'gear_3',
+      anchor: [0, 0, 0],
+      axis: [0, 0, 1],
+      axisB: [0, 0, 1],
+      gearRatio: 24 / 32,
+      motorSpeedRpm: 0,
+      motorTorqueNm: 0,
+      motorEnabled: false,
+      currentAngleRad: 0,
+    },
+  ];
+
+  // 1. Legacy scalar-only snapshot: must produce curved torque arcs (CCW, CW, CCW) and NO fabricated axis reaction arrows
+  const scalarSim: LivePhysicsSimulation = {
+    success: true,
+    duration_s: 2.0,
+    step_count: 200,
+    step_size_s: 0.01,
+    peak_joint_forces: { rev_gear_1: 0.66, rev_gear_2: 1.54, rev_gear_3: 2.78 },
+    collisions: [],
+    trajectories: [
+      {
+        part_id: 'gear_1',
+        samples: [
+          { time_s: 0, position_m: [0, 0, 0], orientation_quat: [0, 0, 0, 1], linear_velocity_m_s: [0, 0, 0], angular_velocity_rad_s: [0, 0, 0] },
+          { time_s: 0.1, position_m: [0, 0, 0], orientation_quat: [0, 0, 0.3, 0.95], linear_velocity_m_s: [0, 0, 0], angular_velocity_rad_s: [0, 0, 6.2831853] },
+        ],
+      },
+      {
+        part_id: 'gear_2',
+        samples: [
+          { time_s: 0, position_m: [0, 0, 0], orientation_quat: [0, 0, 0, 1], linear_velocity_m_s: [0, 0, 0], angular_velocity_rad_s: [0, 0, 0] },
+          { time_s: 0.1, position_m: [0, 0, 0], orientation_quat: [0, 0, -0.2, 0.98], linear_velocity_m_s: [0, 0, 0], angular_velocity_rad_s: [0, 0, -4.1887902] },
+        ],
+      },
+      {
+        part_id: 'gear_3',
+        samples: [
+          { time_s: 0, position_m: [0, 0, 0], orientation_quat: [0, 0, 0, 1], linear_velocity_m_s: [0, 0, 0], angular_velocity_rad_s: [0, 0, 0] },
+          { time_s: 0.1, position_m: [0, 0, 0], orientation_quat: [0, 0, 0.15, 0.99], linear_velocity_m_s: [0, 0, 0], angular_velocity_rad_s: [0, 0, 3.14159265] },
+        ],
+      },
+    ],
+  };
+
+  const visualsAt0 = buildKinematicsForceVisuals({
+    parts: [base, g1, g2, g3],
+    joints,
+    livePhysicsSimulation: scalarSim,
+    livePhysicsTimeSec: 0,
+    activeWorkbench: 'simulation',
+    isSimulatingPhysics: true,
+  });
+
+  assert.equal(visualsAt0.length, 3);
+  assert.ok(visualsAt0.every((v) => v.shape === 'torque_arc'));
+  assert.ok(visualsAt0[0].force[2] > 0, 'gear_1 rotates CCW (+Z)');
+  assert.ok(visualsAt0[1].force[2] < 0, 'gear_2 rotates CW (-Z)');
+  assert.ok(visualsAt0[2].force[2] > 0, 'gear_3 rotates CCW (+Z)');
+  assert.ok(visualsAt0[0].arcRadius! < 0.018, 'gear_1 arc fits within gear_1 radius');
+  assert.ok(visualsAt0[1].arcRadius! < 0.026, 'gear_2 arc fits within gear_2 radius');
+  assert.ok(visualsAt0[2].arcRadius! < 0.034, 'gear_3 arc fits within gear_3 radius');
+
+  // Verify arcRadius stays constant when gear_2 rotates 45 degrees (no AABB pulsing)
+  const g2Rotated: CadPart = { ...g2, rotation: [0, 0, Math.PI / 4] };
+  const visualsRotated = buildKinematicsForceVisuals({
+    parts: [base, g1, g2Rotated, g3],
+    joints,
+    livePhysicsSimulation: scalarSim,
+    livePhysicsTimeSec: 0.1,
+    activeWorkbench: 'simulation',
+    isSimulatingPhysics: true,
+  });
+  assert.ok(
+    Math.abs(visualsRotated[1].arcRadius! - visualsAt0[1].arcRadius!) < 1e-9,
+    'torque arc radius must not pulse as gear rotates'
+  );
+
+  // 2. Full 3D joint_reactions payload: renders true 3D radial bearing reaction (along +Y, NOT fake +Z)
+  const fullSim: LivePhysicsSimulation = {
+    ...scalarSim,
+    joint_reactions: [
+      {
+        joint_id: 'rev_gear_2',
+        peak_force_on_a_n: [0, -12.5, 0] as [number, number, number],
+        peak_torque_on_a_nm: [0, 0, 0] as [number, number, number],
+        samples: [
+          {
+            time_s: 0.1,
+            force_on_a_n: [0, -12.5, 0] as [number, number, number],
+            torque_on_a_nm: [0, 0, 0] as [number, number, number],
+          },
+        ],
+      },
+    ],
+  };
+  const visualsWithReactions = buildKinematicsForceVisuals({
+    parts: [base, g1, g2, g3],
+    joints,
+    livePhysicsSimulation: fullSim,
+    livePhysicsTimeSec: 0.1,
+    activeWorkbench: 'simulation',
+    isSimulatingPhysics: true,
+  });
+  const react2 = visualsWithReactions.find((v) => v.id === 'kin_react_rev_gear_2');
+  assert.ok(react2, 'true 3D reaction vector should be rendered');
+  assert.equal(react2.shape, 'arrow');
+  // Reaction ON moving gear_2 is -force_on_a_n = [0, +12.5, 0]
+  assert.ok(Math.abs(react2.force[0]) < 1e-6);
+  assert.ok(Math.abs(react2.force[1] - 12.5) < 1e-6);
+  assert.ok(Math.abs(react2.force[2]) < 1e-6);
 });

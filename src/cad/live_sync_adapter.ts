@@ -149,12 +149,26 @@ export interface LivePhysicsCollision {
   max_impulse?: number | null;
 }
 
+export interface LivePhysicsJointReactionSample {
+  time_s: number;
+  force_on_a_n: [number, number, number];
+  torque_on_a_nm: [number, number, number];
+}
+
+export interface LivePhysicsJointReactionSeries {
+  joint_id: string;
+  peak_force_on_a_n: [number, number, number];
+  peak_torque_on_a_nm: [number, number, number];
+  samples: LivePhysicsJointReactionSample[];
+}
+
 export interface LivePhysicsSimulation {
   success: boolean;
   duration_s: number;
   step_count: number;
   step_size_s: number;
   peak_joint_forces: Record<string, number>;
+  joint_reactions?: LivePhysicsJointReactionSeries[];
   collisions: LivePhysicsCollision[];
   trajectories: LivePhysicsPartTrajectory[];
 }

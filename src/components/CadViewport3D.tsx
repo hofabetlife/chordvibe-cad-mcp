@@ -81,6 +81,7 @@ import {
   buildFeaForceAndSupportVisuals,
   buildKinematicsForceVisuals,
   computeForceArrowLengths,
+  computePartWorldAabb,
   type FixedSupportVisual,
   type ForceVectorVisual,
 } from '../cad/force_vectors';
@@ -101,10 +102,53 @@ const WGPU_ISO_THETA = Math.PI / 4; // 45 deg
 const WGPU_ISO_PHI = Math.acos(1 / Math.sqrt(3)); // ~54.7356 deg (eye at [+d, +d, +d])
 
 const FORCE_UP_Y = new THREE.Vector3(0, 1, 0);
+const FORCE_AXIS_X = new THREE.Vector3(1, 0, 0);
 const FORCE_SHAFT_GEOM = new THREE.CylinderGeometry(1, 1, 1, 14);
 const FORCE_HEAD_GEOM = new THREE.ConeGeometry(1, 1, 16);
 const FORCE_ANCHOR_GEOM = new THREE.SphereGeometry(1, 12, 10);
 const FIXED_SUPPORT_GEOM = new THREE.ConeGeometry(1, 1, 4);
+const torqueArcGeomCache = new Map<string, THREE.TorusGeometry>();
+
+function getTorqueArcGeometry(
+  sweepRad: number,
+  tubeRatio: number
+): THREE.TorusGeometry {
+  const qSweep = Math.max(0.5, Math.min(Math.PI * 1.9, Math.round(sweepRad * 20) / 20));
+  const qTube = Math.max(0.035, Math.min(0.14, Math.round(tubeRatio * 100) / 100));
+  const key = `${qSweep.toFixed(2)}_${qTube.toFixed(2)}`;
+  let geom = torqueArcGeomCache.get(key);
+  if (!geom) {
+    geom = new THREE.TorusGeometry(1, qTube, 10, 36, qSweep);
+    torqueArcGeomCache.set(key, geom);
+  }
+  return geom;
+}
+
+function disposePartMeshTree(root: THREE.Object3D): void {
+  const rootMesh = root as THREE.Mesh;
+  const rootGeom = rootMesh.geometry;
+  root.traverse((obj) => {
+    if (obj === root) return;
+    if (obj instanceof THREE.Mesh || obj instanceof THREE.LineSegments) {
+      if (obj.geometry && obj.geometry !== rootGeom) {
+        obj.geometry.dispose();
+      }
+      if (Array.isArray(obj.material)) {
+        obj.material.forEach((m) => m.dispose());
+      } else if (obj.material) {
+        obj.material.dispose();
+      }
+    }
+  });
+  if (rootGeom) {
+    rootGeom.dispose();
+  }
+  if (Array.isArray(rootMesh.material)) {
+    rootMesh.material.forEach((m) => m.dispose());
+  } else if (rootMesh.material) {
+    rootMesh.material.dispose();
+  }
+}
 
 const forceMatCache = new Map<string, THREE.MeshBasicMaterial>();
 const forceLabelMatCache = new Map<
@@ -141,15 +185,18 @@ function getForceLabelSpriteMaterial(
   if (cached) return cached;
 
   const canvas = document.createElement('canvas');
-  canvas.width = 256;
   canvas.height = 64;
   const ctx = canvas.getContext('2d');
   if (!ctx) return null;
 
-  ctx.font = '700 26px "Inter", "Segoe UI", system-ui, sans-serif';
+  const fontSpec = '700 24px "Inter", "Segoe UI", system-ui, sans-serif';
+  ctx.font = fontSpec;
   const measured = ctx.measureText(label);
-  const padX = 22;
-  const boxW = Math.min(248, Math.max(84, Math.ceil(measured.width) + padX * 2));
+  const padX = 20;
+  const boxW = Math.min(440, Math.max(92, Math.ceil(measured.width) + padX * 2));
+  canvas.width = Math.max(128, boxW + 12);
+  // Resizing canvas resets 2D context state, so re-apply font
+  ctx.font = fontSpec;
   const boxH = 44;
   const x = (canvas.width - boxW) * 0.5;
   const y = (canvas.height - boxH) * 0.5;
@@ -523,8 +570,21 @@ export const CadViewport3D: React.FC<CadViewport3DProps> = ({
   const perspCameraRef = useRef<THREE.PerspectiveCamera | null>(null);
   const orthoCameraRef = useRef<THREE.OrthographicCamera | null>(null);
   const partGroupRef = useRef<THREE.Group | null>(null);
+  const partMeshCacheRef = useRef<
+    Map<
+      string,
+      {
+        mesh: THREE.Mesh;
+        meshDataRef: CadPart['mesh'];
+        styleKey: string;
+      }
+    >
+  >(new Map());
+  const partMeshVersionRef = useRef<number>(0);
   const jointGroupRef = useRef<THREE.Group | null>(null);
   const forceVectorGroupRef = useRef<THREE.Group | null>(null);
+  const forceVectorSigRef = useRef<string>('');
+  const destructionActiveRef = useRef<boolean>(false);
   const destructionGroupRef = useRef<THREE.Group | null>(null);
   const destructionBenchRef = useRef<THREE.Group | null>(null);
   const shardEntriesRef = useRef<
@@ -1521,6 +1581,11 @@ export const CadViewport3D: React.FC<CadViewport3DProps> = ({
       sectionCapGeomRef.current = null;
       sectionCapMatRef.current = null;
       sectionCapGroupRef.current = null;
+      for (const entry of partMeshCacheRef.current.values()) {
+        disposePartMeshTree(entry.mesh);
+      }
+      partMeshCacheRef.current.clear();
+      forceVectorSigRef.current = '';
       pmremGenerator.dispose();
       renderer.dispose();
       renderer.forceContextLoss();
@@ -1533,34 +1598,70 @@ export const CadViewport3D: React.FC<CadViewport3DProps> = ({
     renderOnceRef.current?.();
   }, [fitTrigger]);
 
-  // Rebuild Three.js meshes & WGPU debug overlays when parts, joints, or renderMode change
+  // Synchronize Three.js part meshes incrementally: fast transform-only updates during
+  // physics playback (zero geometry/EdgesGeometry rebuilds), full rebuild only when a
+  // part's mesh data, material, selection, or render overlays actually change.
   useEffect(() => {
     const group = partGroupRef.current;
-    const jGroup = jointGroupRef.current;
-    if (!group || !jGroup) return;
+    if (!group) return;
 
-    while (group.children.length > 0) {
-      const child = group.children[0] as THREE.Mesh;
-      child.traverse((obj) => {
-        if (obj instanceof THREE.Mesh && obj.userData?.isSectionStencil) {
-          if (Array.isArray(obj.material)) {
-            obj.material.forEach((m) => m.dispose());
-          } else if (obj.material) {
-            obj.material.dispose();
-          }
-        }
-      });
-      if (child.geometry) child.geometry.dispose();
-      group.remove(child);
-    }
-    while (jGroup.children.length > 0) {
-      jGroup.remove(jGroup.children[0]);
-    }
+    const cache = partMeshCacheRef.current;
+    const activeIds = new Set<string>();
+    let anyRebuilt = false;
 
     let sectionPartIndex = 0;
     for (const part of parts) {
-      if (!part.visible) continue;
+      activeIds.add(part.id);
+      const partStencilIdx = part.visible ? sectionPartIndex++ : -1;
 
+      const matSpec = getMaterialById(part.materialId, materials);
+      const effectiveColorHex = part.colorHex || matSpec.colorHex;
+      const isSelected = part.id === selectedPartId;
+      const feaMaxStress =
+        renderMode === 'fea_heatmap'
+          ? (part.mesh.feaSurfaceMesh?.maxVonMisesMPa ??
+              feaResult?.maxVonMisesMPa ??
+              100)
+          : 0;
+
+      const styleKey = [
+        renderMode,
+        showCadEdges ? 1 : 0,
+        effectiveColorHex,
+        matSpec.roughness,
+        matSpec.metalness,
+        isSelected ? 1 : 0,
+        renderMode === 'fea_heatmap' ? deformScale : 0,
+        feaMaxStress,
+        viewportLayout,
+        activeView,
+        activeWorkbench,
+        sculpting?.config.clayMatcap ?? '',
+        sculpting?.config.wireframeOverlay ? 1 : 0,
+        partStencilIdx,
+      ].join('|');
+
+      const cached = cache.get(part.id);
+      if (cached && cached.meshDataRef === part.mesh && cached.styleKey === styleKey) {
+        cached.mesh.visible = part.visible;
+        cached.mesh.position.set(part.position[0], part.position[1], part.position[2]);
+        cached.mesh.rotation.set(part.rotation[0], part.rotation[1], part.rotation[2]);
+        cached.mesh.scale.set(part.scale[0], part.scale[1], part.scale[2]);
+        continue;
+      }
+
+      if (cached) {
+        group.remove(cached.mesh);
+        disposePartMeshTree(cached.mesh);
+        cache.delete(part.id);
+      }
+
+      if (!part.visible) {
+        anyRebuilt = true;
+        continue;
+      }
+
+      anyRebuilt = true;
       const useFeaSurface =
         renderMode === 'fea_heatmap' && Boolean(part.mesh.feaSurfaceMesh);
       const renderSource = useFeaSurface ? part.mesh.feaSurfaceMesh! : part.mesh;
@@ -1585,10 +1686,6 @@ export const CadViewport3D: React.FC<CadViewport3DProps> = ({
         new THREE.BufferAttribute(renderSource.normals, 3)
       );
       geom.setIndex(new THREE.BufferAttribute(renderSource.indices, 1));
-
-      const matSpec = getMaterialById(part.materialId, materials);
-      const effectiveColorHex = part.colorHex || matSpec.colorHex;
-      const isSelected = part.id === selectedPartId;
 
       let material: THREE.Material;
 
@@ -1806,7 +1903,6 @@ export const CadViewport3D: React.FC<CadViewport3DProps> = ({
       }
 
       // Stencil back/front helper meshes for solid colored cross-section capping
-      const partStencilIdx = sectionPartIndex++;
       meshObj.userData.sectionPartIndex = partStencilIdx;
       const backStencilMat = new THREE.MeshBasicMaterial({
         depthWrite: false,
@@ -1843,16 +1939,56 @@ export const CadViewport3D: React.FC<CadViewport3DProps> = ({
       meshObj.add(frontStencilMesh);
 
       group.add(meshObj);
+      cache.set(part.id, {
+        mesh: meshObj,
+        meshDataRef: part.mesh,
+        styleKey,
+      });
     }
 
+    for (const [cachedId, cachedEntry] of Array.from(cache.entries())) {
+      if (!activeIds.has(cachedId)) {
+        group.remove(cachedEntry.mesh);
+        disposePartMeshTree(cachedEntry.mesh);
+        cache.delete(cachedId);
+        anyRebuilt = true;
+      }
+    }
+
+    if (anyRebuilt) {
+      partMeshVersionRef.current += 1;
+      renderOnceRef.current?.();
+    }
+  }, [
+    parts,
+    selectedPartId,
+    renderMode,
+    showCadEdges,
+    materials,
+    feaResult,
+    deformScale,
+    viewportLayout,
+    activeView,
+    activeWorkbench,
+    sculpting?.config.clayMatcap,
+    sculpting?.config.wireframeOverlay,
+  ]);
+
+  // Synchronize reference grid, axes, and kinematic joint axis arrows independently of per-frame part poses
+  useEffect(() => {
+    const jGroup = jointGroupRef.current;
     if (gridHelperRef.current) {
       gridHelperRef.current.visible = showReferenceGrid;
     }
     if (axesHelperRef.current) {
       axesHelperRef.current.visible = showReferenceGrid;
     }
+    if (!jGroup) return;
 
-    // Visualize Kinematic Joint Axes & Anchors in 3D (only when reference helpers are enabled)
+    while (jGroup.children.length > 0) {
+      jGroup.remove(jGroup.children[0]);
+    }
+
     if (showReferenceGrid) {
       for (const j of joints) {
         const anchorVec = new THREE.Vector3(...j.anchor);
@@ -1875,40 +2011,45 @@ export const CadViewport3D: React.FC<CadViewport3DProps> = ({
       }
     }
     renderOnceRef.current?.();
-  }, [
-    parts,
-    joints,
-    selectedPartId,
-    renderMode,
-    showCadEdges,
-    showReferenceGrid,
-    materials,
-    feaResult,
-    deformScale,
-    viewportLayout,
-    activeView,
-    activeWorkbench,
-    sculpting?.config.clayMatcap,
-    sculpting?.config.wireframeOverlay,
-  ]);
+  }, [joints, showReferenceGrid]);
 
-  // Render 3D force action vectors & FEA fixed support markers
+  // Render 3D force action vectors, curved torque arcs & FEA fixed support markers
   useEffect(() => {
     const fGroup = forceVectorGroupRef.current;
     if (!fGroup) return;
 
-    while (fGroup.children.length > 0) {
-      fGroup.remove(fGroup.children[0]);
-    }
-
     if (!showForceVectors || parts.length === 0) {
-      fGroup.visible = false;
-      renderOnceRef.current?.();
+      if (forceVectorSigRef.current !== 'HIDDEN') {
+        while (fGroup.children.length > 0) {
+          fGroup.remove(fGroup.children[0]);
+        }
+        fGroup.visible = false;
+        forceVectorSigRef.current = 'HIDDEN';
+        if (!isSimulatingPhysics) renderOnceRef.current?.();
+      }
       return;
     }
 
-    const bounds = computePartsWorldBounds(parts);
-    const sceneDiag = bounds?.diag ?? 0.12;
+    let minX = Infinity,
+      minY = Infinity,
+      minZ = Infinity;
+    let maxX = -Infinity,
+      maxY = -Infinity,
+      maxZ = -Infinity;
+    for (const p of parts) {
+      if (!p.visible) continue;
+      const aabb = computePartWorldAabb(p);
+      if (aabb.min[0] < minX) minX = aabb.min[0];
+      if (aabb.min[1] < minY) minY = aabb.min[1];
+      if (aabb.min[2] < minZ) minZ = aabb.min[2];
+      if (aabb.max[0] > maxX) maxX = aabb.max[0];
+      if (aabb.max[1] > maxY) maxY = aabb.max[1];
+      if (aabb.max[2] > maxZ) maxZ = aabb.max[2];
+    }
+    const sceneDiag =
+      Number.isFinite(minX) && Number.isFinite(maxX)
+        ? Math.max(0.02, Math.hypot(maxX - minX, maxY - minY, maxZ - minZ))
+        : 0.12;
 
     const visuals: ForceVectorVisual[] = [];
     const supports: FixedSupportVisual[] = [];
@@ -1951,9 +2092,40 @@ export const CadViewport3D: React.FC<CadViewport3DProps> = ({
     }
 
     if (visuals.length === 0 && supports.length === 0) {
-      fGroup.visible = false;
-      renderOnceRef.current?.();
+      if (forceVectorSigRef.current !== 'EMPTY') {
+        while (fGroup.children.length > 0) {
+          fGroup.remove(fGroup.children[0]);
+        }
+        fGroup.visible = false;
+        forceVectorSigRef.current = 'EMPTY';
+        if (!isSimulatingPhysics) renderOnceRef.current?.();
+      }
       return;
+    }
+
+    // Build a quantized visual signature so steady-state physics frames skip redundant scene-graph churn
+    const qMm = (v: number) => Math.round(v * 1000);
+    const qDir = (v: number) => Math.round(v * 50);
+    const sigParts: string[] = [`d:${Math.round(sceneDiag * 20)}`];
+    for (const sup of supports) {
+      sigParts.push(
+        `s:${sup.id}:${qMm(sup.position[0])},${qMm(sup.position[1])},${qMm(sup.position[2])}:${qDir(sup.normal[0])},${qDir(sup.normal[1])},${qDir(sup.normal[2])}:${qMm(sup.size)}`
+      );
+    }
+    for (const v of visuals) {
+      const fLen = Math.hypot(v.force[0], v.force[1], v.force[2]) || 1;
+      sigParts.push(
+        `v:${v.id}:${v.shape ?? 'arrow'}:${v.colorHex}:${qMm(v.origin[0])},${qMm(v.origin[1])},${qMm(v.origin[2])}:${qDir(v.force[0] / fLen)},${qDir(v.force[1] / fLen)},${qDir(v.force[2] / fLen)}:${Math.round(v.magnitudeN * 10)}:${qMm(v.arcRadius ?? 0)}:${v.label ?? ''}`
+      );
+    }
+    const nextSig = sigParts.join(';');
+    if (nextSig === forceVectorSigRef.current) {
+      return;
+    }
+    forceVectorSigRef.current = nextSig;
+
+    while (fGroup.children.length > 0) {
+      fGroup.remove(fGroup.children[0]);
     }
 
     fGroup.visible = true;
@@ -1961,6 +2133,9 @@ export const CadViewport3D: React.FC<CadViewport3DProps> = ({
     const dirVec = new THREE.Vector3();
     const originVec = new THREE.Vector3();
     const tailVec = new THREE.Vector3();
+    const basisU = new THREE.Vector3();
+    const basisV = new THREE.Vector3();
+    const basisMat = new THREE.Matrix4();
     const quat = new THREE.Quaternion();
 
     // 1. Render FEA fixed support constraint pyramids (emerald green)
@@ -1991,18 +2166,99 @@ export const CadViewport3D: React.FC<CadViewport3DProps> = ({
       fGroup.add(coneMesh);
     }
 
-    // 2. Render 3D Force Arrows (shaft + cone head + anchor sphere + sprite label)
-    const spriteH = Math.max(0.011, Math.min(0.075, sceneDiag * 0.088));
+    // 2. Render 3D Force Arrows & Curved 3D Torque Arcs
+    const spriteH = Math.max(0.011, Math.min(0.065, sceneDiag * 0.075));
     for (let i = 0; i < visuals.length; i++) {
       const v = visuals[i];
-      const arrowLen = lengths[i];
-      if (!arrowLen || arrowLen <= 1e-6) continue;
 
       dirVec.set(v.force[0], v.force[1], v.force[2]);
       if (dirVec.lengthSq() < 1e-12) continue;
       dirVec.normalize();
 
       originVec.set(v.origin[0], v.origin[1], v.origin[2]);
+      const mat = getForceVectorMaterial(
+        v.colorHex,
+        v.alwaysOnTop,
+        v.alwaysOnTop ? 0.94 : 0.98
+      );
+      const renderOrder = v.alwaysOnTop ? 955 : 945;
+
+      if (v.shape === 'torque_arc') {
+        const arcR = Math.max(0.006, v.arcRadius ?? sceneDiag * 0.09);
+        const sweepRad = v.arcSweepRad ?? Math.PI * 1.25;
+        const startAngle = -Math.PI * 0.35;
+        const endAngle = startAngle + sweepRad;
+        const tubeRadius =
+          Math.max(0.0009, Math.min(0.0042, arcR * 0.075)) * v.radiusScale;
+        const tubeRatio = tubeRadius / arcR;
+        const headRadius = tubeRadius * 2.45;
+        const headLen = Math.min(arcR * 0.45, Math.max(0.0035, tubeRadius * 4.8));
+
+        // Build right-handed orthonormal basis (basisU, basisV, dirVec) so local +Z = signed rotation axis
+        const refVec = Math.abs(dirVec.y) < 0.85 ? FORCE_UP_Y : FORCE_AXIS_X;
+        basisU.crossVectors(refVec, dirVec).normalize();
+        basisV.crossVectors(dirVec, basisU).normalize();
+        basisMat.makeBasis(basisU, basisV, dirVec);
+        quat.setFromRotationMatrix(basisMat);
+
+        const arcGroup = new THREE.Group();
+        arcGroup.position.copy(originVec);
+        arcGroup.quaternion.copy(quat);
+
+        const arcGeom = getTorqueArcGeometry(sweepRad, tubeRatio);
+        const arcMesh = new THREE.Mesh(arcGeom, mat);
+        arcMesh.scale.setScalar(arcR);
+        arcMesh.rotation.z = startAngle;
+        arcMesh.renderOrder = renderOrder;
+        arcGroup.add(arcMesh);
+
+        // Rounded start cap
+        const tailCap = new THREE.Mesh(FORCE_ANCHOR_GEOM, mat);
+        tailCap.position.set(
+          Math.cos(startAngle) * arcR,
+          Math.sin(startAngle) * arcR,
+          0
+        );
+        tailCap.scale.setScalar(tubeRadius * 1.15);
+        tailCap.renderOrder = renderOrder;
+        arcGroup.add(tailCap);
+
+        // Tangent arrowhead cone at endAngle pointing in exact right-hand-rule rotation direction
+        const headMesh = new THREE.Mesh(FORCE_HEAD_GEOM, mat);
+        const endCos = Math.cos(endAngle);
+        const endSin = Math.sin(endAngle);
+        const tangX = -endSin;
+        const tangY = endCos;
+        headMesh.position.set(
+          endCos * arcR + tangX * (headLen * 0.38),
+          endSin * arcR + tangY * (headLen * 0.38),
+          0
+        );
+        headMesh.rotation.z = endAngle;
+        headMesh.scale.set(headRadius, headLen, headRadius);
+        headMesh.renderOrder = renderOrder;
+        arcGroup.add(headMesh);
+
+        fGroup.add(arcGroup);
+
+        if (v.label) {
+          const spriteMeta = getForceLabelSpriteMaterial(v.label, v.colorHex);
+          if (spriteMeta) {
+            const sprite = new THREE.Sprite(spriteMeta.material);
+            sprite.position
+              .copy(originVec)
+              .addScaledVector(basisV, arcR + spriteH * 0.65);
+            sprite.scale.set(spriteH * spriteMeta.aspect, spriteH, 1);
+            sprite.renderOrder = 965;
+            fGroup.add(sprite);
+          }
+        }
+        continue;
+      }
+
+      const arrowLen = lengths[i];
+      if (!arrowLen || arrowLen <= 1e-6) continue;
+
       if (v.tipAtOrigin) {
         tailVec.copy(originVec).addScaledVector(dirVec, -arrowLen);
       } else {
@@ -2019,12 +2275,6 @@ export const CadViewport3D: React.FC<CadViewport3DProps> = ({
       const headRadius = shaftRadius * 2.55;
       const anchorRadius = shaftRadius * 1.65;
 
-      const mat = getForceVectorMaterial(
-        v.colorHex,
-        v.alwaysOnTop,
-        v.alwaysOnTop ? 0.94 : 0.98
-      );
-      const renderOrder = v.alwaysOnTop ? 955 : 945;
       quat.setFromUnitVectors(FORCE_UP_Y, dirVec);
 
       const anchorMesh = new THREE.Mesh(FORCE_ANCHOR_GEOM, mat);
@@ -2071,7 +2321,9 @@ export const CadViewport3D: React.FC<CadViewport3DProps> = ({
       }
     }
 
-    renderOnceRef.current?.();
+    if (!isSimulatingPhysics) {
+      renderOnceRef.current?.();
+    }
   }, [
     showForceVectors,
     parts,
@@ -2090,6 +2342,9 @@ export const CadViewport3D: React.FC<CadViewport3DProps> = ({
   // Synchronize interactive cross-section clipping plane and stencil cap fill (60 FPS slider scrubbing)
   useEffect(() => {
     const enabled = Boolean(sectionPlane?.enabled);
+    if (!enabled && !sectionEnabledRef.current) {
+      return;
+    }
     sectionEnabledRef.current = enabled;
     const activePlanes = enabled ? [sectionPlaneObjRef.current] : [];
 
@@ -2424,12 +2679,18 @@ export const CadViewport3D: React.FC<CadViewport3DProps> = ({
     const sparksLine = sparksLineRef.current;
 
     if (!destructionCache || destructionCache.frames.length === 0) {
+      if (!destructionActiveRef.current) {
+        return;
+      }
+      destructionActiveRef.current = false;
       for (const femEntry of femSurfaceEntriesRef.current.values()) {
         femEntry.mesh.visible = false;
       }
       if (pGroup) {
+        const visibleById = new Map(parts.map((p) => [p.id, p.visible]));
         for (const child of pGroup.children) {
-          child.visible = true;
+          const pid = child.userData?.partId as string | undefined;
+          child.visible = pid !== undefined ? (visibleById.get(pid) ?? true) : true;
           if (child instanceof THREE.Mesh && child.userData?.basePositions) {
             const geom = child.geometry as THREE.BufferGeometry;
             const posAttr = geom.getAttribute('position') as THREE.BufferAttribute | undefined;
@@ -2469,6 +2730,7 @@ export const CadViewport3D: React.FC<CadViewport3DProps> = ({
       renderOnceRef.current?.();
       return;
     }
+    destructionActiveRef.current = true;
 
     const clampedIdx = Math.max(
       0,

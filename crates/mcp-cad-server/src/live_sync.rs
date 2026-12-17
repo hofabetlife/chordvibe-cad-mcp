@@ -185,6 +185,27 @@ pub struct LivePhysicsCollision {
     pub max_impulse: Option<f64>,
 }
 
+/// Single sampled 3D joint reaction wrench in a live physics simulation.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct LivePhysicsJointReactionSample {
+    pub time_s: f64,
+    /// World-space reaction force acting ON `part_a` at `anchor_a` [Fx, Fy, Fz] (N).
+    pub force_on_a_n: [f64; 3],
+    /// World-space reaction torque acting ON `part_a` at `anchor_a` [Tx, Ty, Tz] (N*m).
+    pub torque_on_a_nm: [f64; 3],
+}
+
+/// Downsampled 3D reaction force/torque history and peak vectors for a single joint.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct LivePhysicsJointReactionSeries {
+    pub joint_id: String,
+    /// 3D world-space force acting ON `part_a` at the peak force timestep [Fx, Fy, Fz] (N).
+    pub peak_force_on_a_n: [f64; 3],
+    /// 3D world-space torque acting ON `part_a` at the peak torque timestep [Tx, Ty, Tz] (N*m).
+    pub peak_torque_on_a_nm: [f64; 3],
+    pub samples: Vec<LivePhysicsJointReactionSample>,
+}
+
 /// Compact multi-body physics simulation payload published in `scene.json` after `run_physics_simulation`.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct LivePhysicsSimulation {
@@ -193,6 +214,8 @@ pub struct LivePhysicsSimulation {
     pub step_count: usize,
     pub step_size_s: f64,
     pub peak_joint_forces: HashMap<String, f64>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub joint_reactions: Vec<LivePhysicsJointReactionSeries>,
     pub collisions: Vec<LivePhysicsCollision>,
     pub trajectories: Vec<LivePhysicsPartTrajectory>,
 }
@@ -1302,12 +1325,70 @@ fn serialize_live_physics_simulation(sim: &SimulationSummary) -> LivePhysicsSimu
         })
         .collect();
 
+    let mut joint_ids: Vec<&String> = sim.joint_reactions.keys().collect();
+    joint_ids.sort();
+    let joint_reactions: Vec<LivePhysicsJointReactionSeries> = joint_ids
+        .into_iter()
+        .filter_map(|jid| {
+            let history = sim.joint_reactions.get(jid)?;
+            let total = history.len();
+            if total == 0 {
+                return None;
+            }
+            let mut peak_force = [0.0_f64; 3];
+            let mut peak_force_mag = -1.0_f64;
+            let mut peak_torque = [0.0_f64; 3];
+            let mut peak_torque_mag = -1.0_f64;
+            for r in history {
+                if r.force_magnitude > peak_force_mag {
+                    peak_force_mag = r.force_magnitude;
+                    peak_force = r.force;
+                }
+                if r.torque_magnitude > peak_torque_mag {
+                    peak_torque_mag = r.torque_magnitude;
+                    peak_torque = r.torque;
+                }
+            }
+            let samples: Vec<LivePhysicsJointReactionSample> = if total <= MAX_TRAJ_SAMPLES {
+                history
+                    .iter()
+                    .map(|r| LivePhysicsJointReactionSample {
+                        time_s: r.time_s,
+                        force_on_a_n: r.force,
+                        torque_on_a_nm: r.torque,
+                    })
+                    .collect()
+            } else {
+                let mut picked = Vec::with_capacity(MAX_TRAJ_SAMPLES);
+                let last_idx = total - 1;
+                for i in 0..MAX_TRAJ_SAMPLES {
+                    let idx = ((i as f64) * (last_idx as f64) / ((MAX_TRAJ_SAMPLES - 1) as f64))
+                        .round() as usize;
+                    let r = &history[idx.min(last_idx)];
+                    picked.push(LivePhysicsJointReactionSample {
+                        time_s: r.time_s,
+                        force_on_a_n: r.force,
+                        torque_on_a_nm: r.torque,
+                    });
+                }
+                picked
+            };
+            Some(LivePhysicsJointReactionSeries {
+                joint_id: jid.clone(),
+                peak_force_on_a_n: peak_force,
+                peak_torque_on_a_nm: peak_torque,
+                samples,
+            })
+        })
+        .collect();
+
     LivePhysicsSimulation {
         success: sim.success,
         duration_s: sim.duration_s,
         step_count: sim.step_count,
         step_size_s: sim.step_size_s,
         peak_joint_forces: sim.peak_joint_forces.clone(),
+        joint_reactions,
         collisions,
         trajectories,
     }
