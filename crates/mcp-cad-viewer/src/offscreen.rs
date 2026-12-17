@@ -1873,8 +1873,13 @@ impl OffscreenRenderer {
                 );
                 combined_cut_lines.extend(p_cut_lines.into_iter().map(|i| i + v_off));
 
-                let (c_verts, c_tris) = build_clip_cap_geometry(part.mesh, &plane);
+                let (mut c_verts, c_tris) = build_clip_cap_geometry(part.mesh, &plane);
                 if !c_verts.is_empty() && !c_tris.is_empty() {
+                    if use_part_colors {
+                        for v in &mut c_verts {
+                            v.color = part.color;
+                        }
+                    }
                     let c_off = combined_cap_verts.len() as u32;
                     combined_cap_verts.extend(c_verts);
                     combined_cap_tris.extend(
@@ -1891,7 +1896,11 @@ impl OffscreenRenderer {
                 _ => 5,
             };
             let cap_material = MaterialUniform {
-                color: [0.96, 0.48, 0.16, 1.0],
+                color: if use_part_colors {
+                    [1.0, 1.0, 1.0, 1.0]
+                } else {
+                    [0.96, 0.48, 0.16, 1.0]
+                },
                 debug_mode: cap_debug_mode,
                 _pad0: 0,
                 _pad1: 0,
@@ -4024,6 +4033,31 @@ mod tests {
             .count();
         assert!(red_px > 500, "Expected red part pixels, got {red_px}");
         assert!(blue_px > 500, "Expected blue part pixels, got {blue_px}");
+
+        let top_clip_opts = ViewportRenderOptions {
+            camera: ViewportCameraSpec::Preset(CameraPreset::Top),
+            clip_plane: Some(ClipPlaneInput::Preset(ClipPlanePreset::MidZ)),
+            ..Default::default()
+        };
+        let top_clip_png = renderer
+            .render_colored_meshes_png_with_options(&parts, &top_clip_opts, 320, 240)
+            .expect("Clipped top colored meshes render must succeed");
+        let top_clip_img = image::load_from_memory(&top_clip_png).unwrap().to_rgba8();
+        let cap_red_px = top_clip_img
+            .pixels()
+            .filter(|p| p.0[0] > 140 && p.0[1] < 60 && p.0[2] < 60)
+            .count();
+        let cap_blue_px = top_clip_img
+            .pixels()
+            .filter(|p| p.0[2] > 140 && p.0[0] < 60 && p.0[1] < 80)
+            .count();
+        let cap_orange_px = top_clip_img
+            .pixels()
+            .filter(|p| p.0[0] > 170 && p.0[1] > 65 && p.0[1] < 155 && p.0[2] < 75)
+            .count();
+        assert!(cap_red_px > 400, "Expected red cap fill pixels for red part, got {cap_red_px}");
+        assert!(cap_blue_px > 400, "Expected blue cap fill pixels for blue part, got {cap_blue_px}");
+        assert_eq!(cap_orange_px, 0, "Expected no hardcoded orange cap pixels when parts have colors");
 
         let mv_clip_opts = ViewportRenderOptions {
             layout: ViewportLayoutMode::Multiview2x2,

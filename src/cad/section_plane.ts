@@ -14,7 +14,44 @@ export const DEFAULT_SECTION_PLANE: SectionPlaneConfig = {
   positionPct: 50,
   inverted: false,
   capColorHex: '#f97316',
+  capColorMode: 'part',
 };
+
+/**
+ * Normalizes a `#RGB`, `#RRGGBB`, or `#RRGGBBAA` CSS hex string into `#rrggbb` for Three.js `Color`.
+ */
+export function normalizeOpaqueHexColor(hex?: string | null): string | null {
+  if (!hex) return null;
+  const trimmed = hex.trim();
+  if (/^#[0-9a-fA-F]{6}$/.test(trimmed)) {
+    return trimmed.toLowerCase();
+  }
+  if (/^#[0-9a-fA-F]{8}$/.test(trimmed)) {
+    return trimmed.slice(0, 7).toLowerCase();
+  }
+  if (/^#[0-9a-fA-F]{3}$/.test(trimmed)) {
+    const [, r, g, b] = trimmed;
+    return `#${r}${r}${g}${g}${b}${b}`.toLowerCase();
+  }
+  return null;
+}
+
+/**
+ * Resolves the section cap fill color for a part: prefers the part's explicit color
+ * if set, then its material display color, then `fallbackHex`.
+ */
+export function resolvePartSectionCapColorHex(
+  partColorHex?: string | null,
+  materialColorHex?: string | null,
+  fallbackHex = DEFAULT_SECTION_PLANE.capColorHex
+): string {
+  return (
+    normalizeOpaqueHexColor(partColorHex) ??
+    normalizeOpaqueHexColor(materialColorHex) ??
+    normalizeOpaqueHexColor(fallbackHex) ??
+    '#f97316'
+  );
+}
 
 export interface SceneWorldBounds {
   min: [number, number, number];

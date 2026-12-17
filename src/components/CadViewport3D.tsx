@@ -67,6 +67,8 @@ import {
   computePartsWorldBounds,
   computeSectionWorldPlane,
   DEFAULT_SECTION_PLANE,
+  normalizeOpaqueHexColor,
+  resolvePartSectionCapColorHex,
 } from '../cad/section_plane';
 import { CadSectionControlHud } from './CadSectionControlHud';
 import {
@@ -1725,6 +1727,15 @@ export const CadViewport3D: React.FC<CadViewport3DProps> = ({
       resizeObserver.disconnect();
       container.removeEventListener('mousedown', handleNativeMiddleDown);
       container.removeEventListener('auxclick', handleNativeMiddleDown);
+      for (const ch of sectionCapGroup.children) {
+        if (
+          ch instanceof THREE.Mesh &&
+          ch.material instanceof THREE.Material &&
+          ch.material !== sectionCapMat
+        ) {
+          ch.material.dispose();
+        }
+      }
       sectionCapGeom.dispose();
       sectionCapMat.dispose();
       sectionCapGeomRef.current = null;
@@ -1765,6 +1776,21 @@ export const CadViewport3D: React.FC<CadViewport3DProps> = ({
 
       const matSpec = getMaterialById(part.materialId, materials);
       const effectiveColorHex = part.colorHex || matSpec.colorHex;
+      const sculptMatcapPreset =
+        activeWorkbench === 'sculpting' &&
+        sculpting &&
+        sculpting.config.clayMatcap !== 'cad_pbr' &&
+        renderMode !== 'normals' &&
+        renderMode !== 'fea_heatmap'
+          ? SCULPT_MATCAP_CATALOG.find(
+              (m) => m.id === sculpting.config.clayMatcap
+            )
+          : null;
+      const sectionCapColorHex = resolvePartSectionCapColorHex(
+        sculptMatcapPreset ? sculptMatcapPreset.colorHex : part.colorHex,
+        matSpec.colorHex,
+        DEFAULT_SECTION_PLANE.capColorHex
+      );
       const isSelected = part.id === selectedPartId;
       const feaMaxStress =
         renderMode === 'fea_heatmap'
@@ -1942,6 +1968,7 @@ export const CadViewport3D: React.FC<CadViewport3DProps> = ({
         basePositions: new Float32Array(renderSource.vertices),
         baseNormals: new Float32Array(renderSource.normals),
         baseColorHex: effectiveColorHex,
+        sectionCapColorHex,
         baseRoughness: matSpec.roughness,
         baseMetalness: matSpec.metalness,
         vertexCount: renderSource.vertexCount,
@@ -2595,11 +2622,24 @@ export const CadViewport3D: React.FC<CadViewport3DProps> = ({
       }
     };
 
-    let partCount = 0;
+    const partCapEntries: Array<{ stencilIdx: number; colorHex: string }> = [];
     if (partGroupRef.current) {
       partGroupRef.current.traverse((obj) => {
         if (obj instanceof THREE.Mesh && obj.userData?.partId) {
-          partCount += 1;
+          const stencilIdx =
+            typeof obj.userData.sectionPartIndex === 'number'
+              ? obj.userData.sectionPartIndex
+              : partCapEntries.length;
+          const rawColorHex =
+            typeof obj.userData.sectionCapColorHex === 'string'
+              ? obj.userData.sectionCapColorHex
+              : typeof obj.userData.baseColorHex === 'string'
+                ? obj.userData.baseColorHex
+                : '';
+          partCapEntries.push({
+            stencilIdx,
+            colorHex: normalizeOpaqueHexColor(rawColorHex) ?? '',
+          });
           applyClipToMaterial(obj.material);
         } else if (obj instanceof THREE.Mesh && obj.userData?.isSectionStencil) {
           obj.visible = enabled;
@@ -2616,6 +2656,7 @@ export const CadViewport3D: React.FC<CadViewport3DProps> = ({
         }
       });
     }
+    partCapEntries.sort((a, b) => a.stencilIdx - b.stencilIdx);
 
     for (const femEntry of femSurfaceEntriesRef.current.values()) {
       applyClipToMaterial(femEntry.material);
@@ -2629,17 +2670,28 @@ export const CadViewport3D: React.FC<CadViewport3DProps> = ({
     const capGeom = sectionCapGeomRef.current;
     const capMat = sectionCapMatRef.current;
     if (capGroup && capGeom && capMat) {
-      if (enabled && partCount > 0) {
-        capMat.color.set(activeConfig.capColorHex || '#f97316');
-        capMat.emissive.set(activeConfig.capColorHex || '#f97316');
+      if (enabled && partCapEntries.length > 0) {
+        const usePartColors =
+          activeConfig.capColorMode !== 'custom' &&
+          renderMode !== 'fea_heatmap' &&
+          renderMode !== 'normals';
+        const fallbackCapHex =
+          normalizeOpaqueHexColor(activeConfig.capColorHex) ??
+          DEFAULT_SECTION_PLANE.capColorHex;
 
-        while (capGroup.children.length > partCount) {
-          capGroup.remove(capGroup.children[capGroup.children.length - 1]);
+        while (capGroup.children.length > partCapEntries.length) {
+          const removed = capGroup.children[capGroup.children.length - 1];
+          capGroup.remove(removed);
+          if (
+            removed instanceof THREE.Mesh &&
+            removed.material instanceof THREE.Material &&
+            removed.material !== capMat
+          ) {
+            removed.material.dispose();
+          }
         }
-        while (capGroup.children.length < partCount) {
-          const idx = capGroup.children.length;
-          const capMesh = new THREE.Mesh(capGeom, capMat);
-          capMesh.renderOrder = idx * 3 + 3;
+        while (capGroup.children.length < partCapEntries.length) {
+          const capMesh = new THREE.Mesh(capGeom, capMat.clone());
           capMesh.castShadow = false;
           capMesh.receiveShadow = false;
           capGroup.add(capMesh);
@@ -2649,7 +2701,18 @@ export const CadViewport3D: React.FC<CadViewport3DProps> = ({
         const targetX = computed.point[0] - computed.normal[0];
         const targetY = computed.point[1] - computed.normal[1];
         const targetZ = computed.point[2] - computed.normal[2];
-        for (const ch of capGroup.children) {
+        for (let i = 0; i < partCapEntries.length; i++) {
+          const entry = partCapEntries[i];
+          const ch = capGroup.children[i] as THREE.Mesh;
+          ch.renderOrder = entry.stencilIdx * 3 + 3;
+          const capHex =
+            usePartColors && entry.colorHex ? entry.colorHex : fallbackCapHex;
+          const chMat = ch.material as THREE.MeshStandardMaterial;
+          chMat.color.set(capHex);
+          chMat.emissive.set(capHex);
+          chMat.emissiveIntensity =
+            usePartColors && entry.colorHex ? 0.25 : 0.35;
+
           ch.position.set(
             computed.point[0],
             computed.point[1],
@@ -2668,11 +2731,17 @@ export const CadViewport3D: React.FC<CadViewport3DProps> = ({
   }, [
     sectionPlane,
     parts,
+    selectedPartId,
     renderMode,
     showCadEdges,
+    materials,
+    feaResult,
+    deformScale,
     activeWorkbench,
     activeView,
     viewportLayout,
+    sculpting?.config.clayMatcap,
+    sculpting?.config.wireframeOverlay,
     destructionCache,
   ]);
 

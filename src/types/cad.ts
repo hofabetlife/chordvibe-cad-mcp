@@ -13,12 +13,15 @@ export type ViewportLayout = 'single' | 'quad';
 
 export type SectionAxis = 'x' | 'y' | 'z';
 
+export type SectionCapColorMode = 'part' | 'custom';
+
 export interface SectionPlaneConfig {
   enabled: boolean;
   axis: SectionAxis;
   positionPct: number;
   inverted: boolean;
   capColorHex: string;
+  capColorMode?: SectionCapColorMode;
 }
 
 export type QualityPreset = 'draft' | 'standard' | 'high' | 'fine';

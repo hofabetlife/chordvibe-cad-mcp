@@ -30,6 +30,9 @@ export const CadSectionControlHud: React.FC<CadSectionControlHudProps> = ({
   hasBottomTimeline = false,
   onChange,
 }) => {
+  const isPartColorMode = config.capColorMode !== 'custom';
+  const hudAccentColor = isPartColorMode ? '#38bdf8' : config.capColorHex;
+
   if (!config.enabled) return null;
 
   return (
@@ -45,7 +48,7 @@ export const CadSectionControlHud: React.FC<CadSectionControlHudProps> = ({
       <div className="flex items-center gap-1.5 text-zinc-100 font-medium shrink-0">
         <Scissors
           className="w-3.5 h-3.5 shrink-0"
-          style={{ color: config.capColorHex }}
+          style={{ color: hudAccentColor }}
         />
         <span>Сечение</span>
       </div>
@@ -95,7 +98,7 @@ export const CadSectionControlHud: React.FC<CadSectionControlHudProps> = ({
             onChange((prev) => ({ ...prev, positionPct: val }));
           }}
           className="w-28 sm:w-36 h-1.5 bg-white/15 rounded cursor-pointer"
-          style={{ accentColor: config.capColorHex }}
+          style={{ accentColor: hudAccentColor }}
         />
         <span
           data-testid="section-coord-readout"
@@ -153,8 +156,26 @@ export const CadSectionControlHud: React.FC<CadSectionControlHudProps> = ({
           Заполнение:
         </span>
         <div className="flex items-center gap-1">
+          <button
+            type="button"
+            data-testid="section-cap-mode-part"
+            aria-pressed={isPartColorMode}
+            title="Заполнять цветом самой детали (если задан)"
+            aria-label="Цвет заполнения: цвет детали"
+            onClick={() =>
+              onChange((prev) => ({ ...prev, capColorMode: 'part' }))
+            }
+            className={`px-2 py-0.5 rounded-md text-[11px] font-medium border cursor-pointer transition-colors ${
+              isPartColorMode
+                ? 'bg-[#38bdf8]/20 border-[#38bdf8]/45 text-[#7dd3fc]'
+                : 'bg-white/[0.04] hover:bg-white/[0.10] border-white/[0.08] text-zinc-300'
+            }`}
+          >
+            Деталь
+          </button>
           {SECTION_CAP_COLORS.map((c) => {
             const active =
+              !isPartColorMode &&
               config.capColorHex.toLowerCase() === c.hex.toLowerCase();
             return (
               <button
@@ -163,7 +184,11 @@ export const CadSectionControlHud: React.FC<CadSectionControlHudProps> = ({
                 title={c.label}
                 aria-label={`Цвет заполнения: ${c.label}`}
                 onClick={() =>
-                  onChange((prev) => ({ ...prev, capColorHex: c.hex }))
+                  onChange((prev) => ({
+                    ...prev,
+                    capColorMode: 'custom',
+                    capColorHex: c.hex,
+                  }))
                 }
                 className={`w-4 h-4 rounded-full cursor-pointer transition-transform ${
                   active
@@ -181,7 +206,11 @@ export const CadSectionControlHud: React.FC<CadSectionControlHudProps> = ({
             value={config.capColorHex}
             onChange={(e) => {
               const hex = e.target.value;
-              onChange((prev) => ({ ...prev, capColorHex: hex }));
+              onChange((prev) => ({
+                ...prev,
+                capColorMode: 'custom',
+                capColorHex: hex,
+              }));
             }}
             className="w-5 h-5 rounded cursor-pointer bg-transparent border border-white/[0.15] p-0"
           />

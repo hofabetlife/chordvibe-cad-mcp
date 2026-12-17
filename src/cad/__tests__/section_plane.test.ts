@@ -4,6 +4,8 @@ import {
   computePartsWorldBounds,
   computeSectionWorldPlane,
   DEFAULT_SECTION_PLANE,
+  normalizeOpaqueHexColor,
+  resolvePartSectionCapColorHex,
   SECTION_CAP_COLORS,
 } from '../section_plane';
 import { createEmptyMeshGeometry } from '../mesh_metrics';
@@ -75,4 +77,29 @@ test('computeSectionWorldPlane maps midpoint, axes, and inversion accurately', (
 
   assert.ok(SECTION_CAP_COLORS.length >= 4);
   assert.equal(DEFAULT_SECTION_PLANE.enabled, false);
+  assert.equal(DEFAULT_SECTION_PLANE.capColorMode, 'part');
+});
+
+test('resolvePartSectionCapColorHex prefers part color, then material color, then fallback', () => {
+  assert.equal(normalizeOpaqueHexColor('#f97316'), '#f97316');
+  assert.equal(normalizeOpaqueHexColor('#AABBCC80'), '#aabbcc');
+  assert.equal(normalizeOpaqueHexColor('#3af'), '#33aaff');
+  assert.equal(normalizeOpaqueHexColor('invalid'), null);
+
+  assert.equal(
+    resolvePartSectionCapColorHex('#ef4444', '#8b9bb4', '#f97316'),
+    '#ef4444'
+  );
+  assert.equal(
+    resolvePartSectionCapColorHex('#22c55e80', '#8b9bb4', '#f97316'),
+    '#22c55e'
+  );
+  assert.equal(
+    resolvePartSectionCapColorHex(undefined, '#d4af37', '#f97316'),
+    '#d4af37'
+  );
+  assert.equal(
+    resolvePartSectionCapColorHex(undefined, undefined, '#f97316'),
+    '#f97316'
+  );
 });
