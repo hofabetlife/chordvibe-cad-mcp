@@ -490,6 +490,39 @@ export interface CachedPartFrameState {
   maxDamage?: number;
 }
 
+export interface CoupledContactForceVector {
+  pairId?: string;
+  bodyA?: string;
+  bodyB?: string;
+  pointM: [number, number, number];
+  normal: [number, number, number];
+  normalForceN: number;
+  tangentialForceN: [number, number, number];
+  /** Resultant contact force vector = normal * normalForceN + tangentialForceN (N) */
+  resultantForceN: [number, number, number];
+}
+
+export interface CoupledHubReactionVector {
+  partId: string;
+  hubName: string;
+  kind: string;
+  reactionEffort: number;
+  reactionForceN: [number, number, number];
+  reactionTorqueNm: [number, number, number];
+}
+
+export interface CoupledAppliedLoadSpec {
+  partId: string;
+  face: string;
+  force: [number, number, number];
+}
+
+export interface CoupledForceCurveSpec {
+  type: string;
+  amplitude: number;
+  durationS: number;
+}
+
 export interface DestructionCacheFrame {
   frameIndex: number;
   timeSec: number;
@@ -510,6 +543,10 @@ export interface DestructionCacheFrame {
   shardDamage?: Float32Array;
   /** Packed spark segments: [x, y, z, vx, vy, vz, life01] per spark */
   sparks: Float32Array;
+  /** Per-frame 3D contact force vectors from coupled FEM contact solver */
+  contactForces?: CoupledContactForceVector[];
+  /** Per-frame 3D joint/hub reaction force & torque vectors */
+  hubReactions?: CoupledHubReactionVector[];
   metrics: DestructionFrameMetrics;
 }
 
@@ -530,6 +567,8 @@ export interface DestructionCache {
   shards: FractureShardGeometry[];
   frames: DestructionCacheFrame[];
   events: DestructionTimelineEvent[];
+  appliedLoads?: CoupledAppliedLoadSpec[];
+  forceCurve?: CoupledForceCurveSpec;
   maxStressOverallMPa: number;
   yieldStrengthRefMPa: number;
   maxPlasticStrainOverallPct: number;

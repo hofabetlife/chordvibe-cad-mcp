@@ -1,6 +1,7 @@
 import type {
   DagNode,
   DagNodeType,
+  FeaBoundaryCondition,
   FeaSimulationResult,
   KinematicJoint,
   MaterialFailureMode,
@@ -58,6 +59,17 @@ export interface LiveMaterialInfo {
   friction_coeff?: number | null;
 }
 
+export interface LiveFeaAnnotationJson {
+  kind: 'force_vector' | 'fixed_constraint' | 'joint_axis' | string;
+  origin?: [number, number, number];
+  direction?: [number, number, number];
+  label?: string | null;
+  position?: [number, number, number];
+  normal?: [number, number, number];
+  axis?: [number, number, number];
+  joint_kind?: string;
+}
+
 export interface LivePartFeaField {
   part_id: string;
   part_revision: number;
@@ -77,6 +89,7 @@ export interface LivePartFeaField {
   indices: number[];
   vertex_stress_mpa: number[];
   vertex_displacements_m: number[];
+  annotations?: LiveFeaAnnotationJson[];
 }
 
 export interface LiveScenePart {
@@ -588,9 +601,59 @@ export function mapRustJointsToWebStudio(
   });
 }
 
+export function mapRustFeaAnnotationsToConditions(
+  annotations: readonly LiveFeaAnnotationJson[] | undefined | null
+): FeaBoundaryCondition[] {
+  if (!annotations || annotations.length === 0) return [];
+  const out: FeaBoundaryCondition[] = [];
+  for (const ann of annotations) {
+    if (!ann || typeof ann !== 'object') continue;
+    if (
+      ann.kind === 'fixed_constraint' &&
+      Array.isArray(ann.position) &&
+      ann.position.length === 3 &&
+      ann.position.every((n) => typeof n === 'number' && Number.isFinite(n))
+    ) {
+      out.push({
+        region: 'point',
+        type: 'fixed',
+        position: [ann.position[0], ann.position[1], ann.position[2]],
+      });
+    } else if (
+      ann.kind === 'force_vector' &&
+      Array.isArray(ann.origin) &&
+      ann.origin.length === 3 &&
+      ann.origin.every((n) => typeof n === 'number' && Number.isFinite(n)) &&
+      Array.isArray(ann.direction) &&
+      ann.direction.length === 3 &&
+      ann.direction.every((n) => typeof n === 'number' && Number.isFinite(n))
+    ) {
+      const mag = Math.hypot(
+        ann.direction[0],
+        ann.direction[1],
+        ann.direction[2]
+      );
+      if (mag > 1e-9) {
+        out.push({
+          region: 'point',
+          type: 'force',
+          position: [ann.origin[0], ann.origin[1], ann.origin[2]],
+          forceVector: [
+            ann.direction[0],
+            ann.direction[1],
+            ann.direction[2],
+          ],
+        });
+      }
+    }
+  }
+  return out;
+}
+
 export function mapRustFeaSummaryToWebStudio(
   partId: string,
-  fea: LivePartFeaSummary | undefined | null
+  fea: LivePartFeaSummary | undefined | null,
+  annotations?: readonly LiveFeaAnnotationJson[] | null
 ): FeaSimulationResult | null {
   if (!fea) return null;
 
@@ -617,7 +680,7 @@ export function mapRustFeaSummaryToWebStudio(
     safetyFactor: fea.safety_factor,
     status,
     solveTimeMs: 0,
-    conditions: [],
+    conditions: mapRustFeaAnnotationsToConditions(annotations),
     elementOrder: fea.element_order === 2 ? 'TET10' : 'TET4',
     warnings: fea.is_stale
       ? ['Результаты МКЭ устарели после изменения геометрии агентом']

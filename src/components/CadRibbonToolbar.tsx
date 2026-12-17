@@ -24,6 +24,7 @@ import {
   Brush,
   Undo2,
   Redo2,
+  ArrowUpRight,
 } from 'lucide-react';
 import {
   DagNodeType,
@@ -261,6 +262,7 @@ export const CadRibbonToolbar: React.FC<CadRibbonToolbarProps> = ({
     renderMode,
     showCadEdges,
     showReferenceGrid,
+    showForceVectors = true,
     projectionMode,
     viewportLayout,
     quality,
@@ -270,6 +272,7 @@ export const CadRibbonToolbar: React.FC<CadRibbonToolbarProps> = ({
     onChangeRenderMode,
     onToggleCadEdges,
     onToggleReferenceGrid,
+    onToggleForceVectors,
     onToggleProjectionMode,
     onChangeViewportLayout,
     onFitCamera,
@@ -1255,6 +1258,24 @@ export const CadRibbonToolbar: React.FC<CadRibbonToolbarProps> = ({
           >
             <Scissors className="w-3.5 h-3.5" />
             <span>Разрез</span>
+          </button>
+        )}
+
+        {onToggleForceVectors && (
+          <button
+            type="button"
+            data-testid="ribbon-force-vectors-toggle-btn"
+            onClick={onToggleForceVectors}
+            aria-pressed={showForceVectors}
+            title="Показать / скрыть 3D векторы действия сил и опор"
+            className={`px-2.5 py-1.5 rounded-lg border text-xs font-medium flex items-center gap-1 transition-colors cursor-pointer whitespace-nowrap ${
+              showForceVectors
+                ? 'bg-orange-500/15 border-orange-400/45 text-orange-200'
+                : 'bg-white/[0.03] border-white/[0.07] text-zinc-400 hover:text-zinc-100 hover:bg-white/[0.07]'
+            }`}
+          >
+            <ArrowUpRight className="w-3.5 h-3.5" />
+            <span>Силы</span>
           </button>
         )}
 

@@ -423,6 +423,36 @@ pub(crate) fn collect_fea_annotations(state: &EngineState, part_id: &str) -> Vec
     anns
 }
 
+/// Serializes FEA support and load annotations for `part_id` into JSON for Web Studio Live Sync.
+pub(crate) fn collect_fea_annotations_json(state: &EngineState, part_id: &str) -> Vec<Value> {
+    collect_fea_annotations(state, part_id)
+        .into_iter()
+        .map(|ann| match ann {
+            ViewportAnnotation::FixedConstraint { position, normal } => json!({
+                "kind": "fixed_constraint",
+                "position": position,
+                "normal": normal,
+            }),
+            ViewportAnnotation::ForceVector {
+                origin,
+                direction,
+                label,
+            } => json!({
+                "kind": "force_vector",
+                "origin": origin,
+                "direction": direction,
+                "label": label,
+            }),
+            ViewportAnnotation::JointAxis { origin, axis, kind } => json!({
+                "kind": "joint_axis",
+                "origin": origin,
+                "axis": axis,
+                "joint_kind": kind,
+            }),
+        })
+        .collect()
+}
+
 /// 13. `capture_viewport`: Renders the CAD scene to PNG and returns Base64 and/or saves to `output_path`.
 pub fn capture_viewport(args: &Value, state: &EngineState) -> Result<Value, ServerError> {
     use base64::Engine as _;

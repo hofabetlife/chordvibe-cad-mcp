@@ -25,6 +25,7 @@ import {
   shouldAutoFitCamera,
   shouldAutoSimulateLiveSnapshot,
   upsertMaterialsList,
+  type LiveFeaAnnotationJson,
   type LivePartFeaField,
   type LivePhysicsSimulation,
   type LiveSceneSnapshot,
@@ -175,7 +176,12 @@ export function useLiveSync({
     useState<LivePhysicsSimulation | null>(null);
 
   const liveStlCacheRef = useRef<Map<string, MeshGeometryData>>(new Map());
-  const liveFeaCacheRef = useRef<Map<string, FeaSurfaceMeshData>>(new Map());
+  const liveFeaCacheRef = useRef<
+    Map<
+      string,
+      { surface: FeaSurfaceMeshData; annotations?: LiveFeaAnnotationJson[] }
+    >
+  >(new Map());
   const liveApplySeqRef = useRef<number>(0);
   const liveLastAppliedKeyRef = useRef<string>('');
   const liveSyncEnabledRef = useRef<boolean>(liveSyncEnabled);
@@ -234,6 +240,7 @@ export function useLiveSync({
 
       const seq = ++liveApplySeqRef.current;
       let workingMaterials: MaterialSpec[] = [...materialsRef.current];
+      const feaAnnotationsByPartId = new Map<string, LiveFeaAnnotationJson[]>();
       const upsertedCustomMaterials: MaterialSpec[] = [];
       const hydratedParts: CadPart[] = [];
 
@@ -311,7 +318,11 @@ export function useLiveSync({
 
         if (livePart.fea_file || livePart.fea) {
           const feaCacheKey = `${safeId}:${livePart.revision}:${livePart.fea?.element_count ?? 0}:${livePart.fea?.max_von_mises_mpa ?? 0}:${livePart.fea?.is_stale ?? false}`;
-          let feaSurface = liveFeaCacheRef.current.get(feaCacheKey) ?? null;
+          const cachedFea = liveFeaCacheRef.current.get(feaCacheKey) ?? null;
+          let feaSurface = cachedFea?.surface ?? null;
+          if (cachedFea?.annotations) {
+            feaAnnotationsByPartId.set(livePart.id, cachedFea.annotations);
+          }
           if (!feaSurface) {
             try {
               const feaRes = await fetch(
@@ -347,10 +358,16 @@ export function useLiveSync({
                     ),
                     maxVonMisesMPa: rawFea.max_von_mises_mpa,
                   };
+                  if (Array.isArray(rawFea.annotations)) {
+                    feaAnnotationsByPartId.set(livePart.id, rawFea.annotations);
+                  }
                   if (liveFeaCacheRef.current.size > 32) {
                     liveFeaCacheRef.current.clear();
                   }
-                  liveFeaCacheRef.current.set(feaCacheKey, feaSurface);
+                  liveFeaCacheRef.current.set(feaCacheKey, {
+                    surface: feaSurface,
+                    annotations: rawFea.annotations,
+                  });
                 }
               }
             } catch {
@@ -414,7 +431,8 @@ export function useLiveSync({
       const mappedFea = feaDisplayLivePart
         ? mapRustFeaSummaryToWebStudio(
             feaDisplayLivePart.id,
-            feaDisplayLivePart.fea
+            feaDisplayLivePart.fea,
+            feaAnnotationsByPartId.get(feaDisplayLivePart.id)
           )
         : null;
       const hasAnyFreshFea = hydratedParts.some((hp) => {

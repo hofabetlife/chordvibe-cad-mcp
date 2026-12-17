@@ -48,6 +48,7 @@ export interface UseProjectSessionPersistenceOptions {
   viewportLayout: ViewportLayout;
   showCadEdges: boolean;
   showReferenceGrid: boolean;
+  showForceVectors?: boolean;
   selectedPartId: string;
   liveSyncEnabled: boolean;
   destructionFieldMode: DestructionFieldMode;
@@ -63,6 +64,7 @@ export interface UseProjectSessionPersistenceOptions {
   setViewportLayout: React.Dispatch<React.SetStateAction<ViewportLayout>>;
   setShowCadEdges: React.Dispatch<React.SetStateAction<boolean>>;
   setShowReferenceGrid: React.Dispatch<React.SetStateAction<boolean>>;
+  setShowForceVectors?: React.Dispatch<React.SetStateAction<boolean>>;
   setSelectedPartId: React.Dispatch<React.SetStateAction<string>>;
 }
 
@@ -91,6 +93,7 @@ export function useProjectSessionPersistence({
   viewportLayout,
   showCadEdges,
   showReferenceGrid,
+  showForceVectors = true,
   selectedPartId,
   liveSyncEnabled,
   destructionFieldMode,
@@ -104,6 +107,7 @@ export function useProjectSessionPersistence({
   setViewportLayout,
   setShowCadEdges,
   setShowReferenceGrid,
+  setShowForceVectors,
   setSelectedPartId,
 }: UseProjectSessionPersistenceOptions) {
   const sessionHydratedRef = useRef<boolean>(false);
@@ -134,6 +138,9 @@ export function useProjectSessionPersistence({
       if (typeof meta.showReferenceGrid === 'boolean') {
         setShowReferenceGrid(meta.showReferenceGrid);
       }
+      if (typeof meta.showForceVectors === 'boolean') {
+        setShowForceVectors?.(meta.showForceVectors);
+      }
       if (typeof meta.selectedPartId === 'string' && meta.selectedPartId) {
         setSelectedPartId(meta.selectedPartId);
         selectedPartIdRef.current = meta.selectedPartId;
@@ -148,6 +155,7 @@ export function useProjectSessionPersistence({
       setSelectedPartId,
       setShowCadEdges,
       setShowReferenceGrid,
+      setShowForceVectors,
       setUiMode,
       setViewportLayout,
     ]
@@ -174,6 +182,7 @@ export function useProjectSessionPersistence({
       viewportLayout,
       showCadEdges,
       showReferenceGrid,
+      showForceVectors,
       selectedPartId,
       liveSyncEnabled,
       destructionFieldMode,
@@ -194,6 +203,7 @@ export function useProjectSessionPersistence({
     viewportLayout,
     showCadEdges,
     showReferenceGrid,
+    showForceVectors,
     selectedPartId,
     liveSyncEnabled,
     destructionFieldMode,

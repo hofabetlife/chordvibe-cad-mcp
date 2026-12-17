@@ -45,6 +45,7 @@ import {
 } from '../cad/mesh_metrics';
 import {
   mapRustDagNodesToWebStudio,
+  mapRustFeaAnnotationsToConditions,
   mapRustJointsToWebStudio,
   MCP_LIVE_PRESET_ID,
   type LivePhysicsSimulation,
@@ -299,6 +300,15 @@ export function useCadWorkspaceActions({
   const [showReferenceGrid, setShowReferenceGrid] = useState<boolean>(
     () => initialSession?.showReferenceGrid ?? false
   );
+  const [showForceVectors, setShowForceVectors] = useState<boolean>(
+    () => initialSession?.showForceVectors ?? true
+  );
+  const [draftFeaConditions, setDraftFeaConditions] = useState<
+    FeaBoundaryCondition[]
+  >([
+    { region: 'min_x', type: 'fixed' },
+    { region: 'max_x', type: 'force', forceVector: [0, -1200, 0] },
+  ]);
   const [projectionMode, setProjectionMode] = useState<ProjectionMode>(
     () => initialSession?.projectionMode ?? 'perspective'
   );
@@ -600,7 +610,7 @@ export function useCadWorkspaceActions({
             status:
               (field.safety_status as FeaSimulationResult['status']) || 'SAFE',
             solveTimeMs: 0,
-            conditions: [],
+            conditions: mapRustFeaAnnotationsToConditions(field.annotations),
             elementOrder: field.element_order === 2 ? 'TET10' : 'TET4',
           });
         } catch {
@@ -1305,6 +1315,7 @@ export function useCadWorkspaceActions({
     onChangeRenderMode: setRenderMode,
     onToggleCadEdges: () => setShowCadEdges((v) => !v),
     onToggleReferenceGrid: () => setShowReferenceGrid((v) => !v),
+    onToggleForceVectors: () => setShowForceVectors((v) => !v),
     onToggleProjectionMode: () =>
       setProjectionMode((p) =>
         p === 'perspective' ? 'orthographic' : 'perspective'
@@ -1353,14 +1364,19 @@ export function useCadWorkspaceActions({
     result: feaResult,
     deformScale,
     onChangeDeformScale: setDeformScale,
-    onRunAnalysis: handleRunFea,
+    draftConditions: draftFeaConditions,
+    onChangeDraftConditions: setDraftFeaConditions,
+    onRunAnalysis: (conds) => {
+      setDraftFeaConditions(conds);
+      handleRunFea(conds);
+    },
     onRunQuickFea: (conds, label) => {
-      handleRunFea(
-        conds || [
-          { region: 'min_x', type: 'fixed' },
-          { region: 'max_x', type: 'force', forceVector: [0, -1200, 0] },
-        ]
-      );
+      const resolved = conds || [
+        { region: 'min_x', type: 'fixed' },
+        { region: 'max_x', type: 'force', forceVector: [0, -1200, 0] },
+      ];
+      setDraftFeaConditions(resolved);
+      handleRunFea(resolved);
       if (label) {
         showToast(`Применена нагрузка: ${label}`);
       }
@@ -1528,6 +1544,7 @@ export function useCadWorkspaceActions({
       viewportLayout,
       showCadEdges,
       showReferenceGrid,
+      showForceVectors,
       selectedPartId,
       liveSyncEnabled,
     };
@@ -1594,6 +1611,7 @@ export function useCadWorkspaceActions({
     selectedPartId,
     showCadEdges,
     showReferenceGrid,
+    showForceVectors,
     showToast,
     uiMode,
     viewportLayout,
@@ -1669,6 +1687,8 @@ export function useCadWorkspaceActions({
     setShowCadEdges,
     showReferenceGrid,
     setShowReferenceGrid,
+    showForceVectors,
+    setShowForceVectors,
     projectionMode,
     setProjectionMode,
     viewportLayout,

@@ -68,7 +68,10 @@ export interface CadRightSidebarProps {
   scene: SceneBundle;
   quality?: QualityPreset;
   physics?: Pick<PhysicsControlBundle, 'isSimulating' | 'onToggle' | 'onReset'>;
-  fea: Pick<FeaBundle, 'result' | 'onRunAnalysis'>;
+  fea: Pick<
+    FeaBundle,
+    'result' | 'onRunAnalysis' | 'draftConditions' | 'onChangeDraftConditions'
+  >;
   mcp: McpInspectorBundle;
   destruction?: DestructionBundle;
   rustBridge?: RustBridgeBundle;
@@ -196,7 +199,11 @@ export const CadRightSidebar: React.FC<CadRightSidebarProps> = ({
   const isSimulatingPhysics = physics?.isSimulating ?? false;
   const onTogglePhysics = physics?.onToggle;
   const onResetPhysics = physics?.onReset;
-  const { result: feaResult, onRunAnalysis: onRunFeaAnalysis } = fea;
+  const {
+    result: feaResult,
+    onRunAnalysis: onRunFeaAnalysis,
+    onChangeDraftConditions,
+  } = fea;
   const { history: mcpHistory, onExecuteTool: onExecuteMcpTool } = mcp;
   const onSyncWithWindowsArtifact = automation?.onSyncWithWindowsArtifact;
   const onApplyOptimizedDag = automation?.onApplyOptimizedDag;
@@ -226,6 +233,41 @@ export const CadRightSidebar: React.FC<CadRightSidebarProps> = ({
   const [forceX, setForceX] = useState(0);
   const [forceY, setForceY] = useState(-1200);
   const [forceZ, setForceZ] = useState(0);
+
+  useEffect(() => {
+    if (!feaResult?.conditions || feaResult.conditions.length === 0) return;
+    const fixed = feaResult.conditions.find(
+      (c) =>
+        c.type === 'fixed' &&
+        c.region !== 'point' &&
+        c.region !== 'edge'
+    );
+    const force = feaResult.conditions.find(
+      (c) =>
+        c.type === 'force' &&
+        c.region !== 'point' &&
+        c.region !== 'edge' &&
+        Array.isArray(c.forceVector)
+    );
+    if (fixed) setFixedRegion(fixed.region);
+    if (force && force.forceVector) {
+      setLoadRegion(force.region);
+      setForceX(force.forceVector[0]);
+      setForceY(force.forceVector[1]);
+      setForceZ(force.forceVector[2]);
+    }
+  }, [feaResult]);
+
+  useEffect(() => {
+    onChangeDraftConditions?.([
+      { region: fixedRegion, type: 'fixed' },
+      {
+        region: loadRegion,
+        type: 'force',
+        forceVector: [forceX, forceY, forceZ],
+      },
+    ]);
+  }, [fixedRegion, loadRegion, forceX, forceY, forceZ, onChangeDraftConditions]);
 
   // MCP Tool Console State
   const [toolsCatalog, setToolsCatalog] = useState<McpToolUiMeta[]>(
@@ -1216,6 +1258,7 @@ export const CadRightSidebar: React.FC<CadRightSidebarProps> = ({
                     <option value="min_x">Левый торец (−X)</option>
                     <option value="min_y">Нижняя грань (−Y)</option>
                     <option value="max_z">Передняя грань (+Z)</option>
+                    <option value="min_z">Задняя грань (−Z)</option>
                   </select>
                 </div>
 

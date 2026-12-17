@@ -840,6 +840,8 @@ async fn studio_part_fea_field_handler(
         "FAILURE_YIELD_EXCEEDED"
     };
 
+    let annotations = crate::tools::render::collect_fea_annotations_json(&guard, &part.id);
+
     Ok(Json(json!({
         "part_id": part.id,
         "fea_revision": fea_revision,
@@ -854,6 +856,7 @@ async fn studio_part_fea_field_handler(
         "equilibrium_error_pct": report.diagnostics.equilibrium_error_pct,
         "vertex_stress_mpa": vertex_stress_mpa,
         "vertex_displacements_m": vertex_displacements_m,
+        "annotations": annotations,
     })))
 }
 

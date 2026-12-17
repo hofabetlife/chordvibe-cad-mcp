@@ -1050,6 +1050,46 @@ export async function bakeNativeCoupledSimulation(
   );
   let simulationId: string | undefined = bakeAck?.simulation_id;
   let totalFrames: number = bakeAck?.frame_count ?? bakeAck?.total_frames ?? 0;
+  const rawLoads = Array.isArray(bakePayload.loads)
+    ? (bakePayload.loads as Array<{
+        part_id?: string;
+        face?: string;
+        force?: [number, number, number];
+      }>)
+    : [];
+  const appliedLoads = rawLoads
+    .filter(
+      (l) =>
+        typeof l.part_id === 'string' &&
+        typeof l.face === 'string' &&
+        Array.isArray(l.force) &&
+        l.force.length === 3
+    )
+    .map((l) => ({
+      partId: l.part_id as string,
+      face: l.face as string,
+      force: [
+        Number(l.force![0]),
+        Number(l.force![1]),
+        Number(l.force![2]),
+      ] as [number, number, number],
+    }));
+  const rawCurve =
+    bakePayload.force_curve && typeof bakePayload.force_curve === 'object'
+      ? (bakePayload.force_curve as {
+          type?: string;
+          amplitude?: number;
+          duration_s?: number;
+        })
+      : null;
+  const forceCurve = rawCurve
+    ? {
+        type: String(rawCurve.type ?? 'constant'),
+        amplitude: Number(rawCurve.amplitude ?? 1),
+        durationS: Number(rawCurve.duration_s ?? expectedDurationS),
+      }
+    : undefined;
+
   let bakeSummary: RustCoupledSimBakeSummaryJson = {
     simulation_id: simulationId || 'latest',
     accuracy_level: accuracyLevel,
@@ -1059,6 +1099,8 @@ export async function bakeNativeCoupledSimulation(
     bake_time_ms: bakeAck?.elapsed_ms ?? bakeAck?.bake_time_ms,
     elapsed_ms: bakeAck?.elapsed_ms ?? bakeAck?.bake_time_ms,
     events: bakeAck?.events,
+    applied_loads: appliedLoads.length > 0 ? appliedLoads : undefined,
+    force_curve: forceCurve,
   };
 
   const assembler = new IncrementalRustSimAssembler(
@@ -1476,6 +1518,14 @@ export interface RustPartFeaFieldResponse {
   equilibrium_error_pct: number;
   vertex_stress_mpa: number[];
   vertex_displacements_m: Array<[number, number, number]>;
+  annotations?: Array<{
+    kind: string;
+    origin?: [number, number, number];
+    direction?: [number, number, number];
+    label?: string | null;
+    position?: [number, number, number];
+    normal?: [number, number, number];
+  }>;
 }
 
 export interface RustPhysicsBodyPose {

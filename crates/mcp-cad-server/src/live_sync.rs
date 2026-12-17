@@ -1429,6 +1429,7 @@ pub fn build_live_coupled_sim_payload(record: &BakedSimulationRecord) -> Value {
                 "parts": parts_json,
                 "detached_fragments": frame.detached_fragments,
                 "contact_forces": frame.contact_forces,
+                "hub_reactions": frame.hub_reactions,
                 "energy_balance": frame.energy
             })
         })
@@ -1632,6 +1633,7 @@ fn publish_live_snapshot_to_dirs(
                     disps_flat.push(d[1] as f32);
                     disps_flat.push(d[2] as f32);
                 }
+                let annotations = crate::tools::render::collect_fea_annotations_json(state, &part.id);
                 let payload = json!({
                     "part_id": part.id,
                     "part_revision": part.revision,
@@ -1651,6 +1653,7 @@ fn publish_live_snapshot_to_dirs(
                     "indices": indices,
                     "vertex_stress_mpa": surf_stress_mpa,
                     "vertex_displacements_m": disps_flat,
+                    "annotations": annotations,
                 });
                 if let Ok(bytes) = serde_json::to_vec(&payload) {
                     updated_feas.push((safe_id.clone(), bytes));

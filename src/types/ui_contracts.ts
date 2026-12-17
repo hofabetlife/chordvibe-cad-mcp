@@ -37,6 +37,7 @@ export interface ViewportDisplayState {
   renderMode: RenderMode;
   showCadEdges: boolean;
   showReferenceGrid?: boolean;
+  showForceVectors?: boolean;
   projectionMode: ProjectionMode;
   viewportLayout: ViewportLayout;
   quality?: QualityPreset;
@@ -47,6 +48,7 @@ export interface ViewportDisplayActions {
   onChangeRenderMode: (mode: RenderMode) => void;
   onToggleCadEdges: () => void;
   onToggleReferenceGrid?: () => void;
+  onToggleForceVectors?: () => void;
   onToggleProjectionMode: () => void;
   onChangeViewportLayout?: (layout: ViewportLayout) => void;
   onToggleViewportLayout?: () => void;
@@ -169,6 +171,8 @@ export interface FeaBundle {
   onChangeDeformScale: (scale: number) => void;
   onRunAnalysis: (conditions: FeaBoundaryCondition[]) => void;
   onRunQuickFea?: (conditions?: FeaBoundaryCondition[], label?: string) => void;
+  draftConditions?: FeaBoundaryCondition[];
+  onChangeDraftConditions?: (conditions: FeaBoundaryCondition[]) => void;
 }
 
 export interface McpInspectorBundle {

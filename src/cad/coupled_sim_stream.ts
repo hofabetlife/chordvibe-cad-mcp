@@ -13,6 +13,7 @@ import { getMaterialById } from './materials';
 import {
   buildFragmentGeometryFromRustMesh,
   buildSmallFragmentBox,
+  extractFrameForceTelemetry,
   flattenVec3List,
   gatherSurfaceScalars,
   mapRustEventType,
@@ -582,12 +583,9 @@ export class IncrementalRustSimAssembler {
       shardDamage[sIdx] = 1.0;
     }
 
-    let contactForceN = 0;
-    for (const cf of rf.contact_forces ?? []) {
-      contactForceN += Math.abs(cf.normal_force_n || 0);
-      const pt = cf.point_m ?? cf.contact_point;
-      if (pt) this.contactPoint = [...pt];
-    }
+    const { contactForceN, lastContactPoint, contactForces, hubReactions } =
+      extractFrameForceTelemetry(rf);
+    if (lastContactPoint) this.contactPoint = lastContactPoint;
 
     const eb = rf.energy_balance;
     const kineticJ = eb?.kinetic_j ?? 0;
@@ -635,6 +633,8 @@ export class IncrementalRustSimAssembler {
       shardPlasticStrain,
       shardDamage,
       sparks: new Float32Array(0),
+      contactForces,
+      hubReactions,
       metrics: {
         peakStressMPa: Number(framePeakStress.toFixed(1)),
         yieldLimitMPa: Number(this.yieldRefMPa.toFixed(0)),
@@ -758,6 +758,8 @@ export class IncrementalRustSimAssembler {
       shards: [...this.shards],
       frames: [...this.frames],
       events,
+      appliedLoads: this.summary.applied_loads,
+      forceCurve: this.summary.force_curve,
       maxStressOverallMPa: Math.max(
         1,
         Number(this.maxStressOverallMPa.toFixed(1))

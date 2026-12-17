@@ -76,6 +76,15 @@ import {
   SculptMatcapId,
   SculptStrokePoint,
 } from '../cad/sculpt_ui_catalog';
+import {
+  buildDestructionForceVisuals,
+  buildFeaForceAndSupportVisuals,
+  buildKinematicsForceVisuals,
+  computeForceArrowLengths,
+  type FixedSupportVisual,
+  type ForceVectorVisual,
+} from '../cad/force_vectors';
+import type { LivePhysicsSimulation } from '../cad/live_sync_adapter';
 
 import type {
   DestructionActions,
@@ -90,6 +99,105 @@ import type {
 
 const WGPU_ISO_THETA = Math.PI / 4; // 45 deg
 const WGPU_ISO_PHI = Math.acos(1 / Math.sqrt(3)); // ~54.7356 deg (eye at [+d, +d, +d])
+
+const FORCE_UP_Y = new THREE.Vector3(0, 1, 0);
+const FORCE_SHAFT_GEOM = new THREE.CylinderGeometry(1, 1, 1, 14);
+const FORCE_HEAD_GEOM = new THREE.ConeGeometry(1, 1, 16);
+const FORCE_ANCHOR_GEOM = new THREE.SphereGeometry(1, 12, 10);
+const FIXED_SUPPORT_GEOM = new THREE.ConeGeometry(1, 1, 4);
+
+const forceMatCache = new Map<string, THREE.MeshBasicMaterial>();
+const forceLabelMatCache = new Map<
+  string,
+  { material: THREE.SpriteMaterial; aspect: number }
+>();
+
+function getForceVectorMaterial(
+  colorHex: number,
+  alwaysOnTop: boolean,
+  opacity = 0.96
+): THREE.MeshBasicMaterial {
+  const key = `${colorHex}_${alwaysOnTop ? 1 : 0}_${opacity.toFixed(2)}`;
+  const existing = forceMatCache.get(key);
+  if (existing) return existing;
+  const mat = new THREE.MeshBasicMaterial({
+    color: colorHex,
+    transparent: alwaysOnTop || opacity < 1,
+    opacity,
+    depthTest: !alwaysOnTop,
+    depthWrite: !alwaysOnTop,
+  });
+  forceMatCache.set(key, mat);
+  return mat;
+}
+
+function getForceLabelSpriteMaterial(
+  label: string,
+  colorHex: number
+): { material: THREE.SpriteMaterial; aspect: number } | null {
+  if (typeof document === 'undefined') return null;
+  const key = `${colorHex}_${label}`;
+  const cached = forceLabelMatCache.get(key);
+  if (cached) return cached;
+
+  const canvas = document.createElement('canvas');
+  canvas.width = 256;
+  canvas.height = 64;
+  const ctx = canvas.getContext('2d');
+  if (!ctx) return null;
+
+  ctx.font = '700 26px "Inter", "Segoe UI", system-ui, sans-serif';
+  const measured = ctx.measureText(label);
+  const padX = 22;
+  const boxW = Math.min(248, Math.max(84, Math.ceil(measured.width) + padX * 2));
+  const boxH = 44;
+  const x = (canvas.width - boxW) * 0.5;
+  const y = (canvas.height - boxH) * 0.5;
+  const r = 10;
+
+  ctx.clearRect(0, 0, canvas.width, canvas.height);
+  ctx.fillStyle = 'rgba(11, 13, 18, 0.9)';
+  ctx.beginPath();
+  ctx.roundRect(x, y, boxW, boxH, r);
+  ctx.fill();
+
+  const hexStr = `#${colorHex.toString(16).padStart(6, '0')}`;
+  ctx.strokeStyle = hexStr;
+  ctx.lineWidth = 2.5;
+  ctx.beginPath();
+  ctx.roundRect(x, y, boxW, boxH, r);
+  ctx.stroke();
+
+  ctx.fillStyle = '#f8fafc';
+  ctx.textAlign = 'center';
+  ctx.textBaseline = 'middle';
+  ctx.fillText(label, canvas.width * 0.5, canvas.height * 0.5 + 1);
+
+  const tex = new THREE.CanvasTexture(canvas);
+  tex.colorSpace = THREE.SRGBColorSpace;
+  tex.needsUpdate = true;
+
+  const mat = new THREE.SpriteMaterial({
+    map: tex,
+    transparent: true,
+    depthTest: false,
+    depthWrite: false,
+  });
+
+  if (forceLabelMatCache.size >= 128) {
+    const firstKey = forceLabelMatCache.keys().next().value;
+    if (firstKey !== undefined) {
+      const old = forceLabelMatCache.get(firstKey);
+      old?.material.map?.dispose();
+      old?.material.dispose();
+      forceLabelMatCache.delete(firstKey);
+    }
+  }
+
+  const entry = { material: mat, aspect: canvas.width / canvas.height };
+  forceLabelMatCache.set(key, entry);
+  return entry;
+}
 
 const sculptMatcapTextureCache = new Map<SculptMatcapId, THREE.CanvasTexture>();
 
@@ -301,7 +409,12 @@ export interface CadViewport3DProps {
     ViewportDisplayActions,
     'onChangeViewportLayout' | 'onToggleViewportLayout' | 'onChangeSectionPlane'
   >;
-  fea: Pick<FeaBundle, 'result' | 'deformScale' | 'onChangeDeformScale'>;
+  fea: Pick<FeaBundle, 'result' | 'deformScale' | 'onChangeDeformScale' | 'draftConditions'>;
+  physics?: {
+    liveSimulation?: LivePhysicsSimulation | null;
+    liveTimeSec?: number;
+    isSimulating?: boolean;
+  };
   destruction?: ViewportDestructionProps;
   activeWorkbench?: EngineeringWorkbench;
   sculpting?: SculptingBundle;
@@ -359,6 +472,7 @@ export const CadViewport3D: React.FC<CadViewport3DProps> = ({
   display,
   displayActions,
   fea,
+  physics,
   destruction,
   activeWorkbench = 'modeling',
   sculpting,
@@ -374,12 +488,21 @@ export const CadViewport3D: React.FC<CadViewport3DProps> = ({
     projectionMode,
     viewportLayout,
     showReferenceGrid = false,
+    showForceVectors = true,
     sectionPlane,
   } = display;
   const onChangeViewportLayout = displayActions?.onChangeViewportLayout;
   const onToggleViewportLayout = displayActions?.onToggleViewportLayout;
   const onChangeSectionPlane = displayActions?.onChangeSectionPlane;
-  const { result: feaResult, deformScale, onChangeDeformScale } = fea;
+  const {
+    result: feaResult,
+    deformScale,
+    onChangeDeformScale,
+    draftConditions: draftFeaConditions,
+  } = fea;
+  const livePhysicsSimulation = physics?.liveSimulation ?? null;
+  const livePhysicsTimeSec = physics?.liveTimeSec ?? 0;
+  const isSimulatingPhysics = physics?.isSimulating ?? false;
   const { onFpsUpdate, onRegisterCapture } = callbacks;
   const minimalistWindow = options?.minimalistWindow ?? false;
   const windowsWgpuArtifactUrl = options?.windowsWgpuArtifactUrl ?? null;
@@ -401,6 +524,7 @@ export const CadViewport3D: React.FC<CadViewport3DProps> = ({
   const orthoCameraRef = useRef<THREE.OrthographicCamera | null>(null);
   const partGroupRef = useRef<THREE.Group | null>(null);
   const jointGroupRef = useRef<THREE.Group | null>(null);
+  const forceVectorGroupRef = useRef<THREE.Group | null>(null);
   const destructionGroupRef = useRef<THREE.Group | null>(null);
   const destructionBenchRef = useRef<THREE.Group | null>(null);
   const shardEntriesRef = useRef<
@@ -968,6 +1092,10 @@ export const CadViewport3D: React.FC<CadViewport3DProps> = ({
     const jointGroup = new THREE.Group();
     scene.add(jointGroup);
     jointGroupRef.current = jointGroup;
+
+    const forceVectorGroup = new THREE.Group();
+    scene.add(forceVectorGroup);
+    forceVectorGroupRef.current = forceVectorGroup;
 
     const destructionGroup = new THREE.Group();
     scene.add(destructionGroup);
@@ -1762,6 +1890,201 @@ export const CadViewport3D: React.FC<CadViewport3DProps> = ({
     activeWorkbench,
     sculpting?.config.clayMatcap,
     sculpting?.config.wireframeOverlay,
+  ]);
+
+  // Render 3D force action vectors & FEA fixed support markers
+  useEffect(() => {
+    const fGroup = forceVectorGroupRef.current;
+    if (!fGroup) return;
+
+    while (fGroup.children.length > 0) {
+      fGroup.remove(fGroup.children[0]);
+    }
+
+    if (!showForceVectors || parts.length === 0) {
+      fGroup.visible = false;
+      renderOnceRef.current?.();
+      return;
+    }
+
+    const bounds = computePartsWorldBounds(parts);
+    const sceneDiag = bounds?.diag ?? 0.12;
+
+    const visuals: ForceVectorVisual[] = [];
+    const supports: FixedSupportVisual[] = [];
+
+    if (destructionCache && destructionCache.frames.length > 0) {
+      const clampedIdx = Math.max(
+        0,
+        Math.min(destructionCache.frames.length - 1, destructionFrameIndex)
+      );
+      const frame = destructionCache.frames[clampedIdx];
+      visuals.push(
+        ...buildDestructionForceVisuals({
+          cache: destructionCache,
+          frame,
+          parts,
+          joints,
+        })
+      );
+    } else {
+      const feaVisuals = buildFeaForceAndSupportVisuals({
+        parts,
+        selectedPartId,
+        feaResult,
+        draftConditions: draftFeaConditions,
+        activeWorkbench,
+      });
+      visuals.push(...feaVisuals.forces);
+      supports.push(...feaVisuals.supports);
+
+      visuals.push(
+        ...buildKinematicsForceVisuals({
+          parts,
+          joints,
+          livePhysicsSimulation,
+          livePhysicsTimeSec,
+          activeWorkbench,
+          isSimulatingPhysics,
+        })
+      );
+    }
+
+    if (visuals.length === 0 && supports.length === 0) {
+      fGroup.visible = false;
+      renderOnceRef.current?.();
+      return;
+    }
+
+    fGroup.visible = true;
+    const lengths = computeForceArrowLengths(visuals, sceneDiag);
+    const dirVec = new THREE.Vector3();
+    const originVec = new THREE.Vector3();
+    const tailVec = new THREE.Vector3();
+    const quat = new THREE.Quaternion();
+
+    // 1. Render FEA fixed support constraint pyramids (emerald green)
+    for (const sup of supports) {
+      const supMat = getForceVectorMaterial(0x10b981, false, 0.92);
+      const coneMesh = new THREE.Mesh(FIXED_SUPPORT_GEOM, supMat);
+      const h = sup.size * 1.45;
+      const r = sup.size * 0.72;
+      coneMesh.scale.set(r, h, r);
+
+      const nVec = new THREE.Vector3(
+        sup.normal[0],
+        sup.normal[1],
+        sup.normal[2]
+      );
+      if (nVec.lengthSq() < 1e-8) nVec.set(0, 1, 0);
+      nVec.normalize();
+      // Cone points along +Y (tip at +h/2); orient -nVec so tip touches the fixed surface from outside
+      dirVec.copy(nVec).negate();
+      quat.setFromUnitVectors(FORCE_UP_Y, dirVec);
+      coneMesh.quaternion.copy(quat);
+      coneMesh.position.set(
+        sup.position[0] + nVec.x * (h * 0.5),
+        sup.position[1] + nVec.y * (h * 0.5),
+        sup.position[2] + nVec.z * (h * 0.5)
+      );
+      coneMesh.renderOrder = 940;
+      fGroup.add(coneMesh);
+    }
+
+    // 2. Render 3D Force Arrows (shaft + cone head + anchor sphere + sprite label)
+    const spriteH = Math.max(0.011, Math.min(0.075, sceneDiag * 0.088));
+    for (let i = 0; i < visuals.length; i++) {
+      const v = visuals[i];
+      const arrowLen = lengths[i];
+      if (!arrowLen || arrowLen <= 1e-6) continue;
+
+      dirVec.set(v.force[0], v.force[1], v.force[2]);
+      if (dirVec.lengthSq() < 1e-12) continue;
+      dirVec.normalize();
+
+      originVec.set(v.origin[0], v.origin[1], v.origin[2]);
+      if (v.tipAtOrigin) {
+        tailVec.copy(originVec).addScaledVector(dirVec, -arrowLen);
+      } else {
+        tailVec.copy(originVec);
+      }
+
+      const headLen = Math.min(
+        arrowLen * 0.34,
+        Math.max(0.004, sceneDiag * 0.065)
+      );
+      const shaftLen = Math.max(0.002, arrowLen - headLen);
+      const shaftRadius =
+        Math.max(0.0008, Math.min(0.006, arrowLen * 0.038)) * v.radiusScale;
+      const headRadius = shaftRadius * 2.55;
+      const anchorRadius = shaftRadius * 1.65;
+
+      const mat = getForceVectorMaterial(
+        v.colorHex,
+        v.alwaysOnTop,
+        v.alwaysOnTop ? 0.94 : 0.98
+      );
+      const renderOrder = v.alwaysOnTop ? 955 : 945;
+      quat.setFromUnitVectors(FORCE_UP_Y, dirVec);
+
+      const anchorMesh = new THREE.Mesh(FORCE_ANCHOR_GEOM, mat);
+      anchorMesh.position.copy(originVec);
+      anchorMesh.scale.setScalar(anchorRadius);
+      anchorMesh.renderOrder = renderOrder;
+      fGroup.add(anchorMesh);
+
+      const shaftMesh = new THREE.Mesh(FORCE_SHAFT_GEOM, mat);
+      shaftMesh.position
+        .copy(tailVec)
+        .addScaledVector(dirVec, shaftLen * 0.5);
+      shaftMesh.quaternion.copy(quat);
+      shaftMesh.scale.set(shaftRadius, shaftLen, shaftRadius);
+      shaftMesh.renderOrder = renderOrder;
+      fGroup.add(shaftMesh);
+
+      const headMesh = new THREE.Mesh(FORCE_HEAD_GEOM, mat);
+      headMesh.position
+        .copy(tailVec)
+        .addScaledVector(dirVec, shaftLen + headLen * 0.5);
+      headMesh.quaternion.copy(quat);
+      headMesh.scale.set(headRadius, headLen, headRadius);
+      headMesh.renderOrder = renderOrder;
+      fGroup.add(headMesh);
+
+      if (v.label) {
+        const spriteMeta = getForceLabelSpriteMaterial(v.label, v.colorHex);
+        if (spriteMeta) {
+          const sprite = new THREE.Sprite(spriteMeta.material);
+          if (v.tipAtOrigin) {
+            sprite.position
+              .copy(tailVec)
+              .addScaledVector(dirVec, -spriteH * 0.65);
+          } else {
+            sprite.position
+              .copy(tailVec)
+              .addScaledVector(dirVec, arrowLen + spriteH * 0.65);
+          }
+          sprite.scale.set(spriteH * spriteMeta.aspect, spriteH, 1);
+          sprite.renderOrder = 965;
+          fGroup.add(sprite);
+        }
+      }
+    }
+
+    renderOnceRef.current?.();
+  }, [
+    showForceVectors,
+    parts,
+    joints,
+    selectedPartId,
+    feaResult,
+    draftFeaConditions,
+    activeWorkbench,
+    destructionCache,
+    destructionFrameIndex,
+    livePhysicsSimulation,
+    livePhysicsTimeSec,
+    isSimulatingPhysics,
   ]);
 
   // Synchronize interactive cross-section clipping plane and stencil cap fill (60 FPS slider scrubbing)

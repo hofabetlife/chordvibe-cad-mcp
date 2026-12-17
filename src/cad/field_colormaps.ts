@@ -2,6 +2,10 @@ import type {
   CachedFemSurfaceMesh,
   CachedPartFrameState,
   CadPart,
+  CoupledAppliedLoadSpec,
+  CoupledContactForceVector,
+  CoupledForceCurveSpec,
+  CoupledHubReactionVector,
   DeformationScalePreset,
   DestructionCache,
   DestructionCacheFrame,
@@ -714,6 +718,26 @@ export interface RustCoupledSimFragmentJson {
   mesh?: RustCoupledSimFragmentMeshJson;
 }
 
+export interface RustCoupledSimContactForceJson {
+  pair_id?: string;
+  body_a?: string;
+  body_b?: string;
+  normal?: [number, number, number];
+  normal_force_n: number;
+  tangential_force_n?: number | [number, number, number];
+  point_m?: [number, number, number];
+  contact_point?: [number, number, number];
+}
+
+export interface RustCoupledSimHubReactionJson {
+  part_id: string;
+  hub_name: string;
+  kind: string;
+  reaction_effort?: number;
+  reaction_force_n?: [number, number, number];
+  reaction_torque_nm?: [number, number, number];
+}
+
 export interface RustCoupledSimFrameJson {
   simulation_id: string;
   frame_index: number;
@@ -725,15 +749,8 @@ export interface RustCoupledSimFrameJson {
   units?: { length?: string };
   parts: RustCoupledSimPartFrameJson[];
   detached_fragments?: RustCoupledSimFragmentJson[];
-  contact_forces?: {
-    pair_id?: string;
-    body_a?: string;
-    body_b?: string;
-    normal_force_n: number;
-    tangential_force_n?: number;
-    point_m?: [number, number, number];
-    contact_point?: [number, number, number];
-  }[];
+  contact_forces?: RustCoupledSimContactForceJson[];
+  hub_reactions?: RustCoupledSimHubReactionJson[];
   energy_balance?: {
     kinetic_j?: number;
     elastic_j?: number;
@@ -771,6 +788,101 @@ export interface RustCoupledSimBakeSummaryJson {
   events?: RustCoupledSimEventJson[];
   /** Cached detached fragment triangle meshes fetched once via `/api/coupled-sim/fragments/:sim_id` (`P5-T15`) */
   fragment_meshes?: RustCoupledSimFragmentMeshJson[];
+  /** Optional external face loads passed into `bake_coupled_simulation` */
+  applied_loads?: CoupledAppliedLoadSpec[];
+  /** Optional time force curve passed into `bake_coupled_simulation` */
+  force_curve?: CoupledForceCurveSpec;
+}
+
+function toFiniteVec3(
+  raw: unknown,
+  fallback: [number, number, number] = [0, 0, 0]
+): [number, number, number] {
+  if (
+    Array.isArray(raw) &&
+    raw.length === 3 &&
+    raw.every((v) => typeof v === 'number' && Number.isFinite(v))
+  ) {
+    return [raw[0], raw[1], raw[2]];
+  }
+  return fallback;
+}
+
+export function extractFrameForceTelemetry(rf: RustCoupledSimFrameJson): {
+  contactForceN: number;
+  lastContactPoint?: [number, number, number];
+  contactForces: CoupledContactForceVector[];
+  hubReactions: CoupledHubReactionVector[];
+} {
+  let contactForceN = 0;
+  let lastContactPoint: [number, number, number] | undefined;
+  const contactForces: CoupledContactForceVector[] = [];
+
+  for (const cf of rf.contact_forces ?? []) {
+    const fn = Number.isFinite(cf.normal_force_n) ? cf.normal_force_n : 0;
+    contactForceN += Math.abs(fn);
+    const pt = cf.point_m ?? cf.contact_point;
+    if (!pt) continue;
+    const pointM = toFiniteVec3(pt);
+    lastContactPoint = pointM;
+
+    const normalRaw = toFiniteVec3(cf.normal, [0, 1, 0]);
+    const nLen = Math.hypot(normalRaw[0], normalRaw[1], normalRaw[2]);
+    const normal: [number, number, number] =
+      nLen > 1e-9
+        ? [normalRaw[0] / nLen, normalRaw[1] / nLen, normalRaw[2] / nLen]
+        : [0, 1, 0];
+
+    const tangentialForceN: [number, number, number] = Array.isArray(
+      cf.tangential_force_n
+    )
+      ? toFiniteVec3(cf.tangential_force_n)
+      : [0, 0, 0];
+
+    const resultantForceN: [number, number, number] = [
+      normal[0] * fn + tangentialForceN[0],
+      normal[1] * fn + tangentialForceN[1],
+      normal[2] * fn + tangentialForceN[2],
+    ];
+
+    if (Math.hypot(...resultantForceN) > 1e-6) {
+      contactForces.push({
+        pairId: cf.pair_id,
+        bodyA: cf.body_a,
+        bodyB: cf.body_b,
+        pointM,
+        normal,
+        normalForceN: fn,
+        tangentialForceN,
+        resultantForceN,
+      });
+    }
+  }
+
+  const hubReactions: CoupledHubReactionVector[] = [];
+  for (const hr of rf.hub_reactions ?? []) {
+    if (!hr || !hr.part_id) continue;
+    const reactionForceN = toFiniteVec3(hr.reaction_force_n);
+    const reactionTorqueNm = toFiniteVec3(hr.reaction_torque_nm);
+    const effort = Number.isFinite(hr.reaction_effort)
+      ? Number(hr.reaction_effort)
+      : Math.hypot(...reactionForceN);
+    if (
+      Math.hypot(...reactionForceN) > 1e-6 ||
+      Math.hypot(...reactionTorqueNm) > 1e-6
+    ) {
+      hubReactions.push({
+        partId: hr.part_id,
+        hubName: hr.hub_name || '',
+        kind: hr.kind || 'revolute',
+        reactionEffort: effort,
+        reactionForceN,
+        reactionTorqueNm,
+      });
+    }
+  }
+
+  return { contactForceN, lastContactPoint, contactForces, hubReactions };
 }
 
 export function mapRustEventType(
@@ -1298,12 +1410,9 @@ export function convertRustCoupledSimToDestructionCache(
       shardDamage[sIdx] = 1.0;
     }
 
-    let contactForceN = 0;
-    for (const cf of rf.contact_forces ?? []) {
-      contactForceN += Math.abs(cf.normal_force_n || 0);
-      const pt = cf.point_m ?? cf.contact_point;
-      if (pt) contactPoint = [...pt];
-    }
+    const { contactForceN, lastContactPoint, contactForces, hubReactions } =
+      extractFrameForceTelemetry(rf);
+    if (lastContactPoint) contactPoint = lastContactPoint;
 
     const eb = rf.energy_balance;
     const kineticJ = eb?.kinetic_j ?? 0;
@@ -1347,6 +1456,8 @@ export function convertRustCoupledSimToDestructionCache(
       shardPlasticStrain,
       shardDamage,
       sparks: new Float32Array(0),
+      contactForces,
+      hubReactions,
       metrics: {
         peakStressMPa: Number(framePeakStress.toFixed(1)),
         yieldLimitMPa: Number(yieldRefMPa.toFixed(0)),
@@ -1450,6 +1561,8 @@ export function convertRustCoupledSimToDestructionCache(
     shards,
     frames,
     events,
+    appliedLoads: summary.applied_loads,
+    forceCurve: summary.force_curve,
     maxStressOverallMPa: Math.max(1, Number(maxStressOverallMPa.toFixed(1))),
     yieldStrengthRefMPa: Number(yieldRefMPa.toFixed(0)),
     maxPlasticStrainOverallPct: Math.max(

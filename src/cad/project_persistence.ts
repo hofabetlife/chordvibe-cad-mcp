@@ -27,6 +27,7 @@ export interface StudioWorkspaceSession {
   viewportLayout: ViewportLayout;
   showCadEdges: boolean;
   showReferenceGrid: boolean;
+  showForceVectors?: boolean;
   selectedPartId: string;
   liveSyncEnabled: boolean;
   destructionFieldMode?: DestructionFieldMode;
@@ -135,6 +136,8 @@ export function parseStudioWorkspaceSession(
     showCadEdges: typeof raw.showCadEdges === 'boolean' ? raw.showCadEdges : true,
     showReferenceGrid:
       typeof raw.showReferenceGrid === 'boolean' ? raw.showReferenceGrid : true,
+    showForceVectors:
+      typeof raw.showForceVectors === 'boolean' ? raw.showForceVectors : true,
     selectedPartId:
       typeof raw.selectedPartId === 'string' ? raw.selectedPartId : '',
     liveSyncEnabled:

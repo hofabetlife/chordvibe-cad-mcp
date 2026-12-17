@@ -26,7 +26,10 @@ import type {
   SculptingBundle,
   ViewportDisplayActions,
 } from '../types/ui_contracts';
-import type { LiveSceneSnapshot } from '../cad/live_sync_adapter';
+import type {
+  LivePhysicsSimulation,
+  LiveSceneSnapshot,
+} from '../cad/live_sync_adapter';
 import type { AiUnoptimizedScenario } from '../cad/optimizer_scenarios';
 import type { NativeStlLoadOptions } from '../cad/native_bridge';
 import { CadTitleBar } from './CadTitleBar';
@@ -56,6 +59,7 @@ export interface StudioIdeViewProps {
   renderMode: RenderMode;
   showCadEdges: boolean;
   showReferenceGrid: boolean;
+  showForceVectors?: boolean;
   projectionMode: ProjectionMode;
   viewportLayout: ViewportLayout;
   sectionPlane?: SectionPlaneConfig;
@@ -70,6 +74,8 @@ export interface StudioIdeViewProps {
   liveSyncEnabled: boolean;
   liveSyncConnected: boolean;
   liveSnapshot: LiveSceneSnapshot | null;
+  livePhysicsSimulation?: LivePhysicsSimulation | null;
+  livePhysicsTimeSec?: number;
   isSimulatingPhysics: boolean;
   fps: number;
   activeToolsCount: number;
@@ -179,6 +185,7 @@ export function StudioIdeView({
   renderMode,
   showCadEdges,
   showReferenceGrid,
+  showForceVectors = true,
   projectionMode,
   viewportLayout,
   sectionPlane,
@@ -193,6 +200,8 @@ export function StudioIdeView({
   liveSyncEnabled,
   liveSyncConnected,
   liveSnapshot,
+  livePhysicsSimulation = null,
+  livePhysicsTimeSec = 0,
   isSimulatingPhysics,
   fps,
   activeToolsCount,
@@ -322,6 +331,7 @@ export function StudioIdeView({
           renderMode,
           showCadEdges,
           showReferenceGrid,
+          showForceVectors,
           projectionMode,
           viewportLayout,
           quality,
@@ -416,10 +426,16 @@ export function StudioIdeView({
               projectionMode,
               viewportLayout,
               showReferenceGrid,
+              showForceVectors,
               sectionPlane,
             }}
             displayActions={viewportDisplayActions}
             fea={feaBundle}
+            physics={{
+              liveSimulation: livePhysicsSimulation,
+              liveTimeSec: livePhysicsTimeSec,
+              isSimulating: isSimulatingPhysics,
+            }}
             destruction={viewportDestructionProps}
             fitTrigger={fitTrigger}
             callbacks={viewportCallbacks}

@@ -67,6 +67,7 @@ export interface PreviewWindowViewProps {
   projectionMode: ProjectionMode;
   viewportLayout: ViewportLayout;
   showCadEdges: boolean;
+  showForceVectors?: boolean;
   sectionPlane?: SectionPlaneConfig;
   quality: QualityPreset;
   isSimulatingPhysics: boolean;
@@ -141,6 +142,7 @@ export function PreviewWindowView({
   projectionMode,
   viewportLayout,
   showCadEdges,
+  showForceVectors = true,
   sectionPlane,
   quality,
   isSimulatingPhysics,
@@ -433,6 +435,24 @@ export function PreviewWindowView({
                     </span>
                   </button>
 
+                  {viewportDisplayActions.onToggleForceVectors && (
+                    <button
+                      type="button"
+                      data-testid="preview-force-vectors-toggle"
+                      onClick={viewportDisplayActions.onToggleForceVectors}
+                      className="w-full flex items-center justify-between px-2 py-1.5 rounded-lg hover:bg-white/[0.05] text-xs text-zinc-300 cursor-pointer transition-colors"
+                    >
+                      <span>Векторы сил</span>
+                      <span
+                        className={`text-[11px] font-medium ${
+                          showForceVectors ? 'text-orange-400' : 'text-zinc-500'
+                        }`}
+                      >
+                        {showForceVectors ? 'Вкл' : 'Выкл'}
+                      </span>
+                    </button>
+                  )}
+
                   <button
                     type="button"
                     onClick={() => void onToggleLiveSync()}
@@ -604,10 +624,16 @@ export function PreviewWindowView({
             projectionMode,
             viewportLayout,
             showReferenceGrid: false,
+            showForceVectors,
             sectionPlane,
           }}
           displayActions={viewportDisplayActions}
           fea={feaBundle}
+          physics={{
+            liveSimulation: livePhysicsSimulation,
+            liveTimeSec: livePhysicsTimeSec,
+            isSimulating: isSimulatingPhysics,
+          }}
           destruction={viewportDestructionProps}
           fitTrigger={fitTrigger}
           callbacks={viewportCallbacks}

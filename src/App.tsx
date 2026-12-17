@@ -296,6 +296,7 @@ export function App() {
     viewportLayout: cadActions.viewportLayout,
     showCadEdges: cadActions.showCadEdges,
     showReferenceGrid: cadActions.showReferenceGrid,
+    showForceVectors: cadActions.showForceVectors,
     selectedPartId,
     liveSyncEnabled: liveSync.liveSyncEnabled,
     destructionFieldMode: destructionSim.destructionVisualState.fieldMode,
@@ -304,9 +305,10 @@ export function App() {
     setUiMode, setActiveWorkbench, setQuality, setRenderMode, setSelectedPartId,
     setProjectionMode: cadActions.setProjectionMode,
     setViewportLayout: cadActions.setViewportLayout,
-    setShowCadEdges: cadActions.setShowCadEdges,
-    setShowReferenceGrid: cadActions.setShowReferenceGrid,
-  });
+      setShowCadEdges: cadActions.setShowCadEdges,
+      setShowReferenceGrid: cadActions.setShowReferenceGrid,
+      setShowForceVectors: cadActions.setShowForceVectors,
+    });
   applyWorkspaceMetaRef.current = applyWorkspaceMeta;
 
   useStudioHotkeys({
@@ -354,6 +356,7 @@ export function App() {
         projectionMode={cadActions.projectionMode}
         viewportLayout={cadActions.viewportLayout}
         showCadEdges={cadActions.showCadEdges}
+        showForceVectors={cadActions.showForceVectors}
         sectionPlane={cadActions.sectionPlane}
         quality={quality}
         isSimulatingPhysics={isSimulatingPhysics}
@@ -408,6 +411,7 @@ export function App() {
       renderMode={renderMode}
       showCadEdges={cadActions.showCadEdges}
       showReferenceGrid={cadActions.showReferenceGrid}
+      showForceVectors={cadActions.showForceVectors}
       projectionMode={cadActions.projectionMode}
       viewportLayout={cadActions.viewportLayout}
       sectionPlane={cadActions.sectionPlane}
@@ -422,6 +426,8 @@ export function App() {
       liveSyncEnabled={liveSync.liveSyncEnabled}
       liveSyncConnected={liveSync.liveSyncConnected}
       liveSnapshot={liveSync.liveSnapshot}
+      livePhysicsSimulation={liveSync.livePhysicsSimulation}
+      livePhysicsTimeSec={cadActions.livePhysicsTimeSec}
       isSimulatingPhysics={isSimulatingPhysics}
       fps={cadActions.fps}
       activeToolsCount={bridgeStatus.activeToolsCount}
