@@ -9,6 +9,15 @@ import {
   formatForceMagnitudeRu,
   formatTorqueMagnitudeRu,
 } from '../force_vectors';
+import {
+  DEFAULT_FORCE_CATEGORY_FILTER,
+  hitTestForceCallouts,
+  layoutScreenCallouts,
+  parseCalloutTextRuns,
+  selectForceCalloutCandidates,
+  type ForceCalloutAnchor,
+  type ScreenCalloutCandidate,
+} from '../force_label_layout';
 import { extractFrameForceTelemetry } from '../field_colormaps';
 import {
   mapRustFeaAnnotationsToConditions,
@@ -463,4 +472,211 @@ test('buildKinematicsForceVisuals renders curved right-hand-rule torque arcs on 
   assert.ok(Math.abs(react2.force[0]) < 1e-6);
   assert.ok(Math.abs(react2.force[1] - 12.5) < 1e-6);
   assert.ok(Math.abs(react2.force[2]) < 1e-6);
+});
+
+test('selectForceCalloutCandidates deduplicates symmetric planetary labels, suppresses noise, and respects hover/modes', () => {
+  const anchors: ForceCalloutAnchor[] = [
+    {
+      id: 'sun_drive',
+      category: 'motor_drive',
+      label: 'M = 10 Н·м · 60 об/мин',
+      colorHex: 0x10b981,
+      magnitudeN: 10,
+      worldOrigin: [0, 0, 0],
+      worldAnchor: [0, 0.015, 0],
+      worldOutward: [0, 1, 0],
+      isPrimaryDrive: true,
+    },
+    {
+      id: 'carrier_spin',
+      category: 'motor_drive',
+      label: 'ω = 15 об/мин',
+      colorHex: 0x38bdf8,
+      magnitudeN: 1.57,
+      worldOrigin: [0, 0, 0],
+      worldAnchor: [0, 0.028, 0],
+      worldOutward: [0, 1, 0],
+    },
+    // Three symmetric planet gears with identical angular speed
+    ...[1, 2, 3].map((idx) => ({
+      id: `planet_spin_${idx}`,
+      category: 'motor_drive' as const,
+      label: 'ω = 30 об/мин',
+      colorHex: 0x38bdf8,
+      magnitudeN: 3.14,
+      worldOrigin: [0.02 * idx, 0, 0] as [number, number, number],
+      worldAnchor: [0.02 * idx, 0.01, 0] as [number, number, number],
+      worldOutward: [0, 1, 0] as [number, number, number],
+    })),
+    // One strong gear contact + three weak 0.5 N noise contacts
+    {
+      id: 'mesh_peak',
+      category: 'contact',
+      label: 'F_t = 6.2 Н',
+      colorHex: 0xf97316,
+      magnitudeN: 6.2,
+      worldOrigin: [0.01, 0.01, 0],
+      worldAnchor: [0.02, 0.01, 0],
+      worldOutward: [1, 0, 0],
+    },
+    ...[1, 2, 3].map((idx) => ({
+      id: `mesh_noise_${idx}`,
+      category: 'contact' as const,
+      label: 'F_t = 0.5 Н',
+      colorHex: 0xf97316,
+      magnitudeN: 0.5,
+      worldOrigin: [-0.01 * idx, 0, 0] as [number, number, number],
+      worldAnchor: [-0.01 * idx, 0.01, 0] as [number, number, number],
+      worldOutward: [0, 1, 0] as [number, number, number],
+    })),
+    // Bearing reactions
+    {
+      id: 'react_peak',
+      category: 'reaction',
+      label: 'R = 3.8 Н',
+      colorHex: 0x22d3ee,
+      magnitudeN: 3.8,
+      worldOrigin: [0, -0.02, 0],
+      worldAnchor: [0, -0.03, 0],
+      worldOutward: [0, -1, 0],
+    },
+    {
+      id: 'react_small',
+      category: 'reaction',
+      label: 'R = 1.1 Н',
+      colorHex: 0x22d3ee,
+      magnitudeN: 1.1,
+      worldOrigin: [0.02, 0.02, 0],
+      worldAnchor: [0.03, 0.03, 0],
+      worldOutward: [1, 1, 0],
+    },
+  ];
+
+  // Auto mode: suppresses 0.5 N noise (<14% of 6.2 N), deduplicates 3 planets into 1 with duplicateCount=3, caps at 6
+  const autoRes = selectForceCalloutCandidates({
+    anchors,
+    mode: 'auto',
+    categoryFilter: DEFAULT_FORCE_CATEGORY_FILTER,
+    maxAutoLabels: 6,
+  });
+  assert.ok(autoRes.selected.length <= 6);
+  assert.ok(autoRes.selected.some((s) => s.anchor.id === 'sun_drive'));
+  assert.ok(autoRes.selected.some((s) => s.anchor.id === 'mesh_peak'));
+  assert.ok(autoRes.selected.some((s) => s.anchor.id === 'react_peak'));
+  assert.ok(!autoRes.selected.some((s) => s.anchor.id.startsWith('mesh_noise_')));
+  const planetRep = autoRes.selected.find((s) => s.anchor.label === 'ω = 30 об/мин');
+  assert.ok(planetRep, 'deduplicated planet speed representative should be included');
+  assert.equal(planetRep.duplicateCount, 3);
+
+  // Hovering a normally suppressed noise vector must reveal it immediately
+  const hoveredNoise = selectForceCalloutCandidates({
+    anchors,
+    mode: 'auto',
+    categoryFilter: DEFAULT_FORCE_CATEGORY_FILTER,
+    hoveredId: 'mesh_noise_2',
+    maxAutoLabels: 5,
+  });
+  assert.ok(hoveredNoise.selected.some((s) => s.anchor.id === 'mesh_noise_2' && s.hovered));
+
+  // Hover-only mode shows nothing when nothing is hovered, and only the hovered item otherwise
+  const hoverEmpty = selectForceCalloutCandidates({
+    anchors,
+    mode: 'hover',
+    categoryFilter: DEFAULT_FORCE_CATEGORY_FILTER,
+    hoveredId: null,
+  });
+  assert.equal(hoverEmpty.selected.length, 0);
+  const hoverOne = selectForceCalloutCandidates({
+    anchors,
+    mode: 'hover',
+    categoryFilter: DEFAULT_FORCE_CATEGORY_FILTER,
+    hoveredId: 'carrier_spin',
+  });
+  assert.equal(hoverOne.selected.length, 1);
+  assert.equal(hoverOne.selected[0].anchor.id, 'carrier_spin');
+
+  // Off mode returns zero labels
+  const offRes = selectForceCalloutCandidates({
+    anchors,
+    mode: 'off',
+    categoryFilter: DEFAULT_FORCE_CATEGORY_FILTER,
+  });
+  assert.equal(offRes.selected.length, 0);
+
+  // Category filtering hides disabled categories
+  const noReactions = selectForceCalloutCandidates({
+    anchors,
+    mode: 'all',
+    categoryFilter: { ...DEFAULT_FORCE_CATEGORY_FILTER, reaction: false },
+  });
+  assert.ok(noReactions.selected.every((s) => s.anchor.category !== 'reaction'));
+});
+
+test('layoutScreenCallouts resolves coaxial and dense clustered labels with zero overlaps inside viewport bounds', () => {
+  // Simulate 10 tightly clustered & coaxial planetary gearbox labels at center (400, 300)
+  const candidates: ScreenCalloutCandidate[] = [
+    { id: 'coax_1', category: 'motor_drive', label: 'M = 10 Н·м · 60 об/мин', duplicateCount: 1, colorHex: 0x10b981, ax: 400, ay: 300, ox: 400, oy: 300, dirX: 0, dirY: -1, width: 150, height: 22, priority: 360, hovered: false },
+    { id: 'coax_2', category: 'motor_drive', label: 'ω = 15 об/мин', duplicateCount: 1, colorHex: 0x38bdf8, ax: 400, ay: 300, ox: 400, oy: 300, dirX: 0, dirY: -1, width: 108, height: 22, priority: 220, hovered: false },
+    { id: 'coax_3', category: 'reaction', label: 'R = 3.8 Н', duplicateCount: 1, colorHex: 0x22d3ee, ax: 402, ay: 301, ox: 400, oy: 300, dirX: -1, dirY: 0.4, width: 82, height: 22, priority: 250, hovered: false },
+    { id: 'c_4', category: 'contact', label: 'F_t = 6.2 Н', duplicateCount: 1, colorHex: 0xf97316, ax: 424, ay: 318, ox: 405, oy: 305, dirX: 1, dirY: 0.6, width: 88, height: 22, priority: 300, hovered: false },
+    { id: 'c_5', category: 'contact', label: 'F_t = 0.5 Н', duplicateCount: 1, colorHex: 0xf97316, ax: 382, ay: 274, ox: 395, oy: 290, dirX: -0.6, dirY: -1, width: 88, height: 22, priority: 292, hovered: false },
+    { id: 'c_6', category: 'contact', label: 'F_t = 0.5 Н', duplicateCount: 1, colorHex: 0xf97316, ax: 425, ay: 312, ox: 410, oy: 302, dirX: 0.8, dirY: 0.5, width: 88, height: 22, priority: 291, hovered: false },
+    { id: 'c_7', category: 'reaction', label: 'R = 1.1 Н', duplicateCount: 1, colorHex: 0x22d3ee, ax: 416, ay: 278, ox: 405, oy: 290, dirX: 0.5, dirY: -0.8, width: 82, height: 22, priority: 245, hovered: false },
+    { id: 'c_8', category: 'reaction', label: 'R = 1.7 Н', duplicateCount: 1, colorHex: 0x22d3ee, ax: 380, ay: 325, ox: 392, oy: 312, dirX: -0.7, dirY: 0.7, width: 82, height: 22, priority: 246, hovered: false },
+    { id: 'c_9', category: 'motor_drive', label: 'ω = 30 об/мин', duplicateCount: 3, colorHex: 0x38bdf8, ax: 418, ay: 266, ox: 418, oy: 280, dirX: 0.4, dirY: -1, width: 126, height: 22, priority: 225, hovered: false },
+    { id: 'c_10', category: 'applied_fea', label: 'F = 120 Н', duplicateCount: 1, colorHex: 0xff3b30, ax: 372, ay: 298, ox: 390, oy: 298, dirX: -1, dirY: 0, width: 84, height: 22, priority: 410, hovered: false },
+  ];
+
+  const bounds = {
+    x: 0,
+    y: 0,
+    width: 800,
+    height: 600,
+    padTop: 56,
+    padRight: 16,
+    padBottom: 56,
+    padLeft: 16,
+  };
+  const placed = layoutScreenCallouts(candidates, bounds, 7);
+  const visible = placed.filter((p) => !p.hiddenByOverlap);
+  assert.equal(visible.length, candidates.length, 'all 10 labels should fit cleanly in 800x600');
+
+  // Verify zero pairwise box overlaps and strict safe viewport clamping
+  for (let i = 0; i < visible.length; i++) {
+    const a = visible[i];
+    assert.ok(a.boxX >= bounds.padLeft - 1, `${a.id} left bound`);
+    assert.ok(a.boxY >= bounds.padTop - 1, `${a.id} top bound`);
+    assert.ok(a.boxX + a.width <= bounds.width - bounds.padRight + 1, `${a.id} right bound`);
+    assert.ok(a.boxY + a.height <= bounds.height - bounds.padBottom + 1, `${a.id} bottom bound`);
+    for (let j = i + 1; j < visible.length; j++) {
+      const b = visible[j];
+      const overlapX = Math.min(a.boxX + a.width, b.boxX + b.width) - Math.max(a.boxX, b.boxX);
+      const overlapY = Math.min(a.boxY + a.height, b.boxY + b.height) - Math.max(a.boxY, b.boxY);
+      assert.ok(
+        !(overlapX > 0 && overlapY > 0),
+        `labels ${a.id} and ${b.id} must not overlap (overlapX=${overlapX}, overlapY=${overlapY})`
+      );
+    }
+  }
+
+  // Verify subscript parsing and hit-testing
+  const runs = parseCalloutTextRuns('F_t = 6.2 Н');
+  assert.deepEqual(runs, [
+    { text: 'F', subscript: false },
+    { text: 't', subscript: true },
+    { text: ' = 6.2 Н', subscript: false },
+  ]);
+
+  const hitPill = hitTestForceCallouts(
+    visible[0].boxX + 10,
+    visible[0].boxY + 10,
+    visible,
+    []
+  );
+  assert.equal(hitPill, visible[0].id);
+
+  const hitArrow = hitTestForceCallouts(415, 311, [], [
+    { id: 'c_4', ox: 405, oy: 305, ax: 424, ay: 318 },
+  ]);
+  assert.equal(hitArrow, 'c_4');
 });

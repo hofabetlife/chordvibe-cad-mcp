@@ -46,6 +46,7 @@ import {
   Image as ImageIcon,
   Upload,
   Camera,
+  SlidersHorizontal,
   X,
 } from 'lucide-react';
 import {
@@ -83,8 +84,23 @@ import {
   computeForceArrowLengths,
   computePartWorldAabb,
   type FixedSupportVisual,
+  type ForceVectorCategory,
   type ForceVectorVisual,
 } from '../cad/force_vectors';
+import {
+  DEFAULT_FORCE_CATEGORY_FILTER,
+  drawPlacedForceCallouts,
+  hitTestForceCallouts,
+  layoutScreenCallouts,
+  measureCalloutPillSize,
+  selectForceCalloutCandidates,
+  type ForceCalloutAnchor,
+  type ForceCategoryFilter,
+  type ForceLabelDisplayMode,
+  type PlacedScreenCallout,
+  type ProjectedForceHitTarget,
+  type ScreenCalloutCandidate,
+} from '../cad/force_label_layout';
 import type { LivePhysicsSimulation } from '../cad/live_sync_adapter';
 
 import type {
@@ -151,10 +167,6 @@ function disposePartMeshTree(root: THREE.Object3D): void {
 }
 
 const forceMatCache = new Map<string, THREE.MeshBasicMaterial>();
-const forceLabelMatCache = new Map<
-  string,
-  { material: THREE.SpriteMaterial; aspect: number }
->();
 
 function getForceVectorMaterial(
   colorHex: number,
@@ -173,77 +185,6 @@ function getForceVectorMaterial(
   });
   forceMatCache.set(key, mat);
   return mat;
-}
-
-function getForceLabelSpriteMaterial(
-  label: string,
-  colorHex: number
-): { material: THREE.SpriteMaterial; aspect: number } | null {
-  if (typeof document === 'undefined') return null;
-  const key = `${colorHex}_${label}`;
-  const cached = forceLabelMatCache.get(key);
-  if (cached) return cached;
-
-  const canvas = document.createElement('canvas');
-  canvas.height = 64;
-  const ctx = canvas.getContext('2d');
-  if (!ctx) return null;
-
-  const fontSpec = '700 24px "Inter", "Segoe UI", system-ui, sans-serif';
-  ctx.font = fontSpec;
-  const measured = ctx.measureText(label);
-  const padX = 20;
-  const boxW = Math.min(440, Math.max(92, Math.ceil(measured.width) + padX * 2));
-  canvas.width = Math.max(128, boxW + 12);
-  // Resizing canvas resets 2D context state, so re-apply font
-  ctx.font = fontSpec;
-  const boxH = 44;
-  const x = (canvas.width - boxW) * 0.5;
-  const y = (canvas.height - boxH) * 0.5;
-  const r = 10;
-
-  ctx.clearRect(0, 0, canvas.width, canvas.height);
-  ctx.fillStyle = 'rgba(11, 13, 18, 0.9)';
-  ctx.beginPath();
-  ctx.roundRect(x, y, boxW, boxH, r);
-  ctx.fill();
-
-  const hexStr = `#${colorHex.toString(16).padStart(6, '0')}`;
-  ctx.strokeStyle = hexStr;
-  ctx.lineWidth = 2.5;
-  ctx.beginPath();
-  ctx.roundRect(x, y, boxW, boxH, r);
-  ctx.stroke();
-
-  ctx.fillStyle = '#f8fafc';
-  ctx.textAlign = 'center';
-  ctx.textBaseline = 'middle';
-  ctx.fillText(label, canvas.width * 0.5, canvas.height * 0.5 + 1);
-
-  const tex = new THREE.CanvasTexture(canvas);
-  tex.colorSpace = THREE.SRGBColorSpace;
-  tex.needsUpdate = true;
-
-  const mat = new THREE.SpriteMaterial({
-    map: tex,
-    transparent: true,
-    depthTest: false,
-    depthWrite: false,
-  });
-
-  if (forceLabelMatCache.size >= 128) {
-    const firstKey = forceLabelMatCache.keys().next().value;
-    if (firstKey !== undefined) {
-      const old = forceLabelMatCache.get(firstKey);
-      old?.material.map?.dispose();
-      old?.material.dispose();
-      forceLabelMatCache.delete(firstKey);
-    }
-  }
-
-  const entry = { material: mat, aspect: canvas.width / canvas.height };
-  forceLabelMatCache.set(key, entry);
-  return entry;
 }
 
 const sculptMatcapTextureCache = new Map<SculptMatcapId, THREE.CanvasTexture>();
@@ -584,6 +525,36 @@ export const CadViewport3D: React.FC<CadViewport3DProps> = ({
   const jointGroupRef = useRef<THREE.Group | null>(null);
   const forceVectorGroupRef = useRef<THREE.Group | null>(null);
   const forceVectorSigRef = useRef<string>('');
+  const forceLabelCanvasRef = useRef<HTMLCanvasElement | null>(null);
+  const forceCalloutAnchorsRef = useRef<ForceCalloutAnchor[]>([]);
+  const forcePlacedCalloutsRef = useRef<PlacedScreenCallout[]>([]);
+  const forceProjectedTargetsRef = useRef<ProjectedForceHitTarget[]>([]);
+  const hoveredForceIdRef = useRef<string | null>(null);
+  const showForceVectorsRef = useRef<boolean>(showForceVectors);
+  showForceVectorsRef.current = showForceVectors;
+  const [forceLabelMode, setForceLabelMode] =
+    useState<ForceLabelDisplayMode>('auto');
+  const forceLabelModeRef = useRef<ForceLabelDisplayMode>('auto');
+  forceLabelModeRef.current = forceLabelMode;
+  const [forceCategoryFilter, setForceCategoryFilter] =
+    useState<ForceCategoryFilter>(() => ({ ...DEFAULT_FORCE_CATEGORY_FILTER }));
+  const forceCategoryFilterRef = useRef<ForceCategoryFilter>(
+    forceCategoryFilter
+  );
+  forceCategoryFilterRef.current = forceCategoryFilter;
+  const [isVectorPopoverOpen, setIsVectorPopoverOpen] = useState(false);
+  const [forceVectorCounts, setForceVectorCounts] = useState<{
+    total: number;
+    byCategory: Record<ForceVectorCategory, number>;
+  }>({
+    total: 0,
+    byCategory: {
+      applied_fea: 0,
+      motor_drive: 0,
+      contact: 0,
+      reaction: 0,
+    },
+  });
   const destructionActiveRef = useRef<boolean>(false);
   const destructionGroupRef = useRef<THREE.Group | null>(null);
   const destructionBenchRef = useRef<THREE.Group | null>(null);
@@ -1235,6 +1206,178 @@ export const CadViewport3D: React.FC<CadViewport3DProps> = ({
 
     syncCamerasFromOrbit();
 
+    const projectScratchA = new THREE.Vector3();
+    const projectScratchO = new THREE.Vector3();
+    const projectScratchOut = new THREE.Vector3();
+
+    const renderForceCalloutOverlay = (
+      cam: THREE.Camera,
+      vpX: number,
+      vpY: number,
+      vpW: number,
+      vpH: number,
+      fullW: number,
+      fullH: number
+    ) => {
+      const overlayCanvas = forceLabelCanvasRef.current;
+      if (!overlayCanvas) return;
+      const dpr = Math.min(window.devicePixelRatio || 1, 2);
+      const targetW = Math.max(1, Math.round(fullW * dpr));
+      const targetH = Math.max(1, Math.round(fullH * dpr));
+      if (overlayCanvas.width !== targetW || overlayCanvas.height !== targetH) {
+        overlayCanvas.width = targetW;
+        overlayCanvas.height = targetH;
+      }
+      const ctx = overlayCanvas.getContext('2d');
+      if (!ctx) return;
+
+      ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+      ctx.clearRect(0, 0, fullW, fullH);
+
+      const anchors = forceCalloutAnchorsRef.current;
+      if (!showForceVectorsRef.current || anchors.length === 0) {
+        forcePlacedCalloutsRef.current = [];
+        forceProjectedTargetsRef.current = [];
+        return;
+      }
+
+      const categoryFilter = forceCategoryFilterRef.current;
+      const projectPt = (
+        world: [number, number, number],
+        scratch: THREE.Vector3
+      ): { x: number; y: number; inFront: boolean } => {
+        scratch.set(world[0], world[1], world[2]).project(cam);
+        return {
+          x: vpX + (scratch.x * 0.5 + 0.5) * vpW,
+          y: vpY + (-scratch.y * 0.5 + 0.5) * vpH,
+          inFront: scratch.z >= -1 && scratch.z <= 1,
+        };
+      };
+
+      const projectedTargets: ProjectedForceHitTarget[] = [];
+      const projectedMap = new Map<
+        string,
+        { ax: number; ay: number; ox: number; oy: number; dirX: number; dirY: number }
+      >();
+
+      for (const a of anchors) {
+        if (!categoryFilter[a.category]) continue;
+        const pa = projectPt(a.worldAnchor, projectScratchA);
+        if (!pa.inFront) continue;
+        const po = projectPt(a.worldOrigin, projectScratchO);
+        const pout = projectPt(
+          [
+            a.worldAnchor[0] + a.worldOutward[0] * 0.01,
+            a.worldAnchor[1] + a.worldOutward[1] * 0.01,
+            a.worldAnchor[2] + a.worldOutward[2] * 0.01,
+          ],
+          projectScratchOut
+        );
+        const rawDx = pout.x - pa.x;
+        const rawDy = pout.y - pa.y;
+        const dLen = Math.hypot(rawDx, rawDy);
+        const dirX = dLen > 1e-4 ? rawDx / dLen : 0;
+        const dirY = dLen > 1e-4 ? rawDy / dLen : 0;
+
+        projectedTargets.push({
+          id: a.id,
+          ax: pa.x,
+          ay: pa.y,
+          ox: po.inFront ? po.x : pa.x,
+          oy: po.inFront ? po.y : pa.y,
+        });
+        projectedMap.set(a.id, {
+          ax: pa.x,
+          ay: pa.y,
+          ox: po.inFront ? po.x : pa.x,
+          oy: po.inFront ? po.y : pa.y,
+          dirX,
+          dirY,
+        });
+      }
+
+      forceProjectedTargetsRef.current = projectedTargets;
+
+      const selection = selectForceCalloutCandidates({
+        anchors,
+        mode: forceLabelModeRef.current,
+        categoryFilter,
+        hoveredId: hoveredForceIdRef.current,
+        maxAutoLabels: vpW < 520 ? 4 : 6,
+      });
+
+      if (selection.selected.length === 0) {
+        forcePlacedCalloutsRef.current = [];
+        return;
+      }
+
+      const screenCandidates: ScreenCalloutCandidate[] = [];
+      for (const item of selection.selected) {
+        const proj = projectedMap.get(item.anchor.id);
+        if (!proj) continue;
+        const measured = measureCalloutPillSize(
+          ctx,
+          item.anchor.label,
+          item.duplicateCount
+        );
+        screenCandidates.push({
+          id: item.anchor.id,
+          category: item.anchor.category,
+          label: item.anchor.label,
+          duplicateCount: item.duplicateCount,
+          colorHex: item.anchor.colorHex,
+          ax: proj.ax,
+          ay: proj.ay,
+          ox: proj.ox,
+          oy: proj.oy,
+          dirX: proj.dirX,
+          dirY: proj.dirY,
+          width: measured.width,
+          height: measured.height,
+          priority: item.priority,
+          hovered: item.hovered,
+        });
+      }
+
+      const placed = layoutScreenCallouts(screenCandidates, {
+        x: vpX,
+        y: vpY,
+        width: vpW,
+        height: vpH,
+        padTop: 56,
+        padRight: 16,
+        padBottom: 56,
+        padLeft: 16,
+      });
+
+      forcePlacedCalloutsRef.current = placed;
+      drawPlacedForceCallouts(ctx, placed, hoveredForceIdRef.current, {
+        x: vpX,
+        y: vpY,
+        width: vpW,
+        height: vpH,
+      });
+    };
+
+    const getCompositedCaptureCanvas = (glCanvas: HTMLCanvasElement): HTMLCanvasElement => {
+      const overlayCanvas = forceLabelCanvasRef.current;
+      if (
+        !overlayCanvas ||
+        !showForceVectorsRef.current ||
+        forcePlacedCalloutsRef.current.length === 0
+      ) {
+        return glCanvas;
+      }
+      const out = document.createElement('canvas');
+      out.width = Math.max(1, glCanvas.width || glCanvas.clientWidth || 800);
+      out.height = Math.max(1, glCanvas.height || glCanvas.clientHeight || 600);
+      const outCtx = out.getContext('2d');
+      if (!outCtx) return glCanvas;
+      outCtx.drawImage(glCanvas, 0, 0, out.width, out.height);
+      outCtx.drawImage(overlayCanvas, 0, 0, out.width, out.height);
+      return out;
+    };
+
     const performViewportCapture = (
       captureOptions?: CaptureViewportOptions
     ): CaptureViewportResult | null => {
@@ -1312,6 +1455,7 @@ export const CadViewport3D: React.FC<CadViewport3DProps> = ({
         rendererRef.current.setScissorTest(false);
         rendererRef.current.setViewport(0, 0, w, h);
         rendererRef.current.render(sceneRef.current, perspCameraRef.current);
+        renderForceCalloutOverlay(perspCameraRef.current, 0, 0, w, h, w, h);
 
         // Restore camera transform state
         perspCameraRef.current.position.copy(prevPos);
@@ -1319,6 +1463,8 @@ export const CadViewport3D: React.FC<CadViewport3DProps> = ({
         perspCameraRef.current.quaternion.copy(prevQuat);
         perspCameraRef.current.updateProjectionMatrix();
       }
+
+      const captureSourceCanvas = getCompositedCaptureCanvas(glCanvas);
 
       // Check if a matching reference image exists for the requested view
       const selectedRef =
@@ -1339,7 +1485,7 @@ export const CadViewport3D: React.FC<CadViewport3DProps> = ({
             refImg,
             selectedRef.entry.width,
             selectedRef.entry.height,
-            glCanvas,
+            captureSourceCanvas,
             getReferenceSlotLabelRu(selectedRef.matchedSlot)
           );
           if (hasExplicitCameraRequest) {
@@ -1356,9 +1502,9 @@ export const CadViewport3D: React.FC<CadViewport3DProps> = ({
         }
       }
 
-      const rawDataUrl = glCanvas.toDataURL('image/png');
-      const rawW = Math.max(1, glCanvas.width || glCanvas.clientWidth || 800);
-      const rawH = Math.max(1, glCanvas.height || glCanvas.clientHeight || 600);
+      const rawDataUrl = captureSourceCanvas.toDataURL('image/png');
+      const rawW = Math.max(1, captureSourceCanvas.width || captureSourceCanvas.clientWidth || 800);
+      const rawH = Math.max(1, captureSourceCanvas.height || captureSourceCanvas.clientHeight || 600);
       if (hasExplicitCameraRequest) {
         renderOnceRef.current?.();
       }
@@ -1491,12 +1637,14 @@ export const CadViewport3D: React.FC<CadViewport3DProps> = ({
 
           setC4dWireframeOnly(isWireframeMode);
           renderer.render(scene, activeCam);
+          renderForceCalloutOverlay(activeCam, 0, 0, w, h, w, h);
         } else {
           setC4dWireframeOnly(true);
           const orthoViewId = activeViewRef.current as OrthoViewId;
           const v = viewsCameraRef.current[orthoViewId];
           applyOrthoPose(orthoViewId, v.target, v.radius, aspect);
           renderer.render(scene, quadCam);
+          renderForceCalloutOverlay(quadCam, 0, 0, w, h, w, h);
           setC4dWireframeOnly(isWireframeMode);
         }
       } else {
@@ -1513,6 +1661,7 @@ export const CadViewport3D: React.FC<CadViewport3DProps> = ({
         applyPerspectiveCameras(vPersp.target, vPersp.radius, theta, phi, aspect);
         setC4dWireframeOnly(isWireframeMode);
         renderer.render(scene, perspCam);
+        renderForceCalloutOverlay(perspCam, 0, 0, halfW, halfH, w, h);
 
         const orthoQuads: { x: number; y: number; id: OrthoViewId }[] = [
           { x: halfW, y: halfH, id: 'top' },
@@ -2013,12 +2162,42 @@ export const CadViewport3D: React.FC<CadViewport3DProps> = ({
     renderOnceRef.current?.();
   }, [joints, showReferenceGrid]);
 
+  // Redraw 2D callout overlay immediately when user changes label mode
+  useEffect(() => {
+    forceLabelModeRef.current = forceLabelMode;
+    renderOnceRef.current?.();
+  }, [forceLabelMode]);
+
   // Render 3D force action vectors, curved torque arcs & FEA fixed support markers
   useEffect(() => {
     const fGroup = forceVectorGroupRef.current;
     if (!fGroup) return;
 
+    const updateVectorCountsIfChanged = (
+      nextCounts: Record<ForceVectorCategory, number>,
+      total: number
+    ) => {
+      setForceVectorCounts((prev) => {
+        if (
+          prev.total === total &&
+          prev.byCategory.applied_fea === nextCounts.applied_fea &&
+          prev.byCategory.motor_drive === nextCounts.motor_drive &&
+          prev.byCategory.contact === nextCounts.contact &&
+          prev.byCategory.reaction === nextCounts.reaction
+        ) {
+          return prev;
+        }
+        return { total, byCategory: nextCounts };
+      });
+    };
+
     if (!showForceVectors || parts.length === 0) {
+      forceCalloutAnchorsRef.current = [];
+      hoveredForceIdRef.current = null;
+      updateVectorCountsIfChanged(
+        { applied_fea: 0, motor_drive: 0, contact: 0, reaction: 0 },
+        0
+      );
       if (forceVectorSigRef.current !== 'HIDDEN') {
         while (fGroup.children.length > 0) {
           fGroup.remove(fGroup.children[0]);
@@ -2051,7 +2230,7 @@ export const CadViewport3D: React.FC<CadViewport3DProps> = ({
         ? Math.max(0.02, Math.hypot(maxX - minX, maxY - minY, maxZ - minZ))
         : 0.12;
 
-    const visuals: ForceVectorVisual[] = [];
+    const allVisuals: ForceVectorVisual[] = [];
     const supports: FixedSupportVisual[] = [];
 
     if (destructionCache && destructionCache.frames.length > 0) {
@@ -2060,7 +2239,7 @@ export const CadViewport3D: React.FC<CadViewport3DProps> = ({
         Math.min(destructionCache.frames.length - 1, destructionFrameIndex)
       );
       const frame = destructionCache.frames[clampedIdx];
-      visuals.push(
+      allVisuals.push(
         ...buildDestructionForceVisuals({
           cache: destructionCache,
           frame,
@@ -2076,10 +2255,10 @@ export const CadViewport3D: React.FC<CadViewport3DProps> = ({
         draftConditions: draftFeaConditions,
         activeWorkbench,
       });
-      visuals.push(...feaVisuals.forces);
+      allVisuals.push(...feaVisuals.forces);
       supports.push(...feaVisuals.supports);
 
-      visuals.push(
+      allVisuals.push(
         ...buildKinematicsForceVisuals({
           parts,
           joints,
@@ -2091,7 +2270,22 @@ export const CadViewport3D: React.FC<CadViewport3DProps> = ({
       );
     }
 
+    const byCategory: Record<ForceVectorCategory, number> = {
+      applied_fea: 0,
+      motor_drive: 0,
+      contact: 0,
+      reaction: 0,
+    };
+    for (const v of allVisuals) {
+      byCategory[v.category] += 1;
+    }
+    updateVectorCountsIfChanged(byCategory, allVisuals.length);
+
+    const visuals = allVisuals.filter((v) => forceCategoryFilter[v.category]);
+
     if (visuals.length === 0 && supports.length === 0) {
+      forceCalloutAnchorsRef.current = [];
+      hoveredForceIdRef.current = null;
       if (forceVectorSigRef.current !== 'EMPTY') {
         while (fGroup.children.length > 0) {
           fGroup.remove(fGroup.children[0]);
@@ -2106,7 +2300,8 @@ export const CadViewport3D: React.FC<CadViewport3DProps> = ({
     // Build a quantized visual signature so steady-state physics frames skip redundant scene-graph churn
     const qMm = (v: number) => Math.round(v * 1000);
     const qDir = (v: number) => Math.round(v * 50);
-    const sigParts: string[] = [`d:${Math.round(sceneDiag * 20)}`];
+    const filterKey = `${forceCategoryFilter.applied_fea ? 1 : 0}${forceCategoryFilter.motor_drive ? 1 : 0}${forceCategoryFilter.contact ? 1 : 0}${forceCategoryFilter.reaction ? 1 : 0}`;
+    const sigParts: string[] = [`d:${Math.round(sceneDiag * 20)}`, `f:${filterKey}`];
     for (const sup of supports) {
       sigParts.push(
         `s:${sup.id}:${qMm(sup.position[0])},${qMm(sup.position[1])},${qMm(sup.position[2])}:${qDir(sup.normal[0])},${qDir(sup.normal[1])},${qDir(sup.normal[2])}:${qMm(sup.size)}`
@@ -2137,6 +2332,8 @@ export const CadViewport3D: React.FC<CadViewport3DProps> = ({
     const basisV = new THREE.Vector3();
     const basisMat = new THREE.Matrix4();
     const quat = new THREE.Quaternion();
+    const calloutAnchors: ForceCalloutAnchor[] = [];
+    const isBusyScene = visuals.length >= 6;
 
     // 1. Render FEA fixed support constraint pyramids (emerald green)
     for (const sup of supports) {
@@ -2166,8 +2363,7 @@ export const CadViewport3D: React.FC<CadViewport3DProps> = ({
       fGroup.add(coneMesh);
     }
 
-    // 2. Render 3D Force Arrows & Curved 3D Torque Arcs
-    const spriteH = Math.max(0.011, Math.min(0.065, sceneDiag * 0.075));
+    // 2. Render 3D Force Arrows & Curved 3D Torque Arcs (labels are drawn cleanly in 2D screen-space overlay)
     for (let i = 0; i < visuals.length; i++) {
       const v = visuals[i];
 
@@ -2179,7 +2375,7 @@ export const CadViewport3D: React.FC<CadViewport3DProps> = ({
       const mat = getForceVectorMaterial(
         v.colorHex,
         v.alwaysOnTop,
-        v.alwaysOnTop ? 0.94 : 0.98
+        v.alwaysOnTop ? (isBusyScene ? 0.84 : 0.9) : 0.96
       );
       const renderOrder = v.alwaysOnTop ? 955 : 945;
 
@@ -2189,10 +2385,11 @@ export const CadViewport3D: React.FC<CadViewport3DProps> = ({
         const startAngle = -Math.PI * 0.35;
         const endAngle = startAngle + sweepRad;
         const tubeRadius =
-          Math.max(0.0009, Math.min(0.0042, arcR * 0.075)) * v.radiusScale;
+          Math.max(0.0008, Math.min(0.0036, arcR * (isBusyScene ? 0.056 : 0.066))) *
+          v.radiusScale;
         const tubeRatio = tubeRadius / arcR;
-        const headRadius = tubeRadius * 2.45;
-        const headLen = Math.min(arcR * 0.45, Math.max(0.0035, tubeRadius * 4.8));
+        const headRadius = tubeRadius * 2.35;
+        const headLen = Math.min(arcR * 0.42, Math.max(0.0032, tubeRadius * 4.5));
 
         // Build right-handed orthonormal basis (basisU, basisV, dirVec) so local +Z = signed rotation axis
         const refVec = Math.abs(dirVec.y) < 0.85 ? FORCE_UP_Y : FORCE_AXIS_X;
@@ -2242,16 +2439,28 @@ export const CadViewport3D: React.FC<CadViewport3DProps> = ({
         fGroup.add(arcGroup);
 
         if (v.label) {
-          const spriteMeta = getForceLabelSpriteMaterial(v.label, v.colorHex);
-          if (spriteMeta) {
-            const sprite = new THREE.Sprite(spriteMeta.material);
-            sprite.position
-              .copy(originVec)
-              .addScaledVector(basisV, arcR + spriteH * 0.65);
-            sprite.scale.set(spriteH * spriteMeta.aspect, spriteH, 1);
-            sprite.renderOrder = 965;
-            fGroup.add(sprite);
-          }
+          // Attach callout anchor neatly on the outer rim of the arc near the upper-middle sweep
+          const anchorAngle = startAngle + sweepRad * 0.58;
+          const ac = Math.cos(anchorAngle);
+          const as = Math.sin(anchorAngle);
+          const outX = basisU.x * ac + basisV.x * as;
+          const outY = basisU.y * ac + basisV.y * as;
+          const outZ = basisU.z * ac + basisV.z * as;
+          calloutAnchors.push({
+            id: v.id,
+            category: v.category,
+            label: v.label,
+            colorHex: v.colorHex,
+            magnitudeN: v.magnitudeN,
+            worldOrigin: [originVec.x, originVec.y, originVec.z],
+            worldAnchor: [
+              originVec.x + outX * arcR,
+              originVec.y + outY * arcR,
+              originVec.z + outZ * arcR,
+            ],
+            worldOutward: [outX, outY, outZ],
+            isPrimaryDrive: v.colorHex === 0x10b981 || v.label.startsWith('M ='),
+          });
         }
         continue;
       }
@@ -2267,13 +2476,14 @@ export const CadViewport3D: React.FC<CadViewport3DProps> = ({
 
       const headLen = Math.min(
         arrowLen * 0.34,
-        Math.max(0.004, sceneDiag * 0.065)
+        Math.max(0.004, sceneDiag * 0.062)
       );
       const shaftLen = Math.max(0.002, arrowLen - headLen);
       const shaftRadius =
-        Math.max(0.0008, Math.min(0.006, arrowLen * 0.038)) * v.radiusScale;
-      const headRadius = shaftRadius * 2.55;
-      const anchorRadius = shaftRadius * 1.65;
+        Math.max(0.00075, Math.min(0.0052, arrowLen * (isBusyScene ? 0.031 : 0.036))) *
+        v.radiusScale;
+      const headRadius = shaftRadius * 2.45;
+      const anchorRadius = shaftRadius * 1.55;
 
       quat.setFromUnitVectors(FORCE_UP_Y, dirVec);
 
@@ -2302,23 +2512,35 @@ export const CadViewport3D: React.FC<CadViewport3DProps> = ({
       fGroup.add(headMesh);
 
       if (v.label) {
-        const spriteMeta = getForceLabelSpriteMaterial(v.label, v.colorHex);
-        if (spriteMeta) {
-          const sprite = new THREE.Sprite(spriteMeta.material);
-          if (v.tipAtOrigin) {
-            sprite.position
-              .copy(tailVec)
-              .addScaledVector(dirVec, -spriteH * 0.65);
-          } else {
-            sprite.position
-              .copy(tailVec)
-              .addScaledVector(dirVec, arrowLen + spriteH * 0.65);
-          }
-          sprite.scale.set(spriteH * spriteMeta.aspect, spriteH, 1);
-          sprite.renderOrder = 965;
-          fGroup.add(sprite);
-        }
+        const anchorPt: [number, number, number] = v.tipAtOrigin
+          ? [tailVec.x, tailVec.y, tailVec.z]
+          : [
+              tailVec.x + dirVec.x * arrowLen,
+              tailVec.y + dirVec.y * arrowLen,
+              tailVec.z + dirVec.z * arrowLen,
+            ];
+        const outward: [number, number, number] = v.tipAtOrigin
+          ? [-dirVec.x, -dirVec.y, -dirVec.z]
+          : [dirVec.x, dirVec.y, dirVec.z];
+        calloutAnchors.push({
+          id: v.id,
+          category: v.category,
+          label: v.label,
+          colorHex: v.colorHex,
+          magnitudeN: v.magnitudeN,
+          worldOrigin: [tailVec.x, tailVec.y, tailVec.z],
+          worldAnchor: anchorPt,
+          worldOutward: outward,
+        });
       }
+    }
+
+    forceCalloutAnchorsRef.current = calloutAnchors;
+    if (
+      hoveredForceIdRef.current &&
+      !calloutAnchors.some((a) => a.id === hoveredForceIdRef.current)
+    ) {
+      hoveredForceIdRef.current = null;
     }
 
     if (!isSimulatingPhysics) {
@@ -2326,6 +2548,7 @@ export const CadViewport3D: React.FC<CadViewport3DProps> = ({
     }
   }, [
     showForceVectors,
+    forceCategoryFilter,
     parts,
     joints,
     selectedPartId,
@@ -3475,6 +3698,10 @@ export const CadViewport3D: React.FC<CadViewport3DProps> = ({
       return;
     }
 
+    if (isVectorPopoverOpen) {
+      setIsVectorPopoverOpen(false);
+    }
+
     const vp = getViewportAtCoords(e.clientX, e.clientY);
     activeInteractionViewportRef.current = vp;
 
@@ -3683,7 +3910,29 @@ export const CadViewport3D: React.FC<CadViewport3DProps> = ({
       }
     }
 
-    if (!orbitRef.current.isDragging) return;
+    if (!orbitRef.current.isDragging) {
+      if (
+        showForceVectorsRef.current &&
+        activeWorkbench !== 'sculpting' &&
+        containerRef.current &&
+        forceProjectedTargetsRef.current.length > 0
+      ) {
+        const rect = containerRef.current.getBoundingClientRect();
+        const mx = e.clientX - rect.left;
+        const my = e.clientY - rect.top;
+        const nextHoverId = hitTestForceCallouts(
+          mx,
+          my,
+          forcePlacedCalloutsRef.current,
+          forceProjectedTargetsRef.current
+        );
+        if (nextHoverId !== hoveredForceIdRef.current) {
+          hoveredForceIdRef.current = nextHoverId;
+          renderOnceRef.current?.();
+        }
+      }
+      return;
+    }
     const dx = e.clientX - orbitRef.current.lastX;
     const dy = e.clientY - orbitRef.current.lastY;
     orbitRef.current.lastX = e.clientX;
@@ -3863,6 +4112,10 @@ export const CadViewport3D: React.FC<CadViewport3DProps> = ({
     orbitRef.current.dragAnchor = null;
     middleDownRef.current = null;
     setIsOrbiting(false);
+    if (hoveredForceIdRef.current !== null) {
+      hoveredForceIdRef.current = null;
+      renderOnceRef.current?.();
+    }
   };
 
   const handleAuxClick = (e: React.MouseEvent<HTMLDivElement>) => {
@@ -3873,6 +4126,10 @@ export const CadViewport3D: React.FC<CadViewport3DProps> = ({
 
   const handleWheel = (e: React.WheelEvent<HTMLDivElement>) => {
     // Zoom only the specific hovered quadrant
+    if (isVectorPopoverOpen) {
+      setIsVectorPopoverOpen(false);
+    }
+
     const vp = getViewportAtCoords(e.clientX, e.clientY);
     const factor = e.deltaY > 0 ? 1.1 : 0.9;
     const cam = viewsCameraRef.current[vp];
@@ -4076,6 +4333,13 @@ export const CadViewport3D: React.FC<CadViewport3DProps> = ({
             ? 'cursor-crosshair'
             : 'cursor-grab active:cursor-grabbing'
         }`}
+      />
+
+      {/* Crisp 2D Screen-Space Force Callout Labels Overlay (zero-overlap with leader lines) */}
+      <canvas
+        ref={forceLabelCanvasRef}
+        data-testid="viewport-force-callouts-canvas"
+        className="absolute inset-0 w-full h-full pointer-events-none z-10"
       />
 
       {/* Full-Viewport Drag-and-Drop Overlay for Reference Photos ("перетянуть фото в программу") */}
@@ -4366,12 +4630,177 @@ export const CadViewport3D: React.FC<CadViewport3DProps> = ({
         onMouseDown={(e) => e.stopPropagation()}
         className="absolute top-3 right-3 flex items-center gap-2 z-20"
       >
+        {showForceVectors && forceVectorCounts.total > 0 && (
+          <div className="relative">
+            <button
+              type="button"
+              data-testid="viewport-force-labels-btn"
+              onClick={() => {
+                setIsVectorPopoverOpen((v) => !v);
+                setIsRefPopoverOpen(false);
+              }}
+              aria-expanded={isVectorPopoverOpen}
+              title="Настройка подписей и категорий векторов сил"
+              className={`px-2.5 py-1.5 rounded-xl text-[11px] font-medium flex items-center gap-1.5 border backdrop-blur-md shadow-lg cursor-pointer transition-colors ${
+                isVectorPopoverOpen
+                  ? 'bg-orange-500/20 border-orange-400/50 text-orange-200'
+                  : 'bg-[#121418]/80 border-white/[0.08] text-zinc-300 hover:text-white hover:bg-white/[0.08]'
+              }`}
+            >
+              <SlidersHorizontal className="w-3.5 h-3.5 shrink-0 text-orange-400" />
+              <span>
+                {forceLabelMode === 'auto'
+                  ? 'Подписи: Авто'
+                  : forceLabelMode === 'hover'
+                    ? 'Подписи: Наведение'
+                    : forceLabelMode === 'all'
+                      ? 'Подписи: Все'
+                      : 'Без подписей'}
+              </span>
+            </button>
+
+            {isVectorPopoverOpen && (
+              <div
+                data-testid="viewport-force-labels-popover"
+                className="absolute right-0 mt-2 w-[252px] rounded-2xl bg-[#12141a]/95 backdrop-blur-xl border border-white/[0.12] p-3 shadow-2xl z-30 space-y-3 text-zinc-200"
+              >
+                <div className="flex items-center justify-between">
+                  <span className="text-[11px] font-semibold text-zinc-100">
+                    Подписи векторов
+                  </span>
+                  <button
+                    type="button"
+                    onClick={() => setIsVectorPopoverOpen(false)}
+                    aria-label="Закрыть настройки векторов"
+                    className="p-0.5 rounded-md text-zinc-400 hover:text-white hover:bg-white/[0.08] cursor-pointer"
+                  >
+                    <X className="w-3.5 h-3.5" />
+                  </button>
+                </div>
+
+                <div className="grid grid-cols-2 gap-1 bg-white/[0.04] p-1 rounded-xl border border-white/[0.06]">
+                  {(
+                    [
+                      {
+                        id: 'auto',
+                        label: 'Авто',
+                        hint: 'Ключевые значения без шума и дубликатов',
+                      },
+                      {
+                        id: 'hover',
+                        label: 'Наведение',
+                        hint: 'Показывать только при наведении на вектор',
+                      },
+                      {
+                        id: 'all',
+                        label: 'Все',
+                        hint: 'Все подписи с выносками без наложений',
+                      },
+                      {
+                        id: 'off',
+                        label: 'Скрыть',
+                        hint: 'Только 3D-стрелки без текста',
+                      },
+                    ] as const
+                  ).map((opt) => (
+                    <button
+                      key={opt.id}
+                      type="button"
+                      data-testid={`viewport-force-mode-${opt.id}`}
+                      title={opt.hint}
+                      onClick={() => setForceLabelMode(opt.id)}
+                      className={`px-2 py-1.5 rounded-lg text-[11px] font-medium transition-colors cursor-pointer ${
+                        forceLabelMode === opt.id
+                          ? 'bg-orange-500/25 text-orange-200 border border-orange-400/40'
+                          : 'text-zinc-400 hover:text-zinc-100 hover:bg-white/[0.05] border border-transparent'
+                      }`}
+                    >
+                      {opt.label}
+                    </button>
+                  ))}
+                </div>
+
+                <div className="pt-2 border-t border-white/[0.07] space-y-1">
+                  <div className="text-[10px] uppercase tracking-wider text-zinc-500 px-1 mb-1">
+                    Слои векторов
+                  </div>
+                  {(
+                    [
+                      {
+                        key: 'applied_fea',
+                        label: 'Нагрузки F',
+                        dotClass: 'bg-red-500',
+                      },
+                      {
+                        key: 'motor_drive',
+                        label: 'Момент / ω',
+                        dotClass: 'bg-emerald-400',
+                      },
+                      {
+                        key: 'contact',
+                        label: 'Контакт Fₜ',
+                        dotClass: 'bg-orange-400',
+                      },
+                      {
+                        key: 'reaction',
+                        label: 'Реакции R',
+                        dotClass: 'bg-cyan-400',
+                      },
+                    ] as const
+                  )
+                    .filter((cat) => forceVectorCounts.byCategory[cat.key] > 0)
+                    .map((cat) => {
+                      const active = forceCategoryFilter[cat.key];
+                      return (
+                        <button
+                          key={cat.key}
+                          type="button"
+                          data-testid={`viewport-force-cat-${cat.key}`}
+                          onClick={() =>
+                            setForceCategoryFilter((prev) => ({
+                              ...prev,
+                              [cat.key]: !prev[cat.key],
+                            }))
+                          }
+                          className={`w-full flex items-center justify-between px-2 py-1.5 rounded-lg text-[11px] transition-colors cursor-pointer ${
+                            active
+                              ? 'bg-white/[0.05] text-zinc-100 hover:bg-white/[0.09]'
+                              : 'text-zinc-500 hover:text-zinc-300 hover:bg-white/[0.03]'
+                          }`}
+                        >
+                          <span className="flex items-center gap-2">
+                            <span
+                              className={`w-2 h-2 rounded-full ${cat.dotClass} ${
+                                active ? 'opacity-100' : 'opacity-30'
+                              }`}
+                            />
+                            <span>{cat.label}</span>
+                          </span>
+                          <span className="font-mono text-[10px] text-zinc-400">
+                            {forceVectorCounts.byCategory[cat.key]}
+                          </span>
+                        </button>
+                      );
+                    })}
+                </div>
+
+                <div className="text-[10px] text-zinc-500 leading-snug px-1">
+                  Наведите курсор на любую стрелку, чтобы подсветить её точное значение.
+                </div>
+              </div>
+            )}
+          </div>
+        )}
+
         {referenceViews && (
           <div className="relative">
             <button
               type="button"
               data-testid="viewport-reference-toggle-btn"
-              onClick={() => setIsRefPopoverOpen((v) => !v)}
+              onClick={() => {
+                setIsRefPopoverOpen((v) => !v);
+                setIsVectorPopoverOpen(false);
+              }}
               aria-expanded={isRefPopoverOpen}
               title="Загрузить одну картинку или несколько видов объекта (референсы для склейки слева от CAD)"
               className={`px-2.5 py-1.5 rounded-xl text-[11px] font-medium flex items-center gap-1.5 border backdrop-blur-md shadow-lg cursor-pointer transition-colors ${
