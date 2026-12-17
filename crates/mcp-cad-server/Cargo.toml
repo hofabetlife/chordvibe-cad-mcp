@@ -41,3 +41,4 @@ monstertruck-solid = { version = "0.4.1", optional = true }
 monstertruck-io = { version = "0.4.1", optional = true }
 flate2 = "1.0"
 crc32fast = "1.4"
+rayon = "1.10"

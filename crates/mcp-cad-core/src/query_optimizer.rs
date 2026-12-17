@@ -332,6 +332,63 @@ fn estimate_primitive_aabb(op: &FeatureOp) -> Option<BoundingBox> {
                 *rotation_deg,
             ))
         }
+        FeatureOp::AddInternalGear {
+            module,
+            teeth,
+            face_width,
+            outer_radius,
+            profile_shift,
+            position,
+            rotation_deg,
+            ..
+        } => {
+            if *module <= 1e-9 || *teeth < 6 || *face_width <= 1e-9 {
+                return None;
+            }
+            let r_f = *module * (*teeth as f64) * 0.5 + (1.25 + *profile_shift) * *module;
+            let r_out = outer_radius
+                .filter(|&ro| ro.is_finite() && ro > r_f)
+                .unwrap_or(r_f + 2.5 * *module);
+            let h2 = *face_width * 0.5;
+            Some(estimate_axial_cylinder_aabb(
+                r_out,
+                -h2,
+                h2,
+                *position,
+                *rotation_deg,
+            ))
+        }
+        FeatureOp::AddSpline {
+            teeth,
+            length,
+            is_internal,
+            module,
+            major_radius,
+            outer_radius,
+            position,
+            rotation_deg,
+            ..
+        } => {
+            if *teeth < 3 || *length <= 1e-9 {
+                return None;
+            }
+            let r_est = if *is_internal {
+                outer_radius
+                    .or(*major_radius)
+                    .or_else(|| module.map(|m| m * (*teeth as f64) * 0.5 + 3.0 * m))?
+            } else {
+                major_radius
+                    .or_else(|| module.map(|m| m * (*teeth as f64) * 0.5 + 0.5 * m))?
+            };
+            let h2 = *length * 0.5;
+            Some(estimate_axial_cylinder_aabb(
+                r_est,
+                -h2,
+                h2,
+                *position,
+                *rotation_deg,
+            ))
+        }
         FeatureOp::AddSpurGear {
             module,
             teeth,
@@ -665,6 +722,26 @@ pub fn estimate_dag_cost(
                     op_desc = format!("BspUnionJoin(cone, depth={bsp_depth})");
                 }
             }
+            FeatureOp::AddInternalGear { teeth, .. } | FeatureOp::AddSpline { teeth, .. } => {
+                let prim_tris = teeth * 24;
+                if current_tris == 0 {
+                    current_tris = prim_tris;
+                    node_cost_ms = 1.6 + (*teeth as f64) * 0.04;
+                    full_mesh_passes += 1;
+                    sliver_risk += 2.0;
+                    op_desc = format!("InternalGearSplineKernel(z={teeth}, tris={prim_tris})");
+                } else {
+                    bsp_depth += 1;
+                    full_mesh_passes += 2;
+                    node_cost_ms = 2.0
+                        + ((current_tris * prim_tris) as f64)
+                            * 0.00018
+                            * (1.0 + bsp_depth as f64 * 0.25);
+                    sliver_risk += 12.0 * (1.0 + bsp_depth as f64 * 0.4);
+                    current_tris = ((current_tris + prim_tris) as f64 * 1.2) as usize;
+                    op_desc = format!("BspUnionJoin(internal_gear_spline, depth={bsp_depth})");
+                }
+            }
             FeatureOp::AddSpurGear { teeth, .. } => {
                 let prim_tris = teeth * 28;
                 if current_tris == 0 {
@@ -796,7 +873,8 @@ pub fn estimate_dag_cost(
                     op_desc = format!("BspBooleanSubtract(CutHole, depth={bsp_depth})");
                 }
             }
-            FeatureOp::CutHelicalGroove { height, pitch, .. } => {
+            FeatureOp::CutHelicalGroove { height, pitch, .. }
+            | FeatureOp::CutMetricThread { height, pitch, .. } => {
                 let turns = (*height / pitch.max(1e-4)).max(1.0);
                 let tool_tris = (turns * 96.0) as usize;
                 if fused_prism_thread {
@@ -1210,6 +1288,8 @@ fn apply_rule_r2_aabb_dead_op_culling(
                 | FeatureOp::AddSphere { .. }
                 | FeatureOp::AddCone { .. }
                 | FeatureOp::AddSpurGear { .. }
+                | FeatureOp::AddInternalGear { .. }
+                | FeatureOp::AddSpline { .. }
                 | FeatureOp::AddRevolve { .. }
                 | FeatureOp::AddWheelRim { .. }
                 | FeatureOp::AddHelix { .. }
@@ -1414,6 +1494,8 @@ fn apply_rule_r1_transform_fusion(
                         | FeatureOp::AddSphere { position, .. }
                         | FeatureOp::AddCone { position, .. }
                         | FeatureOp::AddSpurGear { position, .. }
+                        | FeatureOp::AddInternalGear { position, .. }
+                        | FeatureOp::AddSpline { position, .. }
                         | FeatureOp::AddWheelRim { position, .. }
                         | FeatureOp::AddHelix { position, .. }
                         | FeatureOp::AddSculptClaySphere { position, .. }
@@ -1510,6 +1592,8 @@ fn apply_rule_r3_demorgan_csg_batch(
                 | FeatureOp::AddSphere { .. }
                 | FeatureOp::AddCone { .. }
                 | FeatureOp::AddSpurGear { .. }
+                | FeatureOp::AddInternalGear { .. }
+                | FeatureOp::AddSpline { .. }
                 | FeatureOp::AddRevolve { .. }
                 | FeatureOp::AddWheelRim { .. }
                 | FeatureOp::AddHelix { .. }
@@ -1591,6 +1675,8 @@ fn apply_rule_r3_demorgan_csg_batch(
                                 | FeatureOp::AddSphere { .. }
                                 | FeatureOp::AddCone { .. }
                                 | FeatureOp::AddSpurGear { .. }
+                | FeatureOp::AddInternalGear { .. }
+                | FeatureOp::AddSpline { .. }
                                 | FeatureOp::AddRevolve { .. }
                                 | FeatureOp::AddWheelRim { .. }
                                 | FeatureOp::AddHelix { .. }
@@ -1763,6 +1849,8 @@ fn apply_rule_r4_coaxial_revolve_reduction(
                 | FeatureOp::AddSphere { .. }
                 | FeatureOp::AddCone { .. }
                 | FeatureOp::AddSpurGear { .. }
+                | FeatureOp::AddInternalGear { .. }
+                | FeatureOp::AddSpline { .. }
                 | FeatureOp::AddRevolve { .. }
                 | FeatureOp::AddWheelRim { .. }
                 | FeatureOp::AddHelix { .. }
@@ -1955,6 +2043,8 @@ fn check_rule_r5_prism_thread_fusion(
                 | FeatureOp::AddSphere { .. }
                 | FeatureOp::AddCone { .. }
                 | FeatureOp::AddSpurGear { .. }
+                | FeatureOp::AddInternalGear { .. }
+                | FeatureOp::AddSpline { .. }
                 | FeatureOp::AddRevolve { .. }
                 | FeatureOp::AddWheelRim { .. }
                 | FeatureOp::AddHelix { .. }

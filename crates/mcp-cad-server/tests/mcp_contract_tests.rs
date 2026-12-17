@@ -15655,7 +15655,7 @@ async fn test_opt01_skill_and_docs_match_tools_list() {
     let prim_enum = add_prim["inputSchema"]["properties"]["primitive_type"]["enum"]
         .as_array()
         .expect("primitive_type must be an enum array");
-    assert_eq!(prim_enum.len(), 14, "Expected 14 primitives in schema");
+    assert_eq!(prim_enum.len(), 17, "Expected 17 primitives in schema");
     for prim in prim_enum {
         let p = prim.as_str().unwrap();
         assert!(

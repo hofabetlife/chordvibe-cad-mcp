@@ -507,6 +507,11 @@ fn build_all_tools() -> Vec<ToolDefinition> {
                     "color": {
                         "type": ["string", "array", "null"],
                         "description": "Optional visual display color override for rendering and 3MF/GLB exports (#RRGGBB, #RRGGBBAA, #RGB, named color like 'red'/'blue'/'gold', or normalized [r, g, b] / [r, g, b, a] in [0, 1]; omit or null to use the material default color)"
+                    },
+                    "collider_type": {
+                        "type": ["string", "null"],
+                        "enum": ["auto", "convex_hull", "trimesh", "compound", "cube", "sphere", "cylinder", null],
+                        "description": "Optional physics collider strategy ('auto' [default]: automatically selects exact dual-BVH TriMesh for concave/hollow dynamic parts like ring gears and stepped carriers, and ConvexHull for convex parts; or explicit 'trimesh', 'convex_hull', 'compound', 'cube', 'sphere', 'cylinder')"
                     }
                 },
                 "required": ["name", "material"]
@@ -545,7 +550,7 @@ fn build_all_tools() -> Vec<ToolDefinition> {
         // 4. add_feature_primitive
         ToolDefinition {
             name: "add_feature_primitive".to_string(),
-            description: "Appends a 3D solid primitive (box, cylinder, sphere, cone, polygon_prism, spur_gear, revolve, wheel_rim, helix / coil_spring, sculpt_clay_sphere, sculpt_bust_blank, or curve_tube / hair_strand) into the parametric history DAG of a part. Coordinate conventions: all primitives are centered along Z in [-height/2, +height/2] with origin [0,0,0] (box: X in [-width/2, +width/2], Y in [-height/2, +height/2], Z in [-depth/2, +depth/2]; cone: base radius_bottom at Z=-height/2, apex radius_top at Z=+height/2; helix: circular wire swept along Z in [-height/2, +height/2] with named faces cap_bottom, cap_top, side). FeatureTree DAG semantics: subsequent add_feature_primitive calls on the same part_id AUTOMATICALLY perform csg_union with the existing solid body by default (operation='add'), or boolean subtraction ('cut') / intersection ('intersect') for all primitives; curve_tube also supports cap_style ('hemisphere' or 'flat'). Units: all linear dimensions, radii, module, pitch, and positions [x, y, z] are in active length_unit ('mm' by default, or 'm'); angles are in degrees (deg). Example: {\"part_id\": \"spring_1\", \"primitive_type\": \"helix\", \"params\": {\"helix_radius\": 17.5, \"wire_radius\": 2.5, \"pitch\": 12.0, \"turns\": 5}}. Common errors: PART_NOT_FOUND, INVALID_ARGUMENT (non-positive dimensions, wire_radius >= helix_radius, pitch <= 2*wire_radius, or invalid primitive_type), CAD_EVALUATION_ERROR. Next step: call 'cut_hole' to add bores, 'validate_mesh' to verify topology, or 'query_part_geometry' to inspect named faces.".to_string(),
+            description: "Appends a 3D solid primitive (box, cylinder, sphere, cone, polygon_prism, spur_gear, internal_gear / ring_gear, spline, revolve, wheel_rim, helix / coil_spring, sculpt_clay_sphere, sculpt_bust_blank, or curve_tube / hair_strand) into the parametric history DAG of a part. Coordinate conventions: all primitives are centered along Z in [-height/2, +height/2] with origin [0,0,0] (box: X in [-width/2, +width/2], Y in [-height/2, +height/2], Z in [-depth/2, +depth/2]; cone: base radius_bottom at Z=-height/2, apex radius_top at Z=+height/2; internal_gear/ring_gear: ISO 53 internal involute ring gear with tooth space 0 centered on +X for automatic zero-phase meshing with external spur_gear; spline: DIN 5480 involute or DIN 5462 straight external shaft or internal coupling sleeve via is_internal=true; helix: circular wire swept along Z in [-height/2, +height/2]). FeatureTree DAG semantics: subsequent add_feature_primitive calls on the same part_id AUTOMATICALLY perform csg_union with the existing solid body by default (operation='add'), or boolean subtraction ('cut') / intersection ('intersect') for all primitives; curve_tube also supports cap_style ('hemisphere' or 'flat'). Units: all linear dimensions, radii, module, pitch, backlash/clearance, and positions [x, y, z] are in active length_unit ('mm' by default, or 'm'); angles are in degrees (deg). Example: {\"part_id\": \"ring_1\", \"primitive_type\": \"internal_gear\", \"params\": {\"module\": 2.0, \"teeth\": 48, \"face_width\": 16.0, \"outer_diameter\": 114.0, \"backlash\": 0.1}}. Common errors: PART_NOT_FOUND, INVALID_ARGUMENT, CAD_EVALUATION_ERROR. Next step: call 'cut_hole' to add bores, 'validate_mesh' to verify topology, or 'query_part_geometry' to inspect named faces.".to_string(),
             input_schema: json!({
                 "type": "object",
                 "properties": {
@@ -555,8 +560,8 @@ fn build_all_tools() -> Vec<ToolDefinition> {
                     },
                     "primitive_type": {
                         "type": "string",
-                        "enum": ["box", "cylinder", "sphere", "cone", "polygon_prism", "spur_gear", "revolve", "wheel_rim", "helix", "coil_spring", "sculpt_clay_sphere", "sculpt_bust_blank", "curve_tube", "hair_strand"],
-                        "description": "Type of 3D primitive ('coil_spring' is an ergonomic alias for 'helix'; 'sculpt_clay_sphere' and 'sculpt_bust_blank' generate watertight organic sculpting clay blanks; 'curve_tube'/'hair_strand' sweeps a watertight spline tube)"
+                        "enum": ["box", "cylinder", "sphere", "cone", "polygon_prism", "spur_gear", "internal_gear", "ring_gear", "spline", "revolve", "wheel_rim", "helix", "coil_spring", "sculpt_clay_sphere", "sculpt_bust_blank", "curve_tube", "hair_strand"],
+                        "description": "Type of 3D primitive ('internal_gear'/'ring_gear' for ISO 53 internal gears; 'spline' for DIN 5480 involute or DIN 5462 straight external/internal splines; 'coil_spring' is an ergonomic alias for 'helix')"
                     },
                     "length_unit": {
                         "type": "string",
@@ -565,7 +570,7 @@ fn build_all_tools() -> Vec<ToolDefinition> {
                     },
                     "params": {
                         "type": "object",
-                        "description": "Geometric parameters in active length_unit (mm by default, or m) and degrees (deg) (box: width, height, depth; cylinder: radius, height; sphere: radius; cone: radius_bottom, radius_top, height; polygon_prism: height, sides, width_across_flats, radius/outer_radius, chamfer/chamfer_radius; spur_gear: module, teeth, face_width, pressure_angle_deg, bore_radius, bore_diameter, keyway_width, keyway_depth, hub_diameter, hub_length; revolve: profile [[r,z],...], optional inner_radius for 2-point profile, angle_deg; wheel_rim: rim_diameter, rim_width, flange_diameter, hub_diameter, hub_bore_diameter, pcd_diameter, bolt_holes_count, bolt_hole_diameter, spokes_count, spoke_width, spoke_thickness, offset_et; helix/coil_spring: helix_radius (or coil_radius/mean_diameter/coil_diameter), wire_radius (or wire_diameter/tube_radius), plus any two of pitch, height/free_length, turns/active_coils, optional starts, is_right_hand; optional position [x,y,z], rotation_deg [rx,ry,rz])",
+                        "description": "Geometric parameters in active length_unit (mm by default, or m) and degrees (deg) (box: width, height, depth; cylinder: radius, height; sphere: radius; cone: radius_bottom, radius_top, height; polygon_prism: height, sides, width_across_flats, radius/outer_radius, chamfer/chamfer_radius; spur_gear: module, teeth, face_width, pressure_angle_deg, is_internal, bore_radius/bore_diameter, keyway_width, keyway_depth, hub_diameter, hub_length; internal_gear/ring_gear: module, teeth, face_width, pressure_angle_deg, outer_radius/outer_diameter/rim_thickness, backlash/clearance, profile_shift, phase_angle_deg; spline: teeth/splines, length/face_width, is_internal, profile ('involute'|'straight'), module or major_radius/major_diameter + minor_radius/minor_diameter, pressure_angle_deg (default 30), tooth_width, outer_radius/outer_diameter, bore_radius/bore_diameter, clearance/backlash, phase_angle_deg; revolve: profile [[r,z],...], optional inner_radius, angle_deg; wheel_rim: rim_diameter, rim_width, ...; helix/coil_spring: helix_radius, wire_radius, pitch/height/turns; optional position [x,y,z], rotation_deg [rx,ry,rz])",
                         "properties": {
                             "width": { "type": "number", "description": "Box width in active length_unit (mm by default, or m)" },
                             "height": { "type": "number", "description": "Height in active length_unit (mm by default, or m) (box, cylinder, cone, polygon_prism, helix)" },
@@ -783,7 +788,7 @@ fn build_all_tools() -> Vec<ToolDefinition> {
         // 8. cut_helical_groove
         ToolDefinition {
             name: "cut_helical_groove".to_string(),
-            description: "Cuts one or more helical grooves (drill flutes, ISO metric thread channels, or cooling spirals) into a CAD part. Units: helix_radius, groove_radius, pitch, height, and start_z are in active length_unit ('mm' by default, or 'm'); starts is a dimensionless integer. Example: {\"part_id\": \"drill_1\", \"helix_radius\": 5.0, \"groove_radius\": 2.0, \"pitch\": 30.0, \"height\": 50.0, \"start_z\": -25.0, \"starts\": 2, \"profile_type\": \"circular\"}. Common errors: PART_NOT_FOUND, INVALID_ARGUMENT (non-positive radii, pitch, or height), CSG_BOOLEAN_ERROR. Next step: always call 'validate_mesh' to confirm the resulting mesh is watertight and manifold.".to_string(),
+            description: "Cuts helical flutes OR real ISO 68-1 60° metric threads (with automatic 45° lead-in/lead-out chamfers and coplanar-safe radial runout) into a CAD part. For ISO metric threads pass 'thread_spec' (e.g. 'M16x2.0' or 'M16') or 'nominal_diameter' + optional 'pitch', 'is_internal', 'clearance', 'lead_in_chamfer', 'lead_out_chamfer'; for custom helical grooves pass 'helix_radius', 'groove_radius', 'pitch', 'height'. Units: linear dimensions in active length_unit ('mm' by default, or 'm'). Example: {\"part_id\": \"screw_1\", \"thread_spec\": \"M16x2.0\", \"height\": 40.0, \"start_z\": 10.0, \"lead_in_chamfer\": true}. Common errors: PART_NOT_FOUND, INVALID_ARGUMENT, CSG_BOOLEAN_ERROR. Next step: call 'validate_mesh' to confirm watertight single-component topology.".to_string(),
             input_schema: json!({
                 "type": "object",
                 "properties": {
@@ -796,29 +801,53 @@ fn build_all_tools() -> Vec<ToolDefinition> {
                         "enum": ["mm", "m"],
                         "description": "Optional per-call length unit override ('mm' or 'm'; defaults to session length_unit)"
                     },
+                    "thread_spec": {
+                        "type": "string",
+                        "description": "ISO metric thread designation (e.g. 'M16x2.0', 'M10x1.25', or 'M16' using ISO 261 coarse pitch). Automatically computes helix_radius, ISO 68-1 thread depth, pitch, and coplanar-safe radial runout."
+                    },
+                    "nominal_diameter": {
+                        "type": "number",
+                        "description": "ISO metric nominal major diameter D in active length_unit (alternative to 'thread_spec')"
+                    },
+                    "is_internal": {
+                        "type": "boolean",
+                        "description": "For ISO metric threads: false (default) for external shaft/bolt thread, true for internal tapped hole/nut thread"
+                    },
+                    "clearance": {
+                        "type": "number",
+                        "description": "Optional radial thread clearance in active length_unit (default 0.0)"
+                    },
+                    "lead_in_chamfer": {
+                        "type": ["boolean", "number"],
+                        "description": "Optional 45-degree entry chamfer at start_z (true = 0.75*pitch, or explicit chamfer leg length in active length_unit)"
+                    },
+                    "lead_out_chamfer": {
+                        "type": ["boolean", "number"],
+                        "description": "Optional 45-degree exit chamfer at start_z+height (true = 0.75*pitch, or explicit chamfer leg length in active length_unit)"
+                    },
                     "helix_radius": {
                         "type": "number",
-                        "description": "Radius of the helix center-line path in active length_unit (mm by default, or m)"
+                        "description": "Radius of the helix center-line path in active length_unit (required for non-metric custom grooves)"
                     },
                     "groove_radius": {
                         "type": "number",
-                        "description": "Radius of the cutter bead (groove cross-section radius) in active length_unit (mm by default, or m)"
+                        "description": "Radius of the cutter bead in active length_unit (required for non-metric custom grooves)"
                     },
                     "pitch": {
                         "type": "number",
-                        "description": "Axial pitch (distance along Z per 360-degree revolution) in active length_unit (mm by default, or m)"
+                        "description": "Axial pitch (distance along Z per 360-degree revolution) in active length_unit"
                     },
                     "height": {
                         "type": "number",
-                        "description": "Total axial length/height of the groove sweep in active length_unit (mm by default, or m)"
+                        "description": "Total axial length/height of the thread or groove sweep in active length_unit (alias: 'length')"
                     },
                     "start_z": {
                         "type": "number",
-                        "description": "Optional Z coordinate where the helix starts in active length_unit (mm by default, or m). If omitted, defaults to the bottom of the part (bounding_box.min[2], or -height/2 if empty)."
+                        "description": "Optional Z coordinate where the helix starts in active length_unit. If omitted, defaults to bottom of part."
                     },
                     "starts": {
                         "type": "integer",
-                        "description": "Number of interleaved helical flutes (dimensionless integer, e.g. 2 for standard twist drill, 1 for single-start metric_60 thread)"
+                        "description": "Number of interleaved helical flutes (e.g. 2 for twist drill, 1 for metric_60 thread)"
                     },
                     "is_right_hand": {
                         "type": "boolean",
@@ -827,10 +856,10 @@ fn build_all_tools() -> Vec<ToolDefinition> {
                     "profile_type": {
                         "type": "string",
                         "enum": ["circular", "metric_60"],
-                        "description": "Cross-sectional cutter profile: 'circular' (default bead) or 'metric_60' (60-degree triangular metric thread profile per ISO 68-1)"
+                        "description": "Cross-sectional cutter profile: 'circular' or 'metric_60' (ISO 68-1 60-degree metric thread)"
                     }
                 },
-                "required": ["part_id", "helix_radius", "groove_radius", "pitch", "height"]
+                "required": ["part_id", "height"]
             }),
         },
         // 9. boolean_difference
@@ -1029,6 +1058,24 @@ fn build_all_tools() -> Vec<ToolDefinition> {
                         "minItems": 3,
                         "maxItems": 3,
                         "description": "Gravity acceleration vector [gx, gy, gz] in m/s^2 (Z-up default: [0.0, 0.0, -9.81])"
+                    },
+                    "contacts_enabled": {
+                        "type": "boolean",
+                        "description": "Enable/disable rigid-body contact detection during this simulation run (default: true)"
+                    },
+                    "contact_ignore_pairs": {
+                        "type": "array",
+                        "items": {
+                            "type": "array",
+                            "items": { "type": "string" },
+                            "minItems": 2,
+                            "maxItems": 2
+                        },
+                        "description": "Optional list of [part_a, part_b] pairs whose rigid-body contact checks are disabled"
+                    },
+                    "collider_mode": {
+                        "type": "string",
+                        "description": "Global collider mode override ('auto'|'trimesh'|'convex_hull'|'compound'|'cube'|'sphere'|'cylinder')"
                     }
                 },
                 "required": ["duration_seconds"]
@@ -1286,21 +1333,30 @@ fn build_all_tools() -> Vec<ToolDefinition> {
         // 16. export_stl
         ToolDefinition {
             name: "export_stl".to_string(),
-            description: "Exports a CAD part's surface mesh to an STL file (ASCII or compact Binary) with adaptive tessellation. Units: chord_tolerance and max_edge_length inputs are in active length_unit ('mm' by default, or 'm'), angular_tolerance_deg is in degrees (deg); STL vertex coordinates written to disk are in internal SI meters (m, stl_vertex_unit='m'). Example: {\"part_id\": \"bracket_1\", \"filepath\": \"./output/bracket.stl\", \"binary\": true, \"quality\": \"fine\"}. Common errors: PART_NOT_FOUND, EMPTY_GEOMETRY, INVALID_ARGUMENT (empty/non-string part_id or filepath/file_path, path outside workspace sandbox, non-boolean binary, unknown quality preset, non-positive tolerances), IO_ERROR. Next step: call 'save_project' to persist the parametric DAG alongside the STL.".to_string(),
+            description: "Exports one CAD part (via 'part_id' + 'filepath') OR multiple parts in parallel (via 'output_dir' + optional 'part_ids') to STL file(s) (ASCII or compact Binary) with adaptive tessellation. Use quality='current' to export already-evaluated meshes immediately without re-running DAG tessellation. Units: chord_tolerance and max_edge_length in active length_unit; stl_unit defaults to 'mm' (or 'm'). Example: {\"output_dir\": \"./output/stl\", \"part_ids\": [\"ring_1\", \"sun_1\"], \"quality\": \"fine\"} or {\"part_id\": \"bracket_1\", \"filepath\": \"./output/bracket.stl\", \"binary\": true, \"quality\": \"fine\"}. Common errors: PART_NOT_FOUND, EMPTY_GEOMETRY, INVALID_ARGUMENT, IO_ERROR. Next step: call 'save_project' to persist the parametric DAG alongside the STL.".to_string(),
             input_schema: json!({
                 "type": "object",
                 "properties": {
                     "part_id": {
                         "type": "string",
-                        "description": "Target non-empty part ID"
+                        "description": "Target non-empty part ID (for single-file export)"
+                    },
+                    "part_ids": {
+                        "type": "array",
+                        "items": { "type": "string" },
+                        "description": "Optional list of part IDs for parallel batch export into 'output_dir' (omit to export all non-empty parts in scene)"
                     },
                     "filepath": {
                         "type": "string",
-                        "description": "Non-empty destination file path within the workspace sandbox (or alias 'file_path', e.g. ./output/bracket.stl)"
+                        "description": "Non-empty destination file path within the workspace sandbox (for single-file export; alias 'file_path')"
                     },
                     "file_path": {
                         "type": "string",
                         "description": "Non-empty destination file path within the workspace sandbox (alias for 'filepath')"
+                    },
+                    "output_dir": {
+                        "type": "string",
+                        "description": "Destination directory within the workspace sandbox for parallel batch multi-part STL export (writes <part_id>.stl per part)"
                     },
                     "binary": {
                         "type": "boolean",
@@ -1308,8 +1364,8 @@ fn build_all_tools() -> Vec<ToolDefinition> {
                     },
                     "quality": {
                         "type": "string",
-                        "enum": ["coarse", "medium", "fine"],
-                        "description": "Tessellation quality preset ('coarse', 'medium', 'fine', default: 'fine')"
+                        "enum": ["current", "coarse", "medium", "fine"],
+                        "description": "Tessellation quality preset ('current' exports existing mesh without re-tessellation, 'coarse', 'medium', 'fine', default: 'fine')"
                     },
                     "length_unit": {
                         "type": "string",
@@ -1333,8 +1389,7 @@ fn build_all_tools() -> Vec<ToolDefinition> {
                         "enum": ["mm", "m"],
                         "description": "Vertex coordinate unit written into the STL file ('mm' default, or 'm')"
                     }
-                },
-                "required": ["part_id", "filepath"]
+                }
             }),
         },
         // 17. get_simulation_metrics_json
@@ -2941,6 +2996,10 @@ fn build_all_tools() -> Vec<ToolDefinition> {
                     "color": {
                         "type": ["string", "array", "null"],
                         "description": "Optional visual color override (#RRGGBB, #RRGGBBAA, #RGB, named color like 'red'/'blue'/'gold', or [r,g,b]/[r,g,b,a] in [0,1]); pass null, '', 'default', or 'reset' to clear back to the material default color"
+                    },
+                    "collider_type": {
+                        "type": ["string", "null"],
+                        "description": "Physics collider override ('auto'|'trimesh'|'convex_hull'|'compound'|'cube'|'sphere'|'cylinder'|null)"
                     }
                 },
                 "required": ["part_id"]

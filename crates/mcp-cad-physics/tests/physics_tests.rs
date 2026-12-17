@@ -4511,6 +4511,259 @@ fn test_p5_t8_gear_pair_dynamic_collision_three_regimes_and_fragment_conservatio
     );
 }
 
+#[test]
+fn test_feedback_concave_hollow_ring_and_stepped_carrier_auto_trimesh_no_explosion() {
+    let steel = MaterialRegistry::new()
+        .get("steel_structural_aisi1020")
+        .unwrap()
+        .clone();
+
+    // 1. Hollow internal ring gear (Z=48, m=2mm, OD=114mm, inner tip radius ~46mm)
+    let mut ring = Part::new("ring_2_selector", "Hollow Ring Selector", steel.clone());
+    ring.dag.add_feature(
+        FeatureOp::AddInternalGear {
+            module: 0.002,
+            teeth: 48,
+            pressure_angle_deg: 20.0,
+            face_width: 0.020,
+            outer_radius: Some(0.057),
+            backlash: 0.0001,
+            profile_shift: 0.0,
+            phase_angle_deg: 0.0,
+            position: None,
+            rotation_deg: None,
+        },
+        None,
+    );
+    ring.rebuild().unwrap();
+
+    // 2. Coaxial stepped carrier sitting inside the ring's hollow bore (R=40mm flange + R=12mm sun shaft)
+    //    Its convex hull overlaps the ring's convex hull 100%, yet the 3D parts have >5mm radial clearance!
+    let mut carrier = Part::new("carrier_1_sun_2", "Stepped Carrier", steel);
+    carrier.dag.add_feature(
+        FeatureOp::AddCylinder {
+            radius: 0.040,
+            height: 0.014,
+            segments: 32,
+            position: Some([0.0, 0.0, 0.0]),
+            rotation_deg: None,
+        },
+        None,
+    );
+    carrier.dag.add_feature(
+        FeatureOp::AddCylinder {
+            radius: 0.012,
+            height: 0.060,
+            segments: 24,
+            position: Some([0.0, 0.0, 0.018]),
+            rotation_deg: None,
+        },
+        None,
+    );
+    carrier.rebuild().unwrap();
+
+    let mut world = PhysicsWorld::with_gravity([0.0, 0.0, 0.0]);
+    world.add_part(&ring, true).unwrap();
+    world.add_part(&carrier, true).unwrap();
+
+    // Both concave dynamic parts must automatically receive exact TriMesh colliders (not ConvexHull!)
+    assert_eq!(world.part_collider_type("ring_2_selector"), Some(ColliderType::TriMesh));
+    assert_eq!(world.part_collider_type("carrier_1_sun_2"), Some(ColliderType::TriMesh));
+
+    // Static interference check must PASS with positive clearance (~6 mm)
+    let inter = world.check_interference(None, false, None).unwrap();
+    assert_eq!(inter.status, "PASS");
+    assert!(inter.min_clearance.unwrap_or(0.0) > 0.004);
+
+    // Connect each independently to ground (NO joint between ring and carrier!)
+    world
+        .add_joint(
+            "j_ring",
+            "ground",
+            "ring_2_selector",
+            CadJointType::Revolute {
+                anchor_a: [0.0, 0.0, 0.0],
+                anchor_b: [0.0, 0.0, 0.0],
+                axis: [0.0, 0.0, 1.0],
+                limits: None,
+            },
+            Some(MotorConfig::new(5.0, 50.0)),
+        )
+        .unwrap();
+    world
+        .add_joint(
+            "j_carrier",
+            "ground",
+            "carrier_1_sun_2",
+            CadJointType::Revolute {
+                anchor_a: [0.0, 0.0, 0.0],
+                anchor_b: [0.0, 0.0, 0.0],
+                axis: [0.0, 0.0, 1.0],
+                limits: None,
+            },
+            Some(MotorConfig::new(-10.0, 50.0)),
+        )
+        .unwrap();
+
+    let summary = world.simulate(0.4, 1.0 / 60.0);
+    assert!(summary.success, "Simulation must stay finite without velocity explosion");
+    assert!(
+        summary.collisions.is_empty(),
+        "Hollow ring and coaxial stepped carrier with >4mm clearance must have ZERO false collisions, got {:?}",
+        summary.collisions
+    );
+
+    let w_ring = world.part_angular_velocity("ring_2_selector").unwrap();
+    let w_carrier = world.part_angular_velocity("carrier_1_sun_2").unwrap();
+    assert!(
+        (w_ring[2] - 5.0).abs() < 0.25,
+        "Ring should spin smoothly at +5 rad/s, got {:?}",
+        w_ring
+    );
+    assert!(
+        (w_carrier[2] + 10.0).abs() < 0.25,
+        "Carrier should spin smoothly at -10 rad/s, got {:?}",
+        w_carrier
+    );
+}
+
+#[test]
+fn test_feedback_hollow_dynamic_trimesh_lands_cleanly_on_static_floor() {
+    let steel = MaterialRegistry::new()
+        .get("steel_structural_aisi1020")
+        .unwrap()
+        .clone();
+
+    let floor = create_test_box("static_floor", "Floor", 0.5, 0.5, 0.04); // top at z = +0.02
+
+    let mut ring = Part::new("drop_ring", "Falling Hollow Ring", steel);
+    ring.dag.add_feature(
+        FeatureOp::AddCylinder {
+            radius: 0.05,
+            height: 0.02,
+            segments: 24,
+            position: None,
+            rotation_deg: None,
+        },
+        None,
+    );
+    ring.dag.add_feature(
+        FeatureOp::CutHole {
+            center: [0.0, 0.0, 0.0],
+            normal: [0.0, 0.0, 1.0],
+            radius: 0.032,
+            depth: 0.04,
+            keyway_width: None,
+            keyway_depth: None,
+        },
+        None,
+    );
+    ring.rebuild().unwrap();
+
+    let mut world = PhysicsWorld::with_gravity([0.0, 0.0, -9.81]);
+    world.add_part(&floor, false).unwrap();
+    // Place ring with bottom at z = 0.05 (0.03 m above floor top z = 0.02)
+    world
+        .add_part_with_options(
+            &ring,
+            true,
+            ColliderType::TriMesh,
+            Some([0.0, 0.0, 0.06]),
+            None,
+        )
+        .unwrap();
+    world.set_part_contact_properties("static_floor", 0.5, 0.0).unwrap();
+    world.set_part_contact_properties("drop_ring", 0.5, 0.0).unwrap();
+
+    let summary = world.simulate(0.4, 0.005);
+    assert!(summary.success);
+    assert!(
+        !summary.collisions.is_empty(),
+        "Falling hollow TriMesh ring must register contact with static TriMesh floor"
+    );
+    let pos = world.part_position("drop_ring").unwrap();
+    let vel = world.part_velocity("drop_ring").unwrap();
+    // Floor top = 0.02, ring half-height = 0.01 -> resting center z ≈ 0.03
+    assert!(
+        pos[2] > 0.024 && pos[2] < 0.036,
+        "Hollow dynamic TriMesh ring must rest on floor near z=0.03 m, got z={:.4}",
+        pos[2]
+    );
+    assert!(
+        vel[2].abs() < 0.2,
+        "Settled hollow ring must not explode vertically, got vz={:.4}",
+        vel[2]
+    );
+}
+
+#[test]
+fn test_feedback_check_interference_high_poly_gears_fast_bvh_rayon() {
+    let steel = MaterialRegistry::new()
+        .get("steel_structural_aisi1020")
+        .unwrap()
+        .clone();
+
+    let mut world = PhysicsWorld::new();
+    // 10 multi-tooth gears/rings arranged coaxially with 2mm axial gaps -> 45 pairs
+    for i in 0..10 {
+        let z_off = (i as f64) * 0.014;
+        let mut p = Part::new(format!("gear_{i}"), format!("Gear {i}"), steel.clone());
+        if i % 2 == 0 {
+            p.dag.add_feature(
+                FeatureOp::AddInternalGear {
+                    module: 0.002,
+                    teeth: 48,
+                    pressure_angle_deg: 20.0,
+                    face_width: 0.012,
+                    outer_radius: Some(0.058),
+                    backlash: 0.0001,
+                    profile_shift: 0.0,
+                    phase_angle_deg: 0.0,
+                    position: Some([0.0, 0.0, z_off]),
+                    rotation_deg: None,
+                },
+                None,
+            );
+        } else {
+            p.dag.add_feature(
+                FeatureOp::AddSpurGear {
+                    module: 0.002,
+                    teeth: 32,
+                    pressure_angle_deg: 20.0,
+                    face_width: 0.012,
+                    bore_radius: Some(0.010),
+                    keyway_width: None,
+                    keyway_depth: None,
+                    hub_diameter: None,
+                    hub_length: None,
+                    position: Some([0.0, 0.0, z_off]),
+                    rotation_deg: None,
+                },
+                None,
+            );
+        }
+        p.rebuild().unwrap();
+        world.add_part(&p, true).unwrap();
+    }
+
+    let report = world.check_interference(None, false, None).unwrap();
+    assert_eq!(report.status, "PASS");
+    assert_eq!(report.candidate_pairs_count, 45);
+    // Adjacent ring (r_inner ≈ 46.3 mm) and Z=32 spur gear (r_outer = 34 mm) separated by 2 mm axially
+    // have exact 3D Euclidean clearance sqrt(12.3^2 + 2.0^2) ≈ 12.46 mm.
+    let min_c = report.min_clearance.unwrap_or(0.0);
+    assert!(
+        (min_c - 0.01245).abs() < 5e-4,
+        "Expected exact ~12.45 mm 3D clearance between ring and Z=32 gear, got {:.6} m",
+        min_c
+    );
+    assert!(
+        report.elapsed_ms < 2000.0,
+        "BVH + Rayon check_interference on 10 involute gears (45 pairs) must finish < 2000 ms, took {:.1} ms",
+        report.elapsed_ms
+    );
+}
+
 
 
 

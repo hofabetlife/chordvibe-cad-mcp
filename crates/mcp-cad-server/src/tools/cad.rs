@@ -1,10 +1,11 @@
 //! CAD part and parametric DAG modeling tools.
 
+use rayon::prelude::*;
 use serde_json::{json, Value};
 use uuid::Uuid;
 
 use mcp_cad_core::dag::{FeatureNode, FeatureOp};
-use mcp_cad_core::export_stl::{write_stl_ascii_file, write_stl_binary_file};
+use mcp_cad_core::export_stl::{write_stl_ascii_file_scaled, write_stl_binary_file_scaled};
 use mcp_cad_core::material::Material;
 use mcp_cad_core::part::Part;
 use mcp_cad_core::remesh::MeshBvh;
@@ -76,6 +77,300 @@ struct SpurGearDefaults {
     keyway_depth: Option<f64>,
     hub_diameter: Option<f64>,
     hub_length: Option<f64>,
+}
+
+type ExistingInternalGearParams = (f64, usize, f64, f64, Option<f64>, f64, f64, f64);
+
+/// Strictly parses and validates `internal_gear` / `ring_gear` parameters for `add_feature_primitive` and `modify_feature`.
+#[allow(clippy::too_many_arguments)]
+fn parse_internal_gear_feature_op(
+    params: &Value,
+    k_to_m: f64,
+    existing: Option<ExistingInternalGearParams>,
+    position: Option<[f64; 3]>,
+    rotation_deg: Option<[f64; 3]>,
+    extra_dims_m: &mut Vec<f64>,
+) -> Result<FeatureOp, ServerError> {
+    let module = parse_opt_f64_aliases_strict(params, &["module", "m"])?
+        .map(|m| m * k_to_m)
+        .or_else(|| existing.map(|e| e.0))
+        .ok_or_else(|| ServerError::InvalidArgument("Internal gear requires 'module'".to_string()))?;
+    if !module.is_finite() || module <= 1e-9 {
+        return Err(ServerError::InvalidArgument(
+            "Module 'module' must be positive and non-zero".to_string(),
+        ));
+    }
+
+    let teeth = parse_opt_u64_aliases_strict(params, &["teeth", "z"])?
+        .map(|z| {
+            usize::try_from(z).map_err(|_| {
+                ServerError::InvalidArgument("Parameter 'teeth' is out of range".to_string())
+            })
+        })
+        .transpose()?
+        .or_else(|| existing.map(|e| e.1))
+        .ok_or_else(|| ServerError::InvalidArgument("Internal gear requires 'teeth'".to_string()))?;
+    if teeth < 6 {
+        return Err(ServerError::InvalidArgument(
+            "Internal gear 'teeth' must be at least 6".to_string(),
+        ));
+    }
+
+    let pressure_angle_deg =
+        parse_opt_f64_aliases_strict(params, &["pressure_angle_deg", "pressure_angle"])?
+            .or_else(|| existing.map(|e| e.2))
+            .unwrap_or(20.0);
+    if !pressure_angle_deg.is_finite() || pressure_angle_deg <= 0.0 || pressure_angle_deg >= 90.0 {
+        return Err(ServerError::InvalidArgument(
+            "Parameter 'pressure_angle_deg' must be in range (0.0, 90.0) degrees".to_string(),
+        ));
+    }
+
+    let face_width = parse_opt_f64_aliases_strict(params, &["face_width", "width", "b"])?
+        .map(|w| w * k_to_m)
+        .or_else(|| existing.map(|e| e.3))
+        .ok_or_else(|| {
+            ServerError::InvalidArgument("Internal gear requires 'face_width'".to_string())
+        })?;
+    if !face_width.is_finite() || face_width <= 1e-9 {
+        return Err(ServerError::InvalidArgument(
+            "Face width 'face_width' must be positive and non-zero".to_string(),
+        ));
+    }
+
+    let profile_shift = parse_opt_f64_strict(params, "profile_shift")?
+        .or_else(|| existing.map(|e| e.6))
+        .unwrap_or(0.0);
+    let r_f = 0.5 * module * (teeth as f64) + (1.25 + profile_shift) * module;
+
+    let outer_radius_opt = parse_opt_nonneg_f64_strict(params, "outer_radius")?
+        .or_else(|| parse_opt_nonneg_f64_strict(params, "rim_outer_radius").ok().flatten());
+    let outer_diameter_opt = parse_opt_nonneg_f64_strict(params, "outer_diameter")?
+        .or_else(|| parse_opt_nonneg_f64_strict(params, "rim_outer_diameter").ok().flatten());
+    let rim_thickness_opt = parse_opt_nonneg_f64_strict(params, "rim_thickness")?;
+    let outer_radius = outer_radius_opt
+        .or_else(|| outer_diameter_opt.map(|d| d * 0.5))
+        .map(|r| r * k_to_m)
+        .or_else(|| rim_thickness_opt.map(|t| r_f + t * k_to_m))
+        .or_else(|| existing.and_then(|e| e.4));
+    if let Some(ro) = outer_radius {
+        if ro <= r_f + 0.1 * module {
+            return Err(ServerError::InvalidArgument(format!(
+                "Internal gear 'outer_radius' ({:.3}) must exceed internal root radius ({:.3}) + 0.1*module",
+                ro / k_to_m,
+                r_f / k_to_m
+            )));
+        }
+    }
+
+    let backlash = parse_opt_f64_aliases_strict(params, &["backlash", "clearance"])?
+        .map(|v| {
+            if v < 0.0 {
+                Err(ServerError::InvalidArgument(
+                    "Parameter 'backlash' must be >= 0".to_string(),
+                ))
+            } else {
+                Ok(v * k_to_m)
+            }
+        })
+        .transpose()?
+        .or_else(|| existing.map(|e| e.5))
+        .unwrap_or(0.0);
+
+    let phase_angle_deg = parse_opt_f64_strict(params, "phase_angle_deg")?
+        .or_else(|| existing.map(|e| e.7))
+        .unwrap_or(0.0);
+
+    extra_dims_m.extend_from_slice(&[module * (teeth as f64), face_width]);
+
+    Ok(FeatureOp::AddInternalGear {
+        module,
+        teeth,
+        pressure_angle_deg,
+        face_width,
+        outer_radius,
+        backlash,
+        profile_shift,
+        phase_angle_deg,
+        position,
+        rotation_deg,
+    })
+}
+
+/// Strictly parses and validates `spline` parameters for `add_feature_primitive` and `modify_feature`.
+#[allow(clippy::too_many_arguments, clippy::type_complexity)]
+fn parse_spline_feature_op(
+    params: &Value,
+    k_to_m: f64,
+    existing: Option<(
+        usize,
+        f64,
+        bool,
+        String,
+        Option<f64>,
+        Option<f64>,
+        Option<f64>,
+        f64,
+        Option<f64>,
+        Option<f64>,
+        Option<f64>,
+        f64,
+        f64,
+    )>,
+    position: Option<[f64; 3]>,
+    rotation_deg: Option<[f64; 3]>,
+    extra_dims_m: &mut Vec<f64>,
+) -> Result<FeatureOp, ServerError> {
+    let teeth = parse_opt_u64_aliases_strict(params, &["teeth", "splines", "z"])?
+        .map(|z| {
+            usize::try_from(z).map_err(|_| {
+                ServerError::InvalidArgument("Parameter 'teeth' is out of range".to_string())
+            })
+        })
+        .transpose()?
+        .or_else(|| existing.as_ref().map(|e| e.0))
+        .ok_or_else(|| ServerError::InvalidArgument("Spline requires 'teeth' (or 'splines')".to_string()))?;
+    if teeth < 3 {
+        return Err(ServerError::InvalidArgument(
+            "Spline 'teeth' must be at least 3".to_string(),
+        ));
+    }
+
+    let length = parse_opt_f64_aliases_strict(params, &["length", "face_width", "height", "b"])?
+        .map(|l| l * k_to_m)
+        .or_else(|| existing.as_ref().map(|e| e.1))
+        .ok_or_else(|| ServerError::InvalidArgument("Spline requires 'length' (or 'face_width')".to_string()))?;
+    if !length.is_finite() || length <= 1e-9 {
+        return Err(ServerError::InvalidArgument(
+            "Spline 'length' must be positive and non-zero".to_string(),
+        ));
+    }
+
+    let is_internal = parse_opt_bool_strict(params, "is_internal")?
+        .or_else(|| existing.as_ref().map(|e| e.2))
+        .unwrap_or(false);
+
+    let profile = match parse_opt_str_strict(params, "profile")? {
+        Some(raw) => {
+            let norm = raw.trim().to_ascii_lowercase();
+            match norm.as_str() {
+                "involute" => "involute".to_string(),
+                "straight" | "parallel" => "straight".to_string(),
+                other => {
+                    return Err(ServerError::InvalidArgument(format!(
+                        "Unknown spline 'profile' '{other}'. Supported values: 'involute', 'straight'"
+                    )));
+                }
+            }
+        }
+        None => existing
+            .as_ref()
+            .map(|e| e.3.clone())
+            .unwrap_or_else(|| "involute".to_string()),
+    };
+
+    let module = parse_opt_f64_aliases_strict(params, &["module", "m"])?
+        .map(|m| m * k_to_m)
+        .or_else(|| existing.as_ref().and_then(|e| e.4));
+    let major_radius = parse_opt_nonneg_f64_strict(params, "major_radius")?
+        .or_else(|| {
+            parse_opt_nonneg_f64_strict(params, "major_diameter")
+                .ok()
+                .flatten()
+                .map(|d| d * 0.5)
+        })
+        .map(|r| r * k_to_m)
+        .or_else(|| existing.as_ref().and_then(|e| e.5));
+    let minor_radius = parse_opt_nonneg_f64_strict(params, "minor_radius")?
+        .or_else(|| {
+            parse_opt_nonneg_f64_strict(params, "minor_diameter")
+                .ok()
+                .flatten()
+                .map(|d| d * 0.5)
+        })
+        .map(|r| r * k_to_m)
+        .or_else(|| existing.as_ref().and_then(|e| e.6));
+
+    if module.is_none() && major_radius.is_none() {
+        return Err(ServerError::InvalidArgument(
+            "Spline requires either 'module' or 'major_radius'/'major_diameter'".to_string(),
+        ));
+    }
+
+    let pressure_angle_deg =
+        parse_opt_f64_aliases_strict(params, &["pressure_angle_deg", "pressure_angle"])?
+            .or_else(|| existing.as_ref().map(|e| e.7))
+            .unwrap_or(30.0);
+    if !pressure_angle_deg.is_finite() || pressure_angle_deg <= 0.0 || pressure_angle_deg >= 60.0 {
+        return Err(ServerError::InvalidArgument(
+            "Spline 'pressure_angle_deg' must be in (0.0, 60.0) degrees".to_string(),
+        ));
+    }
+
+    let tooth_width = parse_opt_nonneg_f64_strict(params, "tooth_width")?
+        .map(|w| w * k_to_m)
+        .or_else(|| existing.as_ref().and_then(|e| e.8));
+    let outer_radius = parse_opt_nonneg_f64_strict(params, "outer_radius")?
+        .or_else(|| {
+            parse_opt_nonneg_f64_strict(params, "outer_diameter")
+                .ok()
+                .flatten()
+                .map(|d| d * 0.5)
+        })
+        .map(|r| r * k_to_m)
+        .or_else(|| existing.as_ref().and_then(|e| e.9));
+    let bore_radius = parse_opt_nonneg_f64_strict(params, "bore_radius")?
+        .or_else(|| {
+            parse_opt_nonneg_f64_strict(params, "bore_diameter")
+                .ok()
+                .flatten()
+                .map(|d| d * 0.5)
+        })
+        .map(|r| r * k_to_m)
+        .or_else(|| existing.as_ref().and_then(|e| e.10));
+
+    let clearance = parse_opt_f64_aliases_strict(params, &["clearance", "backlash"])?
+        .map(|c| {
+            if c < 0.0 {
+                Err(ServerError::InvalidArgument(
+                    "Spline 'clearance' must be >= 0".to_string(),
+                ))
+            } else {
+                Ok(c * k_to_m)
+            }
+        })
+        .transpose()?
+        .or_else(|| existing.as_ref().map(|e| e.11))
+        .unwrap_or(0.0);
+
+    let phase_angle_deg = parse_opt_f64_strict(params, "phase_angle_deg")?
+        .or_else(|| existing.as_ref().map(|e| e.12))
+        .unwrap_or(0.0);
+
+    extra_dims_m.push(length);
+    if let Some(m) = module {
+        extra_dims_m.push(m * (teeth as f64));
+    } else if let Some(maj) = major_radius {
+        extra_dims_m.push(maj * 2.0);
+    }
+
+    Ok(FeatureOp::AddSpline {
+        teeth,
+        length,
+        is_internal,
+        profile,
+        module,
+        major_radius,
+        minor_radius,
+        pressure_angle_deg,
+        tooth_width,
+        outer_radius,
+        bore_radius,
+        clearance,
+        phase_angle_deg,
+        position,
+        rotation_deg,
+    })
 }
 
 /// Strictly parses and validates `spur_gear` parameters for `add_feature_primitive` and `modify_feature`.
@@ -573,6 +868,62 @@ fn scale_feature_op_from_meters(op: &FeatureOp, k_from_m: f64) -> FeatureOp {
             position: position.map(|p| scale_vec3(p, k_from_m)),
             rotation_deg: *rotation_deg,
         },
+        FeatureOp::AddInternalGear {
+            module,
+            teeth,
+            pressure_angle_deg,
+            face_width,
+            outer_radius,
+            backlash,
+            profile_shift,
+            phase_angle_deg,
+            position,
+            rotation_deg,
+        } => FeatureOp::AddInternalGear {
+            module: module * k_from_m,
+            teeth: *teeth,
+            pressure_angle_deg: *pressure_angle_deg,
+            face_width: face_width * k_from_m,
+            outer_radius: outer_radius.map(|r| r * k_from_m),
+            backlash: backlash * k_from_m,
+            profile_shift: *profile_shift,
+            phase_angle_deg: *phase_angle_deg,
+            position: position.map(|p| scale_vec3(p, k_from_m)),
+            rotation_deg: *rotation_deg,
+        },
+        FeatureOp::AddSpline {
+            teeth,
+            length,
+            is_internal,
+            profile,
+            module,
+            major_radius,
+            minor_radius,
+            pressure_angle_deg,
+            tooth_width,
+            outer_radius,
+            bore_radius,
+            clearance,
+            phase_angle_deg,
+            position,
+            rotation_deg,
+        } => FeatureOp::AddSpline {
+            teeth: *teeth,
+            length: length * k_from_m,
+            is_internal: *is_internal,
+            profile: profile.clone(),
+            module: module.map(|m| m * k_from_m),
+            major_radius: major_radius.map(|r| r * k_from_m),
+            minor_radius: minor_radius.map(|r| r * k_from_m),
+            pressure_angle_deg: *pressure_angle_deg,
+            tooth_width: tooth_width.map(|w| w * k_from_m),
+            outer_radius: outer_radius.map(|r| r * k_from_m),
+            bore_radius: bore_radius.map(|r| r * k_from_m),
+            clearance: clearance * k_from_m,
+            phase_angle_deg: *phase_angle_deg,
+            position: position.map(|p| scale_vec3(p, k_from_m)),
+            rotation_deg: *rotation_deg,
+        },
         FeatureOp::AddSpurGear {
             module,
             teeth,
@@ -684,6 +1035,27 @@ fn scale_feature_op_from_meters(op: &FeatureOp, k_from_m: f64) -> FeatureOp {
             starts: *starts,
             is_right_hand: *is_right_hand,
             profile_type: profile_type.clone(),
+        },
+        FeatureOp::CutMetricThread {
+            nominal_diameter,
+            pitch,
+            height,
+            start_z,
+            is_internal,
+            is_right_hand,
+            clearance,
+            lead_in_chamfer,
+            lead_out_chamfer,
+        } => FeatureOp::CutMetricThread {
+            nominal_diameter: nominal_diameter * k_from_m,
+            pitch: pitch * k_from_m,
+            height: height * k_from_m,
+            start_z: start_z * k_from_m,
+            is_internal: *is_internal,
+            is_right_hand: *is_right_hand,
+            clearance: clearance * k_from_m,
+            lead_in_chamfer: lead_in_chamfer.map(|c| c * k_from_m),
+            lead_out_chamfer: lead_out_chamfer.map(|c| c * k_from_m),
         },
         FeatureOp::BooleanDifferenceMesh { tool_mesh } => FeatureOp::BooleanDifferenceMesh {
             tool_mesh: scale_mesh_from_meters(tool_mesh, k_from_m),
@@ -1247,9 +1619,15 @@ pub fn create_part(args: &Value, state: &mut EngineState) -> Result<Value, Serve
 
     let is_fixed = parse_opt_bool_strict(args, "is_fixed")?.unwrap_or(false);
     let color = parse_optional_color_arg(args)?.flatten();
+    let collider_type = match parse_opt_str_strict(args, "collider_type")? {
+        Some(raw) => mcp_cad_core::part::parse_collider_type_name(raw)
+            .map_err(|e| ServerError::InvalidArgument(e.to_string()))?,
+        None => None,
+    };
     let mut part = Part::new(&part_id, name, material);
     part.is_fixed = is_fixed;
     part.color = color.clone();
+    part.collider_type = collider_type.clone();
     let effective_color = super::export_ops::part_effective_color_hex(&part);
 
     state.parts.insert(part_id.clone(), part);
@@ -1260,6 +1638,7 @@ pub fn create_part(args: &Value, state: &mut EngineState) -> Result<Value, Serve
         "is_fixed": is_fixed,
         "color": color,
         "effective_color": effective_color,
+        "collider_type": collider_type.as_deref().unwrap_or("auto"),
         "revision": 0,
         "length_unit": unit.as_str(),
         "units": unit.units_metadata(),
@@ -1359,14 +1738,27 @@ pub fn update_part(args: &Value, state: &mut EngineState) -> Result<Value, Serve
 
     let new_is_fixed = parse_opt_bool_strict(args, "is_fixed")?;
     let new_color = parse_optional_color_arg(args)?;
+    let new_collider_type: Option<Option<String>> = match args.get("collider_type") {
+        None => None,
+        Some(Value::Null) => Some(None),
+        Some(v) => {
+            let raw = v.as_str().ok_or_else(|| {
+                ServerError::InvalidArgument("Invalid 'collider_type': must be a string".to_string())
+            })?;
+            let parsed = mcp_cad_core::part::parse_collider_type_name(raw)
+                .map_err(|e| ServerError::InvalidArgument(e.to_string()))?;
+            Some(parsed)
+        }
+    };
 
     if new_name.is_none()
         && new_material.is_none()
         && new_is_fixed.is_none()
         && new_color.is_none()
+        && new_collider_type.is_none()
     {
         return Err(ServerError::InvalidArgument(
-            "At least one of 'name', 'material', 'is_fixed', or 'color' must be provided"
+            "At least one of 'name', 'material', 'is_fixed', 'color', or 'collider_type' must be provided"
                 .to_string(),
         ));
     }
@@ -1378,6 +1770,7 @@ pub fn update_part(args: &Value, state: &mut EngineState) -> Result<Value, Serve
         updated_material_name,
         updated_is_fixed,
         updated_color,
+        updated_collider_type,
         effective_color,
         mass_kg,
         volume_m3,
@@ -1391,6 +1784,9 @@ pub fn update_part(args: &Value, state: &mut EngineState) -> Result<Value, Serve
 
         let material_changed = new_material.as_ref().is_some_and(|m| m != &part.material);
         let is_fixed_changed = new_is_fixed.is_some_and(|f| f != part.is_fixed);
+        let collider_changed = new_collider_type
+            .as_ref()
+            .is_some_and(|c| c != &part.collider_type);
 
         if let Some(name) = new_name {
             part.name = name;
@@ -1407,6 +1803,9 @@ pub fn update_part(args: &Value, state: &mut EngineState) -> Result<Value, Serve
         if let Some(col_opt) = new_color {
             part.color = col_opt;
         }
+        if let Some(ct_opt) = new_collider_type {
+            part.collider_type = ct_opt;
+        }
 
         let summary = part.summary();
         (
@@ -1414,11 +1813,13 @@ pub fn update_part(args: &Value, state: &mut EngineState) -> Result<Value, Serve
             part.material.name.clone(),
             part.is_fixed,
             part.color.clone(),
+            part.collider_type.clone(),
             super::export_ops::part_effective_color_hex(part),
             summary.mass,
             summary.volume,
             part.revision,
-            (material_changed || is_fixed_changed) && !part.mesh.vertices.is_empty(),
+            (material_changed || is_fixed_changed || collider_changed)
+                && !part.mesh.vertices.is_empty(),
         )
     };
 
@@ -1441,6 +1842,7 @@ pub fn update_part(args: &Value, state: &mut EngineState) -> Result<Value, Serve
         "is_fixed": updated_is_fixed,
         "color": updated_color,
         "effective_color": effective_color,
+        "collider_type": updated_collider_type.as_deref().unwrap_or("auto"),
         "mass_kg": mass_kg,
         "volume_m3": volume_m3,
         "revision": part_rev,
@@ -1809,7 +2211,36 @@ pub fn add_feature_primitive(args: &Value, state: &mut EngineState) -> Result<Va
                 rotation_deg,
             }
         }
-        "spur_gear" => parse_spur_gear_feature_op(
+        "spur_gear" => {
+            if parse_opt_bool_strict(params, "is_internal")?.unwrap_or(false) {
+                parse_internal_gear_feature_op(
+                    params,
+                    k_to_m,
+                    None,
+                    position,
+                    rotation_deg,
+                    &mut extra_dims_m,
+                )?
+            } else {
+                parse_spur_gear_feature_op(
+                    params,
+                    k_to_m,
+                    None,
+                    position,
+                    rotation_deg,
+                    &mut extra_dims_m,
+                )?
+            }
+        }
+        "internal_gear" | "ring_gear" => parse_internal_gear_feature_op(
+            params,
+            k_to_m,
+            None,
+            position,
+            rotation_deg,
+            &mut extra_dims_m,
+        )?,
+        "spline" => parse_spline_feature_op(
             params,
             k_to_m,
             None,
@@ -2288,7 +2719,7 @@ pub fn add_feature_primitive(args: &Value, state: &mut EngineState) -> Result<Va
         }
         other => {
             return Err(ServerError::InvalidArgument(format!(
-                "Unknown primitive_type '{}'. Supported: box, cylinder, sphere, cone, polygon_prism, spur_gear, revolve, wheel_rim, helix (alias: coil_spring), sculpt_clay_sphere, sculpt_bust_blank, curve_tube (alias: hair_strand)",
+                "Unknown primitive_type '{}'. Supported: box, cylinder, sphere, cone, polygon_prism, spur_gear, internal_gear (alias: ring_gear), spline, revolve, wheel_rim, helix (alias: coil_spring), sculpt_clay_sphere, sculpt_bust_blank, curve_tube (alias: hair_strand)",
                 other
             )));
         }
@@ -2319,7 +2750,7 @@ pub fn add_feature_primitive(args: &Value, state: &mut EngineState) -> Result<Va
         let prev_revision = part.revision;
         part.ensure_imported_mesh_in_dag();
         let feature_id = part.dag.add_feature(op, None);
-        if let Err(e) = part.rebuild() {
+        if let Err(e) = part.rebuild_appended() {
             part.dag = prev_dag;
             part.mesh = prev_mesh;
             part.cached_mesh = prev_cached_mesh;
@@ -2548,7 +2979,7 @@ pub fn cut_hole(args: &Value, state: &mut EngineState) -> Result<Value, ServerEr
             },
             None,
         );
-        if let Err(e) = part.rebuild() {
+        if let Err(e) = part.rebuild_appended() {
             part.dag = prev_dag;
             part.mesh = prev_mesh;
             part.cached_mesh = prev_cached_mesh;
@@ -2875,6 +3306,145 @@ fn build_updated_op_inner(
                 },
                 params,
                 from_primitive_boolean,
+            )?
+        }
+        FeatureOp::AddInternalGear {
+            module,
+            teeth,
+            pressure_angle_deg,
+            face_width,
+            outer_radius,
+            backlash,
+            profile_shift,
+            phase_angle_deg,
+            position,
+            rotation_deg,
+        } => {
+            reject_unknown_modify_keys(
+                params,
+                "AddInternalGear",
+                &[
+                    "module",
+                    "m",
+                    "teeth",
+                    "z",
+                    "pressure_angle_deg",
+                    "pressure_angle",
+                    "face_width",
+                    "width",
+                    "b",
+                    "outer_radius",
+                    "rim_outer_radius",
+                    "outer_diameter",
+                    "rim_outer_diameter",
+                    "rim_thickness",
+                    "backlash",
+                    "clearance",
+                    "profile_shift",
+                    "phase_angle_deg",
+                    "position",
+                    "rotation_deg",
+                    "rotation_rpy_deg",
+                    "operation",
+                ],
+            )?;
+            let pos = parse_pos(*position)?;
+            let rot = parse_rot(*rotation_deg)?;
+            let mut extra = Vec::new();
+            parse_internal_gear_feature_op(
+                params,
+                k_to_m,
+                Some((
+                    *module,
+                    *teeth,
+                    *pressure_angle_deg,
+                    *face_width,
+                    *outer_radius,
+                    *backlash,
+                    *profile_shift,
+                    *phase_angle_deg,
+                )),
+                pos,
+                rot,
+                &mut extra,
+            )?
+        }
+        FeatureOp::AddSpline {
+            teeth,
+            length,
+            is_internal,
+            profile,
+            module,
+            major_radius,
+            minor_radius,
+            pressure_angle_deg,
+            tooth_width,
+            outer_radius,
+            bore_radius,
+            clearance,
+            phase_angle_deg,
+            position,
+            rotation_deg,
+        } => {
+            reject_unknown_modify_keys(
+                params,
+                "AddSpline",
+                &[
+                    "teeth",
+                    "splines",
+                    "z",
+                    "length",
+                    "face_width",
+                    "height",
+                    "b",
+                    "is_internal",
+                    "profile",
+                    "module",
+                    "m",
+                    "major_radius",
+                    "major_diameter",
+                    "minor_radius",
+                    "minor_diameter",
+                    "pressure_angle_deg",
+                    "pressure_angle",
+                    "tooth_width",
+                    "outer_radius",
+                    "outer_diameter",
+                    "bore_radius",
+                    "bore_diameter",
+                    "clearance",
+                    "backlash",
+                    "phase_angle_deg",
+                    "position",
+                    "rotation_deg",
+                    "rotation_rpy_deg",
+                    "operation",
+                ],
+            )?;
+            let pos = parse_pos(*position)?;
+            let rot = parse_rot(*rotation_deg)?;
+            let mut extra = Vec::new();
+            parse_spline_feature_op(
+                params,
+                k_to_m,
+                Some((
+                    *teeth,
+                    *length,
+                    *is_internal,
+                    profile.clone(),
+                    *module,
+                    *major_radius,
+                    *minor_radius,
+                    *pressure_angle_deg,
+                    *tooth_width,
+                    *outer_radius,
+                    *bore_radius,
+                    *clearance,
+                    *phase_angle_deg,
+                )),
+                pos,
+                rot,
+                &mut extra,
             )?
         }
         FeatureOp::AddSpurGear {
@@ -3286,6 +3856,94 @@ fn build_updated_op_inner(
                 starts: st,
                 is_right_hand: rh,
                 profile_type: pt,
+            }
+        }
+        FeatureOp::CutMetricThread {
+            nominal_diameter,
+            pitch,
+            height,
+            start_z,
+            is_internal,
+            is_right_hand,
+            clearance,
+            lead_in_chamfer,
+            lead_out_chamfer,
+        } => {
+            reject_unknown_modify_keys(
+                params,
+                "CutMetricThread",
+                &[
+                    "thread_spec",
+                    "nominal_diameter",
+                    "pitch",
+                    "height",
+                    "length",
+                    "start_z",
+                    "is_internal",
+                    "is_right_hand",
+                    "clearance",
+                    "lead_in_chamfer",
+                    "lead_out_chamfer",
+                ],
+            )?;
+            let spec_parsed = match parse_opt_str_strict(params, "thread_spec")? {
+                Some(spec) => {
+                    let (d_mm, p_mm) = mcp_cad_core::parse_iso_metric_thread_spec(spec).ok_or_else(|| {
+                        ServerError::InvalidArgument(format!(
+                            "Invalid 'thread_spec' '{spec}'. Expected e.g. 'M16x2.0', 'M10x1.5', or 'M16'"
+                        ))
+                    })?;
+                    Some((d_mm * 0.001, p_mm * 0.001))
+                }
+                None => None,
+            };
+            let nd = parse_opt_f64_strict(params, "nominal_diameter")?
+                .map(|v| v * k_to_m)
+                .or_else(|| spec_parsed.map(|(d, _)| d))
+                .unwrap_or(*nominal_diameter);
+            let p = parse_opt_f64_strict(params, "pitch")?
+                .map(|v| v * k_to_m)
+                .or_else(|| spec_parsed.map(|(_, p)| p))
+                .unwrap_or(*pitch);
+            let h = parse_opt_f64_aliases_strict(params, &["height", "length"])?
+                .map(|v| v * k_to_m)
+                .unwrap_or(*height);
+            let sz = parse_opt_f64_strict(params, "start_z")?
+                .map(|v| v * k_to_m)
+                .unwrap_or(*start_z);
+            let internal = parse_opt_bool_strict(params, "is_internal")?.unwrap_or(*is_internal);
+            let rh = parse_opt_bool_strict(params, "is_right_hand")?.unwrap_or(*is_right_hand);
+            let clr = parse_opt_f64_strict(params, "clearance")?
+                .map(|v| v * k_to_m)
+                .unwrap_or(*clearance);
+            let parse_cham = |key: &str, cur: Option<f64>| -> Result<Option<f64>, ServerError> {
+                match params.get(key) {
+                    None => Ok(cur),
+                    Some(Value::Null) => Ok(None),
+                    Some(Value::Bool(b)) => Ok(if *b { Some(0.75 * p) } else { None }),
+                    Some(v) => {
+                        let raw = v.as_f64().filter(|x| x.is_finite() && *x >= 0.0).ok_or_else(|| {
+                            ServerError::InvalidArgument(format!(
+                                "Invalid '{key}': must be a boolean or non-negative number"
+                            ))
+                        })?;
+                        Ok(if raw > 0.0 { Some(raw * k_to_m) } else { None })
+                    }
+                }
+            };
+            let c_in = parse_cham("lead_in_chamfer", *lead_in_chamfer)?;
+            let c_out = parse_cham("lead_out_chamfer", *lead_out_chamfer)?;
+            extra_dims_m.extend_from_slice(&[nd, p, h]);
+            FeatureOp::CutMetricThread {
+                nominal_diameter: nd,
+                pitch: p,
+                height: h,
+                start_z: sz,
+                is_internal: internal,
+                is_right_hand: rh,
+                clearance: clr,
+                lead_in_chamfer: c_in,
+                lead_out_chamfer: c_out,
             }
         }
         FeatureOp::BooleanDifferenceMesh { .. }
@@ -4729,7 +5387,8 @@ pub fn get_feature_tree(args: &Value, state: &EngineState) -> Result<Value, Serv
     }))
 }
 
-/// 8. `cut_helical_groove`: Cuts one or more helical grooves (flutes/threads) into the solid.
+/// 8. `cut_helical_groove`: Cuts helical flutes OR real ISO 68-1 metric threads (`thread_spec` / `nominal_diameter`
+///    with optional 45° `lead_in_chamfer` / `lead_out_chamfer` and coplanar-safe radial runout) into a solid.
 pub fn cut_helical_groove(args: &Value, state: &mut EngineState) -> Result<Value, ServerError> {
     let part_id = args
         .get("part_id")
@@ -4741,11 +5400,234 @@ pub fn cut_helical_groove(args: &Value, state: &mut EngineState) -> Result<Value
     let k_to_m = unit.to_meters_factor();
     let k_from_m = unit.from_meters_factor();
 
+    let height_raw = params
+        .get("height")
+        .or_else(|| args.get("height"))
+        .or_else(|| params.get("length"))
+        .or_else(|| args.get("length"))
+        .and_then(|v| v.as_f64())
+        .ok_or_else(|| ServerError::InvalidArgument("Missing required argument 'height'".to_string()))?;
+    if !height_raw.is_finite() || height_raw <= 0.0 {
+        return Err(ServerError::InvalidArgument(
+            "Argument 'height' must be > 0".to_string(),
+        ));
+    }
+    let height = height_raw * k_to_m;
+
+    let explicit_start_z = params
+        .get("start_z")
+        .or_else(|| args.get("start_z"))
+        .and_then(|v| v.as_f64())
+        .map(|z| z * k_to_m);
+    if let Some(sz) = explicit_start_z {
+        if !sz.is_finite() {
+            return Err(ServerError::InvalidArgument(
+                "Argument 'start_z' must be a finite number".to_string(),
+            ));
+        }
+    }
+
+    let is_right_hand = params
+        .get("is_right_hand")
+        .or_else(|| args.get("is_right_hand"))
+        .and_then(|v| v.as_bool())
+        .unwrap_or(true);
+
+    // Check if native ISO metric thread mode is requested (`thread_spec` or `nominal_diameter`)
+    let thread_spec_opt = params
+        .get("thread_spec")
+        .or_else(|| args.get("thread_spec"))
+        .filter(|v| !v.is_null());
+    let nominal_dia_opt = params
+        .get("nominal_diameter")
+        .or_else(|| args.get("nominal_diameter"))
+        .filter(|v| !v.is_null());
+
+    if thread_spec_opt.is_some() || nominal_dia_opt.is_some() {
+        let spec_parsed = match thread_spec_opt {
+            Some(v) => {
+                let s = v.as_str().ok_or_else(|| {
+                    ServerError::InvalidArgument("Argument 'thread_spec' must be a string (e.g. 'M16x2.0')".to_string())
+                })?;
+                let (d_mm, p_mm) = mcp_cad_core::parse_iso_metric_thread_spec(s).ok_or_else(|| {
+                    ServerError::InvalidArgument(format!(
+                        "Invalid 'thread_spec' '{s}'. Expected ISO metric format like 'M16x2.0', 'M10x1.5', or 'M16'."
+                    ))
+                })?;
+                Some((d_mm * 0.001, p_mm * 0.001))
+            }
+            None => None,
+        };
+
+        let nominal_diameter = match nominal_dia_opt {
+            Some(v) => {
+                let raw = v.as_f64().filter(|x| x.is_finite() && *x > 0.0).ok_or_else(|| {
+                    ServerError::InvalidArgument("Argument 'nominal_diameter' must be > 0".to_string())
+                })?;
+                raw * k_to_m
+            }
+            None => spec_parsed.unwrap().0,
+        };
+
+        let pitch = match params
+            .get("pitch")
+            .or_else(|| args.get("pitch"))
+            .filter(|v| !v.is_null())
+        {
+            Some(v) => {
+                let raw = v.as_f64().filter(|x| x.is_finite() && *x > 0.0).ok_or_else(|| {
+                    ServerError::InvalidArgument("Argument 'pitch' must be > 0".to_string())
+                })?;
+                raw * k_to_m
+            }
+            None => match spec_parsed {
+                Some((_, p)) => p,
+                None => mcp_cad_core::iso_metric_coarse_pitch_mm(nominal_diameter * 1000.0)
+                    .map(|p_mm| p_mm * 0.001)
+                    .ok_or_else(|| {
+                        ServerError::InvalidArgument(
+                            "Missing 'pitch' for non-standard 'nominal_diameter'".to_string(),
+                        )
+                    })?,
+            },
+        };
+
+        let is_internal = params
+            .get("is_internal")
+            .or_else(|| args.get("is_internal"))
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false);
+
+        let clearance = match params
+            .get("clearance")
+            .or_else(|| args.get("clearance"))
+            .filter(|v| !v.is_null())
+        {
+            Some(v) => {
+                let raw = v.as_f64().filter(|x| x.is_finite() && *x >= 0.0).ok_or_else(|| {
+                    ServerError::InvalidArgument("Argument 'clearance' must be >= 0".to_string())
+                })?;
+                raw * k_to_m
+            }
+            None => 0.0,
+        };
+
+        let parse_chamfer_opt = |key: &str, default_on: bool| -> Result<Option<f64>, ServerError> {
+            match params.get(key).or_else(|| args.get(key)) {
+                None => Ok(if default_on { Some(0.75 * pitch) } else { None }),
+                Some(Value::Null) => Ok(None),
+                Some(Value::Bool(b)) => Ok(if *b { Some(0.75 * pitch) } else { None }),
+                Some(v) => {
+                    let raw = v.as_f64().filter(|x| x.is_finite() && *x >= 0.0).ok_or_else(|| {
+                        ServerError::InvalidArgument(format!(
+                            "Argument '{key}' must be a boolean or non-negative number"
+                        ))
+                    })?;
+                    Ok(if raw > 0.0 { Some(raw * k_to_m) } else { None })
+                }
+            }
+        };
+        let lead_in_chamfer = parse_chamfer_opt("lead_in_chamfer", false)?;
+        let lead_out_chamfer = parse_chamfer_opt("lead_out_chamfer", false)?;
+
+        let (feature_id, aabb, volume_m3, mesh_clone, part_rev, start_z) = {
+            let part = state
+                .parts
+                .get_mut(part_id)
+                .ok_or_else(|| ServerError::PartNotFound(part_id.to_string()))?;
+
+            let start_z = explicit_start_z.unwrap_or_else(|| {
+                if !part.mesh().vertices.is_empty() {
+                    mcp_cad_core::csg::default_helical_start_z(part.mesh())
+                } else {
+                    -height * 0.5
+                }
+            });
+
+            let prev_dag = part.dag.clone();
+            let prev_mesh = part.mesh.clone();
+            let prev_cached_mesh = part.cached_mesh.clone();
+            let prev_cached_settings = part.cached_settings.clone();
+            let prev_revision = part.revision;
+            part.ensure_imported_mesh_in_dag();
+            let feature_id = part.dag.add_feature(
+                FeatureOp::CutMetricThread {
+                    nominal_diameter,
+                    pitch,
+                    height,
+                    start_z,
+                    is_internal,
+                    is_right_hand,
+                    clearance,
+                    lead_in_chamfer,
+                    lead_out_chamfer,
+                },
+                None,
+            );
+            if let Err(e) = part.rebuild_appended() {
+                part.dag = prev_dag;
+                part.mesh = prev_mesh;
+                part.cached_mesh = prev_cached_mesh;
+                part.cached_settings = prev_cached_settings;
+                part.revision = prev_revision;
+                return Err(ServerError::Cad(e));
+            }
+            (
+                feature_id,
+                part.bounding_box(),
+                part.volume(),
+                part.mesh.clone(),
+                part.revision,
+                start_z,
+            )
+        };
+
+        let warnings = if let Some(part) = state.parts.get(part_id) {
+            state.check_scale_sanity(part, &[nominal_diameter, pitch, height], None, unit)
+        } else {
+            Vec::new()
+        };
+
+        state.send_gui_mesh(&mesh_clone);
+        if state.physics_world.has_part(part_id) {
+            if let Some(part) = state.parts.get(part_id) {
+                if !part.mesh().vertices.is_empty() {
+                    let _ = state.physics_world.update_part_collider(part);
+                }
+            }
+        }
+
+        let mut resp = json!({
+            "part_id": part_id,
+            "feature_id": feature_id.to_string(),
+            "revision": part_rev,
+            "status": "metric_thread_cut",
+            "nominal_diameter": nominal_diameter * k_from_m,
+            "pitch": pitch * k_from_m,
+            "is_internal": is_internal,
+            "start_z": start_z * k_from_m,
+            "lead_in_chamfer": lead_in_chamfer.map(|c| c * k_from_m),
+            "lead_out_chamfer": lead_out_chamfer.map(|c| c * k_from_m),
+            "bounding_box": {
+                "min": scale_vec3(aabb.min, k_from_m),
+                "max": scale_vec3(aabb.max, k_from_m),
+                "dimensions": scale_vec3(aabb.dimensions(), k_from_m),
+            },
+            "volume": volume_m3 * k_from_m.powi(3),
+            "volume_m3": volume_m3,
+            "length_unit": unit.as_str(),
+            "units": unit.units_metadata(),
+            "warnings": warnings,
+        });
+        super::requirements::attach_auto_check_if_enabled(state, Some(part_id), &mut resp);
+        return Ok(resp);
+    }
+
     let helix_radius_raw = params
         .get("helix_radius")
         .or_else(|| args.get("helix_radius"))
         .and_then(|v| v.as_f64())
-        .ok_or_else(|| ServerError::InvalidArgument("Missing required argument 'helix_radius'".to_string()))?;
+        .ok_or_else(|| ServerError::InvalidArgument("Missing required argument 'helix_radius' (or provide 'thread_spec' / 'nominal_diameter' for ISO metric threads)".to_string()))?;
     if !helix_radius_raw.is_finite() || helix_radius_raw <= 0.0 {
         return Err(ServerError::InvalidArgument(
             "Argument 'helix_radius' must be > 0".to_string(),
@@ -4777,31 +5659,6 @@ pub fn cut_helical_groove(args: &Value, state: &mut EngineState) -> Result<Value
     }
     let pitch = pitch_raw * k_to_m;
 
-    let height_raw = params
-        .get("height")
-        .or_else(|| args.get("height"))
-        .and_then(|v| v.as_f64())
-        .ok_or_else(|| ServerError::InvalidArgument("Missing required argument 'height'".to_string()))?;
-    if !height_raw.is_finite() || height_raw <= 0.0 {
-        return Err(ServerError::InvalidArgument(
-            "Argument 'height' must be > 0".to_string(),
-        ));
-    }
-    let height = height_raw * k_to_m;
-
-    let explicit_start_z = params
-        .get("start_z")
-        .or_else(|| args.get("start_z"))
-        .and_then(|v| v.as_f64())
-        .map(|z| z * k_to_m);
-    if let Some(sz) = explicit_start_z {
-        if !sz.is_finite() {
-            return Err(ServerError::InvalidArgument(
-                "Argument 'start_z' must be a finite number".to_string(),
-            ));
-        }
-    }
-
     let profile_type = params
         .get("profile_type")
         .or_else(|| args.get("profile_type"))
@@ -4821,12 +5678,6 @@ pub fn cut_helical_groove(args: &Value, state: &mut EngineState) -> Result<Value
             "Argument 'starts' must be >= 1".to_string(),
         ));
     }
-
-    let is_right_hand = params
-        .get("is_right_hand")
-        .or_else(|| args.get("is_right_hand"))
-        .and_then(|v| v.as_bool())
-        .unwrap_or(true);
 
     let (feature_id, aabb, volume_m3, mesh_clone, part_rev, start_z) = {
         let part = state
@@ -4864,7 +5715,7 @@ pub fn cut_helical_groove(args: &Value, state: &mut EngineState) -> Result<Value
             },
             None,
         );
-        if let Err(e) = part.rebuild() {
+        if let Err(e) = part.rebuild_appended() {
             part.dag = prev_dag;
             part.mesh = prev_mesh;
             part.cached_mesh = prev_cached_mesh;
@@ -5021,7 +5872,7 @@ fn execute_boolean_op(
             cloned_target.id = nid.clone();
             cloned_target.ensure_imported_mesh_in_dag();
             let feature_id = cloned_target.dag.add_feature(kind.make_op(tool_mesh), None);
-            cloned_target.rebuild().map_err(ServerError::Cad)?;
+            cloned_target.rebuild_appended().map_err(ServerError::Cad)?;
             cloned_target.revision = 1;
 
             let aabb = cloned_target.bounding_box();
@@ -5054,7 +5905,7 @@ fn execute_boolean_op(
             let prev_revision = target_part.revision;
             target_part.ensure_imported_mesh_in_dag();
             let feature_id = target_part.dag.add_feature(kind.make_op(tool_mesh), None);
-            if let Err(e) = target_part.rebuild() {
+            if let Err(e) = target_part.rebuild_appended() {
                 target_part.dag = prev_dag;
                 target_part.mesh = prev_mesh;
                 target_part.cached_mesh = prev_cached_mesh;
@@ -5370,8 +6221,203 @@ fn resolve_tessellation_settings(
     }
 }
 
-/// `export_stl`: Exports a part's boundary surface mesh to an STL file (ASCII or Binary) with adaptive tessellation.
+/// `export_stl`: Exports one part (via `part_id` + `filepath`) or multiple parts in parallel
+/// (via `output_dir` + optional `part_ids`) to STL file(s) (ASCII or compact Binary) with adaptive tessellation.
 pub fn export_stl(args: &Value, state: &mut EngineState) -> Result<Value, ServerError> {
+    let binary = parse_opt_bool_strict(args, "binary")?.unwrap_or(true);
+
+    let stl_unit = match parse_opt_str_strict(args, "stl_unit")? {
+        None => LengthUnit::Mm,
+        Some(s) => match s.trim().to_ascii_lowercase().as_str() {
+            "mm" | "millimeter" | "millimeters" | "millimetre" | "millimetres" => LengthUnit::Mm,
+            "m" | "meter" | "meters" | "metre" | "metres" => LengthUnit::M,
+            other => {
+                return Err(ServerError::InvalidArgument(format!(
+                    "Invalid 'stl_unit' '{other}'. Supported values are 'mm' and 'm'."
+                )));
+            }
+        },
+    };
+    let stl_scale = if stl_unit == LengthUnit::Mm { 1000.0 } else { 1.0 };
+
+    let quality = match parse_opt_str_strict(args, "quality")? {
+        Some(raw_q) => {
+            let trimmed = raw_q.trim();
+            if trimmed.is_empty() {
+                return Err(ServerError::InvalidArgument(
+                    "Argument 'quality' cannot be empty".to_string(),
+                ));
+            }
+            Some(trimmed)
+        }
+        None => None,
+    };
+
+    let unit = state.resolve_length_unit(args)?;
+    let k_to_m = unit.to_meters_factor();
+
+    let chord_tolerance = parse_opt_f64_strict(args, "chord_tolerance")?.map(|c| c * k_to_m);
+    let angular_tolerance_deg = parse_opt_f64_strict(args, "angular_tolerance_deg")?;
+    let max_edge_length = parse_opt_f64_strict(args, "max_edge_length")?.map(|m| m * k_to_m);
+
+    let use_current_mesh = quality
+        .is_some_and(|q| q.eq_ignore_ascii_case("current"))
+        && chord_tolerance.is_none()
+        && angular_tolerance_deg.is_none()
+        && max_edge_length.is_none();
+
+    let (settings_opt, quality_applied) = if use_current_mesh {
+        (None, "current".to_string())
+    } else {
+        let (s, q) = resolve_tessellation_settings(
+            quality,
+            chord_tolerance,
+            angular_tolerance_deg,
+            max_edge_length,
+            "fine",
+        )?;
+        (Some(s), q)
+    };
+
+    // Parallel batch multi-part STL export mode when `output_dir` (or `directory`) is provided
+    let output_dir_arg = parse_opt_str_strict(args, "output_dir")?
+        .or(parse_opt_str_strict(args, "directory")?);
+    if let Some(raw_dir) = output_dir_arg {
+        let trimmed_dir = raw_dir.trim();
+        if trimmed_dir.is_empty() {
+            return Err(ServerError::InvalidArgument(
+                "Argument 'output_dir' cannot be empty".to_string(),
+            ));
+        }
+        let resolved_dir = crate::path_safety::resolve_workspace_path(trimmed_dir, "output_dir")?;
+
+        let selected_ids: Vec<String> = match args.get("part_ids") {
+            Some(Value::Array(arr)) => {
+                if arr.is_empty() {
+                    return Err(ServerError::InvalidArgument(
+                        "Argument 'part_ids' cannot be empty".to_string(),
+                    ));
+                }
+                let mut ids = Vec::with_capacity(arr.len());
+                for (idx, item) in arr.iter().enumerate() {
+                    let s = item.as_str().map(str::trim).filter(|s| !s.is_empty()).ok_or_else(|| {
+                        ServerError::InvalidArgument(format!(
+                            "Invalid 'part_ids[{idx}]': must be a non-empty string"
+                        ))
+                    })?;
+                    if !state.parts.contains_key(s) {
+                        return Err(ServerError::PartNotFound(s.to_string()));
+                    }
+                    ids.push(s.to_string());
+                }
+                ids
+            }
+            Some(Value::Null) | None => {
+                let mut ids: Vec<String> = state
+                    .parts
+                    .values()
+                    .filter(|p| !p.mesh().vertices.is_empty() || !p.dag.nodes.is_empty())
+                    .map(|p| p.id.clone())
+                    .collect();
+                ids.sort();
+                if ids.is_empty() {
+                    return Err(ServerError::InvalidArgument(
+                        "No non-empty parts available in scene for batch STL export".to_string(),
+                    ));
+                }
+                ids
+            }
+            Some(_) => {
+                return Err(ServerError::InvalidArgument(
+                    "Invalid 'part_ids': must be an array of non-empty strings".to_string(),
+                ));
+            }
+        };
+
+        std::fs::create_dir_all(&resolved_dir)?;
+
+        // Prepare lightweight snapshots for parallel tessellation + buffered disk I/O
+        let jobs: Vec<(String, Part, std::path::PathBuf)> = selected_ids
+            .iter()
+            .map(|pid| {
+                let part = state.parts[pid].clone();
+                let safe_name: String = pid
+                    .chars()
+                    .map(|c| {
+                        if c.is_ascii_alphanumeric() || c == '-' || c == '_' {
+                            c
+                        } else {
+                            '_'
+                        }
+                    })
+                    .collect();
+                let file_path = resolved_dir.join(format!("{safe_name}.stl"));
+                (pid.clone(), part, file_path)
+            })
+            .collect();
+
+        type BatchExportItem = (String, String, usize, u64, Part);
+        let export_results: Result<Vec<BatchExportItem>, ServerError> = jobs
+            .into_par_iter()
+            .map(|(pid, mut part, out_path)| {
+                if let Some(ref settings) = settings_opt {
+                    if !part.dag.nodes.is_empty() {
+                        let prev_rev = part.revision;
+                        part.tessellate(settings).map_err(ServerError::Cad)?;
+                        part.revision = prev_rev;
+                    }
+                }
+                if part.mesh().vertices.is_empty() {
+                    return Err(ServerError::InvalidArgument(format!(
+                        "Cannot export empty part '{pid}' to STL. Add features first."
+                    )));
+                }
+                if binary {
+                    write_stl_binary_file_scaled(part.mesh(), stl_scale, &out_path)
+                        .map_err(ServerError::Cad)?;
+                } else {
+                    write_stl_ascii_file_scaled(part.mesh(), &part.name, stl_scale, &out_path)
+                        .map_err(ServerError::Cad)?;
+                }
+                let tri_count = part.mesh().triangle_count();
+                let rev = part.revision;
+                let disp = crate::path_safety::format_display_path(&out_path);
+                Ok((pid, disp, tri_count, rev, part))
+            })
+            .collect();
+
+        let exported = export_results?;
+        let mut total_triangles = 0usize;
+        let mut files_json = Vec::with_capacity(exported.len());
+        for (pid, disp_path, tri_count, rev, updated_part) in exported {
+            total_triangles += tri_count;
+            if let Some(existing) = state.parts.get_mut(&pid) {
+                existing.tessellation_cache = updated_part.tessellation_cache;
+            }
+            files_json.push(json!({
+                "part_id": pid,
+                "resolved_path": disp_path,
+                "triangles_count": tri_count,
+                "revision": rev,
+            }));
+        }
+
+        return Ok(json!({
+            "status": "batch_exported",
+            "output_dir": trimmed_dir,
+            "resolved_dir": crate::path_safety::format_display_path(&resolved_dir),
+            "parts_exported": files_json.len(),
+            "total_triangles": total_triangles,
+            "files": files_json,
+            "quality": quality_applied,
+            "quality_applied": quality_applied,
+            "stl_unit": stl_unit.as_str(),
+            "stl_vertex_unit": stl_unit.as_str(),
+            "length_unit": unit.as_str(),
+            "units": unit.units_metadata(),
+        }));
+    }
+
     let part_id = match parse_opt_str_strict(args, "part_id")? {
         Some(raw_id) => {
             let trimmed = raw_id.trim();
@@ -5407,49 +6453,6 @@ pub fn export_stl(args: &Value, state: &mut EngineState) -> Result<Value, Server
         ServerError::InvalidArgument("Missing required argument 'filepath'".to_string())
     })?;
 
-    let binary = parse_opt_bool_strict(args, "binary")?.unwrap_or(true);
-
-    let stl_unit = match parse_opt_str_strict(args, "stl_unit")? {
-        None => LengthUnit::Mm,
-        Some(s) => match s.trim().to_ascii_lowercase().as_str() {
-            "mm" | "millimeter" | "millimeters" | "millimetre" | "millimetres" => LengthUnit::Mm,
-            "m" | "meter" | "meters" | "metre" | "metres" => LengthUnit::M,
-            other => {
-                return Err(ServerError::InvalidArgument(format!(
-                    "Invalid 'stl_unit' '{other}'. Supported values are 'mm' and 'm'."
-                )));
-            }
-        },
-    };
-
-    let quality = match parse_opt_str_strict(args, "quality")? {
-        Some(raw_q) => {
-            let trimmed = raw_q.trim();
-            if trimmed.is_empty() {
-                return Err(ServerError::InvalidArgument(
-                    "Argument 'quality' cannot be empty".to_string(),
-                ));
-            }
-            Some(trimmed)
-        }
-        None => None,
-    };
-
-    let unit = state.resolve_length_unit(args)?;
-    let k_to_m = unit.to_meters_factor();
-
-    let chord_tolerance = parse_opt_f64_strict(args, "chord_tolerance")?.map(|c| c * k_to_m);
-    let angular_tolerance_deg = parse_opt_f64_strict(args, "angular_tolerance_deg")?;
-    let max_edge_length = parse_opt_f64_strict(args, "max_edge_length")?.map(|m| m * k_to_m);
-
-    let (settings, quality_applied) = resolve_tessellation_settings(
-        quality,
-        chord_tolerance,
-        angular_tolerance_deg,
-        max_edge_length,
-        "fine",
-    )?;
-
     // Validate workspace sandbox path BEFORE mutating or tessellating the part mesh.
     let resolved_path = crate::path_safety::resolve_workspace_path(filepath, filepath_param)?;
 
@@ -5470,13 +6473,15 @@ pub fn export_stl(args: &Value, state: &mut EngineState) -> Result<Value, Server
         let prev_cached_settings = part.cached_settings.clone();
         let prev_revision = part.revision;
 
-        if !part.dag.nodes.is_empty() {
-            if let Err(e) = part.tessellate(&settings) {
-                part.mesh = prev_mesh;
-                part.cached_mesh = prev_cached_mesh;
-                part.cached_settings = prev_cached_settings;
-                part.revision = prev_revision;
-                return Err(ServerError::Cad(e));
+        if let Some(ref settings) = settings_opt {
+            if !part.dag.nodes.is_empty() {
+                if let Err(e) = part.tessellate(settings) {
+                    part.mesh = prev_mesh;
+                    part.cached_mesh = prev_cached_mesh;
+                    part.cached_settings = prev_cached_settings;
+                    part.revision = prev_revision;
+                    return Err(ServerError::Cad(e));
+                }
             }
         }
         part.revision = prev_revision;
@@ -5502,17 +6507,10 @@ pub fn export_stl(args: &Value, state: &mut EngineState) -> Result<Value, Server
             }
         }
 
-        let scaled_export;
-        let export_mesh = if stl_unit == LengthUnit::Mm {
-            scaled_export = scale_mesh_from_meters(part.mesh(), 1000.0);
-            &scaled_export
-        } else {
-            part.mesh()
-        };
         let write_res = if binary {
-            write_stl_binary_file(export_mesh, path)
+            write_stl_binary_file_scaled(part.mesh(), stl_scale, path)
         } else {
-            write_stl_ascii_file(export_mesh, &part.name, path)
+            write_stl_ascii_file_scaled(part.mesh(), &part.name, stl_scale, path)
         };
         if let Err(e) = write_res {
             part.mesh = prev_mesh;
@@ -5523,14 +6521,6 @@ pub fn export_stl(args: &Value, state: &mut EngineState) -> Result<Value, Server
 
         (part.mesh().triangle_count(), part.revision)
     };
-
-    if state.physics_world.has_part(part_id) {
-        if let Some(part) = state.parts.get(part_id) {
-            if !part.mesh().vertices.is_empty() {
-                let _ = state.physics_world.update_part_collider(part);
-            }
-        }
-    }
 
     Ok(json!({
         "part_id": part_id,
@@ -7370,7 +8360,7 @@ pub fn sculpt_stroke(args: &Value, state: &mut EngineState) -> Result<Value, Ser
         part.ensure_imported_mesh_in_dag();
         let label = format!("Z-Sculpt: {:?} ({})", brush, if invert { "ZSub" } else { "ZAdd" });
         let feature_id = part.dag.add_feature(op, Some(label));
-        if let Err(e) = part.rebuild() {
+        if let Err(e) = part.rebuild_appended() {
             part.dag = prev_dag;
             part.mesh = prev_mesh;
             part.cached_mesh = prev_cached_mesh;
@@ -7470,7 +8460,7 @@ pub fn subdivide_mesh(args: &Value, state: &mut EngineState) -> Result<Value, Se
             },
             Some(format!("Subdivide ({}x)", iterations)),
         );
-        if let Err(e) = part.rebuild() {
+        if let Err(e) = part.rebuild_appended() {
             part.dag = prev_dag;
             part.mesh = prev_mesh;
             part.cached_mesh = prev_cached_mesh;
@@ -7832,7 +8822,7 @@ pub fn remesh_mesh(args: &Value, state: &mut EngineState) -> Result<Value, Serve
             },
             Some(format!("Voxel Remesh ({:.2}mm)", voxel_size_m * 1000.0)),
         );
-        if let Err(e) = part.rebuild() {
+        if let Err(e) = part.rebuild_appended() {
             part.dag = prev_dag;
             part.mesh = prev_mesh;
             part.cached_mesh = prev_cached_mesh;
@@ -12916,5 +13906,133 @@ mod tests {
         assert!((comps_m[0]["signed_volume"].as_f64().unwrap() - 1e-6).abs() < 1e-10);
         assert!((comps_mm[1]["max"][0].as_f64().unwrap() - 55.0).abs() < 1e-3);
         assert!((comps_m[1]["max"][0].as_f64().unwrap() - 0.055).abs() < 1e-6);
+    }
+
+    #[test]
+    fn test_feedback_mcp_internal_gear_spline_metric_thread_and_batch_export_stl() {
+        let mut state = EngineState::new().expect("EngineState init");
+
+        // 1. Internal gear via `internal_gear` primitive + auto collider_type
+        let cp = create_part(
+            &json!({
+                "part_id": "ring_z48",
+                "name": "Ring Z48",
+                "material": "steel_4140",
+                "collider_type": "auto"
+            }),
+            &mut state,
+        )
+        .unwrap();
+        assert_eq!(cp["collider_type"], "auto");
+
+        add_feature_primitive(
+            &json!({
+                "part_id": "ring_z48",
+                "primitive_type": "internal_gear",
+                "params": {
+                    "module": 2.0,
+                    "teeth": 48,
+                    "face_width": 16.0,
+                    "outer_diameter": 114.0,
+                    "backlash": 0.1
+                }
+            }),
+            &mut state,
+        )
+        .unwrap();
+        let val_ring = validate_mesh_tool(&json!({ "part_id": "ring_z48" }), &mut state).unwrap();
+        assert_eq!(val_ring["status"], "PASS");
+
+        // 2. Internal spline coupling via `spline` primitive
+        create_part(
+            &json!({
+                "part_id": "spline_sleeve",
+                "name": "Spline Coupling",
+                "material": "steel_4140"
+            }),
+            &mut state,
+        )
+        .unwrap();
+        add_feature_primitive(
+            &json!({
+                "part_id": "spline_sleeve",
+                "primitive_type": "spline",
+                "params": {
+                    "teeth": 16,
+                    "length": 20.0,
+                    "is_internal": true,
+                    "profile": "involute",
+                    "module": 1.5,
+                    "outer_diameter": 38.0,
+                    "clearance": 0.1
+                }
+            }),
+            &mut state,
+        )
+        .unwrap();
+        let val_spline =
+            validate_mesh_tool(&json!({ "part_id": "spline_sleeve" }), &mut state).unwrap();
+        assert_eq!(val_spline["status"], "PASS");
+
+        // 3. M16x2.0 external thread with 45° lead-in chamfer via `cut_helical_groove`
+        create_part(
+            &json!({
+                "part_id": "bolt_m16",
+                "name": "M16 Screw",
+                "material": "steel_4140"
+            }),
+            &mut state,
+        )
+        .unwrap();
+        add_feature_primitive(
+            &json!({
+                "part_id": "bolt_m16",
+                "primitive_type": "cylinder",
+                "params": { "radius": 8.0, "height": 30.0 }
+            }),
+            &mut state,
+        )
+        .unwrap();
+        let th_res = cut_helical_groove(
+            &json!({
+                "part_id": "bolt_m16",
+                "thread_spec": "M16x2.0",
+                "height": 24.0,
+                "start_z": -15.0,
+                "lead_in_chamfer": true
+            }),
+            &mut state,
+        )
+        .unwrap();
+        assert_eq!(th_res["status"], "metric_thread_cut");
+        assert!((th_res["nominal_diameter"].as_f64().unwrap() - 16.0).abs() < 1e-6);
+        assert!((th_res["pitch"].as_f64().unwrap() - 2.0).abs() < 1e-6);
+        let val_bolt = validate_mesh_tool(&json!({ "part_id": "bolt_m16" }), &mut state).unwrap();
+        assert_eq!(val_bolt["status"], "PASS");
+        assert_eq!(val_bolt["topology"]["connected_components"], 1);
+
+        // 4. Parallel batch export_stl with quality="current" into workspace-safe temp directory
+        let out_dir = format!("output/test_batch_stl_{}", Uuid::new_v4());
+        let batch_res = export_stl(
+            &json!({
+                "output_dir": out_dir,
+                "part_ids": ["ring_z48", "spline_sleeve", "bolt_m16"],
+                "quality": "current",
+                "binary": true
+            }),
+            &mut state,
+        )
+        .unwrap();
+        assert_eq!(batch_res["status"], "batch_exported");
+        assert_eq!(batch_res["parts_exported"], 3);
+        assert_eq!(batch_res["quality"], "current");
+
+        let resolved_dir = crate::path_safety::resolve_workspace_path(&out_dir, "output_dir").unwrap();
+        for pid in ["ring_z48", "spline_sleeve", "bolt_m16"] {
+            let fpath = resolved_dir.join(format!("{pid}.stl"));
+            assert!(fpath.exists(), "Batch STL file missing: {}", fpath.display());
+            assert!(std::fs::metadata(&fpath).unwrap().len() > 84);
+        }
+        let _ = std::fs::remove_dir_all(&resolved_dir);
     }
 }

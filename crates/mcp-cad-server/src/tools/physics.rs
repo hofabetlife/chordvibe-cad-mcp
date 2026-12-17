@@ -611,15 +611,95 @@ pub fn run_physics_simulation(args: &Value, state: &mut EngineState) -> Result<V
         state.physics_world.set_gravity(g);
     }
 
-    // Synchronize any parts with valid mesh not yet in physics world
+    let prev_contacts_enabled = state.physics_world.contacts_enabled();
+    let contacts_enabled_override = match args.get("contacts_enabled") {
+        None | Some(Value::Null) => None,
+        Some(v) => Some(v.as_bool().ok_or_else(|| {
+            ServerError::InvalidArgument("Argument 'contacts_enabled' must be a boolean".to_string())
+        })?),
+    };
+    if let Some(ce) = contacts_enabled_override {
+        state.physics_world.set_contacts_enabled(ce);
+    }
+
+    if let Some(raw_pairs) = args.get("contact_ignore_pairs").filter(|v| !v.is_null()) {
+        let arr = raw_pairs.as_array().ok_or_else(|| {
+            ServerError::InvalidArgument(
+                "Argument 'contact_ignore_pairs' must be an array of [part_a, part_b] pairs".to_string(),
+            )
+        })?;
+        let mut ignore_pairs = Vec::with_capacity(arr.len());
+        for (idx, item) in arr.iter().enumerate() {
+            let pair = item.as_array().ok_or_else(|| {
+                ServerError::InvalidArgument(format!(
+                    "Invalid 'contact_ignore_pairs[{idx}]': must be a 2-element array [part_a, part_b]"
+                ))
+            })?;
+            if pair.len() != 2 {
+                return Err(ServerError::InvalidArgument(format!(
+                    "Invalid 'contact_ignore_pairs[{idx}]': must contain exactly 2 part IDs"
+                )));
+            }
+            let pa = pair[0].as_str().map(str::trim).filter(|s| !s.is_empty()).ok_or_else(|| {
+                ServerError::InvalidArgument(format!(
+                    "Invalid 'contact_ignore_pairs[{idx}][0]': must be a non-empty string"
+                ))
+            })?;
+            let pb = pair[1].as_str().map(str::trim).filter(|s| !s.is_empty()).ok_or_else(|| {
+                ServerError::InvalidArgument(format!(
+                    "Invalid 'contact_ignore_pairs[{idx}][1]': must be a non-empty string"
+                ))
+            })?;
+            ignore_pairs.push((pa.to_string(), pb.to_string()));
+        }
+        state.physics_world.set_contact_ignore_pairs(ignore_pairs);
+    }
+
+    let collider_mode_override = match parse_opt_str_strict(args, "collider_mode")? {
+        None => None,
+        Some(raw) => {
+            let norm = raw.trim().to_ascii_lowercase();
+            if norm == "auto" {
+                Some(None)
+            } else if let Some(ct) = mcp_cad_physics::rigid_body::ColliderType::from_name(&norm) {
+                Some(Some(ct))
+            } else {
+                return Err(ServerError::InvalidArgument(format!(
+                    "Unknown 'collider_mode' '{raw}'. Supported values: auto, trimesh, convex_hull, compound, cube, sphere, cylinder"
+                )));
+            }
+        }
+    };
+
+    // Synchronize any parts with valid mesh not yet in physics world (and apply collider_mode override if requested)
     for part in state.parts.values() {
         if !part.mesh.vertices.is_empty() {
-            let _ = state.physics_world.add_part(part, !part.is_fixed);
+            match collider_mode_override {
+                Some(Some(explicit_ct)) => {
+                    let _ = state.physics_world.set_part_collider_type(part, explicit_ct);
+                }
+                Some(None) => {
+                    let _ = state.physics_world.update_part_collider(part);
+                }
+                None => {
+                    let _ = state.physics_world.add_part(part, !part.is_fixed);
+                }
+            }
         }
     }
 
     let summary = state.physics_world.simulate(duration_seconds, step_size_s);
+    if contacts_enabled_override.is_some() {
+        state.physics_world.set_contacts_enabled(prev_contacts_enabled);
+    }
     state.last_simulation = Some(summary.clone());
+
+    let mut active_colliders: HashMap<String, &'static str> = HashMap::new();
+    for part_id in state.parts.keys() {
+        if let Some(ct) = state.physics_world.part_collider_type(part_id) {
+            active_colliders.insert(part_id.clone(), ct.as_str());
+        }
+    }
 
     // Generate animation frames in internal SI meters and send to interactive preview window
     let animation_frames = generate_animation_frames(&state.parts, &summary.trajectories, 120);
@@ -634,6 +714,7 @@ pub fn run_physics_simulation(args: &Value, state: &mut EngineState) -> Result<V
         "trajectory_summary": scaled_trajectories,
         "peak_joint_forces": summary.peak_joint_forces,
         "collisions": summary.collisions,
+        "active_colliders": active_colliders,
         "steps_simulated": summary.step_count,
         "gravity_m_s2": state.physics_world.gravity(),
         "length_unit": unit.as_str(),

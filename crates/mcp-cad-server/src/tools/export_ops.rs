@@ -485,6 +485,7 @@ mod step_brep {
             FeatureOp::BooleanUnionMesh { .. } => "BooleanUnionMesh",
             FeatureOp::BooleanIntersectionMesh { .. } => "BooleanIntersectionMesh",
             FeatureOp::CutHelicalGroove { .. } => "CutHelicalGroove",
+            FeatureOp::CutMetricThread { .. } => "CutMetricThread",
             FeatureOp::Mirror { .. } => "Mirror",
             FeatureOp::PrimitiveBoolean { .. } => "PrimitiveBoolean",
             _ => "Other",
@@ -1536,6 +1537,8 @@ mod step_brep {
                 apply_opt_pos_rot(s, *position, *rotation_deg)
             }
             FeatureOp::AddSpurGear { .. } => Err(non_brep_err(part_id, None, "AddSpurGear")),
+            FeatureOp::AddInternalGear { .. } => Err(non_brep_err(part_id, None, "AddInternalGear")),
+            FeatureOp::AddSpline { .. } => Err(non_brep_err(part_id, None, "AddSpline")),
             FeatureOp::AddWheelRim { .. } => Err(non_brep_err(part_id, None, "AddWheelRim")),
             FeatureOp::AddHelix { .. } => Err(non_brep_err(part_id, None, "AddHelix")),
             FeatureOp::AddSculptClaySphere { .. } => {
@@ -1566,6 +1569,8 @@ mod step_brep {
                     ..
                 }
                 | FeatureOp::AddSpurGear { .. }
+                | FeatureOp::AddInternalGear { .. }
+                | FeatureOp::AddSpline { .. }
                 | FeatureOp::AddWheelRim { .. }
                 | FeatureOp::AddHelix { .. }
                 | FeatureOp::AddSculptClaySphere { .. }
@@ -2233,7 +2238,7 @@ mod step_brep {
                         "BooleanIntersectionMesh",
                     ))
                 }
-                FeatureOp::CutHelicalGroove { .. } => {
+                FeatureOp::CutHelicalGroove { .. } | FeatureOp::CutMetricThread { .. } => {
                     return Err(non_brep_err(
                         &part.id,
                         Some(&node_id_str),

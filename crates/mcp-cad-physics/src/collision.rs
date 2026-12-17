@@ -13,9 +13,10 @@
 //!   - BVH-accelerated `TriMesh` narrow-phase (exact `Sphere`–triangle and GJK/EPA
 //!     triangle–convex with outward-normal validation and coplanar manifold reduction).
 
-use std::collections::{HashMap, HashSet};
+use std::cmp::Reverse;
+use std::collections::{BinaryHeap, HashMap, HashSet};
 
-use mcp_cad_core::topology::BoundingBox;
+use mcp_cad_core::topology::{BoundingBox, TriangleMesh};
 use nalgebra::{Matrix3, UnitQuaternion, Vector3};
 
 use crate::rigid_body::{BodyHandle, BodyRegistry, Collider, ColliderHandle, ColliderShape};
@@ -239,6 +240,697 @@ impl TriMeshBvh {
             }
         }
     }
+    /// Builds a balanced top-down AABB BVH directly from a [`TriangleMesh`] in `f64`.
+    #[must_use]
+    pub fn build_from_mesh(mesh: &TriangleMesh) -> Self {
+        let vertices: Vec<[f64; 3]> = mesh.vertices.iter().map(|v| v.position).collect();
+        Self::build(&vertices, &mesh.indices)
+    }
+
+    /// Returns the root AABB of the BVH, if non-empty.
+    #[inline]
+    #[must_use]
+    pub fn root_aabb(&self) -> Option<&BoundingBox> {
+        self.nodes.first().map(BvhNode::aabb)
+    }
+
+    /// Dual-BVH traversal returning all candidate triangle index pairs `(ta, tb)` whose local
+    /// AABBs overlap when mesh A is at `(pos_a, rot_a)` and mesh B is at `(pos_b, rot_b)`.
+    pub fn query_bvh_pair_overlaps(
+        &self,
+        pos_a: Vector3<f64>,
+        rot_a: UnitQuaternion<f64>,
+        other: &Self,
+        pos_b: Vector3<f64>,
+        rot_b: UnitQuaternion<f64>,
+        out: &mut Vec<(usize, usize)>,
+    ) {
+        out.clear();
+        if self.nodes.is_empty() || other.nodes.is_empty() {
+            return;
+        }
+        let inv_rot_a = rot_a.inverse();
+        let rel_rot = *(inv_rot_a * rot_b).to_rotation_matrix().matrix();
+        let abs_rel_rot = rel_rot.map(f64::abs);
+        let rel_pos = inv_rot_a * (pos_b - pos_a);
+
+        let xform_b = |b: &BoundingBox| -> BoundingBox {
+            let c = Vector3::new(
+                0.5 * (b.min[0] + b.max[0]),
+                0.5 * (b.min[1] + b.max[1]),
+                0.5 * (b.min[2] + b.max[2]),
+            );
+            let he = Vector3::new(
+                0.5 * (b.max[0] - b.min[0]),
+                0.5 * (b.max[1] - b.min[1]),
+                0.5 * (b.max[2] - b.min[2]),
+            );
+            let tc = rel_pos + rel_rot * c;
+            let te = abs_rel_rot * he;
+            BoundingBox::new(
+                [tc.x - te.x - 1e-9, tc.y - te.y - 1e-9, tc.z - te.z - 1e-9],
+                [tc.x + te.x + 1e-9, tc.y + te.y + 1e-9, tc.z + te.z + 1e-9],
+            )
+        };
+
+        let mut stack: Vec<(usize, usize)> = Vec::with_capacity(128);
+        stack.push((0, 0));
+
+        while let Some((ia, ib)) = stack.pop() {
+            let na = &self.nodes[ia];
+            let nb = &other.nodes[ib];
+            let b_in_a = xform_b(nb.aabb());
+            if !aabbs_overlap(na.aabb(), &b_in_a) {
+                continue;
+            }
+            match (na, nb) {
+                (
+                    BvhNode::Leaf {
+                        tri_indices: tris_a,
+                        ..
+                    },
+                    BvhNode::Leaf {
+                        tri_indices: tris_b,
+                        ..
+                    },
+                ) => {
+                    for &tb in tris_b {
+                        let tb_in_a = xform_b(&other.tri_aabbs[tb]);
+                        for &ta in tris_a {
+                            if aabbs_overlap(&self.tri_aabbs[ta], &tb_in_a) {
+                                out.push((ta, tb));
+                            }
+                        }
+                    }
+                }
+                (BvhNode::Internal { left, right, .. }, BvhNode::Leaf { .. }) => {
+                    stack.push((*right, ib));
+                    stack.push((*left, ib));
+                }
+                (BvhNode::Leaf { .. }, BvhNode::Internal { left, right, .. }) => {
+                    stack.push((ia, *right));
+                    stack.push((ia, *left));
+                }
+                (
+                    BvhNode::Internal {
+                        aabb: aabb_a,
+                        left: la,
+                        right: ra,
+                    },
+                    BvhNode::Internal {
+                        aabb: aabb_b,
+                        left: lb,
+                        right: rb,
+                    },
+                ) => {
+                    if aabb_max_span(aabb_a) >= aabb_max_span(aabb_b) {
+                        stack.push((*ra, ib));
+                        stack.push((*la, ib));
+                    } else {
+                        stack.push((ia, *rb));
+                        stack.push((ia, *lb));
+                    }
+                }
+            }
+        }
+    }
+
+    /// Zero-transform dual-BVH traversal for two BVHs already built in world space.
+    pub fn query_bvh_pair_overlaps_world(&self, other: &Self, out: &mut Vec<(usize, usize)>) {
+        out.clear();
+        if self.nodes.is_empty() || other.nodes.is_empty() {
+            return;
+        }
+        let mut stack: Vec<(usize, usize)> = Vec::with_capacity(128);
+        stack.push((0, 0));
+
+        while let Some((ia, ib)) = stack.pop() {
+            let na = &self.nodes[ia];
+            let nb = &other.nodes[ib];
+            if !aabbs_overlap_eps(na.aabb(), nb.aabb(), 1e-9) {
+                continue;
+            }
+            match (na, nb) {
+                (
+                    BvhNode::Leaf {
+                        tri_indices: tris_a,
+                        ..
+                    },
+                    BvhNode::Leaf {
+                        tri_indices: tris_b,
+                        ..
+                    },
+                ) => {
+                    for &ta in tris_a {
+                        let box_a = &self.tri_aabbs[ta];
+                        for &tb in tris_b {
+                            if aabbs_overlap_eps(box_a, &other.tri_aabbs[tb], 1e-9) {
+                                out.push((ta, tb));
+                            }
+                        }
+                    }
+                }
+                (BvhNode::Internal { left, right, .. }, BvhNode::Leaf { .. }) => {
+                    stack.push((*right, ib));
+                    stack.push((*left, ib));
+                }
+                (BvhNode::Leaf { .. }, BvhNode::Internal { left, right, .. }) => {
+                    stack.push((ia, *right));
+                    stack.push((ia, *left));
+                }
+                (
+                    BvhNode::Internal {
+                        aabb: aabb_a,
+                        left: la,
+                        right: ra,
+                    },
+                    BvhNode::Internal {
+                        aabb: aabb_b,
+                        left: lb,
+                        right: rb,
+                    },
+                ) => {
+                    if aabb_max_span(aabb_a) >= aabb_max_span(aabb_b) {
+                        stack.push((*ra, ib));
+                        stack.push((*la, ib));
+                    } else {
+                        stack.push((ia, *rb));
+                        stack.push((ia, *lb));
+                    }
+                }
+            }
+        }
+    }
+
+    /// Tests whether a world-space point `p` lies strictly inside this closed world-space mesh
+    /// via BVH-accelerated $+X$ ray parity (with deterministic irrational ray direction perturbation
+    /// to avoid hitting shared triangle edges/vertices).
+    #[must_use]
+    pub fn contains_point_world(&self, mesh: &TriangleMesh, p: [f64; 3]) -> bool {
+        let Some(root) = self.root_aabb() else {
+            return false;
+        };
+        if p[0] < root.min[0] - 1e-9
+            || p[0] > root.max[0] + 1e-9
+            || p[1] < root.min[1] - 1e-9
+            || p[1] > root.max[1] + 1e-9
+            || p[2] < root.min[2] - 1e-9
+            || p[2] > root.max[2] + 1e-9
+        {
+            return false;
+        }
+        // Slight deterministic tilt avoids edge/vertex degeneracies on axis-aligned CAD meshes
+        let ray_orig = Vector3::new(p[0], p[1], p[2]);
+        let ray_dir = Vector3::new(1.0, 1.37e-5, 2.71e-5).normalize();
+        let inv_dir = Vector3::new(1.0 / ray_dir.x, 1.0 / ray_dir.y, 1.0 / ray_dir.z);
+
+        let ray_hits_aabb = |b: &BoundingBox| -> bool {
+            let mut tmin = 0.0_f64;
+            let mut tmax = f64::INFINITY;
+            for k in 0..3 {
+                let t1 = (b.min[k] - ray_orig[k]) * inv_dir[k];
+                let t2 = (b.max[k] - ray_orig[k]) * inv_dir[k];
+                tmin = tmin.max(t1.min(t2));
+                tmax = tmax.min(t1.max(t2));
+                if tmax < tmin {
+                    return false;
+                }
+            }
+            tmax >= 0.0
+        };
+
+        let mut hits = 0usize;
+        let mut stack = Vec::with_capacity(64);
+        stack.push(0usize);
+        while let Some(node_idx) = stack.pop() {
+            match &self.nodes[node_idx] {
+                BvhNode::Leaf {
+                    aabb, tri_indices, ..
+                } => {
+                    if !ray_hits_aabb(aabb) {
+                        continue;
+                    }
+                    for &t in tri_indices {
+                        if !ray_hits_aabb(&self.tri_aabbs[t]) {
+                            continue;
+                        }
+                        let tri = mesh.indices[t];
+                        let v0 = mesh.vertices[tri[0] as usize].pos_vec();
+                        let v1 = mesh.vertices[tri[1] as usize].pos_vec();
+                        let v2 = mesh.vertices[tri[2] as usize].pos_vec();
+                        // Möller–Trumbore ray-triangle intersection
+                        let e1 = v1 - v0;
+                        let e2 = v2 - v0;
+                        let h = ray_dir.cross(&e2);
+                        let det = e1.dot(&h);
+                        if det.abs() < 1e-14 {
+                            continue;
+                        }
+                        let inv_det = 1.0 / det;
+                        let s = ray_orig - v0;
+                        let u = inv_det * s.dot(&h);
+                        if !(0.0..=1.0).contains(&u) {
+                            continue;
+                        }
+                        let q = s.cross(&e1);
+                        let v = inv_det * ray_dir.dot(&q);
+                        if v < 0.0 || u + v > 1.0 {
+                            continue;
+                        }
+                        let dist = inv_det * e2.dot(&q);
+                        if dist > 1e-9 {
+                            hits += 1;
+                        }
+                    }
+                }
+                BvhNode::Internal { aabb, left, right } => {
+                    if ray_hits_aabb(aabb) {
+                        stack.push(*right);
+                        stack.push(*left);
+                    }
+                }
+            }
+        }
+        hits % 2 == 1
+    }
+
+    /// Computes the exact minimum Euclidean distance between two non-intersecting world-space
+    /// meshes using best-first dual-BVH branch-and-bound ($O(\log N)$ typical complexity).
+    #[must_use]
+    pub fn min_distance_to_bvh_world(
+        &self,
+        mesh_a: &TriangleMesh,
+        other: &Self,
+        mesh_b: &TriangleMesh,
+    ) -> f64 {
+        if self.nodes.is_empty() || other.nodes.is_empty() {
+            return match (self.root_aabb(), other.root_aabb()) {
+                (Some(a), Some(b)) => aabb_min_dist_sq_bvh(a, b).sqrt(),
+                _ => 0.0,
+            };
+        }
+
+        let mut heap: BinaryHeap<Reverse<(OrderedDist, usize, usize)>> = BinaryHeap::with_capacity(128);
+        let root_lb = aabb_min_dist_sq_bvh(self.nodes[0].aabb(), other.nodes[0].aabb());
+        heap.push(Reverse((OrderedDist(root_lb), 0, 0)));
+
+        let mut best_dist_sq = f64::INFINITY;
+
+        while let Some(Reverse((OrderedDist(lb_sq), ia, ib))) = heap.pop() {
+            if lb_sq >= best_dist_sq {
+                break;
+            }
+            let na = &self.nodes[ia];
+            let nb = &other.nodes[ib];
+            match (na, nb) {
+                (
+                    BvhNode::Leaf {
+                        tri_indices: tris_a,
+                        ..
+                    },
+                    BvhNode::Leaf {
+                        tri_indices: tris_b,
+                        ..
+                    },
+                ) => {
+                    for &ta in tris_a {
+                        let box_a = &self.tri_aabbs[ta];
+                        if aabb_min_dist_sq_bvh(box_a, nb.aabb()) >= best_dist_sq {
+                            continue;
+                        }
+                        let idx_a = mesh_a.indices[ta];
+                        let a0 = mesh_a.vertices[idx_a[0] as usize].pos_vec();
+                        let a1 = mesh_a.vertices[idx_a[1] as usize].pos_vec();
+                        let a2 = mesh_a.vertices[idx_a[2] as usize].pos_vec();
+                        for &tb in tris_b {
+                            if aabb_min_dist_sq_bvh(box_a, &other.tri_aabbs[tb]) >= best_dist_sq {
+                                continue;
+                            }
+                            let idx_b = mesh_b.indices[tb];
+                            let b0 = mesh_b.vertices[idx_b[0] as usize].pos_vec();
+                            let b1 = mesh_b.vertices[idx_b[1] as usize].pos_vec();
+                            let b2 = mesh_b.vertices[idx_b[2] as usize].pos_vec();
+                            let d_sq = tri_tri_dist_sq_bvh(a0, a1, a2, b0, b1, b2);
+                            if d_sq < best_dist_sq {
+                                best_dist_sq = d_sq;
+                                if best_dist_sq <= 1e-24 {
+                                    return 0.0;
+                                }
+                            }
+                        }
+                    }
+                }
+                (BvhNode::Internal { left, right, .. }, BvhNode::Leaf { .. }) => {
+                    let dl = aabb_min_dist_sq_bvh(self.nodes[*left].aabb(), nb.aabb());
+                    if dl < best_dist_sq {
+                        heap.push(Reverse((OrderedDist(dl), *left, ib)));
+                    }
+                    let dr = aabb_min_dist_sq_bvh(self.nodes[*right].aabb(), nb.aabb());
+                    if dr < best_dist_sq {
+                        heap.push(Reverse((OrderedDist(dr), *right, ib)));
+                    }
+                }
+                (BvhNode::Leaf { .. }, BvhNode::Internal { left, right, .. }) => {
+                    let dl = aabb_min_dist_sq_bvh(na.aabb(), other.nodes[*left].aabb());
+                    if dl < best_dist_sq {
+                        heap.push(Reverse((OrderedDist(dl), ia, *left)));
+                    }
+                    let dr = aabb_min_dist_sq_bvh(na.aabb(), other.nodes[*right].aabb());
+                    if dr < best_dist_sq {
+                        heap.push(Reverse((OrderedDist(dr), ia, *right)));
+                    }
+                }
+                (
+                    BvhNode::Internal {
+                        aabb: aabb_a,
+                        left: la,
+                        right: ra,
+                    },
+                    BvhNode::Internal {
+                        aabb: aabb_b,
+                        left: lb,
+                        right: rb,
+                    },
+                ) => {
+                    if aabb_max_span(aabb_a) >= aabb_max_span(aabb_b) {
+                        let dl = aabb_min_dist_sq_bvh(self.nodes[*la].aabb(), aabb_b);
+                        if dl < best_dist_sq {
+                            heap.push(Reverse((OrderedDist(dl), *la, ib)));
+                        }
+                        let dr = aabb_min_dist_sq_bvh(self.nodes[*ra].aabb(), aabb_b);
+                        if dr < best_dist_sq {
+                            heap.push(Reverse((OrderedDist(dr), *ra, ib)));
+                        }
+                    } else {
+                        let dl = aabb_min_dist_sq_bvh(aabb_a, other.nodes[*lb].aabb());
+                        if dl < best_dist_sq {
+                            heap.push(Reverse((OrderedDist(dl), ia, *lb)));
+                        }
+                        let dr = aabb_min_dist_sq_bvh(aabb_a, other.nodes[*rb].aabb());
+                        if dr < best_dist_sq {
+                            heap.push(Reverse((OrderedDist(dr), ia, *rb)));
+                        }
+                    }
+                }
+            }
+        }
+
+        best_dist_sq.max(0.0).sqrt()
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct OrderedDist(f64);
+
+impl Eq for OrderedDist {}
+
+impl PartialOrd for OrderedDist {
+    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+impl Ord for OrderedDist {
+    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+        self.0
+            .partial_cmp(&other.0)
+            .unwrap_or(std::cmp::Ordering::Equal)
+    }
+}
+
+#[inline]
+fn aabb_max_span(b: &BoundingBox) -> f64 {
+    (b.max[0] - b.min[0])
+        .max(b.max[1] - b.min[1])
+        .max(b.max[2] - b.min[2])
+}
+
+#[inline]
+fn aabbs_overlap_eps(a: &BoundingBox, b: &BoundingBox, eps: f64) -> bool {
+    !(a.max[0] + eps < b.min[0]
+        || a.min[0] > b.max[0] + eps
+        || a.max[1] + eps < b.min[1]
+        || a.min[1] > b.max[1] + eps
+        || a.max[2] + eps < b.min[2]
+        || a.min[2] > b.max[2] + eps)
+}
+
+#[inline]
+fn aabb_min_dist_sq_bvh(a: &BoundingBox, b: &BoundingBox) -> f64 {
+    let mut dist_sq = 0.0_f64;
+    for i in 0..3 {
+        if a.max[i] < b.min[i] {
+            let d = b.min[i] - a.max[i];
+            dist_sq += d * d;
+        } else if b.max[i] < a.min[i] {
+            let d = a.min[i] - b.max[i];
+            dist_sq += d * d;
+        }
+    }
+    dist_sq
+}
+
+fn tri_tri_dist_sq_bvh(
+    a0: Vector3<f64>,
+    a1: Vector3<f64>,
+    a2: Vector3<f64>,
+    b0: Vector3<f64>,
+    b1: Vector3<f64>,
+    b2: Vector3<f64>,
+) -> f64 {
+    let mut best = (a0 - closest_point_on_triangle(a0, b0, b1, b2)).norm_squared()
+        .min((a1 - closest_point_on_triangle(a1, b0, b1, b2)).norm_squared())
+        .min((a2 - closest_point_on_triangle(a2, b0, b1, b2)).norm_squared())
+        .min((b0 - closest_point_on_triangle(b0, a0, a1, a2)).norm_squared())
+        .min((b1 - closest_point_on_triangle(b1, a0, a1, a2)).norm_squared())
+        .min((b2 - closest_point_on_triangle(b2, a0, a1, a2)).norm_squared());
+
+    let edges_a = [(a0, a1), (a1, a2), (a2, a0)];
+    let edges_b = [(b0, b1), (b1, b2), (b2, b0)];
+    for &(pa, qa) in &edges_a {
+        for &(pb, qb) in &edges_b {
+            let (ca, cb) = closest_points_segments(pa, qa, pb, qb);
+            let d = (ca - cb).norm_squared();
+            if d < best {
+                best = d;
+            }
+        }
+    }
+    best
+}
+
+/// Exact zero-thickness 3D triangle–triangle intersection test in `f64`.
+/// Returns `Some((p_lo, p_hi))` (the intersection segment endpoints in 3D) if the two closed
+/// triangles intersect, or `None` if they are separated.
+#[must_use]
+#[allow(clippy::too_many_arguments)]
+pub fn triangles_intersect_segment_f64(
+    a0: Vector3<f64>,
+    a1: Vector3<f64>,
+    a2: Vector3<f64>,
+    an: Vector3<f64>,
+    b0: Vector3<f64>,
+    b1: Vector3<f64>,
+    b2: Vector3<f64>,
+    bn: Vector3<f64>,
+) -> Option<(Vector3<f64>, Vector3<f64>)> {
+    const EPS: f64 = 1e-11;
+
+    let db = [
+        (b0 - a0).dot(&an),
+        (b1 - a0).dot(&an),
+        (b2 - a0).dot(&an),
+    ];
+    if (db[0] > EPS && db[1] > EPS && db[2] > EPS)
+        || (db[0] < -EPS && db[1] < -EPS && db[2] < -EPS)
+    {
+        return None;
+    }
+
+    let da = [
+        (a0 - b0).dot(&bn),
+        (a1 - b0).dot(&bn),
+        (a2 - b0).dot(&bn),
+    ];
+    if (da[0] > EPS && da[1] > EPS && da[2] > EPS)
+        || (da[0] < -EPS && da[1] < -EPS && da[2] < -EPS)
+    {
+        return None;
+    }
+
+    let line_dir = an.cross(&bn);
+    let line_len_sq = line_dir.norm_squared();
+    if line_len_sq <= 1e-20 {
+        // Coplanar triangles: project onto dominant coordinate plane and test 2D overlap
+        let ax = an.x.abs();
+        let ay = an.y.abs();
+        let az = an.z.abs();
+        let proj = |p: Vector3<f64>| -> [f64; 2] {
+            if ax >= ay && ax >= az {
+                [p.y, p.z]
+            } else if ay >= az {
+                [p.x, p.z]
+            } else {
+                [p.x, p.y]
+            }
+        };
+        let pa = [proj(a0), proj(a1), proj(a2)];
+        let pb = [proj(b0), proj(b1), proj(b2)];
+        if triangles_overlap_2d(&pa, &pb) {
+            let c = (a0 + a1 + a2 + b0 + b1 + b2) / 6.0;
+            return Some((c, c));
+        }
+        return None;
+    }
+
+    let u = line_dir / line_len_sq.sqrt();
+    let collect_interval =
+        |verts: [Vector3<f64>; 3], dists: [f64; 3]| -> Option<(f64, Vector3<f64>, f64, Vector3<f64>)> {
+            let mut pts: [Vector3<f64>; 6] = [Vector3::zeros(); 6];
+            let mut count = 0usize;
+            for i in 0..3 {
+                if dists[i].abs() <= EPS && count < 6 {
+                    pts[count] = verts[i];
+                    count += 1;
+                }
+            }
+            for &(i, j) in &[(0usize, 1usize), (1, 2), (2, 0)] {
+                if ((dists[i] > EPS && dists[j] < -EPS) || (dists[i] < -EPS && dists[j] > EPS))
+                    && count < 6
+                {
+                    let t = dists[i] / (dists[i] - dists[j]);
+                    pts[count] = verts[i] + (verts[j] - verts[i]) * t;
+                    count += 1;
+                }
+            }
+            if count == 0 {
+                return None;
+            }
+            let mut lo_t = pts[0].dot(&u);
+            let mut lo_p = pts[0];
+            let mut hi_t = lo_t;
+            let mut hi_p = pts[0];
+            for &p in &pts[1..count] {
+                let tp = p.dot(&u);
+                if tp < lo_t {
+                    lo_t = tp;
+                    lo_p = p;
+                }
+                if tp > hi_t {
+                    hi_t = tp;
+                    hi_p = p;
+                }
+            }
+            Some((lo_t, lo_p, hi_t, hi_p))
+        };
+
+    let (ta0, qa0, ta1, qa1) = collect_interval([a0, a1, a2], da)?;
+    let (tb0, qb0, tb1, qb1) = collect_interval([b0, b1, b2], db)?;
+
+    if ta1 < tb0 - EPS || tb1 < ta0 - EPS {
+        return None;
+    }
+
+    let p_lo = if ta0 >= tb0 { qa0 } else { qb0 };
+    let p_hi = if ta1 <= tb1 { qa1 } else { qb1 };
+    Some((p_lo, p_hi))
+}
+
+fn triangles_overlap_2d(a: &[[f64; 2]; 3], b: &[[f64; 2]; 3]) -> bool {
+    let cross2 = |o: [f64; 2], p: [f64; 2], q: [f64; 2]| -> f64 {
+        (p[0] - o[0]) * (q[1] - o[1]) - (p[1] - o[1]) * (q[0] - o[0])
+    };
+    let point_in_tri = |p: [f64; 2], t: &[[f64; 2]; 3]| -> bool {
+        let c0 = cross2(t[0], t[1], p);
+        let c1 = cross2(t[1], t[2], p);
+        let c2 = cross2(t[2], t[0], p);
+        let has_neg = c0 < -1e-12 || c1 < -1e-12 || c2 < -1e-12;
+        let has_pos = c0 > 1e-12 || c1 > 1e-12 || c2 > 1e-12;
+        !(has_neg && has_pos)
+    };
+    let seg_intersect = |p0: [f64; 2], p1: [f64; 2], q0: [f64; 2], q1: [f64; 2]| -> bool {
+        let d1 = cross2(q0, q1, p0);
+        let d2 = cross2(q0, q1, p1);
+        let d3 = cross2(p0, p1, q0);
+        let d4 = cross2(p0, p1, q1);
+        ((d1 > 1e-12 && d2 < -1e-12) || (d1 < -1e-12 && d2 > 1e-12))
+            && ((d3 > 1e-12 && d4 < -1e-12) || (d3 < -1e-12 && d4 > 1e-12))
+    };
+
+    for &p in a {
+        if point_in_tri(p, b) {
+            return true;
+        }
+    }
+    for &p in b {
+        if point_in_tri(p, a) {
+            return true;
+        }
+    }
+    for i in 0..3 {
+        let a0 = a[i];
+        let a1 = a[(i + 1) % 3];
+        for j in 0..3 {
+            if seg_intersect(a0, a1, b[j], b[(j + 1) % 3]) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// Tests whether two world-space meshes have any intersecting triangles or containment using
+/// their pre-built [`TriMeshBvh`] structures (fast exact pre-filter for `check_interference`).
+#[must_use]
+pub fn meshes_intersect_bvh_world(
+    mesh_a: &TriangleMesh,
+    bvh_a: &TriMeshBvh,
+    mesh_b: &TriangleMesh,
+    bvh_b: &TriMeshBvh,
+) -> bool {
+    let mut pairs = Vec::new();
+    bvh_a.query_bvh_pair_overlaps_world(bvh_b, &mut pairs);
+    for (ta, tb) in pairs {
+        let ia = mesh_a.indices[ta];
+        let ib = mesh_b.indices[tb];
+        let a0 = mesh_a.vertices[ia[0] as usize].pos_vec();
+        let a1 = mesh_a.vertices[ia[1] as usize].pos_vec();
+        let a2 = mesh_a.vertices[ia[2] as usize].pos_vec();
+        let an_raw = (a1 - a0).cross(&(a2 - a0));
+        let an_len = an_raw.norm();
+        if an_len <= 1e-14 {
+            continue;
+        }
+        let an = an_raw / an_len;
+
+        let b0 = mesh_b.vertices[ib[0] as usize].pos_vec();
+        let b1 = mesh_b.vertices[ib[1] as usize].pos_vec();
+        let b2 = mesh_b.vertices[ib[2] as usize].pos_vec();
+        let bn_raw = (b1 - b0).cross(&(b2 - b0));
+        let bn_len = bn_raw.norm();
+        if bn_len <= 1e-14 {
+            continue;
+        }
+        let bn = bn_raw / bn_len;
+
+        if triangles_intersect_segment_f64(a0, a1, a2, an, b0, b1, b2, bn).is_some() {
+            return true;
+        }
+    }
+
+    // No boundary triangle crosses: check full containment (one mesh completely inside the other)
+    if let Some(v_a) = mesh_a.vertices.first() {
+        if bvh_b.contains_point_world(mesh_b, v_a.position) {
+            return true;
+        }
+    }
+    if let Some(v_b) = mesh_b.vertices.first() {
+        if bvh_a.contains_point_world(mesh_a, v_b.position) {
+            return true;
+        }
+    }
+
+    false
 }
 
 #[inline]
@@ -292,7 +984,21 @@ pub fn detect_contacts(
     joints: &[SolvedJointRecord],
     handle_to_idx: &HashMap<BodyHandle, usize>,
 ) -> Vec<ContactPoint> {
-    if colliders.len() < 2 {
+    detect_contacts_with_options(bodies, colliders, joints, handle_to_idx, true, None)
+}
+
+/// Configurable contact detection entrypoint supporting global contact toggling and explicit
+/// user-specified ignored body pairs (`contact_ignore_pairs`).
+#[must_use]
+pub fn detect_contacts_with_options(
+    bodies: &BodyRegistry,
+    colliders: &[(ColliderHandle, &Collider)],
+    joints: &[SolvedJointRecord],
+    handle_to_idx: &HashMap<BodyHandle, usize>,
+    contacts_enabled: bool,
+    extra_disabled_pairs: Option<&HashSet<(BodyHandle, BodyHandle)>>,
+) -> Vec<ContactPoint> {
+    if !contacts_enabled || colliders.len() < 2 {
         return Vec::new();
     }
 
@@ -304,6 +1010,12 @@ pub fn detect_contacts(
             } else {
                 (j.body_b, j.body_a)
             };
+            disabled_pairs.insert(pair);
+        }
+    }
+    if let Some(extra) = extra_disabled_pairs {
+        for &(ha, hb) in extra {
+            let pair = if ha <= hb { (ha, hb) } else { (hb, ha) };
             disabled_pairs.insert(pair);
         }
     }
@@ -1997,85 +2709,146 @@ fn collide_trimesh_with_collider(
             vertices: verts_b,
             indices: inds_b,
         } => {
-            let local_query = world_aabb_to_local(&other.world_aabb, mesh_pos, mesh_rot, 1e-6);
-            let mut cand_a = Vec::new();
-            if let Some(tree) = bvh {
-                tree.query_local_aabb(&local_query, &mut cand_a);
-            } else {
-                cand_a.extend(0..indices.len());
-            }
-
-            let mut cand_b = Vec::new();
-            let mesh_world_aabb = transform_local_aabb(
-                &aabb_from_slice(vertices),
-                mesh_pos,
-                mesh_rot,
-            );
-            let local_query_b = world_aabb_to_local(
-                &mesh_world_aabb,
-                other.world_translation,
-                other.world_rotation,
-                1e-6,
-            );
-            if let Some(tree_b) = &other.tri_bvh {
-                tree_b.query_local_aabb(&local_query_b, &mut cand_b);
-            } else {
-                cand_b.extend(0..inds_b.len());
-            }
-
-            let mut out = Vec::new();
-            for &ta in &cand_a {
-                let Some((av0, av1, av2, an)) = triangle_world(vertices, indices[ta], mesh_pos, mesh_rot) else {
-                    continue;
-                };
-                let tri_aabb_a = triangle_aabb(av0, av1, av2);
-                let h_a = ((av1 - av0).norm() + (av2 - av1).norm() + (av0 - av2).norm())
-                    .mul_add(0.05, 0.0)
-                    .clamp(1e-3, 0.05);
-                let prism_a = ConvexView::TriPrism {
-                    verts: [
-                        av0,
-                        av1,
-                        av2,
-                        av0 - an * h_a,
-                        av1 - an * h_a,
-                        av2 - an * h_a,
-                    ],
-                };
-                for &tb in &cand_b {
-                    let Some((bv0, bv1, bv2, bn)) = triangle_world(
-                        verts_b,
-                        inds_b[tb],
+            // Dual-BVH broad-phase between the two TriMeshes: O(log N) for non-touching hollow/stepped parts!
+            let mut candidate_pairs: Vec<(usize, usize)> = Vec::new();
+            match (bvh, other.tri_bvh.as_ref()) {
+                (Some(tree_a), Some(tree_b)) => {
+                    tree_a.query_bvh_pair_overlaps(
+                        mesh_pos,
+                        mesh_rot,
+                        tree_b,
                         other.world_translation,
                         other.world_rotation,
-                    ) else {
-                        continue;
-                    };
-                    let tri_aabb_b = triangle_aabb(bv0, bv1, bv2);
-                    if !aabbs_overlap(&tri_aabb_a, &tri_aabb_b) {
-                        continue;
+                        &mut candidate_pairs,
+                    );
+                }
+                _ => {
+                    let local_query =
+                        world_aabb_to_local(&other.world_aabb, mesh_pos, mesh_rot, 1e-6);
+                    let mut cand_a = Vec::new();
+                    if let Some(tree) = bvh {
+                        tree.query_local_aabb(&local_query, &mut cand_a);
+                    } else {
+                        cand_a.extend(0..indices.len());
                     }
-                    let h_b = ((bv1 - bv0).norm() + (bv2 - bv1).norm() + (bv0 - bv2).norm())
-                        .mul_add(0.05, 0.0)
-                        .clamp(1e-3, 0.05);
-                    let prism_b = ConvexView::TriPrism {
-                        verts: [
-                            bv0,
-                            bv1,
-                            bv2,
-                            bv0 - bn * h_b,
-                            bv1 - bn * h_b,
-                            bv2 - bn * h_b,
-                        ],
-                    };
-                    if let Some(c) = gjk_epa_convex(prism_a, prism_b) {
-                        if c.normal.dot(&an) >= -0.25 && c.depth < h_a * 0.9 {
-                            out.push(c);
+                    let mesh_world_aabb =
+                        transform_local_aabb(&aabb_from_slice(vertices), mesh_pos, mesh_rot);
+                    let local_query_b = world_aabb_to_local(
+                        &mesh_world_aabb,
+                        other.world_translation,
+                        other.world_rotation,
+                        1e-6,
+                    );
+                    let mut cand_b = Vec::new();
+                    if let Some(tree_b) = &other.tri_bvh {
+                        tree_b.query_local_aabb(&local_query_b, &mut cand_b);
+                    } else {
+                        cand_b.extend(0..inds_b.len());
+                    }
+                    for &ta in &cand_a {
+                        for &tb in &cand_b {
+                            candidate_pairs.push((ta, tb));
                         }
                     }
                 }
             }
-            reduce_contact_manifold(out, 4)
+
+            if candidate_pairs.is_empty() {
+                return Vec::new();
+            }
+
+            // Narrow-phase: exact zero-thickness triangle–triangle intersection test eliminates
+            // false contacts across clearance gaps (e.g. hollow rings & stepped carriers).
+            let mut raw_hits: Vec<RawContact> = Vec::new();
+            for (ta, tb) in candidate_pairs {
+                let Some((av0, av1, av2, an)) =
+                    triangle_world(vertices, indices[ta], mesh_pos, mesh_rot)
+                else {
+                    continue;
+                };
+                let Some((bv0, bv1, bv2, bn)) = triangle_world(
+                    verts_b,
+                    inds_b[tb],
+                    other.world_translation,
+                    other.world_rotation,
+                ) else {
+                    continue;
+                };
+                if !aabbs_overlap(&triangle_aabb(av0, av1, av2), &triangle_aabb(bv0, bv1, bv2)) {
+                    continue;
+                }
+                let Some((p0, p1)) =
+                    triangles_intersect_segment_f64(av0, av1, av2, an, bv0, bv1, bv2, bn)
+                else {
+                    continue;
+                };
+
+                // Compute penetration of B's vertices behind plane A (normal A->B = +an)
+                // and A's vertices behind plane B (normal A->B = -bn).
+                let pen_b_into_a = [
+                    -(bv0 - av0).dot(&an),
+                    -(bv1 - av0).dot(&an),
+                    -(bv2 - av0).dot(&an),
+                ]
+                .into_iter()
+                .fold(0.0_f64, f64::max);
+
+                let pen_a_into_b = [
+                    -(av0 - bv0).dot(&bn),
+                    -(av1 - bv0).dot(&bn),
+                    -(av2 - bv0).dot(&bn),
+                ]
+                .into_iter()
+                .fold(0.0_f64, f64::max);
+
+                let (normal, depth) = match (pen_b_into_a > 1e-9, pen_a_into_b > 1e-9) {
+                    (true, true) => {
+                        if pen_a_into_b <= pen_b_into_a {
+                            (-bn, pen_a_into_b)
+                        } else {
+                            (an, pen_b_into_a)
+                        }
+                    }
+                    (true, false) => (an, pen_b_into_a),
+                    (false, true) => (-bn, pen_a_into_b),
+                    (false, false) => continue,
+                };
+
+                if depth.is_finite() && depth > 1e-9 {
+                    raw_hits.push(RawContact {
+                        point: 0.5 * (p0 + p1),
+                        normal,
+                        depth,
+                    });
+                }
+            }
+
+            if raw_hits.is_empty() {
+                return Vec::new();
+            }
+
+            // Filter outliers against the minimum-penetration dominant normal (consistent with
+            // `collide_trimesh_with_convex`) and reduce to a stable 4-point manifold.
+            let min_depth = raw_hits
+                .iter()
+                .map(|c| c.depth)
+                .fold(f64::INFINITY, f64::min);
+            let dominant_n = raw_hits
+                .iter()
+                .min_by(|a, b| {
+                    a.depth
+                        .partial_cmp(&b.depth)
+                        .unwrap_or(std::cmp::Ordering::Equal)
+                })
+                .map(|c| c.normal)
+                .unwrap_or_else(Vector3::z);
+
+            let filtered: Vec<RawContact> = raw_hits
+                .into_iter()
+                .filter(|c| c.normal.dot(&dominant_n) > 0.5 || c.depth <= min_depth * 2.0 + 1e-6)
+                .collect();
+
+            reduce_contact_manifold(filtered, 4)
         }
         _ => {
             if let Some(view) = ConvexView::from_simple_collider(other, other_body_rot) {

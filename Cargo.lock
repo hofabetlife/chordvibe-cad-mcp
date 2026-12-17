@@ -1528,6 +1528,7 @@ version = "0.1.0"
 dependencies = [
  "mcp-cad-core",
  "nalgebra",
+ "rayon",
  "serde",
  "serde_json",
  "thiserror 1.0.69",
@@ -1551,6 +1552,7 @@ dependencies = [
  "monstertruck-modeling",
  "monstertruck-solid",
  "parking_lot",
+ "rayon",
  "serde",
  "serde_json",
  "thiserror 1.0.69",

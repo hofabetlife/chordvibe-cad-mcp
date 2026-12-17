@@ -45,6 +45,96 @@ pub enum ColliderType {
     Cylinder,
 }
 
+impl ColliderType {
+    /// Returns the canonical snake_case string name of this collider type.
+    #[must_use]
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::ConvexHull => "convex_hull",
+            Self::TriMesh => "trimesh",
+            Self::Compound => "compound",
+            Self::Cube => "cube",
+            Self::Sphere => "sphere",
+            Self::Cylinder => "cylinder",
+        }
+    }
+
+    /// Parses a collider type string (`"convex_hull"`, `"trimesh"`, `"compound"`, `"cube"`, `"sphere"`, `"cylinder"`).
+    /// Returns `None` for `"auto"` or unrecognized strings.
+    #[must_use]
+    pub fn from_name(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "convex_hull" | "convexhull" | "hull" => Some(Self::ConvexHull),
+            "trimesh" | "tri_mesh" | "mesh" | "exact" => Some(Self::TriMesh),
+            "compound" | "vhacd" => Some(Self::Compound),
+            "cube" | "box" | "aabb" => Some(Self::Cube),
+            "sphere" => Some(Self::Sphere),
+            "cylinder" => Some(Self::Cylinder),
+            _ => None,
+        }
+    }
+}
+
+/// Automatically chooses the best collider shape for a mesh:
+/// - Fixed/static bodies always use exact `ColliderType::TriMesh`.
+/// - Dynamic bodies use `ColliderType::TriMesh` when the mesh is concave or hollow
+///   (`mesh_volume / convex_hull_volume < 0.94`, e.g. ring gears, selectors, stepped carriers,
+///   bored hubs, housings) so internal cavities are never filled by a convex envelope,
+///   and `ColliderType::ConvexHull` when the body is convex.
+#[must_use]
+pub fn select_auto_collider_type(mesh: &TriangleMesh, is_dynamic: bool) -> ColliderType {
+    if !is_dynamic {
+        return ColliderType::TriMesh;
+    }
+    if mesh.vertices.len() < 4 || mesh.indices.is_empty() {
+        return ColliderType::ConvexHull;
+    }
+    let mesh_vol = mesh.volume().abs();
+    if mesh_vol <= 1e-18 {
+        return ColliderType::ConvexHull;
+    }
+    let raw_points: Vec<[f64; 3]> = mesh.vertices.iter().map(|v| v.position).collect();
+    let Some((hull_pts, hull_faces)) = compute_convex_hull_f64(&raw_points) else {
+        return ColliderType::TriMesh;
+    };
+    let hull_vol = compute_indexed_volume_f64(&hull_pts, &hull_faces);
+    if hull_vol > 1e-18 && (mesh_vol / hull_vol) < 0.94 {
+        ColliderType::TriMesh
+    } else {
+        ColliderType::ConvexHull
+    }
+}
+
+/// Resolves the effective [`ColliderType`] for a CAD [`Part`], respecting any explicit
+/// `part.collider_type` override or falling back to [`select_auto_collider_type`].
+#[must_use]
+pub fn resolve_part_collider_type(part: &Part, is_dynamic: bool) -> ColliderType {
+    if let Some(ref raw) = part.collider_type {
+        if let Some(explicit) = ColliderType::from_name(raw) {
+            return explicit;
+        }
+    }
+    select_auto_collider_type(&part.mesh, is_dynamic)
+}
+
+fn compute_indexed_volume_f64(points: &[[f64; 3]], faces: &[[u32; 3]]) -> f64 {
+    let mut signed = 0.0_f64;
+    for &[i0, i1, i2] in faces {
+        let (Some(&p0), Some(&p1), Some(&p2)) = (
+            points.get(i0 as usize),
+            points.get(i1 as usize),
+            points.get(i2 as usize),
+        ) else {
+            continue;
+        };
+        let v0 = Vector3::from(p0);
+        let v1 = Vector3::from(p1);
+        let v2 = Vector3::from(p2);
+        signed += v0.dot(&v1.cross(&v2)) / 6.0;
+    }
+    signed.abs()
+}
+
 /// Exact mass-inertia properties of a homogeneous solid computed in `f64` from its closed
 /// boundary `TriangleMesh` and material density $\rho$ ($\text{kg}/\text{m}^3$).
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -1289,9 +1379,30 @@ impl Collider {
     pub fn update_world_pose(&mut self, body_pos: Vector3<f64>, body_rot: UnitQuaternion<f64>) {
         self.world_translation = body_pos + body_rot * self.local_translation;
         self.world_rotation = body_rot * self.local_rotation;
-        self.world_aabb =
-            self.shape
-                .compute_world_aabb(self.world_translation, self.world_rotation, body_rot);
+        self.world_aabb = match &self.shape {
+            ColliderShape::TriMesh { vertices, .. } if vertices.len() > 128 => {
+                // O(1) tight OBB->AABB projection of cached local_aabb avoids scanning
+                // tens of thousands of mesh vertices on every simulation substep.
+                let r_mat = *self.world_rotation.to_rotation_matrix().matrix();
+                let c = Vector3::from(self.local_aabb.center());
+                let he = Vector3::new(
+                    0.5 * (self.local_aabb.max[0] - self.local_aabb.min[0]),
+                    0.5 * (self.local_aabb.max[1] - self.local_aabb.min[1]),
+                    0.5 * (self.local_aabb.max[2] - self.local_aabb.min[2]),
+                );
+                let wc = self.world_translation + r_mat * c;
+                let ext = r_mat.map(f64::abs) * he;
+                BoundingBox::new(
+                    [wc.x - ext.x, wc.y - ext.y, wc.z - ext.z],
+                    [wc.x + ext.x, wc.y + ext.y, wc.z + ext.z],
+                )
+            }
+            _ => self.shape.compute_world_aabb(
+                self.world_translation,
+                self.world_rotation,
+                body_rot,
+            ),
+        };
     }
 
     /// Returns the cached world-space axis-aligned bounding box (`BoundingBox`).

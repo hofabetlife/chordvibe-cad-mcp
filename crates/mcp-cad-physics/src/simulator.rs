@@ -1,14 +1,16 @@
 //! Physics simulation world managing `f64` rigid bodies, colliders, joints, and the multi-body constraint solver.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::time::Instant;
 
 use mcp_cad_core::csg::csg_intersection;
 use mcp_cad_core::topology::{BoundingBox, TriangleMesh, Vertex};
 use mcp_cad_core::Part;
 use nalgebra::{DMatrix, Matrix3, Quaternion, UnitQuaternion, Vector3};
+use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 
+use crate::collision::{meshes_intersect_bvh_world, TriMeshBvh};
 use crate::error::PhysicsError;
 use crate::joint::{
     CadJointType, JointHandle, JointLimitStatus, MechanismAnalysisReport, MotorConfig,
@@ -16,7 +18,7 @@ use crate::joint::{
 };
 use crate::rigid_body::{
     BodyHandle, BodyRegistry, Collider, ColliderHandle, ColliderRegistry, ColliderType,
-    RigidBody as NativeRigidBody, create_collider, create_rigid_body,
+    RigidBody as NativeRigidBody, create_collider, create_rigid_body, resolve_part_collider_type,
 };
 use crate::solver::{
     GearJointCouplingSpec, JointHubCouplingSpec, MultiBodySolver, SolvedJointRecord,
@@ -144,6 +146,10 @@ pub struct PhysicsWorld {
 
     // Current elapsed simulation time in seconds
     current_time_s: f64,
+
+    // Global contact detection toggle (default true) and explicit ignored part pairs
+    contacts_enabled: bool,
+    contact_ignore_pairs: HashSet<(String, String)>,
 }
 
 impl Default for PhysicsWorld {
@@ -195,6 +201,8 @@ impl PhysicsWorld {
             step_counter: 0,
             last_step_succeeded: true,
             current_time_s: 0.0,
+            contacts_enabled: true,
+            contact_ignore_pairs: HashSet::new(),
         }
     }
 
@@ -326,16 +334,93 @@ impl PhysicsWorld {
         }
     }
 
+    /// Globally enables or disables rigid-body contact detection during simulation stepping.
+    pub fn set_contacts_enabled(&mut self, enabled: bool) {
+        self.contacts_enabled = enabled;
+    }
+
+    /// Returns whether rigid-body contact detection is currently enabled.
+    #[must_use]
+    pub fn contacts_enabled(&self) -> bool {
+        self.contacts_enabled
+    }
+
+    /// Replaces the list of explicitly ignored part pairs `(part_a, part_b)` for contact detection.
+    pub fn set_contact_ignore_pairs<I, S>(&mut self, pairs: I)
+    where
+        I: IntoIterator<Item = (S, S)>,
+        S: Into<String>,
+    {
+        self.contact_ignore_pairs.clear();
+        for (a, b) in pairs {
+            let sa = a.into();
+            let sb = b.into();
+            if sa != sb {
+                let key = if sa <= sb { (sa, sb) } else { (sb, sa) };
+                self.contact_ignore_pairs.insert(key);
+            }
+        }
+    }
+
+    /// Clears all explicitly ignored contact pairs.
+    pub fn clear_contact_ignore_pairs(&mut self) {
+        self.contact_ignore_pairs.clear();
+    }
+
+    /// Returns the active [`ColliderType`] currently attached to `part_id`, if registered.
+    #[must_use]
+    pub fn part_collider_type(&self, part_id: &str) -> Option<ColliderType> {
+        let handles = self.part_to_colliders.get(part_id)?;
+        let first = *handles.first()?;
+        self.colliders.get(first).map(|c| c.collider_type)
+    }
+
+    /// Rebuilds the collider of `part_id` using an explicit [`ColliderType`], preserving its
+    /// [`BodyHandle`], pose, velocities, and all attached joints.
+    pub fn set_part_collider_type(
+        &mut self,
+        part: &Part,
+        collider_type: ColliderType,
+    ) -> Result<BodyHandle, PhysicsError> {
+        if part.id.eq_ignore_ascii_case("ground") || part.id.eq_ignore_ascii_case("world") {
+            return Err(PhysicsError::InvalidJointConfiguration(format!(
+                "Cannot modify collider of reserved static anchor '{}'",
+                part.id
+            )));
+        }
+        let is_dynamic = !part.is_fixed;
+        let Some(&rb_handle) = self.part_to_body.get(&part.id) else {
+            return self.add_part_with_options(part, is_dynamic, collider_type, None, None);
+        };
+        let new_col = create_collider(part, collider_type)?;
+        if let Some(old_colliders) = self.part_to_colliders.remove(&part.id) {
+            for col_h in old_colliders {
+                self.collider_to_part.remove(&col_h);
+                self.colliders.remove(col_h, &mut self.bodies);
+            }
+        }
+        if let Some(rb) = self.bodies.get_mut(rb_handle) {
+            rb.update_mass_properties_from_part(part, is_dynamic);
+        }
+        let col_handle = self
+            .colliders
+            .insert_with_parent(new_col, rb_handle, &mut self.bodies);
+        self.collider_to_part.insert(col_handle, part.id.clone());
+        self.part_to_colliders
+            .entry(part.id.clone())
+            .or_default()
+            .push(col_handle);
+        self.part_meshes.insert(part.id.clone(), part.mesh.clone());
+        Ok(rb_handle)
+    }
+
     /// Adds a CAD [`Part`] into the simulation world.
     ///
-    /// For dynamic bodies, defaults to `ColliderType::ConvexHull`.
-    /// For static/fixed bodies, defaults to `ColliderType::TriMesh`.
+    /// Automatically selects `ColliderType::TriMesh` for static bodies AND concave/hollow dynamic
+    /// bodies (e.g. hollow rings, internal gears, stepped carriers), and `ColliderType::ConvexHull`
+    /// for convex dynamic bodies, unless `part.collider_type` specifies an explicit override.
     pub fn add_part(&mut self, part: &Part, is_dynamic: bool) -> Result<BodyHandle, PhysicsError> {
-        let collider_type = if is_dynamic {
-            ColliderType::ConvexHull
-        } else {
-            ColliderType::TriMesh
-        };
+        let collider_type = resolve_part_collider_type(part, is_dynamic);
         self.add_part_with_options(part, is_dynamic, collider_type, None, None)
     }
 
@@ -393,11 +478,7 @@ impl PhysicsWorld {
             return self.add_part(part, is_dynamic);
         };
 
-        let collider_type = if is_dynamic {
-            ColliderType::ConvexHull
-        } else {
-            ColliderType::TriMesh
-        };
+        let collider_type = resolve_part_collider_type(part, is_dynamic);
         let new_col = create_collider(part, collider_type)?;
 
         // Remove old native colliders for this part
@@ -935,7 +1016,22 @@ impl PhysicsWorld {
             1.0 / 60.0
         };
         let next_time = self.current_time_s + step_dt;
-        let (ok, records) = self.solver.step(
+        let extra_disabled: Option<HashSet<(BodyHandle, BodyHandle)>> =
+            if self.contact_ignore_pairs.is_empty() {
+                None
+            } else {
+                let mut set = HashSet::with_capacity(self.contact_ignore_pairs.len());
+                for (pa, pb) in &self.contact_ignore_pairs {
+                    if let (Some(&ha), Some(&hb)) =
+                        (self.part_to_body.get(pa), self.part_to_body.get(pb))
+                    {
+                        let pair = if ha <= hb { (ha, hb) } else { (hb, ha) };
+                        set.insert(pair);
+                    }
+                }
+                Some(set)
+            };
+        let (ok, records) = self.solver.step_with_contact_options(
             &mut self.bodies,
             &mut self.colliders,
             &mut self.solved_joints,
@@ -943,6 +1039,8 @@ impl PhysicsWorld {
             step_dt,
             self.step_counter,
             next_time,
+            self.contacts_enabled,
+            extra_disabled.as_ref(),
         );
         self.last_step_succeeded = ok;
         self.step_counter += 1;
@@ -2329,99 +2427,137 @@ impl PhysicsWorld {
             list
         };
 
-        // Precompute world-space meshes and AABBs for all referenced parts
-        let mut needed_parts = std::collections::HashSet::new();
-        for (a, b) in &candidate_pairs {
-            needed_parts.insert(a.clone());
-            needed_parts.insert(b.clone());
-        }
+        // Precompute world-space meshes, AABBs, and BVHs in parallel for all referenced parts
+        let mut needed_parts: Vec<String> = {
+            let mut set = std::collections::HashSet::new();
+            for (a, b) in &candidate_pairs {
+                set.insert(a.clone());
+                set.insert(b.clone());
+            }
+            set.into_iter().collect()
+        };
+        needed_parts.sort();
 
-        let mut world_meshes: HashMap<String, (TriangleMesh, BoundingBox)> =
-            HashMap::with_capacity(needed_parts.len());
+        let mut raw_world_meshes: Vec<(String, TriangleMesh)> =
+            Vec::with_capacity(needed_parts.len());
         for pid in needed_parts {
             let mesh = self.world_mesh_for_part(&pid, scene_parts)?;
-            let aabb = mesh.bounding_box();
-            world_meshes.insert(pid, (mesh, aabb));
+            raw_world_meshes.push((pid, mesh));
         }
+
+        let world_meshes: HashMap<String, (TriangleMesh, BoundingBox, TriMeshBvh)> =
+            raw_world_meshes
+                .into_par_iter()
+                .map(|(pid, mesh)| {
+                    let aabb = mesh.bounding_box();
+                    let bvh = TriMeshBvh::build_from_mesh(&mesh);
+                    (pid, (mesh, aabb, bvh))
+                })
+                .collect();
 
         let candidate_pairs_count = candidate_pairs.len();
         let mut skipped_adjacent_pairs_count = 0usize;
-        let mut broadphase_overlap_pairs_count = 0usize;
-        let mut interfering_pairs_count = 0usize;
-        let mut min_clearance: Option<f64> = None;
-        let mut max_intersection_volume = 0.0_f64;
-        let mut max_penetration_depth = 0.0_f64;
-        let mut results: Vec<PairInterferenceResult> = Vec::with_capacity(candidate_pairs_count);
-
-        let aabb_eps = 1e-9_f64;
-        let vol_eps = 1e-15_f64;
-
+        let mut active_pairs: Vec<(String, String, bool)> = Vec::with_capacity(candidate_pairs_count);
         for (a, b) in candidate_pairs {
             let adjacent_by_joint = adjacent_pairs.contains(&(a.clone(), b.clone()));
             if ignore_adjacent && adjacent_by_joint {
                 skipped_adjacent_pairs_count += 1;
                 continue;
             }
+            active_pairs.push((a, b, adjacent_by_joint));
+        }
 
-            let (mesh_a, aabb_a) = &world_meshes[&a];
-            let (mesh_b, aabb_b) = &world_meshes[&b];
+        let aabb_eps = 1e-9_f64;
+        let vol_eps = 1e-15_f64;
 
-            let aabb_overlap = aabb_a.min[0] <= aabb_b.max[0] + aabb_eps
-                && aabb_b.min[0] <= aabb_a.max[0] + aabb_eps
-                && aabb_a.min[1] <= aabb_b.max[1] + aabb_eps
-                && aabb_b.min[1] <= aabb_a.max[1] + aabb_eps
-                && aabb_a.min[2] <= aabb_b.max[2] + aabb_eps
-                && aabb_b.min[2] <= aabb_a.max[2] + aabb_eps;
+        let pair_evals: Vec<(bool, PairInterferenceResult)> = active_pairs
+            .into_par_iter()
+            .map(|(a, b, adjacent_by_joint)| {
+                let (mesh_a, aabb_a, bvh_a) = &world_meshes[&a];
+                let (mesh_b, aabb_b, bvh_b) = &world_meshes[&b];
 
-            if aabb_overlap {
-                broadphase_overlap_pairs_count += 1;
-                let inter_mesh = csg_intersection(mesh_a, mesh_b);
-                let vol = if inter_mesh.is_empty() {
-                    0.0
-                } else {
-                    inter_mesh.volume()
-                };
+                let aabb_overlap = aabb_a.min[0] <= aabb_b.max[0] + aabb_eps
+                    && aabb_b.min[0] <= aabb_a.max[0] + aabb_eps
+                    && aabb_a.min[1] <= aabb_b.max[1] + aabb_eps
+                    && aabb_b.min[1] <= aabb_a.max[1] + aabb_eps
+                    && aabb_a.min[2] <= aabb_b.max[2] + aabb_eps
+                    && aabb_b.min[2] <= aabb_a.max[2] + aabb_eps;
 
-                if vol > vol_eps {
-                    interfering_pairs_count += 1;
-                    let pen_depth =
-                        compute_penetration_depth_from_intersection(&inter_mesh, aabb_a, aabb_b);
-                    if vol > max_intersection_volume {
-                        max_intersection_volume = vol;
+                if aabb_overlap && meshes_intersect_bvh_world(mesh_a, bvh_a, mesh_b, bvh_b) {
+                    let inter_mesh = csg_intersection(mesh_a, mesh_b);
+                    let vol = if inter_mesh.is_empty() {
+                        0.0
+                    } else {
+                        inter_mesh.volume()
+                    };
+
+                    if vol > vol_eps {
+                        let pen_depth =
+                            compute_penetration_depth_from_intersection(&inter_mesh, aabb_a, aabb_b);
+                        return (
+                            aabb_overlap,
+                            PairInterferenceResult {
+                                a,
+                                b,
+                                intersects: true,
+                                adjacent_by_joint,
+                                aabb_overlap: true,
+                                penetration_depth: Some(pen_depth),
+                                intersection_volume: Some(vol),
+                                clearance: None,
+                            },
+                        );
                     }
-                    if pen_depth > max_penetration_depth {
-                        max_penetration_depth = pen_depth;
-                    }
-                    results.push(PairInterferenceResult {
+                }
+
+                // Non-intersecting pair: exact dual-BVH branch-and-bound minimum separation distance
+                let clearance = bvh_a.min_distance_to_bvh_world(mesh_a, bvh_b, mesh_b);
+                (
+                    aabb_overlap,
+                    PairInterferenceResult {
                         a,
                         b,
-                        intersects: true,
+                        intersects: false,
                         adjacent_by_joint,
-                        aabb_overlap: true,
-                        penetration_depth: Some(pen_depth),
-                        intersection_volume: Some(vol),
-                        clearance: None,
-                    });
-                    continue;
-                }
-            }
+                        aabb_overlap,
+                        penetration_depth: None,
+                        intersection_volume: None,
+                        clearance: Some(clearance),
+                    },
+                )
+            })
+            .collect();
 
-            // Non-intersecting pair: compute minimum separation distance (clearance)
-            let clearance = compute_mesh_clearance(mesh_a, aabb_a, mesh_b, aabb_b);
-            min_clearance = Some(match min_clearance {
-                Some(prev) => prev.min(clearance),
-                None => clearance,
-            });
-            results.push(PairInterferenceResult {
-                a,
-                b,
-                intersects: false,
-                adjacent_by_joint,
-                aabb_overlap,
-                penetration_depth: None,
-                intersection_volume: None,
-                clearance: Some(clearance),
-            });
+        let mut broadphase_overlap_pairs_count = 0usize;
+        let mut interfering_pairs_count = 0usize;
+        let mut min_clearance: Option<f64> = None;
+        let mut max_intersection_volume = 0.0_f64;
+        let mut max_penetration_depth = 0.0_f64;
+        let mut results: Vec<PairInterferenceResult> = Vec::with_capacity(pair_evals.len());
+
+        for (aabb_overlap, res) in pair_evals {
+            if aabb_overlap {
+                broadphase_overlap_pairs_count += 1;
+            }
+            if res.intersects {
+                interfering_pairs_count += 1;
+                if let Some(v) = res.intersection_volume {
+                    if v > max_intersection_volume {
+                        max_intersection_volume = v;
+                    }
+                }
+                if let Some(d) = res.penetration_depth {
+                    if d > max_penetration_depth {
+                        max_penetration_depth = d;
+                    }
+                }
+            } else if let Some(c) = res.clearance {
+                min_clearance = Some(match min_clearance {
+                    Some(prev) => prev.min(c),
+                    None => c,
+                });
+            }
+            results.push(res);
         }
 
         let elapsed_ms = start_time.elapsed().as_secs_f64() * 1000.0;
@@ -3889,250 +4025,6 @@ fn compute_penetration_depth_from_intersection(
         let dims = inter_mesh.bounding_box().dimensions();
         dims[0].min(dims[1]).min(dims[2]).max(0.0)
     }
-}
-
-/// Minimum squared Euclidean distance between two axis-aligned bounding boxes.
-fn aabb_min_dist_sq(a: &BoundingBox, b: &BoundingBox) -> f64 {
-    let mut dist_sq = 0.0_f64;
-    for i in 0..3 {
-        if a.max[i] < b.min[i] {
-            let d = b.min[i] - a.max[i];
-            dist_sq += d * d;
-        } else if b.max[i] < a.min[i] {
-            let d = a.min[i] - b.max[i];
-            dist_sq += d * d;
-        }
-    }
-    dist_sq
-}
-
-/// Computes the exact minimum Euclidean distance (clearance) between two non-intersecting triangle meshes.
-fn compute_mesh_clearance(
-    mesh_a: &TriangleMesh,
-    aabb_a: &BoundingBox,
-    mesh_b: &TriangleMesh,
-    aabb_b: &BoundingBox,
-) -> f64 {
-    if mesh_a.indices.is_empty() || mesh_b.indices.is_empty() {
-        return aabb_min_dist_sq(aabb_a, aabb_b).sqrt();
-    }
-
-    // Precompute per-triangle vertices and AABBs for mesh A and mesh B
-    struct TriData {
-        p0: Vector3<f64>,
-        p1: Vector3<f64>,
-        p2: Vector3<f64>,
-        aabb: BoundingBox,
-    }
-
-    let build_tris = |mesh: &TriangleMesh| -> Vec<TriData> {
-        mesh.indices
-            .iter()
-            .map(|tri| {
-                let v0 = mesh.vertices[tri[0] as usize].position;
-                let v1 = mesh.vertices[tri[1] as usize].position;
-                let v2 = mesh.vertices[tri[2] as usize].position;
-                let min = [
-                    v0[0].min(v1[0]).min(v2[0]),
-                    v0[1].min(v1[1]).min(v2[1]),
-                    v0[2].min(v1[2]).min(v2[2]),
-                ];
-                let max = [
-                    v0[0].max(v1[0]).max(v2[0]),
-                    v0[1].max(v1[1]).max(v2[1]),
-                    v0[2].max(v1[2]).max(v2[2]),
-                ];
-                TriData {
-                    p0: Vector3::new(v0[0], v0[1], v0[2]),
-                    p1: Vector3::new(v1[0], v1[1], v1[2]),
-                    p2: Vector3::new(v2[0], v2[1], v2[2]),
-                    aabb: BoundingBox::new(min, max),
-                }
-            })
-            .collect()
-    };
-
-    let mut tris_a = build_tris(mesh_a);
-    let tris_b = build_tris(mesh_b);
-
-    // Sort triangles of A by their AABB distance to B's overall AABB so we find a tight upper bound immediately
-    tris_a.sort_by(|ta, tb| {
-        let da = aabb_min_dist_sq(&ta.aabb, aabb_b);
-        let db = aabb_min_dist_sq(&tb.aabb, aabb_b);
-        da.partial_cmp(&db).unwrap_or(std::cmp::Ordering::Equal)
-    });
-
-    let global_lower_bound_sq = aabb_min_dist_sq(aabb_a, aabb_b);
-    let mut best_dist_sq = f64::INFINITY;
-
-    for ta in &tris_a {
-        let lower_a = aabb_min_dist_sq(&ta.aabb, aabb_b);
-        if lower_a >= best_dist_sq {
-            // Because tris_a is sorted by lower_a, no subsequent triangle in A can improve best_dist_sq
-            break;
-        }
-        for tb in &tris_b {
-            if aabb_min_dist_sq(&ta.aabb, &tb.aabb) >= best_dist_sq {
-                continue;
-            }
-            let d_sq = tri_tri_dist_sq(ta.p0, ta.p1, ta.p2, tb.p0, tb.p1, tb.p2);
-            if d_sq < best_dist_sq {
-                best_dist_sq = d_sq;
-                if best_dist_sq <= global_lower_bound_sq + 1e-24 {
-                    return best_dist_sq.max(0.0).sqrt();
-                }
-            }
-        }
-    }
-
-    best_dist_sq.max(0.0).sqrt()
-}
-
-/// Squared Euclidean distance between two 3D triangles `(a0, a1, a2)` and `(b0, b1, b2)`.
-fn tri_tri_dist_sq(
-    a0: Vector3<f64>,
-    a1: Vector3<f64>,
-    a2: Vector3<f64>,
-    b0: Vector3<f64>,
-    b1: Vector3<f64>,
-    b2: Vector3<f64>,
-) -> f64 {
-    let mut best = point_triangle_dist_sq(a0, b0, b1, b2)
-        .min(point_triangle_dist_sq(a1, b0, b1, b2))
-        .min(point_triangle_dist_sq(a2, b0, b1, b2))
-        .min(point_triangle_dist_sq(b0, a0, a1, a2))
-        .min(point_triangle_dist_sq(b1, a0, a1, a2))
-        .min(point_triangle_dist_sq(b2, a0, a1, a2));
-
-    let edges_a = [(a0, a1), (a1, a2), (a2, a0)];
-    let edges_b = [(b0, b1), (b1, b2), (b2, b0)];
-    for &(pa, qa) in &edges_a {
-        for &(pb, qb) in &edges_b {
-            let d = segment_segment_dist_sq(pa, qa, pb, qb);
-            if d < best {
-                best = d;
-            }
-        }
-    }
-    best
-}
-
-/// Squared Euclidean distance from point `p` to 3D triangle `(a, b, c)` (Ericson §5.1.5).
-fn point_triangle_dist_sq(
-    p: Vector3<f64>,
-    a: Vector3<f64>,
-    b: Vector3<f64>,
-    c: Vector3<f64>,
-) -> f64 {
-    let ab = b - a;
-    let ac = c - a;
-    let ap = p - a;
-    let d1 = ab.dot(&ap);
-    let d2 = ac.dot(&ap);
-    if d1 <= 0.0 && d2 <= 0.0 {
-        return ap.norm_squared();
-    }
-
-    let bp = p - b;
-    let d3 = ab.dot(&bp);
-    let d4 = ac.dot(&bp);
-    if d3 >= 0.0 && d4 <= d3 {
-        return bp.norm_squared();
-    }
-
-    let vc = d1 * d4 - d3 * d2;
-    if vc <= 0.0 && d1 >= 0.0 && d3 <= 0.0 {
-        let denom = d1 - d3;
-        let v = if denom.abs() > 1e-30 { d1 / denom } else { 0.0 };
-        let closest = a + v * ab;
-        return (p - closest).norm_squared();
-    }
-
-    let cp = p - c;
-    let d5 = ab.dot(&cp);
-    let d6 = ac.dot(&cp);
-    if d6 >= 0.0 && d5 <= d6 {
-        return cp.norm_squared();
-    }
-
-    let vb = d5 * d2 - d1 * d6;
-    if vb <= 0.0 && d2 >= 0.0 && d6 <= 0.0 {
-        let denom = d2 - d6;
-        let w = if denom.abs() > 1e-30 { d2 / denom } else { 0.0 };
-        let closest = a + w * ac;
-        return (p - closest).norm_squared();
-    }
-
-    let va = d3 * d6 - d5 * d4;
-    if va <= 0.0 && (d4 - d3) >= 0.0 && (d5 - d6) >= 0.0 {
-        let bc = c - b;
-        let denom = (d4 - d3) + (d5 - d6);
-        let w = if denom.abs() > 1e-30 {
-            (d4 - d3) / denom
-        } else {
-            0.0
-        };
-        let closest = b + w * bc;
-        return (p - closest).norm_squared();
-    }
-
-    let denom = va + vb + vc;
-    if denom.abs() <= 1e-30 {
-        return ap.norm_squared();
-    }
-    let inv_denom = 1.0 / denom;
-    let v = vb * inv_denom;
-    let w = vc * inv_denom;
-    let closest = a + ab * v + ac * w;
-    (p - closest).norm_squared()
-}
-
-/// Squared Euclidean distance between two 3D line segments `[p1, q1]` and `[p2, q2]` (Ericson §5.1.9).
-fn segment_segment_dist_sq(
-    p1: Vector3<f64>,
-    q1: Vector3<f64>,
-    p2: Vector3<f64>,
-    q2: Vector3<f64>,
-) -> f64 {
-    let d1 = q1 - p1;
-    let d2 = q2 - p2;
-    let r = p1 - p2;
-    let a = d1.dot(&d1);
-    let e = d2.dot(&d2);
-    let f = d2.dot(&r);
-    let eps = 1e-18;
-
-    let (s, t) = if a <= eps && e <= eps {
-        (0.0, 0.0)
-    } else if a <= eps {
-        (0.0, (f / e).clamp(0.0, 1.0))
-    } else {
-        let c = d1.dot(&r);
-        if e <= eps {
-            ((-c / a).clamp(0.0, 1.0), 0.0)
-        } else {
-            let b = d1.dot(&d2);
-            let denom = a * e - b * b;
-            let mut s = if denom.abs() > eps {
-                ((b * f - c * e) / denom).clamp(0.0, 1.0)
-            } else {
-                0.0
-            };
-            let mut t = (b * s + f) / e;
-            if t < 0.0 {
-                t = 0.0;
-                s = (-c / a).clamp(0.0, 1.0);
-            } else if t > 1.0 {
-                t = 1.0;
-                s = ((b - c) / a).clamp(0.0, 1.0);
-            }
-            (s, t)
-        }
-    };
-
-    let c1 = p1 + d1 * s;
-    let c2 = p2 + d2 * t;
-    (c1 - c2).norm_squared()
 }
 
 /// Identifies all joints whose constraint rows are linearly dependent with other constraints

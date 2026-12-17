@@ -10,6 +10,7 @@ Creates empty part. Materials: aluminum_6061_t6 (alu_6061, Al6061-T6), steel_str
 
 | Параметр | Тип | Обязателен | Описание |
 |---|---|---|---|
+| `collider_type` | `any` | Нет | (enum: auto, convex_hull, trimesh, compound, cube, sphere, cylinder) |
 | `color` | `any` | Нет |  |
 | `is_fixed` | `boolean` | Нет |  |
 | `material` | `string` | Да | Identifier of material from registry or common alias (e.g. aluminum_6061_t6, alu_6061, Al6061-T6, steel_structural_aisi1020, steel_1020, steel_carbon_aisi1045, steel_1045, steel_high_strength_4140, steel_4140, titanium_grade5_ti6al4v, ti_6al_4v, brass_c360, pla_filament_3dprint, petg_filament_3dprint, nylon_pa12, borosilicate_glass, pyrex, glass) |
@@ -125,7 +126,7 @@ Adds centered [-height/2, +height/2] primitive (auto csg_union; cone supports ra
 | `params.wire_diameter` | `number` | Нет | mm |
 | `params.wire_radius` | `number` | Нет | mm |
 | `part_id` | `string` | Да |  |
-| `primitive_type` | `string` | Да | (enum: box, cylinder, sphere, cone, polygon_prism, spur_gear, revolve, wheel_rim, helix, coil_spring, sculpt_clay_sphere, sculpt_bust_blank, curve_tube, hair_strand) |
+| `primitive_type` | `string` | Да | (enum: box, cylinder, sphere, cone, polygon_prism, spur_gear, internal_gear, ring_gear, spline, revolve, wheel_rim, helix, coil_spring, sculpt_clay_sphere, sculpt_bust_blank, curve_tube, hair_strand) |
 
 #### Пример запроса
 
@@ -204,22 +205,28 @@ Retrieves the.... Units:mm.Common errors:-.Next step:-.Example:{}.
 
 ### 8. `cut_helical_groove`
 
-Cuts one or m.... Units:mm.Common errors:-.Next step:-.Example:{}.
+Cuts helical .... Units:mm.Common errors:-.Next step:-.Example:{}.
 
 #### Входные параметры
 
 | Параметр | Тип | Обязателен | Описание |
 |---|---|---|---|
-| `groove_radius` | `number` | Да | mm |
+| `clearance` | `number` | Нет | mm |
+| `groove_radius` | `number` | Нет | mm |
 | `height` | `number` | Да | mm |
-| `helix_radius` | `number` | Да | mm |
+| `helix_radius` | `number` | Нет | mm |
+| `is_internal` | `boolean` | Нет |  |
 | `is_right_hand` | `boolean` | Нет |  |
+| `lead_in_chamfer` | `any` | Нет |  |
+| `lead_out_chamfer` | `any` | Нет |  |
 | `length_unit` | `string` | Нет | (enum: mm, m) |
+| `nominal_diameter` | `number` | Нет | mm |
 | `part_id` | `string` | Да |  |
-| `pitch` | `number` | Да | deg |
+| `pitch` | `number` | Нет | deg |
 | `profile_type` | `string` | Нет | (enum: circular, metric_60) |
 | `start_z` | `number` | Нет | mm |
 | `starts` | `integer` | Нет | mm |
+| `thread_spec` | `string` | Нет |  |
 
 #### Пример запроса
 
@@ -316,6 +323,9 @@ Steps the f64.... Units:mm.Common errors:-.Next step:-.Example:{}.
 
 | Параметр | Тип | Обязателен | Описание |
 |---|---|---|---|
+| `collider_mode` | `string` | Нет |  |
+| `contact_ignore_pairs` | `array` | Нет |  |
+| `contacts_enabled` | `boolean` | Нет |  |
 | `duration_seconds` | `number` | Да | second |
 | `gravity` | `array` | Нет | m/s |
 | `step_size_ms` | `number` | Нет | Duration in milliseconds (ms) |
@@ -445,7 +455,7 @@ Captures offscreen PNG/Base64 viewport (output_path restricted to workspace root
 
 ### 16. `export_stl`
 
-Exports a CAD.... Units:mm.Common errors:-.Next step:-.Example:{}.
+Exports one C.... Units:mm.Common errors:-.Next step:-.Example:{}.
 
 #### Входные параметры
 
@@ -455,11 +465,13 @@ Exports a CAD.... Units:mm.Common errors:-.Next step:-.Example:{}.
 | `binary` | `boolean` | Нет |  |
 | `chord_tolerance` | `number` | Нет | mm |
 | `file_path` | `string` | Нет |  |
-| `filepath` | `string` | Да |  |
+| `filepath` | `string` | Нет |  |
 | `length_unit` | `string` | Нет | (enum: mm, m) |
 | `max_edge_length` | `number` | Нет | mm |
-| `part_id` | `string` | Да |  |
-| `quality` | `string` | Нет | (enum: coarse, medium, fine) |
+| `output_dir` | `string` | Нет |  |
+| `part_id` | `string` | Нет |  |
+| `part_ids` | `array` | Нет |  |
+| `quality` | `string` | Нет | (enum: current, coarse, medium, fine) |
 | `stl_unit` | `string` | Нет | (enum: mm, m) |
 
 #### Пример запроса
@@ -1307,6 +1319,7 @@ Updates a par.... Units:mm.Common errors:-.Next step:-.Example:{}.
 
 | Параметр | Тип | Обязателен | Описание |
 |---|---|---|---|
+| `collider_type` | `any` | Нет |  |
 | `color` | `any` | Нет |  |
 | `is_fixed` | `boolean` | Нет |  |
 | `material` | `string` | Нет |  |
@@ -1847,3 +1860,5 @@ Exports part(.... Units:mm.Common errors:-.Next step:-.Example:{}.
 ```
 
 ---
+
+

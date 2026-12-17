@@ -41,15 +41,18 @@ pub use primitives::{
     create_cylinder_oriented, create_cylinder_oriented_with_settings,
     create_cylinder_with_settings, create_helical_cutter,
     create_helical_cutter_with_settings, create_helix, create_helix_with_settings,
-    create_polygon_prism, create_revolve, create_revolve_with_settings, create_sphere,
-    create_sphere_with_settings, create_spur_gear, create_spur_gear_with_settings,
+    create_internal_gear, create_internal_gear_with_settings, create_polygon_prism, create_revolve,
+    create_revolve_with_settings, create_sphere, create_sphere_with_settings, create_spline,
+    create_spline_with_settings, create_spur_gear, create_spur_gear_with_settings,
     create_wheel_rim, create_wheel_rim_with_settings, cut_hole, cut_hole_with_settings,
+    cut_metric_thread_with_settings, iso_metric_coarse_pitch_mm, parse_iso_metric_thread_spec,
 };
 pub use dag::{FeatureNode, FeatureOp, FeatureTree};
 pub use part::Part;
 pub use export_stl::{
-    export_part_stl_with_quality, export_stl_ascii, export_stl_binary,
-    write_part_stl_with_quality, write_stl_ascii_file, write_stl_binary_file,
+    export_part_stl_with_quality, export_stl_ascii, export_stl_ascii_scaled, export_stl_binary,
+    export_stl_binary_scaled, write_part_stl_with_quality, write_stl_ascii_file,
+    write_stl_ascii_file_scaled, write_stl_binary_file, write_stl_binary_file_scaled,
 };
 pub use import_stl::{import_stl, import_stl_ascii, import_stl_binary, import_stl_file, weld_vertices};
 pub use gear_strength::{

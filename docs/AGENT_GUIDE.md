@@ -6,12 +6,14 @@
 
 ## 1. Координаты, примитивы, эскизы, DAG и вьюпорт
 
-### 1.1. Все 14 примитивов (`add_feature_primitive`, Z-up, центр `[0,0,0]`)
+### 1.1. Все 17 примитивов (`add_feature_primitive`, Z-up, центр `[0,0,0]`)
 При `"position": [x,y,z]` (`mm`) и `"rotation_deg": [rx,ry,rz]` (`deg`) деталь сначала поворачивается, затем переносится:
 - `box`: `width` по **X** (`[-w/2,+w/2]`), `height` по **Y** (`[-h/2,+h/2]`), `depth` по **Z** (`[-d/2,+d/2]`).
 - `cylinder`: $Z \in [-h/2, +h/2]$, `cap_bottom` ($-h/2$), `cap_top` ($+h/2$); `cone`: `radius_bottom` ($-h/2$) .. `radius_top` ($+h/2$; `0.0` для острого).
 - `sphere`: центр `[0,0,0]`, `radius`; `polygon_prism`: $N$-гранная колонка/гайка (`radius`/`outer_radius`/`width_across_flats`, `chamfer_radius`), $Z \in [-h/2, +h/2]$.
-- `spur_gear`: DIN 867 / ISO 53 (`module`, `teeth`, `face_width` по $Z \in [-b/2,+b/2]$, `pressure_angle_deg`, `bore_radius`, `hub_diameter`/`hub_length`, `keyway_width`/`keyway_depth`).
+- `spur_gear`: DIN 867 / ISO 53 (`module`, `teeth`, `face_width` по $Z \in [-b/2,+b/2]$, `pressure_angle_deg`, `is_internal`, `bore_radius`, `hub_diameter`/`hub_length`, `keyway_width`/`keyway_depth`).
+- `internal_gear` / `ring_gear`: внутренний эвольвентный венец ISO 53 / DIN 3960 (`module`, `teeth`, `face_width`, `outer_diameter`/`rim_thickness`, `backlash`/`clearance`, `profile_shift`, `phase_angle_deg`; впадина 0 на `+X` для авто-фазирования с `spur_gear`).
+- `spline`: шлицевой вал или внутренняя муфта (`teeth`/`splines`, `length`/`face_width`, `is_internal`, `profile: "involute"|"straight"`, `module` или `major_diameter`+`minor_diameter`, `pressure_angle_deg`, `tooth_width`, `outer_diameter`, `bore_diameter`, `clearance`).
 - `revolve`: профиль `[[r,z], ...]` вокруг $Z$ (`r >= 0`, `angle_deg`, `segments`, `inner_radius`); `wheel_rim`: диск (`rim_diameter >= 150 mm`, `rim_width`, PCD, ET).
 - `helix` / `coil_spring`: витая круглая пружина (`helix_radius`/`mean_diameter`, `wire_radius`/`wire_diameter`, 2 из `pitch`/`height`/`turns`, `starts`).
 - `sculpt_clay_sphere` (`radius: 36 mm`, `subdivisions: 1..=6`), `sculpt_bust_blank` (`scale: 36 mm`, `subdivisions: 1..=6`, `include_shoulders: true`), `curve_tube` / `hair_strand` (`points`, `radius`/`radii`, `radius_end`, `profile_flatten`).
@@ -21,8 +23,10 @@
 - `linear_pattern` (`direction`, `count`, `spacing` + `*_2`), `circular_pattern` (`axis_origin`, `axis_direction`, `count`, `total_angle_deg`), `mirror_part` (`plane`: `"xy"|"xz"|"yz"` или `{origin,normal}`).
 - `fillet_edges`, `chamfer_edges` (опц. `face_a`/`face_b`), `shell_part` (`wall_thickness`, `open_faces`) → проверяйте сетку `validate_mesh`.
 - `mate_parts` (`coincident`: `flush`/`offset`; `concentric`: `axial_offset`) и `measure_distance` (мин. зазор, центроиды, угол нормалей).
-- DAG: 1-й `add_feature_primitive`/`extrude_sketch` — база, следующие — авто-`csg_union`; `cut_hole`/`cut_helical_groove` — авто-`csg_difference`. Для отдельных деталей — `boolean_union`/`boolean_difference`/`boolean_intersection` (`keep_tool`).
-- CRUD: `manage_feature` (`delete|suppress|unsuppress`), `modify_feature`, `update_part` (`name`, `material`, `is_fixed`, `color`: `#RRGGBB`, `"red"`, `[r,g,b]`, `null` для сброса; не сбрасывает МКЭ), `clone_part`, `manage_joint` (`delete|modify`), `reset_physics_state` ($t=0$), `clear_scene`.
+- DAG: 1-й `add_feature_primitive`/`extrude_sketch` — база, следующие — авто-`csg_union`; `cut_hole`/`cut_helical_groove` (в т.ч. нативная ISO 68-1 метрическая резьба через `thread_spec: "M16x2.0"`, `is_internal`, `lead_in_chamfer`, `lead_out_chamfer`) — авто-`csg_difference`. Для отдельных деталей — `boolean_union`/`boolean_difference`/`boolean_intersection` (`keep_tool`).
+- CRUD: `manage_feature` (`delete|suppress|unsuppress`), `modify_feature`, `update_part` (`name`, `material`, `is_fixed`, `color`, `collider_type`), `clone_part`, `manage_joint` (`delete|modify`), `reset_physics_state` ($t=0$), `clear_scene`.
+- Пакетный экспорт STL: `export_stl` поддерживает `output_dir` (+ опц. `part_ids`) для параллельного экспорта и `quality: "current"` без повторной тесселяции.
+- Физические коллайдеры: `collider_type: "auto"` автоматически выбирает точный dual-BVH `trimesh` для вогнутых/полых подвижных деталей (венцы, ступенчатые водила) и `convex_hull` для выпуклых; в `run_physics_simulation` доступны `contacts_enabled`, `contact_ignore_pairs`, `collider_mode`.
 
 ### 1.3. Вьюпорт и GUI (`capture_viewport`, `get_fea_heatmap_image`, `open_preview_window`)
 - Виды: `camera_preset` (`isometric|front|back|left|right|top|bottom`), `camera_orbit` (`azimuth_deg`, `elevation_deg`, `zoom`), `camera_eye`/`camera_target`.

@@ -26,7 +26,7 @@ use std::collections::{HashMap, HashSet};
 use nalgebra::{DMatrix, DVector, UnitQuaternion, Vector3};
 use serde::{Deserialize, Serialize};
 
-use crate::collision::{detect_contacts, orthonormal_pair, ContactPoint};
+use crate::collision::{detect_contacts_with_options, orthonormal_pair, ContactPoint};
 use crate::joint::{
     is_zero_range_limits, local_orthonormal_basis, CadJointType, JointData, JointHandle,
     MotorConfig,
@@ -217,6 +217,34 @@ impl MultiBodySolver {
         step_index: usize,
         timestamp_s: f64,
     ) -> (bool, Vec<CollisionRecord>) {
+        self.step_with_contact_options(
+            bodies,
+            colliders,
+            joints,
+            gravity,
+            dt,
+            step_index,
+            timestamp_s,
+            true,
+            None,
+        )
+    }
+
+    /// Advances the multi-body system by one time step `dt` ($\text{s}$) with explicit
+    /// global contact control and per-pair contact ignore list.
+    #[allow(clippy::too_many_arguments)]
+    pub fn step_with_contact_options(
+        &mut self,
+        bodies: &mut BodyRegistry,
+        colliders: &mut ColliderRegistry,
+        joints: &mut [SolvedJointRecord],
+        gravity: [f64; 3],
+        dt: f64,
+        step_index: usize,
+        timestamp_s: f64,
+        contacts_enabled: bool,
+        extra_disabled_pairs: Option<&HashSet<(BodyHandle, BodyHandle)>>,
+    ) -> (bool, Vec<CollisionRecord>) {
         if !dt.is_finite() || dt <= 0.0 {
             return (false, Vec::new());
         }
@@ -235,8 +263,15 @@ impl MultiBodySolver {
 
         let g_vec = Vector3::new(gravity[0], gravity[1], gravity[2]);
 
+        type PreStepState = (
+            BodyHandle,
+            Vector3<f64>,
+            UnitQuaternion<f64>,
+            Vector3<f64>,
+            Vector3<f64>,
+        );
         // Snapshot pre-step dynamic body poses & velocities to prevent non-finite poisoning
-        let pre_step_states: Vec<(BodyHandle, Vector3<f64>, UnitQuaternion<f64>, Vector3<f64>, Vector3<f64>)> =
+        let pre_step_states: Vec<PreStepState> =
             handles
                 .iter()
                 .filter_map(|&h| {
@@ -251,7 +286,14 @@ impl MultiBodySolver {
 
         // Detect active contacts via broad-phase + f64 narrow-phase collision pipeline
         let col_slice: Vec<_> = colliders.iter().collect();
-        let contacts = detect_contacts(bodies, &col_slice, joints, &handle_to_idx);
+        let contacts = detect_contacts_with_options(
+            bodies,
+            &col_slice,
+            joints,
+            &handle_to_idx,
+            contacts_enabled,
+            extra_disabled_pairs,
+        );
 
         // 1. Assemble block-diagonal inverse mass/inertia and unconstrained velocity predictor v*
         let mut v_old = DVector::<f64>::zeros(6 * nb);

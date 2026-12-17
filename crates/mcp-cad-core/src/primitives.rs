@@ -2139,9 +2139,22 @@ pub fn create_helical_cutter_with_settings(
             if is_metric {
                 // ISO 68-1 60-degree triangular metric thread profile (symmetric rhombus cutter
                 // supporting both external shaft threads and internal nut threads).
+                // Smooth radial run-in/run-out taper over the first/last 0.18 turns (when turns >= 1.5)
+                // prevents coplanar grazing wafers and 2-component splits at shaft shoulders.
+                let runout_scale = if effective_turns >= 1.5 {
+                    let turn_pos = u * effective_turns;
+                    let ramp_turns = 0.18_f64;
+                    let t_in = (turn_pos / ramp_turns).clamp(0.0, 1.0);
+                    let t_out = ((effective_turns - turn_pos) / ramp_turns).clamp(0.0, 1.0);
+                    let t_edge = t_in.min(t_out);
+                    let smooth = t_edge * t_edge * (3.0 - 2.0 * t_edge);
+                    0.12 + 0.88 * smooth
+                } else {
+                    1.0
+                };
                 // Flank angle is 30 deg to radial axis: tan(30) = 1 / sqrt(3).
                 let tan30 = (PI / 6.0).tan();
-                let w = (groove_radius * tan30).min(0.48 * pitch);
+                let w = ((groove_radius * tan30).min(0.48 * pitch)) * runout_scale;
                 let h_eff = w / tan30;
 
                 let corners = [
@@ -2250,6 +2263,232 @@ pub fn create_helical_cutter_with_settings(
         Some(helix_radius),
     )];
     TriangleMesh::with_faces(all_vertices, all_indices, face_ids, faces)
+}
+
+/// Returns the standard ISO 261 coarse metric thread pitch (in mm) for common nominal diameters (in mm).
+#[must_use]
+pub fn iso_metric_coarse_pitch_mm(nominal_diameter_mm: f64) -> Option<f64> {
+    const TABLE: &[(f64, f64)] = &[
+        (1.6, 0.35),
+        (2.0, 0.4),
+        (2.5, 0.45),
+        (3.0, 0.5),
+        (3.5, 0.6),
+        (4.0, 0.7),
+        (5.0, 0.8),
+        (6.0, 1.0),
+        (7.0, 1.0),
+        (8.0, 1.25),
+        (10.0, 1.5),
+        (12.0, 1.75),
+        (14.0, 2.0),
+        (16.0, 2.0),
+        (18.0, 2.5),
+        (20.0, 2.5),
+        (22.0, 2.5),
+        (24.0, 3.0),
+        (27.0, 3.0),
+        (30.0, 3.5),
+        (33.0, 3.5),
+        (36.0, 4.0),
+        (39.0, 4.0),
+        (42.0, 4.5),
+        (45.0, 4.5),
+        (48.0, 5.0),
+        (52.0, 5.0),
+        (56.0, 5.5),
+        (60.0, 5.5),
+        (64.0, 6.0),
+    ];
+    for &(d, p) in TABLE {
+        if (nominal_diameter_mm - d).abs() < 1e-4 {
+            return Some(p);
+        }
+    }
+    None
+}
+
+/// Parses an ISO metric thread designation such as `"M16x2.0"`, `"M16×2"`, `"M10x1.25"`, or `"M16"`
+/// (using standard ISO 261 coarse pitch when pitch is omitted), returning `(nominal_diameter_mm, pitch_mm)`.
+#[must_use]
+pub fn parse_iso_metric_thread_spec(spec: &str) -> Option<(f64, f64)> {
+    let trimmed = spec.trim();
+    let rest = trimmed
+        .strip_prefix('M')
+        .or_else(|| trimmed.strip_prefix('m'))?
+        .trim();
+    if rest.is_empty() {
+        return None;
+    }
+    let normalized = rest.replace(['×', 'X'], "x");
+    if let Some((d_str, p_str)) = normalized.split_once('x') {
+        let d: f64 = d_str.trim().parse().ok()?;
+        let p: f64 = p_str.trim().parse().ok()?;
+        if d.is_finite() && d > 0.0 && p.is_finite() && p > 0.0 && p < d * 0.6 {
+            Some((d, p))
+        } else {
+            None
+        }
+    } else {
+        let d: f64 = normalized.trim().parse().ok()?;
+        if !d.is_finite() || d <= 0.0 {
+            return None;
+        }
+        let p = iso_metric_coarse_pitch_mm(d)?;
+        Some((d, p))
+    }
+}
+
+/// Builds a non-coplanar 45-degree annular chamfer cutter revolve solid for a metric thread entry/exit.
+fn build_thread_chamfer_cutter(
+    ref_radius: f64,
+    z_end: f64,
+    chamfer_leg: f64,
+    is_internal: bool,
+    is_top_end: bool,
+    settings: &TessellationSettings,
+) -> TriangleMesh {
+    let c = chamfer_leg.max(1e-6);
+    let eps = (c * 0.12).max(1e-5);
+    let dr = (c * 0.25).max(1e-5);
+    let segs = settings.calculate_segments(ref_radius + c).clamp(24, 96);
+
+    let profile: Vec<[f64; 2]> = if !is_internal {
+        // External shaft 45° chamfer: bevels outer corner from (R - c, z_end) to (R, z_end ± c)
+        let r_in = (ref_radius - c).max(1e-5);
+        let r_out = ref_radius + dr;
+        if !is_top_end {
+            // Bottom entry at z_end (cuts upward to z_end + c)
+            vec![
+                [r_in, z_end - eps],
+                [r_out, z_end - eps],
+                [r_out, z_end + c + dr],
+                [r_in, z_end],
+            ]
+        } else {
+            // Top exit at z_end (cuts downward to z_end - c)
+            vec![
+                [r_in, z_end],
+                [r_out, z_end - c - dr],
+                [r_out, z_end + eps],
+                [r_in, z_end + eps],
+            ]
+        }
+    } else {
+        // Internal bore 45° countersink chamfer: bevels bore corner from (R_bore, z_end ± c) to (R_bore + c, z_end)
+        let r_in = (ref_radius - dr).max(1e-5);
+        let r_out = ref_radius + c;
+        if !is_top_end {
+            vec![
+                [r_in, z_end - eps],
+                [r_out, z_end - eps],
+                [r_out, z_end],
+                [r_in, z_end + c + dr],
+            ]
+        } else {
+            vec![
+                [r_in, z_end - c - dr],
+                [r_out, z_end],
+                [r_out, z_end + eps],
+                [r_in, z_end + eps],
+            ]
+        }
+    };
+
+    create_revolve(&profile, 360.0, segs)
+}
+
+/// Cuts a real ISO 68-1 60° metric thread (external or internal) with optional 45° lead-in and
+/// lead-out chamfers and coplanar-safe radial runout into `mesh`.
+/// All linear dimensions are in SI meters (`m`).
+#[allow(clippy::too_many_arguments)]
+pub fn cut_metric_thread_with_settings(
+    mesh: &TriangleMesh,
+    nominal_diameter: f64,
+    pitch: f64,
+    height: f64,
+    start_z: f64,
+    is_internal: bool,
+    is_right_hand: bool,
+    clearance: f64,
+    lead_in_chamfer: Option<f64>,
+    lead_out_chamfer: Option<f64>,
+    settings: &TessellationSettings,
+) -> TriangleMesh {
+    if mesh.indices.is_empty()
+        || nominal_diameter <= 1e-9
+        || pitch <= 1e-9
+        || height <= 1e-9
+    {
+        return mesh.clone();
+    }
+
+    let clr = if clearance.is_finite() && clearance >= 0.0 {
+        clearance
+    } else {
+        0.0
+    };
+    let r_maj = 0.5 * nominal_diameter;
+    // ISO 68-1: H = sqrt(3)/2 * P; external thread depth h3 = 0.6134349*P, internal H1 = 0.5412659*P
+    let (helix_radius, groove_radius) = if is_internal {
+        let h1 = 0.541265877 * pitch;
+        let r_bore = (r_maj - h1).max(0.1 * r_maj);
+        (r_bore, h1 + clr)
+    } else {
+        let h3 = 0.6134349 * pitch;
+        (r_maj, h3 + clr)
+    };
+
+    let turns = height / pitch;
+    let cutter = create_helical_cutter_with_settings(
+        helix_radius,
+        groove_radius,
+        pitch,
+        height,
+        start_z,
+        1,
+        is_right_hand,
+        turns,
+        "metric_60",
+        settings,
+    );
+    let mut out = crate::csg::csg_difference(mesh, &cutter);
+
+    if let Some(c_in) = lead_in_chamfer.filter(|&c| c.is_finite() && c > 1e-7) {
+        let c_clamped = c_in.min(height * 0.45).min(helix_radius * 0.45);
+        if c_clamped > 1e-7 {
+            let cham_cutter = build_thread_chamfer_cutter(
+                helix_radius,
+                start_z,
+                c_clamped,
+                is_internal,
+                false,
+                settings,
+            );
+            if !cham_cutter.is_empty() {
+                out = crate::csg::csg_difference(&out, &cham_cutter);
+            }
+        }
+    }
+
+    if let Some(c_out) = lead_out_chamfer.filter(|&c| c.is_finite() && c > 1e-7) {
+        let c_clamped = c_out.min(height * 0.45).min(helix_radius * 0.45);
+        if c_clamped > 1e-7 {
+            let cham_cutter = build_thread_chamfer_cutter(
+                helix_radius,
+                start_z + height,
+                c_clamped,
+                is_internal,
+                true,
+                settings,
+            );
+            if !cham_cutter.is_empty() {
+                out = crate::csg::csg_difference(&out, &cham_cutter);
+            }
+        }
+    }
+
+    out
 }
 
 /// Generates a watertight additive 3D helical wire / coil spring solid centered along Z
@@ -3556,6 +3795,771 @@ fn triangulate_cap_polygon_2d(boundary_pts: &[[f64; 2]]) -> (Vec<[f64; 2]>, Vec<
     } else {
         (best_pts, best_tris)
     }
+}
+
+/// Generates a solid 3D parametric internal involute ring gear (ISO 53 / DIN 867) centered along Z
+/// (`z in [-face_width/2, +face_width/2]`) using default tessellation settings.
+///
+/// By default (`phase_angle_deg = 0.0`), tooth space `k = 0` is centered on the $+X$ axis so that
+/// an external `spur_gear` (whose tooth `k = 0` is centered on $+X$) placed at center distance
+/// $a = m (Z_{\text{int}} - Z_{\text{ext}}) / 2$ along $+X$ meshes immediately without manual phase math.
+#[allow(clippy::too_many_arguments)]
+pub fn create_internal_gear(
+    module: f64,
+    teeth: usize,
+    pressure_angle_deg: f64,
+    face_width: f64,
+    outer_radius: Option<f64>,
+    backlash: f64,
+    profile_shift: f64,
+    phase_angle_deg: f64,
+) -> TriangleMesh {
+    create_internal_gear_with_settings(
+        module,
+        teeth,
+        pressure_angle_deg,
+        face_width,
+        outer_radius,
+        backlash,
+        profile_shift,
+        phase_angle_deg,
+        &TessellationSettings::default(),
+    )
+}
+
+/// Generates a watertight 3D parametric internal involute ring gear (ISO 53 / DIN 867) with
+/// adaptive tessellation based on `TessellationSettings`.
+#[allow(clippy::too_many_arguments)]
+pub fn create_internal_gear_with_settings(
+    module: f64,
+    teeth: usize,
+    pressure_angle_deg: f64,
+    face_width: f64,
+    outer_radius: Option<f64>,
+    backlash: f64,
+    profile_shift: f64,
+    phase_angle_deg: f64,
+    settings: &TessellationSettings,
+) -> TriangleMesh {
+    if module <= 1e-9 || teeth < 6 || face_width <= 1e-9 {
+        return TriangleMesh::empty();
+    }
+
+    let alpha_deg = if pressure_angle_deg.is_finite() && pressure_angle_deg > 0.0 && pressure_angle_deg < 90.0 {
+        pressure_angle_deg
+    } else {
+        20.0
+    };
+    let alpha = alpha_deg * PI / 180.0;
+    let z = teeth as f64;
+    let r = module * z * 0.5;
+    let r_b = r * alpha.cos();
+    let x = if profile_shift.is_finite() { profile_shift } else { 0.0 };
+    let bl = if backlash.is_finite() && backlash >= 0.0 { backlash } else { 0.0 };
+
+    // Internal gear: dedendum (root) is OUTWARD at r_f, addendum (tip) is INWARD at r_a.
+    // Standard DIN 3960 internal tip clearance (h_a = 0.85*m) prevents tip-to-fillet interference
+    // with small planetary pinions (e.g. Z=16 meshing with Z=48).
+    let r_f = r + (1.25 + x) * module;
+    let r_a = (r - (0.85 - x) * module).max(r_b * 1.001).max(0.25 * module);
+    if r_f <= r_a + 1e-9 {
+        return TriangleMesh::empty();
+    }
+    let r_out = outer_radius
+        .filter(|&ro| ro.is_finite() && ro > r_f + 0.1 * module)
+        .unwrap_or(r_f + 2.5 * module);
+
+    let pitch_half_angle = PI / z;
+    // Space half-angle at pitch circle (widened by backlash / 2r for clean meshing clearance)
+    let psi_space = PI / (2.0 * z) + (2.0 * x * alpha.tan()) / z + bl / (2.0 * r);
+    let inv_alpha = alpha.tan() - alpha;
+
+    let min_tooth_half = (pitch_half_angle * 0.12).max(1e-4);
+    let space_half_at_r = |radius: f64| -> f64 {
+        let raw = if radius <= r_b {
+            psi_space + inv_alpha
+        } else {
+            let cos_ar = (r_b / radius).clamp(0.0, 1.0);
+            let alpha_r = cos_ar.acos();
+            let inv_alpha_r = alpha_r.tan() - alpha_r;
+            psi_space + inv_alpha - inv_alpha_r
+        };
+        raw.clamp(min_tooth_half, pitch_half_angle - min_tooth_half)
+    };
+
+    let n_flank_steps: usize = match settings.quality {
+        TessellationQuality::Coarse => 3,
+        TessellationQuality::Medium => 6,
+        TessellationQuality::Fine => 8,
+        TessellationQuality::Custom { .. } => (settings.calculate_segments(r_f) / teeth).clamp(3, 12),
+    };
+
+    // Radial levels from root r_f (level 0, outermost) inward to tip r_a (level m, innermost)
+    let mut radial_levels: Vec<(f64, f64)> = Vec::with_capacity(n_flank_steps + 1);
+    for s_idx in 0..=n_flank_steps {
+        let s = (s_idx as f64) / (n_flank_steps as f64);
+        let r_curr = r_f + s * (r_a - r_f);
+        let th_tooth = (pitch_half_angle - space_half_at_r(r_curr)).clamp(min_tooth_half, pitch_half_angle - min_tooth_half);
+        radial_levels.push((r_curr, th_tooth));
+    }
+
+    build_internal_toothed_ring_mesh(
+        teeth,
+        &radial_levels,
+        r_out,
+        face_width,
+        phase_angle_deg,
+        "internal_teeth",
+    )
+}
+
+/// Shared watertight builder for any internal toothed/splined ring centered along Z.
+/// `radial_levels` runs from root radius (index 0, outermost) inward to tip radius (last index),
+/// storing `(radius, tooth_half_angle_rad)`. Space `k = 0` is centered at `phase_angle_deg`.
+fn build_internal_toothed_ring_mesh(
+    teeth: usize,
+    radial_levels: &[(f64, f64)],
+    r_out: f64,
+    face_width: f64,
+    phase_angle_deg: f64,
+    teeth_face_name: &str,
+) -> TriangleMesh {
+    let m_levels = radial_levels.len().saturating_sub(1);
+    if teeth < 3 || m_levels == 0 || face_width <= 1e-9 || r_out <= radial_levels[0].0 + 1e-9 {
+        return TriangleMesh::empty();
+    }
+
+    let z = teeth as f64;
+    let h2 = face_width * 0.5;
+    let phase_rad = if phase_angle_deg.is_finite() {
+        phase_angle_deg.to_radians()
+    } else {
+        0.0
+    };
+    let r_f = radial_levels[0].0;
+
+    let mut vertices: Vec<Vertex> = Vec::with_capacity(teeth * (m_levels * 16 + 24));
+    let mut indices: Vec<[u32; 3]> = Vec::with_capacity(teeth * (m_levels * 10 + 16));
+    let mut face_ids: Vec<u32> = Vec::with_capacity(teeth * (m_levels * 10 + 16));
+
+    // Face IDs: 1 = cap_top, 2 = cap_bottom, 3 = outer_rim (Cylinder), 4 = internal_teeth
+    const FID_TOP: u32 = 1;
+    const FID_BOT: u32 = 2;
+    const FID_OUTER: u32 = 3;
+    const FID_TEETH: u32 = 4;
+
+    let mut push_quad =
+        |p0: [f64; 3], p1: [f64; 3], p2: [f64; 3], p3: [f64; 3], n: [f64; 3], fid: u32| {
+            let base = vertices.len() as u32;
+            vertices.push(Vertex::new(p0, n));
+            vertices.push(Vertex::new(p1, n));
+            vertices.push(Vertex::new(p2, n));
+            vertices.push(Vertex::new(p3, n));
+            indices.push([base, base + 1, base + 2]);
+            indices.push([base, base + 2, base + 3]);
+            face_ids.push(fid);
+            face_ids.push(fid);
+        };
+
+    let pt_xy = |r: f64, th: f64, z_val: f64| -> [f64; 3] { [r * th.cos(), r * th.sin(), z_val] };
+    let wall_normal = |a: [f64; 3], b: [f64; 3], c: [f64; 3]| -> [f64; 3] {
+        let va = Vector3::from(a);
+        let vb = Vector3::from(b);
+        let vc = Vector3::from(c);
+        let n = (vb - va).cross(&(vc - va));
+        let len = n.norm();
+        if len > 1e-14 {
+            let u = n / len;
+            [u.x, u.y, u.z]
+        } else {
+            [0.0, 0.0, 1.0]
+        }
+    };
+
+    // Root-circle angular nodes in CCW order: [L_{0,0}, R_{0,0}, L_{1,0}, R_{1,0}, ...]
+    // Tooth k is centered at psi_k = phase_rad + (k + 0.5) * 2*pi/z (so space 0 sits at phase_rad).
+    let mut root_angles: Vec<f64> = Vec::with_capacity(teeth * 2);
+    for k in 0..teeth {
+        let psi_k = phase_rad + ((k as f64) + 0.5) * 2.0 * PI / z;
+        let th0 = radial_levels[0].1;
+        root_angles.push(psi_k - th0);
+        root_angles.push(psi_k + th0);
+    }
+
+    // 1. Internal teeth: top/bottom caps, left/right flanks, tip land, and root space arc
+    for k in 0..teeth {
+        let psi_k = phase_rad + ((k as f64) + 0.5) * 2.0 * PI / z;
+
+        for j in 0..m_levels {
+            let (r0, th0) = radial_levels[j];
+            let (r1, th1) = radial_levels[j + 1];
+
+            let l0_t = pt_xy(r0, psi_k - th0, h2);
+            let r0_t = pt_xy(r0, psi_k + th0, h2);
+            let r1_t = pt_xy(r1, psi_k + th1, h2);
+            let l1_t = pt_xy(r1, psi_k - th1, h2);
+
+            let l0_b = pt_xy(r0, psi_k - th0, -h2);
+            let r0_b = pt_xy(r0, psi_k + th0, -h2);
+            let r1_b = pt_xy(r1, psi_k + th1, -h2);
+            let l1_b = pt_xy(r1, psi_k - th1, -h2);
+
+            // Top cap (+Z): CCW [L0, R0, R1, L1]
+            push_quad(l0_t, r0_t, r1_t, l1_t, [0.0, 0.0, 1.0], FID_TOP);
+            // Bottom cap (-Z): [L0, L1, R1, R0]
+            push_quad(l0_b, l1_b, r1_b, r0_b, [0.0, 0.0, -1.0], FID_BOT);
+
+            // Left flank wall (facing -theta into space k): [L0_b, L0_t, L1_t, L1_b]
+            let n_left = wall_normal(l0_b, l0_t, l1_t);
+            push_quad(l0_b, l0_t, l1_t, l1_b, n_left, FID_TEETH);
+
+            // Right flank wall (facing +theta into space k+1): [R0_b, R1_b, R1_t, R0_t]
+            let n_right = wall_normal(r0_b, r1_b, r1_t);
+            push_quad(r0_b, r1_b, r1_t, r0_t, n_right, FID_TEETH);
+        }
+
+        // Tip land at level m_levels (facing inward -r): [Lm_b, Lm_t, Rm_t, Rm_b]
+        let (r_tip, th_tip) = radial_levels[m_levels];
+        let lm_t = pt_xy(r_tip, psi_k - th_tip, h2);
+        let rm_t = pt_xy(r_tip, psi_k + th_tip, h2);
+        let lm_b = pt_xy(r_tip, psi_k - th_tip, -h2);
+        let rm_b = pt_xy(r_tip, psi_k + th_tip, -h2);
+        let n_tip = wall_normal(lm_b, lm_t, rm_t);
+        push_quad(lm_b, lm_t, rm_t, rm_b, n_tip, FID_TEETH);
+
+        // Space root wall between R_{k,0} and L_{k+1,0} at r_f (facing inward -r)
+        let ang_a = root_angles[2 * k + 1];
+        let ang_b = root_angles[(2 * (k + 1)) % (2 * teeth)];
+        let ra_t = pt_xy(r_f, ang_a, h2);
+        let lb_t = pt_xy(r_f, ang_b, h2);
+        let ra_b = pt_xy(r_f, ang_a, -h2);
+        let lb_b = pt_xy(r_f, ang_b, -h2);
+        let n_root = wall_normal(ra_b, ra_t, lb_t);
+        push_quad(ra_b, ra_t, lb_t, lb_b, n_root, FID_TEETH);
+    }
+
+    // 2. Annular backing rim from r_f to r_out (subdivided radially into balanced rings to avoid thin cap triangles)
+    let n_ang = root_angles.len();
+    let avg_arc = (2.0 * PI * r_f / (n_ang as f64)).max(1e-6);
+    let radial_span = r_out - r_f;
+    let n_radial_bands = ((radial_span / (3.0 * avg_arc)).ceil() as usize).clamp(1, 6);
+
+    for band in 0..n_radial_bands {
+        let rb0 = r_f + radial_span * (band as f64) / (n_radial_bands as f64);
+        let rb1 = r_f + radial_span * ((band + 1) as f64) / (n_radial_bands as f64);
+
+        for i in 0..n_ang {
+            let a0 = root_angles[i];
+            let a1 = root_angles[(i + 1) % n_ang];
+
+            let in0_t = pt_xy(rb0, a0, h2);
+            let out0_t = pt_xy(rb1, a0, h2);
+            let out1_t = pt_xy(rb1, a1, h2);
+            let in1_t = pt_xy(rb0, a1, h2);
+
+            let in0_b = pt_xy(rb0, a0, -h2);
+            let out0_b = pt_xy(rb1, a0, -h2);
+            let out1_b = pt_xy(rb1, a1, -h2);
+            let in1_b = pt_xy(rb0, a1, -h2);
+
+            // Top cap (+Z): [In0, Out0, Out1, In1]
+            push_quad(in0_t, out0_t, out1_t, in1_t, [0.0, 0.0, 1.0], FID_TOP);
+            // Bottom cap (-Z): [In0, In1, Out1, Out0]
+            push_quad(in0_b, in1_b, out1_b, out0_b, [0.0, 0.0, -1.0], FID_BOT);
+        }
+    }
+
+    // 3. Outer cylindrical rim wall at r_out (smooth radial normals, outward +r)
+    for i in 0..n_ang {
+        let a0 = root_angles[i];
+        let a1 = root_angles[(i + 1) % n_ang];
+        let p0_b = pt_xy(r_out, a0, -h2);
+        let p1_b = pt_xy(r_out, a1, -h2);
+        let p1_t = pt_xy(r_out, a1, h2);
+        let p0_t = pt_xy(r_out, a0, h2);
+        let n0 = [a0.cos(), a0.sin(), 0.0];
+        let n1 = [a1.cos(), a1.sin(), 0.0];
+
+        let base = vertices.len() as u32;
+        vertices.push(Vertex::new(p0_b, n0));
+        vertices.push(Vertex::new(p1_b, n1));
+        vertices.push(Vertex::new(p1_t, n1));
+        vertices.push(Vertex::new(p0_t, n0));
+        indices.push([base, base + 1, base + 2]);
+        indices.push([base, base + 2, base + 3]);
+        face_ids.push(FID_OUTER);
+        face_ids.push(FID_OUTER);
+    }
+
+    let faces = vec![
+        FaceInfo::new_descriptor(
+            FID_TOP,
+            "cap_top",
+            vec!["top".to_string(), "front".to_string()],
+            FaceKind::Plane,
+            [0.0, 0.0, 1.0],
+            None,
+        ),
+        FaceInfo::new_descriptor(
+            FID_BOT,
+            "cap_bottom",
+            vec!["bottom".to_string(), "back".to_string()],
+            FaceKind::Plane,
+            [0.0, 0.0, -1.0],
+            None,
+        ),
+        FaceInfo::new_descriptor(
+            FID_OUTER,
+            "outer_rim",
+            vec!["side".to_string(), "outer".to_string(), "rim".to_string()],
+            FaceKind::Cylinder,
+            [0.0, 0.0, 1.0],
+            Some(r_out),
+        ),
+        FaceInfo::new_descriptor(
+            FID_TEETH,
+            teeth_face_name,
+            vec!["teeth".to_string(), "inner".to_string(), "bore".to_string()],
+            FaceKind::Other,
+            [0.0, 0.0, 1.0],
+            Some(r_f),
+        ),
+    ];
+
+    TriangleMesh::with_faces(vertices, indices, face_ids, faces)
+}
+
+/// Generates a watertight 3D parametric spline shaft (external) or spline sleeve/coupling (internal)
+/// centered along Z (`z in [-length/2, +length/2]`) using default tessellation settings.
+///
+/// Supports both:
+/// - `"involute"` (DIN 5480 / ISO 4156 stub-tooth involute spline, default `pressure_angle_deg = 30.0`,
+///   $h_a = 0.5 m$, $h_f = 0.65 m$), and
+/// - `"straight"` (DIN 5462 / ISO 14 parallel-sided straight spline between `minor_radius` and `major_radius`).
+#[allow(clippy::too_many_arguments)]
+pub fn create_spline(
+    teeth: usize,
+    length: f64,
+    is_internal: bool,
+    profile: &str,
+    module: Option<f64>,
+    major_radius: Option<f64>,
+    minor_radius: Option<f64>,
+    pressure_angle_deg: f64,
+    tooth_width: Option<f64>,
+    outer_radius: Option<f64>,
+    bore_radius: Option<f64>,
+    clearance: f64,
+    phase_angle_deg: f64,
+) -> TriangleMesh {
+    create_spline_with_settings(
+        teeth,
+        length,
+        is_internal,
+        profile,
+        module,
+        major_radius,
+        minor_radius,
+        pressure_angle_deg,
+        tooth_width,
+        outer_radius,
+        bore_radius,
+        clearance,
+        phase_angle_deg,
+        &TessellationSettings::default(),
+    )
+}
+
+/// Generates a watertight 3D parametric spline shaft or internal spline coupling with adaptive
+/// tessellation based on `TessellationSettings`.
+#[allow(clippy::too_many_arguments)]
+pub fn create_spline_with_settings(
+    teeth: usize,
+    length: f64,
+    is_internal: bool,
+    profile: &str,
+    module: Option<f64>,
+    major_radius: Option<f64>,
+    minor_radius: Option<f64>,
+    pressure_angle_deg: f64,
+    tooth_width: Option<f64>,
+    outer_radius: Option<f64>,
+    bore_radius: Option<f64>,
+    clearance: f64,
+    phase_angle_deg: f64,
+    settings: &TessellationSettings,
+) -> TriangleMesh {
+    if teeth < 3 || length <= 1e-9 {
+        return TriangleMesh::empty();
+    }
+
+    let z = teeth as f64;
+    let pitch_half = PI / z;
+    let clr = if clearance.is_finite() && clearance >= 0.0 {
+        clearance
+    } else {
+        0.0
+    };
+    let is_straight = profile.trim().eq_ignore_ascii_case("straight")
+        || profile.trim().eq_ignore_ascii_case("parallel");
+
+    // Resolve radial envelope & tooth half-angle profile
+    let (r_root_ext, r_tip_ext, radial_levels_ext): (f64, f64, Vec<(f64, f64)>) = if is_straight {
+        // Straight parallel-sided spline (DIN 5462 / ISO 14)
+        let (r_maj, r_min) = match (major_radius, minor_radius, module) {
+            (Some(maj), Some(min), _) if maj > min + 1e-9 && min > 1e-9 => (maj, min),
+            (_, _, Some(m)) if m > 1e-9 => {
+                let r_p = 0.5 * m * z;
+                (r_p + 0.5 * m, (r_p - 0.5 * m).max(0.2 * m))
+            }
+            (Some(maj), None, _) if maj > 1e-9 => (maj, maj * 0.84),
+            _ => return TriangleMesh::empty(),
+        };
+        let r_mean = 0.5 * (r_maj + r_min);
+        let default_w = (PI * r_mean / z) * 0.5;
+        let base_w = tooth_width
+            .filter(|&w| w.is_finite() && w > 1e-9)
+            .unwrap_or(default_w);
+        let eff_w = if is_internal {
+            (base_w + clr).min(r_min * (2.0 * pitch_half * 0.82).sin())
+        } else {
+            (base_w - clr).max(0.1 * base_w)
+        };
+        let min_half = (pitch_half * 0.08).max(1e-4);
+        let n_steps: usize = match settings.quality {
+            TessellationQuality::Coarse => 1,
+            TessellationQuality::Medium => 2,
+            TessellationQuality::Fine => 4,
+            TessellationQuality::Custom { .. } => 2,
+        };
+        let mut levels = Vec::with_capacity(n_steps + 1);
+        for s_idx in 0..=n_steps {
+            let s = (s_idx as f64) / (n_steps as f64);
+            let r_curr = r_min + s * (r_maj - r_min);
+            let half_ang = ((0.5 * eff_w) / r_curr)
+                .clamp(-0.98, 0.98)
+                .asin()
+                .clamp(min_half, pitch_half - min_half);
+            levels.push((r_curr, half_ang));
+        }
+        (r_min, r_maj, levels)
+    } else {
+        // Involute stub-tooth spline (DIN 5480 / ISO 4156: h_a = 0.5*m, h_f = 0.65*m, alpha = 30 deg)
+        let m = match (module, major_radius, minor_radius) {
+            (Some(m), _, _) if m.is_finite() && m > 1e-9 => m,
+            (None, Some(maj), Some(min)) if maj > min + 1e-9 => (maj + min) / z,
+            (None, Some(maj), None) if maj > 1e-9 => (2.0 * maj) / (z + 1.0),
+            _ => return TriangleMesh::empty(),
+        };
+        let alpha_deg = if pressure_angle_deg.is_finite()
+            && pressure_angle_deg > 0.0
+            && pressure_angle_deg < 60.0
+        {
+            pressure_angle_deg
+        } else {
+            30.0
+        };
+        let alpha = alpha_deg * PI / 180.0;
+        let r_p = 0.5 * m * z;
+        let r_b = r_p * alpha.cos();
+        let inv_alpha = alpha.tan() - alpha;
+
+        let r_maj = major_radius
+            .filter(|&v| v.is_finite() && v > r_p)
+            .unwrap_or(r_p + 0.5 * m);
+        let r_min = minor_radius
+            .filter(|&v| v.is_finite() && v > 1e-9 && v < r_p)
+            .unwrap_or((r_p - 0.65 * m).max(0.2 * m));
+        if r_maj <= r_min + 1e-9 {
+            return TriangleMesh::empty();
+        }
+
+        let min_half = (pitch_half * 0.10).max(1e-4);
+        let psi_pitch = if is_internal {
+            PI / (2.0 * z) + clr / (2.0 * r_p)
+        } else {
+            (PI / (2.0 * z) - clr / (2.0 * r_p)).max(min_half)
+        };
+        let half_at_r = |radius: f64| -> f64 {
+            let raw = if radius <= r_b {
+                psi_pitch + inv_alpha
+            } else {
+                let cos_ar = (r_b / radius).clamp(0.0, 1.0);
+                let alpha_r = cos_ar.acos();
+                let inv_ar = alpha_r.tan() - alpha_r;
+                psi_pitch + inv_alpha - inv_ar
+            };
+            raw.clamp(min_half, pitch_half - min_half)
+        };
+
+        let n_steps: usize = match settings.quality {
+            TessellationQuality::Coarse => 2,
+            TessellationQuality::Medium => 3,
+            TessellationQuality::Fine => 6,
+            TessellationQuality::Custom { .. } => 3,
+        };
+        let mut levels = Vec::with_capacity(n_steps + 1);
+        for s_idx in 0..=n_steps {
+            let s = (s_idx as f64) / (n_steps as f64);
+            let r_curr = r_min + s * (r_maj - r_min);
+            levels.push((r_curr, half_at_r(r_curr)));
+        }
+        (r_min, r_maj, levels)
+    };
+
+    if is_internal {
+        // Internal spline sleeve: root is at r_tip_ext (+ clearance), inner tip is at r_root_ext (+ clearance)
+        let r_f_int = r_tip_ext + 0.5 * clr;
+        let r_a_int = r_root_ext + 0.5 * clr;
+        if r_f_int <= r_a_int + 1e-9 {
+            return TriangleMesh::empty();
+        }
+        let r_out = outer_radius
+            .filter(|&ro| ro.is_finite() && ro > r_f_int + 1e-6)
+            .unwrap_or(r_f_int + (r_f_int - r_a_int).max(0.002) * 2.5);
+
+        let min_half = (pitch_half * 0.08).max(1e-4);
+        // Convert from ascending (r_min..r_maj, space_half_ang) to descending (r_f_int..r_a_int, tooth_half_ang)
+        let radial_levels_int: Vec<(f64, f64)> = radial_levels_ext
+            .iter()
+            .rev()
+            .map(|&(r_e, space_half)| {
+                let r_i = r_e + 0.5 * clr;
+                let th_tooth = (pitch_half - space_half).clamp(min_half, pitch_half - min_half);
+                (r_i, th_tooth)
+            })
+            .collect();
+
+        return build_internal_toothed_ring_mesh(
+            teeth,
+            &radial_levels_int,
+            r_out,
+            length,
+            phase_angle_deg,
+            "internal_spline_teeth",
+        );
+    }
+
+    // External spline shaft (solid or hollow with bore_radius): tooth k centered at phase_rad + k * 2*pi/z
+    let m_levels = radial_levels_ext.len() - 1;
+    let h2 = length * 0.5;
+    let phase_rad = if phase_angle_deg.is_finite() {
+        phase_angle_deg.to_radians()
+    } else {
+        0.0
+    };
+    let bore_r = bore_radius
+        .filter(|&b| b.is_finite() && b > 1e-6 && b < r_root_ext * 0.96)
+        .unwrap_or(0.0);
+    let has_bore = bore_r > 1e-6;
+
+    let mut vertices: Vec<Vertex> = Vec::with_capacity(teeth * (m_levels * 16 + 24));
+    let mut indices: Vec<[u32; 3]> = Vec::with_capacity(teeth * (m_levels * 10 + 16));
+    let mut face_ids: Vec<u32> = Vec::with_capacity(teeth * (m_levels * 10 + 16));
+
+    const FID_TOP: u32 = 1;
+    const FID_BOT: u32 = 2;
+    const FID_TEETH: u32 = 3;
+    const FID_BORE: u32 = 4;
+
+    let mut push_quad =
+        |p0: [f64; 3], p1: [f64; 3], p2: [f64; 3], p3: [f64; 3], n: [f64; 3], fid: u32| {
+            let base = vertices.len() as u32;
+            vertices.push(Vertex::new(p0, n));
+            vertices.push(Vertex::new(p1, n));
+            vertices.push(Vertex::new(p2, n));
+            vertices.push(Vertex::new(p3, n));
+            indices.push([base, base + 1, base + 2]);
+            indices.push([base, base + 2, base + 3]);
+            face_ids.push(fid);
+            face_ids.push(fid);
+        };
+
+    let pt_xy = |r: f64, th: f64, z_val: f64| -> [f64; 3] { [r * th.cos(), r * th.sin(), z_val] };
+    let wall_normal = |a: [f64; 3], b: [f64; 3], c: [f64; 3]| -> [f64; 3] {
+        let va = Vector3::from(a);
+        let vb = Vector3::from(b);
+        let vc = Vector3::from(c);
+        let n = (vb - va).cross(&(vc - va));
+        let len = n.norm();
+        if len > 1e-14 {
+            let u = n / len;
+            [u.x, u.y, u.z]
+        } else {
+            [0.0, 0.0, 1.0]
+        }
+    };
+
+    let mut root_angles: Vec<f64> = Vec::with_capacity(teeth * 2);
+    for k in 0..teeth {
+        let phi_k = phase_rad + (k as f64) * 2.0 * PI / z;
+        let th0 = radial_levels_ext[0].1;
+        root_angles.push(phi_k - th0);
+        root_angles.push(phi_k + th0);
+    }
+
+    // 1. External teeth: radial levels from root r_root_ext (0) outward to tip r_tip_ext (m_levels)
+    for k in 0..teeth {
+        let phi_k = phase_rad + (k as f64) * 2.0 * PI / z;
+        for j in 0..m_levels {
+            let (r0, th0) = radial_levels_ext[j];
+            let (r1, th1) = radial_levels_ext[j + 1];
+
+            let l0_t = pt_xy(r0, phi_k - th0, h2);
+            let r0_t = pt_xy(r0, phi_k + th0, h2);
+            let r1_t = pt_xy(r1, phi_k + th1, h2);
+            let l1_t = pt_xy(r1, phi_k - th1, h2);
+
+            let l0_b = pt_xy(r0, phi_k - th0, -h2);
+            let r0_b = pt_xy(r0, phi_k + th0, -h2);
+            let r1_b = pt_xy(r1, phi_k + th1, -h2);
+            let l1_b = pt_xy(r1, phi_k - th1, -h2);
+
+            // Top cap (+Z): CCW [L0, L1, R1, R0]
+            push_quad(l0_t, l1_t, r1_t, r0_t, [0.0, 0.0, 1.0], FID_TOP);
+            // Bottom cap (-Z): [L0, R0, R1, L1]
+            push_quad(l0_b, r0_b, r1_b, l1_b, [0.0, 0.0, -1.0], FID_BOT);
+
+            // Left flank (facing -theta): [L0_b, L1_b, L1_t, L0_t]
+            let n_left = wall_normal(l0_b, l1_b, l1_t);
+            push_quad(l0_b, l1_b, l1_t, l0_t, n_left, FID_TEETH);
+
+            // Right flank (facing +theta): [R0_b, R0_t, R1_t, R1_b]
+            let n_right = wall_normal(r0_b, r0_t, r1_t);
+            push_quad(r0_b, r0_t, r1_t, r1_b, n_right, FID_TEETH);
+        }
+
+        // Tip land (facing outward +r): [Lm_b, Rm_b, Rm_t, Lm_t]
+        let (r_tip, th_tip) = radial_levels_ext[m_levels];
+        let lm_t = pt_xy(r_tip, phi_k - th_tip, h2);
+        let rm_t = pt_xy(r_tip, phi_k + th_tip, h2);
+        let lm_b = pt_xy(r_tip, phi_k - th_tip, -h2);
+        let rm_b = pt_xy(r_tip, phi_k + th_tip, -h2);
+        let n_tip = wall_normal(lm_b, rm_b, rm_t);
+        push_quad(lm_b, rm_b, rm_t, lm_t, n_tip, FID_TEETH);
+
+        // Root land between tooth k's R_{k,0} and tooth k+1's L_{k+1,0} (facing outward +r)
+        let ang_a = root_angles[2 * k + 1];
+        let ang_b = root_angles[(2 * (k + 1)) % (2 * teeth)];
+        let ra_t = pt_xy(r_root_ext, ang_a, h2);
+        let lb_t = pt_xy(r_root_ext, ang_b, h2);
+        let ra_b = pt_xy(r_root_ext, ang_a, -h2);
+        let lb_b = pt_xy(r_root_ext, ang_b, -h2);
+        let n_root = wall_normal(ra_b, lb_b, lb_t);
+        push_quad(ra_b, lb_b, lb_t, ra_t, n_root, FID_TEETH);
+    }
+
+    // 2. Core disk (solid) or annular core + cylindrical bore wall (hollow)
+    let n_ang = root_angles.len();
+    if has_bore {
+        let avg_arc = (2.0 * PI * bore_r / (n_ang as f64)).max(1e-6);
+        let span = r_root_ext - bore_r;
+        let n_bands = ((span / (3.0 * avg_arc)).ceil() as usize).clamp(1, 6);
+        for band in 0..n_bands {
+            let rb0 = bore_r + span * (band as f64) / (n_bands as f64);
+            let rb1 = bore_r + span * ((band + 1) as f64) / (n_bands as f64);
+            for i in 0..n_ang {
+                let a0 = root_angles[i];
+                let a1 = root_angles[(i + 1) % n_ang];
+                push_quad(
+                    pt_xy(rb0, a0, h2),
+                    pt_xy(rb1, a0, h2),
+                    pt_xy(rb1, a1, h2),
+                    pt_xy(rb0, a1, h2),
+                    [0.0, 0.0, 1.0],
+                    FID_TOP,
+                );
+                push_quad(
+                    pt_xy(rb0, a0, -h2),
+                    pt_xy(rb0, a1, -h2),
+                    pt_xy(rb1, a1, -h2),
+                    pt_xy(rb1, a0, -h2),
+                    [0.0, 0.0, -1.0],
+                    FID_BOT,
+                );
+            }
+        }
+        // Inner cylindrical bore wall (facing inward -r)
+        for i in 0..n_ang {
+            let a0 = root_angles[i];
+            let a1 = root_angles[(i + 1) % n_ang];
+            let p0_b = pt_xy(bore_r, a0, -h2);
+            let p1_b = pt_xy(bore_r, a1, -h2);
+            let p1_t = pt_xy(bore_r, a1, h2);
+            let p0_t = pt_xy(bore_r, a0, h2);
+            let n0 = [-a0.cos(), -a0.sin(), 0.0];
+            let n1 = [-a1.cos(), -a1.sin(), 0.0];
+            let base = vertices.len() as u32;
+            vertices.push(Vertex::new(p0_b, n0));
+            vertices.push(Vertex::new(p0_t, n0));
+            vertices.push(Vertex::new(p1_t, n1));
+            vertices.push(Vertex::new(p1_b, n1));
+            indices.push([base, base + 1, base + 2]);
+            indices.push([base, base + 2, base + 3]);
+            face_ids.push(FID_BORE);
+            face_ids.push(FID_BORE);
+        }
+    } else {
+        // Solid shaft core: radial fan from center [0, 0, +-h2]
+        let c_top = [0.0, 0.0, h2];
+        let c_bot = [0.0, 0.0, -h2];
+        for i in 0..n_ang {
+            let a0 = root_angles[i];
+            let a1 = root_angles[(i + 1) % n_ang];
+            let base = vertices.len() as u32;
+            vertices.push(Vertex::new(c_top, [0.0, 0.0, 1.0]));
+            vertices.push(Vertex::new(pt_xy(r_root_ext, a0, h2), [0.0, 0.0, 1.0]));
+            vertices.push(Vertex::new(pt_xy(r_root_ext, a1, h2), [0.0, 0.0, 1.0]));
+            indices.push([base, base + 1, base + 2]);
+            face_ids.push(FID_TOP);
+
+            let base_b = vertices.len() as u32;
+            vertices.push(Vertex::new(c_bot, [0.0, 0.0, -1.0]));
+            vertices.push(Vertex::new(pt_xy(r_root_ext, a1, -h2), [0.0, 0.0, -1.0]));
+            vertices.push(Vertex::new(pt_xy(r_root_ext, a0, -h2), [0.0, 0.0, -1.0]));
+            indices.push([base_b, base_b + 1, base_b + 2]);
+            face_ids.push(FID_BOT);
+        }
+    }
+
+    let mut faces = vec![
+        FaceInfo::new_descriptor(
+            FID_TOP,
+            "cap_top",
+            vec!["top".to_string(), "front".to_string()],
+            FaceKind::Plane,
+            [0.0, 0.0, 1.0],
+            None,
+        ),
+        FaceInfo::new_descriptor(
+            FID_BOT,
+            "cap_bottom",
+            vec!["bottom".to_string(), "back".to_string()],
+            FaceKind::Plane,
+            [0.0, 0.0, -1.0],
+            None,
+        ),
+        FaceInfo::new_descriptor(
+            FID_TEETH,
+            "spline_teeth",
+            vec!["side".to_string(), "teeth".to_string()],
+            FaceKind::Other,
+            [0.0, 0.0, 1.0],
+            Some(r_tip_ext),
+        ),
+    ];
+    if has_bore {
+        faces.push(FaceInfo::new_descriptor(
+            FID_BORE,
+            "bore",
+            vec!["hole_wall".to_string(), "inner".to_string()],
+            FaceKind::Cylinder,
+            [0.0, 0.0, 1.0],
+            Some(bore_r),
+        ));
+    }
+
+    TriangleMesh::with_faces(vertices, indices, face_ids, faces)
 }
 
 /// Generates a solid 3D body of revolution by rotating a 2D profile `[r, z]` around the Z axis.

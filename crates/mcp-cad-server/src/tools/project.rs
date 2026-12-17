@@ -69,6 +69,9 @@ pub struct ProjectPart {
     /// Optional per-part visual color override (`#RRGGBB` or `#RRGGBBAA`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub color: Option<String>,
+    /// Optional physics collider strategy override (`"auto"`, `"trimesh"`, `"convex_hull"`, etc.).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub collider_type: Option<String>,
     /// Monotonically increasing geometry/DAG revision counter.
     #[serde(default)]
     pub revision: u64,
@@ -295,6 +298,7 @@ pub fn build_project_file(
                 mesh,
                 is_fixed: p.is_fixed,
                 color: p.color.clone(),
+                collider_type: p.collider_type.clone(),
                 revision: p.revision,
                 datum_planes: p.datum_planes.clone(),
                 datum_axes: p.datum_axes.clone(),
@@ -519,6 +523,7 @@ pub fn apply_project_file(
             tessellation_cache: Default::default(),
             is_fixed: p_proj.is_fixed,
             color: p_proj.color,
+            collider_type: p_proj.collider_type,
             revision: saved_revision,
             datum_planes: p_proj.datum_planes,
             datum_axes: p_proj.datum_axes,

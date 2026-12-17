@@ -8,10 +8,11 @@ use crate::part::Part;
 use crate::tessellation::TessellationQuality;
 use crate::topology::TriangleMesh;
 
-/// Exports a TriangleMesh to an ASCII STL formatted stream.
-pub fn export_stl_ascii<W: Write>(
+/// Exports a TriangleMesh to an ASCII STL formatted stream with coordinate scaling factor `scale`.
+pub fn export_stl_ascii_scaled<W: Write>(
     mesh: &TriangleMesh,
     solid_name: &str,
+    scale: f64,
     writer: &mut W,
 ) -> Result<(), CadError> {
     let name = if solid_name.trim().is_empty() {
@@ -42,9 +43,27 @@ pub fn export_stl_ascii<W: Write>(
 
         writeln!(writer, "  facet normal {:e} {:e} {:e}", nx, ny, nz)?;
         writeln!(writer, "    outer loop")?;
-        writeln!(writer, "      vertex {:e} {:e} {:e}", v0.position[0], v0.position[1], v0.position[2])?;
-        writeln!(writer, "      vertex {:e} {:e} {:e}", v1.position[0], v1.position[1], v1.position[2])?;
-        writeln!(writer, "      vertex {:e} {:e} {:e}", v2.position[0], v2.position[1], v2.position[2])?;
+        writeln!(
+            writer,
+            "      vertex {:e} {:e} {:e}",
+            v0.position[0] * scale,
+            v0.position[1] * scale,
+            v0.position[2] * scale
+        )?;
+        writeln!(
+            writer,
+            "      vertex {:e} {:e} {:e}",
+            v1.position[0] * scale,
+            v1.position[1] * scale,
+            v1.position[2] * scale
+        )?;
+        writeln!(
+            writer,
+            "      vertex {:e} {:e} {:e}",
+            v2.position[0] * scale,
+            v2.position[1] * scale,
+            v2.position[2] * scale
+        )?;
         writeln!(writer, "    endloop")?;
         writeln!(writer, "  endfacet")?;
     }
@@ -54,19 +73,21 @@ pub fn export_stl_ascii<W: Write>(
     Ok(())
 }
 
-/// Exports a TriangleMesh to a compact Binary STL formatted stream.
-///
-/// Binary STL format:
-/// - 80 bytes: Header string/bytes
-/// - 4 bytes: Little-endian u32 triangle count
-/// - For each triangle (50 bytes):
-///   - 12 bytes: Normal vector (3x f32 little-endian)
-///   - 12 bytes: Vertex 1 (3x f32 little-endian)
-///   - 12 bytes: Vertex 2 (3x f32 little-endian)
-///   - 12 bytes: Vertex 3 (3x f32 little-endian)
-///   - 2 bytes: Attribute byte count (u16 little-endian = 0)
-pub fn export_stl_binary<W: Write>(
+/// Exports a TriangleMesh to an ASCII STL formatted stream.
+pub fn export_stl_ascii<W: Write>(
     mesh: &TriangleMesh,
+    solid_name: &str,
+    writer: &mut W,
+) -> Result<(), CadError> {
+    export_stl_ascii_scaled(mesh, solid_name, 1.0, writer)
+}
+
+/// Exports a TriangleMesh to a compact Binary STL formatted stream with coordinate scaling factor `scale`.
+///
+/// Packs each 50-byte triangle record in a single stack buffer for high-throughput disk output.
+pub fn export_stl_binary_scaled<W: Write>(
+    mesh: &TriangleMesh,
+    scale: f64,
     writer: &mut W,
 ) -> Result<(), CadError> {
     // 80-byte header
@@ -80,6 +101,7 @@ pub fn export_stl_binary<W: Write>(
     let tri_count = mesh.indices.len() as u32;
     writer.write_all(&tri_count.to_le_bytes())?;
 
+    let mut rec = [0u8; 50];
     for tri in &mesh.indices {
         let v0 = &mesh.vertices[tri[0] as usize];
         let v1 = &mesh.vertices[tri[1] as usize];
@@ -97,32 +119,48 @@ pub fn export_stl_binary<W: Write>(
             [v0.normal[0] as f32, v0.normal[1] as f32, v0.normal[2] as f32]
         };
 
-        // Normal
-        writer.write_all(&nx.to_le_bytes())?;
-        writer.write_all(&ny.to_le_bytes())?;
-        writer.write_all(&nz.to_le_bytes())?;
+        rec[0..4].copy_from_slice(&nx.to_le_bytes());
+        rec[4..8].copy_from_slice(&ny.to_le_bytes());
+        rec[8..12].copy_from_slice(&nz.to_le_bytes());
 
-        // Vertex 1
-        writer.write_all(&(v0.position[0] as f32).to_le_bytes())?;
-        writer.write_all(&(v0.position[1] as f32).to_le_bytes())?;
-        writer.write_all(&(v0.position[2] as f32).to_le_bytes())?;
+        rec[12..16].copy_from_slice(&((v0.position[0] * scale) as f32).to_le_bytes());
+        rec[16..20].copy_from_slice(&((v0.position[1] * scale) as f32).to_le_bytes());
+        rec[20..24].copy_from_slice(&((v0.position[2] * scale) as f32).to_le_bytes());
 
-        // Vertex 2
-        writer.write_all(&(v1.position[0] as f32).to_le_bytes())?;
-        writer.write_all(&(v1.position[1] as f32).to_le_bytes())?;
-        writer.write_all(&(v1.position[2] as f32).to_le_bytes())?;
+        rec[24..28].copy_from_slice(&((v1.position[0] * scale) as f32).to_le_bytes());
+        rec[28..32].copy_from_slice(&((v1.position[1] * scale) as f32).to_le_bytes());
+        rec[32..36].copy_from_slice(&((v1.position[2] * scale) as f32).to_le_bytes());
 
-        // Vertex 3
-        writer.write_all(&(v2.position[0] as f32).to_le_bytes())?;
-        writer.write_all(&(v2.position[1] as f32).to_le_bytes())?;
-        writer.write_all(&(v2.position[2] as f32).to_le_bytes())?;
+        rec[36..40].copy_from_slice(&((v2.position[0] * scale) as f32).to_le_bytes());
+        rec[40..44].copy_from_slice(&((v2.position[1] * scale) as f32).to_le_bytes());
+        rec[44..48].copy_from_slice(&((v2.position[2] * scale) as f32).to_le_bytes());
 
-        // Attribute byte count (u16 = 0)
-        writer.write_all(&0u16.to_le_bytes())?;
+        rec[48..50].copy_from_slice(&0u16.to_le_bytes());
+        writer.write_all(&rec)?;
     }
 
     writer.flush()?;
     Ok(())
+}
+
+/// Exports a TriangleMesh to a compact Binary STL formatted stream.
+pub fn export_stl_binary<W: Write>(
+    mesh: &TriangleMesh,
+    writer: &mut W,
+) -> Result<(), CadError> {
+    export_stl_binary_scaled(mesh, 1.0, writer)
+}
+
+/// Convenience function to write an ASCII STL file directly to disk with coordinate scaling.
+pub fn write_stl_ascii_file_scaled(
+    mesh: &TriangleMesh,
+    solid_name: &str,
+    scale: f64,
+    path: impl AsRef<Path>,
+) -> Result<(), CadError> {
+    let file = File::create(path)?;
+    let mut writer = BufWriter::with_capacity(256 * 1024, file);
+    export_stl_ascii_scaled(mesh, solid_name, scale, &mut writer)
 }
 
 /// Convenience function to write an ASCII STL file directly to disk.
@@ -131,9 +169,18 @@ pub fn write_stl_ascii_file(
     solid_name: &str,
     path: impl AsRef<Path>,
 ) -> Result<(), CadError> {
+    write_stl_ascii_file_scaled(mesh, solid_name, 1.0, path)
+}
+
+/// Convenience function to write a Binary STL file directly to disk with coordinate scaling.
+pub fn write_stl_binary_file_scaled(
+    mesh: &TriangleMesh,
+    scale: f64,
+    path: impl AsRef<Path>,
+) -> Result<(), CadError> {
     let file = File::create(path)?;
-    let mut writer = BufWriter::new(file);
-    export_stl_ascii(mesh, solid_name, &mut writer)
+    let mut writer = BufWriter::with_capacity(256 * 1024, file);
+    export_stl_binary_scaled(mesh, scale, &mut writer)
 }
 
 /// Convenience function to write a Binary STL file directly to disk.
@@ -141,9 +188,7 @@ pub fn write_stl_binary_file(
     mesh: &TriangleMesh,
     path: impl AsRef<Path>,
 ) -> Result<(), CadError> {
-    let file = File::create(path)?;
-    let mut writer = BufWriter::new(file);
-    export_stl_binary(mesh, &mut writer)
+    write_stl_binary_file_scaled(mesh, 1.0, path)
 }
 
 /// Exports a Part to an STL stream with the requested tessellation quality.

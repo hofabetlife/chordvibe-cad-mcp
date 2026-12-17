@@ -92,19 +92,37 @@ fn weld_positions_and_tris(mesh: &TriangleMesh) -> (Vec<f64>, Vec<[u32; 3]>, Vec
             (p[2] * weld_scale).round() as i64,
         ];
         let mut found = None;
-        'search: for dx in -1..=1 {
-            for dy in -1..=1 {
-                for dz in -1..=1 {
-                    let key = [base[0] + dx, base[1] + dy, base[2] + dz];
-                    if let Some(cands) = cell_to_welded.get(&key) {
-                        for &c in cands {
-                            let off = (c as usize) * 3;
-                            let d2 = (vert_properties[off] - p[0]).powi(2)
-                                + (vert_properties[off + 1] - p[1]).powi(2)
-                                + (vert_properties[off + 2] - p[2]).powi(2);
-                            if d2 <= weld_eps_sq {
-                                found = Some(c);
-                                break 'search;
+        // Fast-path: check exact base cell first (hits on first lookup for ~95% of split-normal duplicates)
+        if let Some(cands) = cell_to_welded.get(&base) {
+            for &c in cands {
+                let off = (c as usize) * 3;
+                let d2 = (vert_properties[off] - p[0]).powi(2)
+                    + (vert_properties[off + 1] - p[1]).powi(2)
+                    + (vert_properties[off + 2] - p[2]).powi(2);
+                if d2 <= weld_eps_sq {
+                    found = Some(c);
+                    break;
+                }
+            }
+        }
+        if found.is_none() {
+            'search: for dx in -1..=1 {
+                for dy in -1..=1 {
+                    for dz in -1..=1 {
+                        if dx == 0 && dy == 0 && dz == 0 {
+                            continue;
+                        }
+                        let key = [base[0] + dx, base[1] + dy, base[2] + dz];
+                        if let Some(cands) = cell_to_welded.get(&key) {
+                            for &c in cands {
+                                let off = (c as usize) * 3;
+                                let d2 = (vert_properties[off] - p[0]).powi(2)
+                                    + (vert_properties[off + 1] - p[1]).powi(2)
+                                    + (vert_properties[off + 2] - p[2]).powi(2);
+                                if d2 <= weld_eps_sq {
+                                    found = Some(c);
+                                    break 'search;
+                                }
                             }
                         }
                     }

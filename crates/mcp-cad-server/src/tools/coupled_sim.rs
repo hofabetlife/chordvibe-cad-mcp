@@ -1745,7 +1745,8 @@ pub fn prepare_coupled_bake_from_parts_with_physics(
             .iter()
             .any(|g| g.part_a == *pid || g.part_b == *pid);
         let spur_gear_teeth = part.dag.nodes.iter().find_map(|node| match &node.op {
-            mcp_cad_core::dag::FeatureOp::AddSpurGear { teeth, .. } => Some(*teeth),
+            mcp_cad_core::dag::FeatureOp::AddSpurGear { teeth, .. }
+            | mcp_cad_core::dag::FeatureOp::AddInternalGear { teeth, .. } => Some(*teeth),
             _ => None,
         });
         let part_acc_mode = if (is_gear_part || spur_gear_teeth.is_some())

@@ -1230,3 +1230,248 @@ fn p2_t15_wheel_rim_small_diameters_no_clamp_panic_and_watertight() {
         );
     }
 }
+
+#[test]
+fn test_feedback_internal_gear_z48_watertight_and_zero_phase_meshing() {
+    use mcp_cad_core::csg::csg_intersection;
+    use mcp_cad_core::primitives::{create_internal_gear, create_spur_gear};
+
+    let m = 0.002; // 2 mm module
+    let z_ring = 48usize;
+    let z_planet = 16usize;
+    let b = 0.016; // 16 mm face width
+    let r_out = 0.057; // 114 mm OD
+
+    let ring = create_internal_gear(m, z_ring, 20.0, b, Some(r_out), 0.00015, 0.0, 0.0);
+    let rep = validate_mesh(&ring, Some(1));
+    assert_eq!(
+        rep.status, "PASS",
+        "Internal gear Z=48 failed validate_mesh: {:?}",
+        rep.issues
+    );
+    assert_eq!(rep.topology.connected_components, 1);
+    let dims = ring.bounding_box().dimensions();
+    assert!((dims[0] - 2.0 * r_out).abs() < 1e-4);
+    assert!((dims[2] - b).abs() < 1e-9);
+
+    // Zero-phase meshing: place external planet gear along +X at center distance a = m*(Z_ring - Z_planet)/2
+    let mut planet = create_spur_gear(m, z_planet, 20.0, b, Some(0.006), None, None, None, None);
+    let center_dist = 0.5 * m * ((z_ring - z_planet) as f64);
+    planet.translate([center_dist, 0.0, 0.0]);
+    let inter = csg_intersection(&ring, &planet);
+    let inter_vol = if inter.is_empty() { 0.0 } else { inter.volume() };
+    assert!(
+        inter_vol < 1e-12,
+        "Zero-phase meshed internal Z=48 and external Z=16 gears must not interfere, got vol={inter_vol:.3e} m^3"
+    );
+}
+
+#[test]
+fn test_feedback_involute_and_straight_splines_watertight_and_concentric_mating() {
+    use mcp_cad_core::csg::csg_intersection;
+    use mcp_cad_core::primitives::create_spline;
+
+    // 1. Involute spline coupling (DIN 5480, Z=18, m=1.5mm, clearance=0.15mm)
+    let ext_inv = create_spline(
+        18,
+        0.024,
+        false,
+        "involute",
+        Some(0.0015),
+        None,
+        None,
+        30.0,
+        None,
+        None,
+        None,
+        0.00015,
+        0.0,
+    );
+    let rep_ext = validate_mesh(&ext_inv, Some(0));
+    assert_eq!(rep_ext.status, "PASS", "External involute spline failed: {:?}", rep_ext.issues);
+
+    let int_inv = create_spline(
+        18,
+        0.024,
+        true,
+        "involute",
+        Some(0.0015),
+        None,
+        None,
+        30.0,
+        None,
+        Some(0.022),
+        None,
+        0.00015,
+        0.0,
+    );
+    let rep_int = validate_mesh(&int_inv, Some(1));
+    assert_eq!(rep_int.status, "PASS", "Internal involute spline failed: {:?}", rep_int.issues);
+
+    let inter_inv = csg_intersection(&ext_inv, &int_inv);
+    let vol_inv = if inter_inv.is_empty() { 0.0 } else { inter_inv.volume() };
+    assert!(vol_inv < 1e-12, "Concentric involute spline pair interfered: vol={vol_inv:.3e}");
+
+    // 2. Straight parallel-sided spline coupling (DIN 5462, Z=8, major=12mm, minor=10mm)
+    let ext_str = create_spline(
+        8,
+        0.020,
+        false,
+        "straight",
+        None,
+        Some(0.012),
+        Some(0.010),
+        30.0,
+        None,
+        None,
+        Some(0.005),
+        0.0002,
+        0.0,
+    );
+    let rep_ext_s = validate_mesh(&ext_str, Some(1));
+    assert_eq!(rep_ext_s.status, "PASS", "Hollow straight external spline failed: {:?}", rep_ext_s.issues);
+
+    let int_str = create_spline(
+        8,
+        0.020,
+        true,
+        "straight",
+        None,
+        Some(0.012),
+        Some(0.010),
+        30.0,
+        None,
+        Some(0.018),
+        None,
+        0.0002,
+        0.0,
+    );
+    let rep_int_s = validate_mesh(&int_str, Some(1));
+    assert_eq!(rep_int_s.status, "PASS", "Internal straight spline failed: {:?}", rep_int_s.issues);
+
+    let inter_str = csg_intersection(&ext_str, &int_str);
+    let vol_str = if inter_str.is_empty() { 0.0 } else { inter_str.volume() };
+    assert!(vol_str < 1e-12, "Concentric straight spline pair interfered: vol={vol_str:.3e}");
+}
+
+#[test]
+fn test_feedback_iso_metric_thread_m16x2_with_chamfer_on_stepped_shaft_single_component() {
+    use mcp_cad_core::dag::FeatureOp;
+    use mcp_cad_core::material::MaterialRegistry;
+    use mcp_cad_core::part::Part;
+    use mcp_cad_core::primitives::parse_iso_metric_thread_spec;
+
+    assert_eq!(parse_iso_metric_thread_spec("M16x2.0"), Some((16.0, 2.0)));
+    assert_eq!(parse_iso_metric_thread_spec("M16"), Some((16.0, 2.0)));
+    assert_eq!(parse_iso_metric_thread_spec("M10×1.25"), Some((10.0, 1.25)));
+
+    // Stepped shaft with shoulder at EXACT Z = 94.15 mm (reproducing feedback scenario)
+    let steel = MaterialRegistry::new()
+        .get("steel_structural_aisi1020")
+        .unwrap()
+        .clone();
+    let mut part = Part::new("stepped_m16", "Stepped M16 Screw", steel);
+    part.dag.add_feature(
+        FeatureOp::AddCylinder {
+            radius: 0.012, // Ø24 shoulder from Z=60.0 to Z=94.15 mm
+            height: 0.03415,
+            segments: 32,
+            position: Some([0.0, 0.0, 0.060 + 0.03415 * 0.5]),
+            rotation_deg: None,
+        },
+        None,
+    );
+    part.dag.add_feature(
+        FeatureOp::AddCylinder {
+            radius: 0.008, // Ø16 M16 shank from Z=94.15 to Z=134.15 mm
+            height: 0.040,
+            segments: 32,
+            position: Some([0.0, 0.0, 0.09415 + 0.020]),
+            rotation_deg: None,
+        },
+        None,
+    );
+    part.rebuild().unwrap();
+    let vol_before = part.volume();
+
+    // Cut M16x2.0 starting right at shoulder Z=94.15 mm with 45° top lead-out chamfer
+    part.dag.add_feature(
+        FeatureOp::CutMetricThread {
+            nominal_diameter: 0.016,
+            pitch: 0.002,
+            height: 0.040,
+            start_z: 0.09415,
+            is_internal: false,
+            is_right_hand: true,
+            clearance: 0.0,
+            lead_in_chamfer: None,
+            lead_out_chamfer: Some(0.0015),
+        },
+        None,
+    );
+    part.rebuild_appended().unwrap();
+
+    let rep = validate_mesh(part.mesh(), Some(0));
+    assert_eq!(
+        rep.status, "PASS",
+        "Stepped M16x2.0 shaft with 45° chamfer failed validate_mesh: {:?}",
+        rep.issues
+    );
+    assert_eq!(
+        rep.topology.connected_components, 1,
+        "Thread starting at shoulder Z=94.15 mm must remain 1 single connected component"
+    );
+    assert!(
+        part.volume() < vol_before * 0.98,
+        "M16x2.0 thread + 45° chamfer must remove material"
+    );
+}
+
+#[test]
+fn test_feedback_incremental_rebuild_appended_matches_full_rebuild() {
+    use mcp_cad_core::dag::FeatureOp;
+    use mcp_cad_core::material::MaterialRegistry;
+    use mcp_cad_core::part::Part;
+
+    let alu = MaterialRegistry::new()
+        .get("aluminum_6061_t6")
+        .unwrap()
+        .clone();
+    let mut part = Part::new("housing_inc", "Pocketed Housing", alu);
+    part.dag.add_feature(
+        FeatureOp::AddBox {
+            width: 0.12,
+            height: 0.12,
+            depth: 0.04,
+            position: None,
+            rotation_deg: None,
+        },
+        None,
+    );
+    part.rebuild().unwrap();
+
+    for i in 0..6 {
+        let angle = (i as f64) * std::f64::consts::TAU / 6.0;
+        let mut cutter = create_cylinder(0.008, 0.05, 24);
+        cutter.translate([0.04 * angle.cos(), 0.04 * angle.sin(), 0.0]);
+        part.dag
+            .add_feature(FeatureOp::BooleanDifferenceMesh { tool_mesh: cutter }, None);
+        part.rebuild_appended().unwrap();
+    }
+
+    let inc_vol = part.volume();
+    let inc_rev = part.revision;
+    let inc_rep = validate_mesh(part.mesh(), None);
+    assert_eq!(inc_rep.status, "PASS");
+
+    let mut full_part = part.clone();
+    full_part.invalidate_cache();
+    full_part.rebuild().unwrap();
+    let full_vol = full_part.volume();
+
+    assert_eq!(inc_rev, 7);
+    assert!(
+        (inc_vol - full_vol).abs() / full_vol < 1e-6,
+        "Incremental rebuild_appended volume ({inc_vol:.8}) must match full rebuild ({full_vol:.8})"
+    );
+}

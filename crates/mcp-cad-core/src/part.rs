@@ -50,6 +50,11 @@ pub struct Part {
     /// When `None`, renderers and exporters derive the visual color from `material`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub color: Option<String>,
+    /// Optional physics collider strategy override (`"auto"`, `"convex_hull"`, `"trimesh"`,
+    /// `"compound"`, `"cube"`, `"sphere"`, `"cylinder"`). `None` or `"auto"` selects `TriMesh`
+    /// automatically for concave/hollow dynamic parts and `ConvexHull` for convex ones.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub collider_type: Option<String>,
     /// Monotonically increasing revision counter incremented on each DAG/geometry rebuild or transform.
     #[serde(default)]
     pub revision: u64,
@@ -75,6 +80,7 @@ impl Part {
             tessellation_cache: TessellationLruCache::default(),
             is_fixed: false,
             color: None,
+            collider_type: None,
             revision: 0,
             datum_planes: BTreeMap::new(),
             datum_axes: BTreeMap::new(),
@@ -175,6 +181,40 @@ impl Part {
         let evaluated = self
             .dag
             .evaluate_with_context(&settings, Some(&self.datum_planes))?;
+        self.mesh = evaluated.clone();
+        self.cached_mesh = Some(evaluated.clone());
+        self.cached_settings = Some(settings.clone());
+        self.revision = self.revision.saturating_add(1);
+        let rev = self.revision;
+        self.tessellation_cache.0.retain(|(r, _, _)| *r == rev);
+        self.record_tessellation_cache(&settings, evaluated);
+        Ok(())
+    }
+
+    /// Incrementally evaluates ONLY the newly appended last node of `self.dag` on top of the
+    /// already-cached prefix mesh when valid (turning $O(K^2)$ sequential boolean/cut chains into $O(K)$),
+    /// falling back transparently to a full [`Self::rebuild`] whenever the prefix cache is missing or stale.
+    pub fn rebuild_appended(&mut self) -> Result<(), CadError> {
+        self.ensure_imported_mesh_in_dag();
+        let can_incremental = self.dag.nodes.len() >= 2
+            && !self.mesh.vertices.is_empty()
+            && self.cached_mesh.as_ref().is_some_and(|c| *c == self.mesh);
+        if !can_incremental {
+            return self.rebuild();
+        }
+        let last_idx = self.dag.nodes.len() - 1;
+        let start_active_idx = self.dag.nodes[..last_idx]
+            .iter()
+            .filter(|n| n.enabled)
+            .count();
+        let settings = self.cached_settings.clone().unwrap_or_default();
+        let evaluated = self.dag.evaluate_from_prefix(
+            Some(self.mesh.clone()),
+            last_idx,
+            start_active_idx,
+            &settings,
+            Some(&self.datum_planes),
+        )?;
         self.mesh = evaluated.clone();
         self.cached_mesh = Some(evaluated.clone());
         self.cached_settings = Some(settings.clone());
@@ -328,6 +368,24 @@ pub struct PartSummary {
     pub is_fixed: bool,
     #[serde(default)]
     pub revision: u64,
+}
+
+/// Validates and normalizes an optional physics `collider_type` string.
+/// Returns `Ok(None)` for `"auto"` / `"default"` (use automatic concavity detection),
+/// or `Ok(Some(canonical_name))` for explicit collider shapes.
+pub fn parse_collider_type_name(raw: &str) -> Result<Option<String>, CadError> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "" | "auto" | "default" => Ok(None),
+        "convex_hull" | "convexhull" | "hull" => Ok(Some("convex_hull".to_string())),
+        "trimesh" | "tri_mesh" | "mesh" | "exact" => Ok(Some("trimesh".to_string())),
+        "compound" | "vhacd" => Ok(Some("compound".to_string())),
+        "cube" | "box" | "aabb" => Ok(Some("cube".to_string())),
+        "sphere" => Ok(Some("sphere".to_string())),
+        "cylinder" => Ok(Some("cylinder".to_string())),
+        other => Err(CadError::InvalidParameter(format!(
+            "Unknown collider_type '{other}'. Supported values: auto, convex_hull, trimesh, compound, cube, sphere, cylinder"
+        ))),
+    }
 }
 
 /// Returns `true` if `raw` represents a keyword that clears a custom per-part color override.

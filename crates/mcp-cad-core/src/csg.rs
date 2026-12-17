@@ -4755,6 +4755,22 @@ pub fn csg_difference(a: &TriangleMesh, b: &TriangleMesh) -> TriangleMesh {
         }
     }
 
+    // Disjoint-AABB fast-path: if bounding boxes do not overlap, A \ B == A identically.
+    // Must run AFTER `try_cut_coaxial_helical_groove`, which aligns origin-built helical cutters
+    // into off-axis / tilted coaxial workpiece frames.
+    let bb_a = a.bounding_box();
+    let bb_b = b.bounding_box();
+    const AABB_EPS: f64 = 1e-9;
+    if bb_a.max[0] + AABB_EPS < bb_b.min[0]
+        || bb_b.max[0] + AABB_EPS < bb_a.min[0]
+        || bb_a.max[1] + AABB_EPS < bb_b.min[1]
+        || bb_b.max[1] + AABB_EPS < bb_a.min[1]
+        || bb_a.max[2] + AABB_EPS < bb_b.min[2]
+        || bb_b.max[2] + AABB_EPS < bb_a.min[2]
+    {
+        return a.clone();
+    }
+
     #[cfg(feature = "kernel_manifold")]
     {
         if let Ok(mesh) = crate::manifold_adapter::manifold_boolean(
@@ -4826,6 +4842,20 @@ pub(crate) fn bsp_csg_difference(a: &TriangleMesh, b: &TriangleMesh) -> Triangle
 /// falling back cleanly to the internal BSP boolean kernel if an input is open or non-manifold.
 pub fn csg_intersection(a: &TriangleMesh, b: &TriangleMesh) -> TriangleMesh {
     if a.indices.is_empty() || b.indices.is_empty() {
+        return TriangleMesh::empty();
+    }
+
+    // Disjoint-AABB fast-path: if bounding boxes do not overlap, A ∩ B == ∅ identically.
+    let bb_a = a.bounding_box();
+    let bb_b = b.bounding_box();
+    const AABB_EPS: f64 = 1e-9;
+    if bb_a.max[0] + AABB_EPS < bb_b.min[0]
+        || bb_b.max[0] + AABB_EPS < bb_a.min[0]
+        || bb_a.max[1] + AABB_EPS < bb_b.min[1]
+        || bb_b.max[1] + AABB_EPS < bb_a.min[1]
+        || bb_a.max[2] + AABB_EPS < bb_b.min[2]
+        || bb_b.max[2] + AABB_EPS < bb_a.min[2]
+    {
         return TriangleMesh::empty();
     }
 
