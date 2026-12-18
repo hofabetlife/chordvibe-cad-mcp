@@ -33,7 +33,10 @@ import {
   resolveNativeStlMaterialSpec,
   resolveUniquePartId,
 } from '../cad/native_bridge';
-import { mapRustDagNodesToWebStudio } from '../cad/live_sync_adapter';
+import {
+  EMPTY_SCENE_PRESET_ID,
+  mapRustDagNodesToWebStudio,
+} from '../cad/live_sync_adapter';
 import {
   mapDagNodeToRustOperation,
   resolveRustMaterialForPart,
@@ -393,6 +396,13 @@ export function useScenePresets({
       }
 
       if (!built || typeof fetch !== 'function') {
+        return;
+      }
+
+      if (presetId === EMPTY_SCENE_PRESET_ID) {
+        void executeRemoteWindowsMcpTool(endpointUrl, 'clear_scene', {}).catch(
+          () => null
+        );
         return;
       }
 
@@ -868,9 +878,15 @@ export function useScenePresets({
     loadScenePreset(activePreset, quality, renderMode, nextVal);
   }, [activePreset, loadScenePreset, quality, renderMode, useCompiledRustStl]);
 
+  const cancelPendingPresetLoads = useCallback(() => {
+    presetSeqRef.current += 1;
+    pendingImportIdsRef.current.clear();
+  }, []);
+
   return {
     useCompiledRustStl,
     loadScenePreset,
+    cancelPendingPresetLoads,
     handleLoadNativeStlUrl,
     handleImportStlFile,
     handleAddPrimitive,

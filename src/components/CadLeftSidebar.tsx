@@ -43,6 +43,7 @@ interface CadLeftSidebarProps {
   onSelectPart: (id: string) => void;
   onTogglePartVisibility: (id: string) => void;
   onDeletePart: (id: string) => void;
+  onClearScene?: () => void;
   onUpdateDagNodeParams: (
     partId: string,
     nodeId: string,
@@ -454,6 +455,7 @@ export const CadLeftSidebar: React.FC<CadLeftSidebarProps> = ({
   onSelectPart,
   onTogglePartVisibility,
   onDeletePart,
+  onClearScene,
   onUpdateDagNodeParams,
   onToggleDagNode,
   onDeleteDagNode,
@@ -582,70 +584,90 @@ export const CadLeftSidebar: React.FC<CadLeftSidebarProps> = ({
     <div>
       <div className="flex items-center justify-between text-xs font-medium text-zinc-400 mb-2">
         <span>{compactLabel}</span>
-        <span className="font-mono text-[11px] text-zinc-500 tabular-nums">
-          {parts.length}
-        </span>
+        <div className="flex items-center gap-2">
+          {onClearScene && parts.length > 0 && (
+            <button
+              type="button"
+              data-testid="sidebar-clear-scene-btn"
+              onClick={onClearScene}
+              title="Очистить сцену от всех деталей и симуляций"
+              className="flex items-center gap-1 px-1.5 py-0.5 rounded text-[11px] text-zinc-400 hover:text-rose-300 hover:bg-rose-500/15 cursor-pointer transition-colors"
+            >
+              <Trash2 className="w-3 h-3" />
+              <span>Очистить</span>
+            </button>
+          )}
+          <span className="font-mono text-[11px] text-zinc-500 tabular-nums">
+            {parts.length}
+          </span>
+        </div>
       </div>
 
-      <div className="space-y-1">
-        {parts.map((part) => {
-          const isSelected = part.id === selectedPartId;
-          const partMat = getMaterialById(part.materialId, materials);
-          const partSwatch = part.colorHex || partMat.colorHex;
-          return (
-            <div
-              key={part.id}
-              onClick={() => onSelectPart(part.id)}
-              className={`group flex items-center justify-between px-2.5 py-2 rounded-lg text-xs cursor-pointer transition-colors ${
-                isSelected
-                  ? 'bg-white/[0.09] text-white'
-                  : 'text-zinc-400 hover:bg-white/[0.04] hover:text-zinc-200'
-              }`}
-            >
-              <span className="flex items-center gap-2 min-w-0 pr-2">
-                <span
-                  className="w-2.5 h-2.5 rounded-full shrink-0 border border-white/20"
-                  style={{ backgroundColor: partSwatch }}
-                />
-                <span className="truncate font-medium">{part.name}</span>
-              </span>
+      {parts.length === 0 ? (
+        <div className="px-2.5 py-3 rounded-lg border border-dashed border-white/[0.08] bg-white/[0.02] text-[11px] text-zinc-500 text-center">
+          Сцена пуста
+        </div>
+      ) : (
+        <div className="space-y-1">
+          {parts.map((part) => {
+            const isSelected = part.id === selectedPartId;
+            const partMat = getMaterialById(part.materialId, materials);
+            const partSwatch = part.colorHex || partMat.colorHex;
+            return (
+              <div
+                key={part.id}
+                onClick={() => onSelectPart(part.id)}
+                className={`group flex items-center justify-between px-2.5 py-2 rounded-lg text-xs cursor-pointer transition-colors ${
+                  isSelected
+                    ? 'bg-white/[0.09] text-white'
+                    : 'text-zinc-400 hover:bg-white/[0.04] hover:text-zinc-200'
+                }`}
+              >
+                <span className="flex items-center gap-2 min-w-0 pr-2">
+                  <span
+                    className="w-2.5 h-2.5 rounded-full shrink-0 border border-white/20"
+                    style={{ backgroundColor: partSwatch }}
+                  />
+                  <span className="truncate font-medium">{part.name}</span>
+                </span>
 
-              <div className="flex items-center gap-1 shrink-0">
-                <button
-                  type="button"
-                  onClick={(e) => {
-                    e.stopPropagation();
-                    onTogglePartVisibility(part.id);
-                  }}
-                  aria-label={part.visible ? `Скрыть ${part.name}` : `Показать ${part.name}`}
-                  title={part.visible ? 'Скрыть деталь' : 'Показать деталь'}
-                  className="p-1 rounded text-zinc-500 hover:text-zinc-100 hover:bg-white/[0.06] cursor-pointer transition-colors"
-                >
-                  {part.visible ? (
-                    <Eye className="w-3.5 h-3.5" />
-                  ) : (
-                    <EyeOff className="w-3.5 h-3.5 text-rose-400" />
-                  )}
-                </button>
-                {parts.length > 1 && (
+                <div className="flex items-center gap-1 shrink-0">
                   <button
                     type="button"
                     onClick={(e) => {
                       e.stopPropagation();
-                      onDeletePart(part.id);
+                      onTogglePartVisibility(part.id);
                     }}
-                    aria-label={`Удалить ${part.name}`}
-                    title="Удалить деталь"
-                    className="p-1 rounded text-zinc-500 hover:text-rose-400 hover:bg-white/[0.06] cursor-pointer transition-colors"
+                    aria-label={part.visible ? `Скрыть ${part.name}` : `Показать ${part.name}`}
+                    title={part.visible ? 'Скрыть деталь' : 'Показать деталь'}
+                    className="p-1 rounded text-zinc-500 hover:text-zinc-100 hover:bg-white/[0.06] cursor-pointer transition-colors"
                   >
-                    <Trash2 className="w-3.5 h-3.5" />
+                    {part.visible ? (
+                      <Eye className="w-3.5 h-3.5" />
+                    ) : (
+                      <EyeOff className="w-3.5 h-3.5 text-rose-400" />
+                    )}
                   </button>
-                )}
+                  {parts.length > 1 && (
+                    <button
+                      type="button"
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        onDeletePart(part.id);
+                      }}
+                      aria-label={`Удалить ${part.name}`}
+                      title="Удалить деталь"
+                      className="p-1 rounded text-zinc-500 hover:text-rose-400 hover:bg-white/[0.06] cursor-pointer transition-colors"
+                    >
+                      <Trash2 className="w-3.5 h-3.5" />
+                    </button>
+                  )}
+                </div>
               </div>
-            </div>
-          );
-        })}
-      </div>
+            );
+          })}
+        </div>
+      )}
     </div>
   );
 

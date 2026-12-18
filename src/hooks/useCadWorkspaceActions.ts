@@ -44,6 +44,7 @@ import {
   rescaleMeshForDensity,
 } from '../cad/mesh_metrics';
 import {
+  EMPTY_SCENE_PRESET_ID,
   mapRustDagNodesToWebStudio,
   mapRustFeaAnnotationsToConditions,
   mapRustJointsToWebStudio,
@@ -233,6 +234,10 @@ export interface UseCadWorkspaceActionsOptions {
     q?: QualityPreset,
     keepRenderMode?: RenderMode
   ) => void;
+  onCancelPendingPresetLoads?: () => void;
+  onResetDestructionOnClear?: () => void;
+  onClearSculptStacks?: () => void;
+  onClearLiveSyncState?: () => void;
   handleLoadNativeStlUrl: (
     stlUrl: string,
     label: string,
@@ -289,6 +294,10 @@ export function useCadWorkspaceActions({
   setIsHoleModalOpen,
   setIsHelixModalOpen,
   loadScenePreset,
+  onCancelPendingPresetLoads,
+  onResetDestructionOnClear,
+  onClearSculptStacks,
+  onClearLiveSyncState,
   handleLoadNativeStlUrl,
   refreshFromLiveSyncNow,
   onApplyLoadedWorkspaceMeta,
@@ -1520,6 +1529,65 @@ export function useCadWorkspaceActions({
     [bridgeStatus.endpointUrl, setJoints]
   );
 
+  const handleClearScene = useCallback(async () => {
+    onCancelPendingPresetLoads?.();
+    onClearLiveSyncState?.();
+    onResetDestructionOnClear?.();
+    onClearSculptStacks?.();
+
+    physicsBasePoseRef.current.clear();
+    livePhysicsTimeRef.current = 0;
+    setLivePhysicsTimeSec(0);
+    setIsSimulatingPhysics(false);
+    _setPhysicsFrames([]);
+    setParts([]);
+    setSelectedPartId('');
+    setJoints([]);
+    setFeaResult(null);
+    setSectionPlane(DEFAULT_SECTION_PLANE);
+    setReferenceViewsState(createDefaultReferenceViewsState());
+    setLastCapturedCadFrame(null);
+    setActivePreset(EMPTY_SCENE_PRESET_ID);
+    if (renderMode === 'fea_heatmap') {
+      setRenderMode('shaded');
+    }
+
+    if (typeof fetch === 'function') {
+      try {
+        await executeRemoteWindowsMcpTool(
+          bridgeStatus.endpointUrl,
+          'clear_scene',
+          {}
+        ).catch(() => null);
+        await fetch('/api/live-sync/clear', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ clearLegacyStl: true }),
+        }).catch(() => null);
+      } catch {
+        // Local scene is already cleared
+      }
+    }
+
+    showToast('Сцена полностью очищена');
+  }, [
+    _setPhysicsFrames,
+    bridgeStatus.endpointUrl,
+    onCancelPendingPresetLoads,
+    onClearLiveSyncState,
+    onClearSculptStacks,
+    onResetDestructionOnClear,
+    renderMode,
+    setActivePreset,
+    setFeaResult,
+    setIsSimulatingPhysics,
+    setJoints,
+    setParts,
+    setRenderMode,
+    setSelectedPartId,
+    showToast,
+  ]);
+
   const handleSaveProjectFile = useCallback(async () => {
     const projectName =
       parts.length === 1
@@ -1725,6 +1793,7 @@ export function useCadWorkspaceActions({
     handleUpdateJointMotor,
     handleAddJoint,
     handleDeleteJoint,
+    handleClearScene,
     handleSaveProjectFile,
     handleLoadProjectFile,
   };

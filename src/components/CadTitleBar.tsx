@@ -13,10 +13,14 @@ import {
   Brush,
   Save,
   FolderOpen,
+  Trash2,
 } from 'lucide-react';
 import { EngineeringWorkbench, QualityPreset } from '../types/cad';
 import { ENGINEERING_WORKBENCHES } from '../cad/workbenches';
-import { MCP_LIVE_PRESET_ID } from '../cad/live_sync_adapter';
+import {
+  EMPTY_SCENE_PRESET_ID,
+  MCP_LIVE_PRESET_ID,
+} from '../cad/live_sync_adapter';
 
 interface CadTitleBarProps {
   activeWorkbench: EngineeringWorkbench;
@@ -42,6 +46,7 @@ interface CadTitleBarProps {
   livePartsCount?: number;
   liveLastToolName?: string;
   onToggleLiveSync?: () => void;
+  onClearScene?: () => void;
   onSaveProject?: () => void;
   onLoadProjectFile?: (file: File) => void;
 }
@@ -116,6 +121,7 @@ export const CadTitleBar: React.FC<CadTitleBarProps> = ({
   livePartsCount = 0,
   liveLastToolName,
   onToggleLiveSync,
+  onClearScene,
   onSaveProject,
   onLoadProjectFile,
 }) => {
@@ -179,6 +185,7 @@ export const CadTitleBar: React.FC<CadTitleBarProps> = ({
                 ? `Live-сцена MCP (${livePartsCount} дет.)`
                 : 'Live-сцена MCP'}
             </option>
+            <option value={EMPTY_SCENE_PRESET_ID}>Пустая сцена</option>
             {PRESET_GROUPS.map((g) => (
               <optgroup key={g.group} label={g.group}>
                 {g.items.map((s) => (
@@ -191,6 +198,20 @@ export const CadTitleBar: React.FC<CadTitleBarProps> = ({
           </select>
           <ChevronDown className="w-3.5 h-3.5 text-zinc-400 pointer-events-none absolute right-2" />
         </div>
+
+        {onClearScene && (
+          <button
+            type="button"
+            data-testid="studio-clear-scene-btn"
+            onClick={onClearScene}
+            aria-label="Очистить сцену"
+            title="Очистить сцену от всего (удалить все детали, шарниры, МКЭ, симуляции и референсы)"
+            className="flex items-center gap-1.5 px-2 py-1.5 rounded-lg text-xs font-medium bg-white/[0.04] hover:bg-rose-500/15 text-zinc-400 hover:text-rose-300 border border-white/[0.08] hover:border-rose-500/35 transition-colors cursor-pointer whitespace-nowrap shrink-0"
+          >
+            <Trash2 className="w-3.5 h-3.5 shrink-0" />
+            <span className="hidden 2xl:inline">Очистить</span>
+          </button>
+        )}
 
         {onToggleLiveSync && (
           <button

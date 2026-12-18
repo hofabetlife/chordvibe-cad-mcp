@@ -160,12 +160,27 @@ export function useDestructionSim({
       if (activeRustAbortRef.current && !activeRustAbortRef.current.signal.aborted) {
         activeRustAbortRef.current.abort();
       }
+      const runningJobId =
+        activeRustJobIdRef.current || liveFemStatusRef.current?.jobId || null;
+      if (runningJobId) {
+        activeRustJobIdRef.current = null;
+        void cancelNativeCoupledSimulation(
+          bridgeStatus.endpointUrl,
+          runningJobId
+        ).catch(() => null);
+      }
+      setIsBakingDestruction(false);
+      setCanCancelBake(false);
+      setNativeBakeError(null);
+      setBakeProgressPct(0);
+      setBakeStageLabel('');
       setLiveFemStatus(null);
       setFollowLiveFrame(true);
       setDestructionCache(null);
       setDestructionFrame(0);
       setIsPlayingDestruction(false);
       setIsDestructionCacheStale(false);
+      setDestructionFieldMode('shaded');
       if (overrides?.config) {
         setDestructionConfig(overrides.config);
       }
@@ -173,7 +188,7 @@ export function useDestructionSim({
         setSimulationSubMode(overrides.subMode);
       }
     },
-    []
+    [bridgeStatus.endpointUrl]
   );
 
   const handleChangeDestructionConfig = useCallback(

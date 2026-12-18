@@ -17,6 +17,7 @@ import type { RustBridgeBundle } from '../types/ui_contracts';
 import {
   buildLivePartGeometrySignature,
   buildLivePartStlCacheKey,
+  EMPTY_SCENE_PRESET_ID,
   mapLiveToolsToMcpHistory,
   mapRustDagNodesToWebStudio,
   mapRustFeaSummaryToWebStudio,
@@ -108,6 +109,7 @@ export interface UseLiveSyncOptions {
     q?: QualityPreset,
     keepRenderMode?: RenderMode
   ) => void;
+  onClearScene?: () => Promise<void> | void;
   onRestoreSessionMeta?: (session: StudioWorkspaceSession) => void;
   showToast: (text: string, type?: 'success' | 'error') => void;
 }
@@ -152,6 +154,7 @@ export function useLiveSync({
   setBakeStageLabel,
   setFollowLiveFrame,
   loadScenePreset,
+  onClearScene,
   onRestoreSessionMeta,
   showToast,
 }: UseLiveSyncOptions) {
@@ -653,8 +656,28 @@ export function useLiveSync({
     ]
   );
 
+  const clearLiveSyncState = useCallback(() => {
+    liveApplySeqRef.current += 1;
+    liveLastAppliedKeyRef.current = '';
+    liveStlCacheRef.current.clear();
+    liveFeaCacheRef.current.clear();
+    setLiveSnapshot(null);
+    setLivePhysicsSimulation(null);
+    setLiveFemStatus(null);
+  }, [setLiveFemStatus]);
+
   const handleUserSelectPreset = useCallback(
     async (presetId: string) => {
+      if (presetId === EMPTY_SCENE_PRESET_ID) {
+        if (onClearScene) {
+          await onClearScene();
+        } else {
+          clearLiveSyncState();
+          loadScenePreset(EMPTY_SCENE_PRESET_ID, quality);
+        }
+        return;
+      }
+
       if (presetId === MCP_LIVE_PRESET_ID) {
         setLiveSyncEnabled(true);
         liveSyncEnabledRef.current = true;
@@ -688,8 +711,10 @@ export function useLiveSync({
     },
     [
       applyLiveSnapshot,
+      clearLiveSyncState,
       liveSnapshot,
       loadScenePreset,
+      onClearScene,
       quality,
       showToast,
     ]
@@ -1137,6 +1162,7 @@ export function useLiveSync({
     liveSyncConnected,
     liveSnapshot,
     livePhysicsSimulation,
+    clearLiveSyncState,
     handleUserSelectPreset,
     handleToggleLiveSync,
     refreshFromLiveSyncNow,

@@ -15,6 +15,7 @@ import {
 } from './materials.ts';
 
 export const MCP_LIVE_PRESET_ID = '__mcp_live__';
+export const EMPTY_SCENE_PRESET_ID = '__empty_scene__';
 
 export interface LiveToolEvent {
   tool_name: string;

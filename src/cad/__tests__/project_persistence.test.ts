@@ -8,6 +8,8 @@ import {
 } from '../project_persistence.ts';
 import { DEFAULT_MATERIALS } from '../materials.ts';
 import { createEmptyMeshGeometry } from '../mesh_metrics.ts';
+import { EMPTY_SCENE_PRESET_ID } from '../live_sync_adapter.ts';
+import { buildScenePresetData } from '../scene_presets.ts';
 
 test('parseStudioWorkspaceSession validates fields and applies safe defaults', () => {
   assert.equal(parseStudioWorkspaceSession(null), null);
@@ -120,4 +122,39 @@ test('buildFallbackProjectFileFromStudio produces schema_version 1.0.0 project J
     (proj.workspace_meta as { selectedPartId: string }).selectedPartId,
     'bracket_1'
   );
+});
+
+test('EMPTY_SCENE_PRESET_ID builds an empty scene and persists in workspace session', () => {
+  const emptyPreset = buildScenePresetData(
+    EMPTY_SCENE_PRESET_ID,
+    'standard',
+    DEFAULT_MATERIALS
+  );
+  assert.ok(emptyPreset);
+  assert.deepEqual(emptyPreset.parts, []);
+  assert.equal(emptyPreset.selectedPartId, '');
+  assert.deepEqual(emptyPreset.joints, []);
+  assert.equal(emptyPreset.feaResult, null);
+  assert.equal(emptyPreset.renderModeOverride, 'shaded');
+  assert.equal(emptyPreset.simulationSubModeOverride, 'kinematics');
+  assert.equal(emptyPreset.clearSculptStacks, true);
+
+  const parsed = parseStudioWorkspaceSession({
+    version: 1,
+    savedAtMs: 1700000000000,
+    uiMode: 'windows_preview',
+    activeWorkbench: 'modeling',
+    activePreset: EMPTY_SCENE_PRESET_ID,
+    quality: 'standard',
+    renderMode: 'shaded',
+    projectionMode: 'perspective',
+    viewportLayout: 'single',
+    showCadEdges: false,
+    showReferenceGrid: false,
+    selectedPartId: '',
+    liveSyncEnabled: true,
+  });
+  assert.ok(parsed);
+  assert.equal(parsed.activePreset, EMPTY_SCENE_PRESET_ID);
+  assert.equal(parsed.selectedPartId, '');
 });

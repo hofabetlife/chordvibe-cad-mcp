@@ -11,6 +11,7 @@ import {
 } from '../types/cad';
 import { createEmptyMeshGeometry } from './mesh_metrics';
 import { getPresetDestructionConfig } from './destruction_ui_config';
+import { EMPTY_SCENE_PRESET_ID } from './live_sync_adapter';
 import { AI_UNOPTIMIZED_SCENARIOS } from './optimizer_scenarios';
 
 export const NATIVE_STL_MATERIAL_BY_URL: Record<string, string> = {
@@ -73,6 +74,18 @@ export function buildScenePresetData(
   _q: QualityPreset,
   _materials: MaterialSpec[]
 ): ScenePresetBuildResult | null {
+  if (presetId === EMPTY_SCENE_PRESET_ID) {
+    return {
+      parts: [],
+      selectedPartId: '',
+      joints: [],
+      feaResult: null,
+      renderModeOverride: 'shaded',
+      simulationSubModeOverride: 'kinematics',
+      clearSculptStacks: true,
+    };
+  }
+
   if (presetId === 'spur_gear') {
     const dag = [
       {

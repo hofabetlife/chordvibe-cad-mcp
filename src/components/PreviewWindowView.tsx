@@ -17,6 +17,7 @@ import {
   Save,
   Scissors,
   SlidersHorizontal,
+  Trash2,
 } from 'lucide-react';
 import {
   CadPart,
@@ -44,6 +45,7 @@ import {
 import { CadDestructionTimeline } from './CadDestructionTimeline';
 import { ShortcutsHelpModal } from './ShortcutsHelpModal';
 import {
+  EMPTY_SCENE_PRESET_ID,
   MCP_LIVE_PRESET_ID,
   type LivePhysicsSimulation,
   type LiveSceneSnapshot,
@@ -121,6 +123,7 @@ export interface PreviewWindowViewProps {
   onOpenDestructionMode: () => void;
   onSwitchToStudioIde: () => void;
   onBakeDestructionCache: () => void;
+  onClearScene?: () => void;
   onSaveProject?: () => void;
   onLoadProjectFile?: (file: File) => void;
   showToast: (text: string, type?: 'success' | 'error') => void;
@@ -182,6 +185,7 @@ export function PreviewWindowView({
   onOpenDestructionMode,
   onSwitchToStudioIde,
   onBakeDestructionCache,
+  onClearScene,
   onSaveProject,
   onLoadProjectFile,
   showToast,
@@ -244,6 +248,7 @@ export function PreviewWindowView({
                 ? `Live-сцена MCP (${liveSnapshot.parts.length})`
                 : 'Live-сцена агента (MCP)'}
             </option>
+            <option value={EMPTY_SCENE_PRESET_ID}>Пустая сцена</option>
             <optgroup label="Параметрические модели">
               <option value="v8_piston">Поршень ДВС V8</option>
               <option value="spur_gear">Шестерня Z=20, m=2.0</option>
@@ -281,6 +286,20 @@ export function PreviewWindowView({
               <option value="sculpt_bust_blank">Скульптурная болванка (Z-Bust)</option>
             </optgroup>
           </select>
+
+          {onClearScene && (
+            <button
+              type="button"
+              data-testid="preview-clear-scene-btn"
+              onClick={onClearScene}
+              aria-label="Очистить сцену"
+              title="Очистить сцену от всего (удалить все детали, шарниры, МКЭ, симуляции и референсы)"
+              className="flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg text-xs font-medium bg-[#16181d] hover:bg-rose-500/15 text-zinc-400 hover:text-rose-300 border border-white/[0.08] hover:border-rose-500/35 cursor-pointer transition-colors shrink-0"
+            >
+              <Trash2 className="w-3.5 h-3.5 shrink-0" />
+              <span className="hidden xl:inline">Очистить</span>
+            </button>
+          )}
         </div>
 
         {/* Center: Compact Viewport Controls + View Settings Popover */}

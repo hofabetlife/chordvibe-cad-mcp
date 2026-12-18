@@ -73,6 +73,7 @@ export function useSculpting({
   const clearSculptStacks = useCallback(() => {
     setSculptUndoStack([]);
     setSculptRedoStack([]);
+    setSculptStrokeCount(0);
   }, []);
 
   const sculptingBundle: SculptingBundle = {

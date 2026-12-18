@@ -168,6 +168,7 @@ export interface StudioIdeViewProps {
   ) => void;
   onAddJoint: (joint: KinematicJoint) => void;
   onDeleteJoint: (jointId: string) => void;
+  onClearScene?: () => void;
   onSaveProject?: () => void;
   onLoadProjectFile?: (file: File) => void;
   showToast: (text: string, type?: 'success' | 'error') => void;
@@ -261,6 +262,7 @@ export function StudioIdeView({
   onUpdateJointMotor,
   onAddJoint,
   onDeleteJoint,
+  onClearScene,
   onSaveProject,
   onLoadProjectFile,
   showToast,
@@ -319,6 +321,7 @@ export function StudioIdeView({
         livePartsCount={liveSnapshot?.parts.length ?? 0}
         liveLastToolName={liveSnapshot?.last_tool?.tool_name}
         onToggleLiveSync={() => void onToggleLiveSync()}
+        onClearScene={onClearScene}
         onSaveProject={onSaveProject}
         onLoadProjectFile={onLoadProjectFile}
       />
@@ -402,6 +405,7 @@ export function StudioIdeView({
               onDeletePart={(id) =>
                 onExecuteMcpTool('delete_part', { part_id: id })
               }
+              onClearScene={onClearScene}
               onUpdateDagNodeParams={onUpdateDagNodeParams}
               onToggleDagNode={onToggleDagNode}
               onDeleteDagNode={onDeleteDagNode}

@@ -204,32 +204,18 @@ export function App() {
   const applyWorkspaceMetaRef = useRef<
     (meta: Partial<StudioWorkspaceSession>, markHydrated?: boolean) => void
   >(() => {});
+  const clearSceneRef = useRef<() => Promise<void>>(async () => {});
 
   const liveSync = useLiveSync({
-    bridgeStatus,
-    setBridgeStatus,
-    quality,
-    activePresetRef,
-    partsRef,
-    selectedPartIdRef,
-    materialsRef,
-    qualityRef,
-    renderModeRef,
+    bridgeStatus, setBridgeStatus, quality, activePresetRef, partsRef, selectedPartIdRef,
+    materialsRef, qualityRef, renderModeRef,
     followLiveFrameRef: destructionSim.followLiveFrameRef,
     liveFemStatusRef: destructionSim.liveFemStatusRef,
     rustAccuracyLevel: destructionSim.rustAccuracyLevel,
     setRustAccuracyLevel: destructionSim.setRustAccuracyLevel,
     setNativeBakeError: destructionSim.setNativeBakeError,
-    setActivePreset,
-    setRenderMode,
-    setIsSimulatingPhysics,
-    setParts,
-    setSelectedPartId,
-    setJoints,
-    setMaterials,
-    setFeaResult,
-    setMcpHistory,
-    setFitTrigger,
+    setActivePreset, setRenderMode, setIsSimulatingPhysics, setParts, setSelectedPartId,
+    setJoints, setMaterials, setFeaResult, setMcpHistory, setFitTrigger,
     setDestructionConfig: destructionSim.setDestructionConfig,
     setDestructionCache: destructionSim.setDestructionCache,
     setDestructionFrame: destructionSim.setDestructionFrame,
@@ -241,6 +227,7 @@ export function App() {
     setBakeStageLabel: destructionSim.setBakeStageLabel,
     setFollowLiveFrame: destructionSim.setFollowLiveFrame,
     loadScenePreset: scenePresets.loadScenePreset,
+    onClearScene: () => clearSceneRef.current(),
     onRestoreSessionMeta: (s) => applyWorkspaceMetaRef.current(s, true),
     showToast,
   });
@@ -248,42 +235,21 @@ export function App() {
   const selectedPart = parts.find((p) => p.id === selectedPartId) || parts[0];
 
   const cadActions = useCadWorkspaceActions({
-    parts,
-    selectedPartId,
-    selectedPart,
-    joints,
-    materials,
-    feaResult,
-    physicsFrames,
-    quality,
-    renderMode,
-    activePreset,
-    uiMode,
-    activeWorkbench,
+    parts, selectedPartId, selectedPart, joints, materials, feaResult, physicsFrames,
+    quality, renderMode, activePreset, uiMode, activeWorkbench,
     liveSyncEnabled: liveSync.liveSyncEnabled,
-    initialSession,
-    bridgeStatus,
-    isSimulatingPhysics,
+    initialSession, bridgeStatus, isSimulatingPhysics,
     destructionCache: destructionSim.destructionCache,
     livePhysicsSimulation: liveSync.livePhysicsSimulation,
-    setParts,
-    setSelectedPartId,
-    setJoints,
-    setMaterials,
-    setFeaResult,
-    setPhysicsFrames,
-    setQuality,
-    setRenderMode,
-    setUiMode,
-    setActiveWorkbench,
-    setActivePreset,
-    setIsSimulatingPhysics,
-    setFitTrigger,
+    setParts, setSelectedPartId, setJoints, setMaterials, setFeaResult, setPhysicsFrames,
+    setQuality, setRenderMode, setUiMode, setActiveWorkbench, setActivePreset,
+    setIsSimulatingPhysics, setFitTrigger, setMcpHistory, setIsHoleModalOpen, setIsHelixModalOpen,
     onChangeQuality: scenePresets.handleChangeQuality,
-    setMcpHistory,
-    setIsHoleModalOpen,
-    setIsHelixModalOpen,
     loadScenePreset: scenePresets.loadScenePreset,
+    onCancelPendingPresetLoads: scenePresets.cancelPendingPresetLoads,
+    onResetDestructionOnClear: () => destructionSim.resetForPresetLoad({ subMode: 'kinematics' }),
+    onClearSculptStacks: sculpting.clearSculptStacks,
+    onClearLiveSyncState: liveSync.clearLiveSyncState,
     handleLoadNativeStlUrl: scenePresets.handleLoadNativeStlUrl,
     refreshFromLiveSyncNow: liveSync.refreshFromLiveSyncNow,
     onApplyLoadedWorkspaceMeta: (meta) => applyWorkspaceMetaRef.current(meta),
@@ -310,6 +276,7 @@ export function App() {
       setShowForceVectors: cadActions.setShowForceVectors,
     });
   applyWorkspaceMetaRef.current = applyWorkspaceMeta;
+  clearSceneRef.current = cadActions.handleClearScene;
 
   useStudioHotkeys({
     destructionCache: destructionSim.destructionCache,
@@ -396,6 +363,7 @@ export function App() {
         onOpenDestructionMode={destructionSim.handleOpenDestructionMode}
         onSwitchToStudioIde={() => setUiMode('studio_ide')}
         onBakeDestructionCache={destructionSim.handleBakeDestructionCache}
+        onClearScene={() => void cadActions.handleClearScene()}
         onSaveProject={() => void cadActions.handleSaveProjectFile()}
         onLoadProjectFile={(file) => void cadActions.handleLoadProjectFile(file)}
         showToast={showToast}
@@ -487,6 +455,7 @@ export function App() {
       onUpdateJointMotor={cadActions.handleUpdateJointMotor}
       onAddJoint={cadActions.handleAddJoint}
       onDeleteJoint={cadActions.handleDeleteJoint}
+      onClearScene={() => void cadActions.handleClearScene()}
       onSaveProject={() => void cadActions.handleSaveProjectFile()}
       onLoadProjectFile={(file) => void cadActions.handleLoadProjectFile(file)}
       showToast={showToast}
