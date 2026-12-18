@@ -6,6 +6,7 @@ members = [
     "crates/mcp-cad-fea",
     "crates/mcp-cad-viewer",
     "crates/mcp-cad-server",
+    "crates/mcp-cad-launcher",
 ]
 
 [profile.dev]

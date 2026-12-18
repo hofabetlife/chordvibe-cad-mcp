@@ -1,0 +1,9 @@
+[package]
+name = "mcp-cad-launcher"
+version = "0.1.0"
+edition = "2021"
+description = "Zero-console native desktop launcher for MCP-CAD Studio"
+
+[[bin]]
+name = "mcp-cad-studio"
+path = "src/main.rs"

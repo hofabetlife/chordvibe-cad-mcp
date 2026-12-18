@@ -18,4 +18,6 @@ crates/*/output/
 !examples/**/*.stl
 target/**/*.old.exe
 target/**/*.running.exe
+/MCP-CAD Studio.exe
+
 

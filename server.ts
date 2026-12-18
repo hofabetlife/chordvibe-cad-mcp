@@ -24,21 +24,43 @@ const PORT = Number(process.env.PORT) || 3000;
 const HOST = resolveServerHost(process.env);
 const RUST_MCP_PORT = resolveRustMcpPort(process.env.RUST_MCP_PORT);
 const RUST_MCP_URL = `http://127.0.0.1:${RUST_MCP_PORT}/message`;
+const IS_WINDOWS = process.platform === 'win32';
+const RUST_BINARY_NAME = IS_WINDOWS ? 'mcp-cad-server.exe' : 'mcp-cad-server';
 const WORKSPACE_ROOT = process.cwd();
-const CARGO_TARGET_DIR = process.env.CARGO_TARGET_DIR || '/tmp/mcp-cad-target';
+const EXPLICIT_CARGO_TARGET_DIR = process.env.CARGO_TARGET_DIR?.trim() || '';
+const CARGO_TARGET_DIR = EXPLICIT_CARGO_TARGET_DIR || (IS_WINDOWS ? path.join(WORKSPACE_ROOT, 'target') : '/tmp/mcp-cad-target');
 const WORKSPACE_TARGET_DIR = path.join(WORKSPACE_ROOT, 'target');
-const RELEASE_BINARY_PATH = path.join(CARGO_TARGET_DIR, 'release', 'mcp-cad-server');
-const DEBUG_BINARY_PATH = path.join(CARGO_TARGET_DIR, 'debug', 'mcp-cad-server');
-const WORKSPACE_RELEASE_BINARY_PATH = path.join(WORKSPACE_TARGET_DIR, 'release', 'mcp-cad-server');
-const WORKSPACE_DEBUG_BINARY_PATH = path.join(WORKSPACE_TARGET_DIR, 'debug', 'mcp-cad-server');
-const CARGO_BIN = process.env.CARGO_BIN || '/root/.cargo/bin/cargo';
+const CARGO_BIN =
+  process.env.CARGO_BIN ||
+  (IS_WINDOWS
+    ? path.join(process.env.USERPROFILE || '', '.cargo', 'bin', 'cargo.exe')
+    : '/root/.cargo/bin/cargo');
 
 function resolveRustBinaryPath(): string {
-  if (fs.existsSync(RELEASE_BINARY_PATH)) return RELEASE_BINARY_PATH;
-  if (fs.existsSync(DEBUG_BINARY_PATH)) return DEBUG_BINARY_PATH;
-  if (fs.existsSync(WORKSPACE_RELEASE_BINARY_PATH)) return WORKSPACE_RELEASE_BINARY_PATH;
-  if (fs.existsSync(WORKSPACE_DEBUG_BINARY_PATH)) return WORKSPACE_DEBUG_BINARY_PATH;
-  return RELEASE_BINARY_PATH;
+  const candidates: string[] = [];
+  if (EXPLICIT_CARGO_TARGET_DIR) {
+    candidates.push(
+      path.join(EXPLICIT_CARGO_TARGET_DIR, 'release', RUST_BINARY_NAME),
+      path.join(EXPLICIT_CARGO_TARGET_DIR, 'debug', RUST_BINARY_NAME)
+    );
+  }
+  candidates.push(
+    path.join(WORKSPACE_TARGET_DIR, 'release', RUST_BINARY_NAME),
+    path.join(WORKSPACE_TARGET_DIR, 'x86_64-pc-windows-gnu', 'release', RUST_BINARY_NAME),
+    path.join(WORKSPACE_TARGET_DIR, 'debug', RUST_BINARY_NAME)
+  );
+  if (!IS_WINDOWS && !EXPLICIT_CARGO_TARGET_DIR) {
+    candidates.push(
+      path.join(CARGO_TARGET_DIR, 'release', RUST_BINARY_NAME),
+      path.join(CARGO_TARGET_DIR, 'debug', RUST_BINARY_NAME)
+    );
+  }
+  for (const candidate of candidates) {
+    if (fs.existsSync(candidate)) {
+      return candidate;
+    }
+  }
+  return candidates[0];
 }
 
 let rustProcess: ChildProcess | null = null;
@@ -117,15 +139,21 @@ async function ensureRustMcpServer(): Promise<boolean> {
       if (!rustProcess || rustProcess.killed || rustProcess.exitCode !== null) {
         rustReady = false;
         pushLog(`Starting ${binPath} --mode sse --port ${RUST_MCP_PORT}`);
+        const spawnEnv: NodeJS.ProcessEnv = {
+          ...process.env,
+          RUST_LOG: 'info',
+        };
+        if (EXPLICIT_CARGO_TARGET_DIR || !IS_WINDOWS) {
+          spawnEnv.CARGO_TARGET_DIR = CARGO_TARGET_DIR;
+        }
+        if (!IS_WINDOWS) {
+          spawnEnv.XDG_RUNTIME_DIR = '/tmp';
+        }
         rustProcess = spawn(binPath, ['--mode', 'sse', '--port', String(RUST_MCP_PORT)], {
           cwd: WORKSPACE_ROOT,
-          env: {
-            ...process.env,
-            CARGO_TARGET_DIR,
-            XDG_RUNTIME_DIR: '/tmp',
-            RUST_LOG: 'info',
-          },
+          env: spawnEnv,
           stdio: ['ignore', 'pipe', 'pipe'],
+          windowsHide: true,
         });
 
         rustProcess.stdout?.on('data', (chunk: Buffer) => pushLog(chunk.toString()));
@@ -444,7 +472,17 @@ async function startServer() {
     }
   });
 
-  // 1. Health & Rust Engine Status (non-blocking: never triggers a full cargo build on probe)
+  // 1. Lightweight Studio health check (used by native launcher to detect readiness / existing instance)
+  app.get('/api/health', (_req, res) => {
+    res.json({
+      ok: true,
+      service: 'mcp-cad-studio',
+      port: PORT,
+      rustReady,
+    });
+  });
+
+  // 1b. Health & Rust Engine Status (non-blocking: never triggers a full cargo build on probe)
   app.get('/api/rust/status', async (_req, res) => {
     const binaryExists = fs.existsSync(resolveRustBinaryPath());
     const healthy = (await isRustServerHealthy()) || (binaryExists && (await ensureRustMcpServer()));
@@ -1050,7 +1088,14 @@ async function startServer() {
         middlewareMode: true,
         hmr: false,
         watch: {
-          ignored: ['**/target/**', '**/crates/**', '**/spikes/**'],
+          ignored: [
+            '**/target/**',
+            '**/crates/**',
+            '**/spikes/**',
+            '**/.mcp_live/**',
+            '**/.mcp-cad-tmp/**',
+            '**/output/**',
+          ],
         },
       },
       appType: 'spa',
@@ -1064,7 +1109,7 @@ async function startServer() {
     });
   }
 
-  app.listen(PORT, HOST, () => {
+  const httpServer = app.listen(PORT, HOST, () => {
     const displayHost = HOST === '0.0.0.0' ? 'localhost' : HOST;
     const msg = `MCP-CAD Web Studio listening on http://${displayHost}:${PORT} (bind ${HOST})`;
     pushLog(msg);
@@ -1075,6 +1120,30 @@ async function startServer() {
       });
     }
   });
+
+  let shuttingDown = false;
+  const shutdown = (signal?: string) => {
+    if (shuttingDown) return;
+    shuttingDown = true;
+    if (rustProcess && !rustProcess.killed && rustProcess.exitCode === null) {
+      try {
+        rustProcess.kill();
+      } catch {
+        // Ignore process termination errors during shutdown
+      }
+      rustProcess = null;
+    }
+    if (signal) {
+      httpServer.close(() => {
+        process.exit(0);
+      });
+      setTimeout(() => process.exit(0), 1500).unref();
+    }
+  };
+
+  process.on('SIGINT', () => shutdown('SIGINT'));
+  process.on('SIGTERM', () => shutdown('SIGTERM'));
+  process.on('exit', () => shutdown());
 }
 
 startServer();

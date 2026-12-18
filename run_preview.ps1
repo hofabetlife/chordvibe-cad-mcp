@@ -1,76 +1,66 @@
+﻿param(
+    [switch]$Console
+)
+
 [Console]::OutputEncoding = [System.Text.Encoding]::UTF8
-$Host.UI.RawUI.WindowTitle = "MCP-CAD Studio Launcher"
+Set-Location $PSScriptRoot
+
+if (-not $Console) {
+    $launcherCandidates = @(
+        (Join-Path $PSScriptRoot "MCP-CAD Studio.exe"),
+        (Join-Path $PSScriptRoot "target\release\mcp-cad-studio.exe")
+    )
+    $launcher = $launcherCandidates | Where-Object { Test-Path $_ } | Select-Object -First 1
+    if ($launcher) {
+        Start-Process -FilePath $launcher
+        exit 0
+    }
+}
+
+$Host.UI.RawUI.WindowTitle = "MCP-CAD Studio (Console Mode)"
 
 Write-Host "====================================================================" -ForegroundColor Cyan
-Write-Host "  MCP-CAD Engine -- Unified Windows + Web Studio Launcher" -ForegroundColor Cyan
+Write-Host "  MCP-CAD Studio -- Single-Console Launcher" -ForegroundColor Cyan
 Write-Host "====================================================================" -ForegroundColor Cyan
 Write-Host ""
 
-Set-Location $PSScriptRoot
-$exePath = Join-Path $PSScriptRoot "target\release\mcp-cad-server.exe"
-if (-not (Test-Path $exePath)) {
-    $crossExePath = Join-Path $PSScriptRoot "target\x86_64-pc-windows-gnu\release\mcp-cad-server.exe"
-    if (Test-Path $crossExePath) {
-        $exePath = $crossExePath
-    }
-}
 $npm = Get-Command npm -ErrorAction SilentlyContinue
-
-if ($npm) {
-    Write-Host "[OK] Node.js и npm обнаружены!" -ForegroundColor Green
-
-    # Запуск фонового Rust демона на порту 8080 если бинарник скомпилирован
-    if (Test-Path $exePath) {
-        Write-Host "[OK] Запуск фонового демона MCP-CAD на http://127.0.0.1:8080 ..." -ForegroundColor Yellow
-        Start-Process -FilePath $exePath -ArgumentList "--mode", "sse", "--port", "8080" -WindowStyle Hidden
-    }
-
-    # Проверка node_modules
-    $nodeModules = Join-Path $PSScriptRoot "node_modules"
-    if (-not (Test-Path $nodeModules)) {
-        Write-Host "[INFO] Установка зависимостей Web Studio (npm install)..." -ForegroundColor Cyan
-        npm install
-    }
-
-    Write-Host "[OK] Запуск Единого интерфейса MCP-CAD Studio на http://localhost:3000 ..." -ForegroundColor Green
-    Write-Host "[INFO] Live MCP Sync активен: модели агента (Antigravity / Claude Desktop) отображаются в реальном времени." -ForegroundColor Cyan
-    Start-Job -ScriptBlock {
-        Start-Sleep -Seconds 3
-        try {
-            Start-Process "msedge.exe" -ArgumentList "--app=http://localhost:3000/?bridge=live&view=studio", "--window-size=1440,900" -ErrorAction Stop
-        } catch {
-            Start-Process "http://localhost:3000/?bridge=live&view=studio"
-        }
-    } | Out-Null
-    npm run dev
-} else {
-    Write-Host "====================================================================" -ForegroundColor Yellow
-    Write-Host "  [ВНИМАНИЕ] Node.js не найден в вашей системе Windows!" -ForegroundColor Red
-    Write-Host "====================================================================" -ForegroundColor Yellow
-    Write-Host ""
-    Write-Host "Для запуска интерактивного Web CAD Studio (с деревом параметров DAG," -ForegroundColor Yellow
-    Write-Host "оптимизатором операций ИИ, 41 MCP-инструментом и кинематикой)" -ForegroundColor Yellow
-    Write-Host "необходим Node.js." -ForegroundColor Yellow
-    Write-Host ""
-    Write-Host "Как исправить:" -ForegroundColor Green
-    Write-Host "  1. Скачайте и установите Node.js (LTS): https://nodejs.org/" -ForegroundColor Green
-    Write-Host "  2. При установке нажимайте 'Next' (установка занимает 1 минуту)." -ForegroundColor Green
-    Write-Host "  3. После установки перезапустите этот скрипт!" -ForegroundColor Green
-    Write-Host ""
-
-    if (Test-Path $exePath) {
-        Write-Host "[1] Открыть https://nodejs.org/ для скачивания (Рекомендуется)" -ForegroundColor Cyan
-        Write-Host "[2] Запустить автономное базовое окно WGPU (без веб-панелей)" -ForegroundColor Cyan
-        $choice = Read-Host "Ваш выбор (1 или 2, по умолчанию 1)"
-        if ($choice -eq "2") {
-            Write-Host "[INFO] Запуск автономного окна WGPU..." -ForegroundColor Cyan
-            & $exePath --gui
-            exit
-        }
-    }
-
+if (-not $npm) {
+    Write-Host "[ВНИМАНИЕ] Node.js не найден. Установите LTS с https://nodejs.org/" -ForegroundColor Red
     Start-Process "https://nodejs.org/"
-    Write-Host "Браузер открыт на странице скачивания Node.js." -ForegroundColor Cyan
-    Write-Host "После установки закройте это окно и запустите скрипт снова." -ForegroundColor Yellow
     Read-Host "Нажмите Enter для завершения..."
+    exit 1
 }
+
+if (-not (Test-Path (Join-Path $PSScriptRoot "node_modules"))) {
+    Write-Host "[INFO] Установка зависимостей Web Studio (npm install)..." -ForegroundColor Cyan
+    npm install
+    if ($LASTEXITCODE -ne 0) {
+        Read-Host "Ошибка npm install. Нажмите Enter для завершения..."
+        exit 1
+    }
+}
+
+Write-Host "[OK] Запуск MCP-CAD Studio на http://localhost:3000 (Rust-ядро управляется автоматически)..." -ForegroundColor Green
+
+Start-Job -ScriptBlock {
+    for ($i = 0; $i -lt 60; $i++) {
+        try {
+            $r = Invoke-WebRequest -UseBasicParsing -Uri "http://127.0.0.1:3000/api/health" -TimeoutSec 1
+            if ($r.StatusCode -eq 200) { break }
+        } catch {}
+        Start-Sleep -Milliseconds 250
+    }
+    $url = "http://localhost:3000/?bridge=live&view=studio"
+    $edge = @(${env:ProgramFiles(x86)}, $env:ProgramFiles) |
+        ForEach-Object { Join-Path $_ "Microsoft\Edge\Application\msedge.exe" } |
+        Where-Object { Test-Path $_ } |
+        Select-Object -First 1
+    if ($edge) {
+        Start-Process $edge -ArgumentList "--app=$url", "--window-size=1440,900"
+    } else {
+        Start-Process $url
+    }
+} | Out-Null
+
+npm run dev

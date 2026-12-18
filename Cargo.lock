@@ -1523,6 +1523,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "mcp-cad-launcher"
+version = "0.1.0"
+
+[[package]]
 name = "mcp-cad-physics"
 version = "0.1.0"
 dependencies = [
