@@ -112,6 +112,8 @@ pub struct LiveScenePart {
     pub mass_kg: f64,
     pub bounding_box_m: [[f64; 3]; 2],
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mesh_hash: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub stl_file: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub fea_file: Option<String>,
@@ -288,7 +290,7 @@ pub struct LiveSceneSnapshot {
 #[derive(Debug, Default)]
 pub struct LiveSyncTracker {
     pub recent_tools: Vec<LiveToolEvent>,
-    pub exported_part_revisions: HashMap<String, (u64, usize)>,
+    pub exported_part_revisions: HashMap<String, (u64, usize, u64)>,
     pub exported_fea_signatures: HashMap<String, (u64, usize, u64)>,
     pub exported_coupled_sim_id: Option<String>,
     pub exported_session_coupled_sim_id: Option<String>,
@@ -309,6 +311,33 @@ pub fn now_unix_ms() -> u64 {
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_millis() as u64)
         .unwrap_or(0)
+}
+
+/// Computes a deterministic 64-bit FNV-1a fingerprint over a `TriangleMesh`'s vertices and indices
+/// so live-sync STL exports and Web Studio caches never serve stale geometry when a part is deleted
+/// and recreated with the same `part_id`, `revision`, and `triangle_count`.
+pub fn compute_mesh_fingerprint(mesh: &mcp_cad_core::topology::TriangleMesh) -> u64 {
+    const FNV_OFFSET: u64 = 0xcbf2_9ce4_8422_2325;
+    const FNV_PRIME: u64 = 0x0000_0100_0000_01b3;
+    let mut hash = FNV_OFFSET;
+    #[inline]
+    fn mix(h: &mut u64, val: u64) {
+        *h ^= val;
+        *h = h.wrapping_mul(FNV_PRIME);
+    }
+    mix(&mut hash, mesh.vertices.len() as u64);
+    mix(&mut hash, mesh.indices.len() as u64);
+    for v in &mesh.vertices {
+        for coord in v.position {
+            let bits = if coord == 0.0 { 0u64 } else { coord.to_bits() };
+            mix(&mut hash, bits);
+        }
+    }
+    for tri in &mesh.indices {
+        mix(&mut hash, (u64::from(tri[0]) << 32) | u64::from(tri[1]));
+        mix(&mut hash, u64::from(tri[2]));
+    }
+    hash
 }
 
 /// Sanitizes a part ID into a filesystem-safe stem for `parts/<safe_id>.stl`.
@@ -1293,6 +1322,11 @@ pub fn build_live_snapshot(state: &EngineState, source: &str) -> LiveSceneSnapsh
                 volume_m3: p.volume(),
                 mass_kg: p.mass(),
                 bounding_box_m: [aabb.min, aabb.max],
+                mesh_hash: if has_mesh {
+                    Some(format!("{:016x}", compute_mesh_fingerprint(&p.mesh)))
+                } else {
+                    None
+                },
                 stl_file: if has_mesh {
                     Some(format!("parts/{safe_id}.stl"))
                 } else {
@@ -1701,7 +1735,7 @@ fn publish_live_snapshot_to_dirs(
         return;
     }
 
-    // Export binary STL bytes only for parts whose revision or triangle count changed since last publish
+    // Export binary STL bytes for parts whose revision, triangle count, or mesh geometry hash changed
     let mut updated_stls: Vec<(String, Vec<u8>)> = Vec::new();
     let mut active_safe_ids = std::collections::HashSet::new();
 
@@ -1713,8 +1747,10 @@ fn publish_live_snapshot_to_dirs(
             continue;
         }
 
+        let mesh_hash = compute_mesh_fingerprint(&part.mesh);
+        let sig = (part.revision, tri_count, mesh_hash);
         let prev = state.live_sync.exported_part_revisions.get(&safe_id).copied();
-        let needs_disk_write = prev != Some((part.revision, tri_count))
+        let needs_disk_write = prev != Some(sig)
             || dirs
                 .iter()
                 .any(|d| !d.join("parts").join(format!("{safe_id}.stl")).exists());
@@ -1726,7 +1762,7 @@ fn publish_live_snapshot_to_dirs(
                 state
                     .live_sync
                     .exported_part_revisions
-                    .insert(safe_id, (part.revision, tri_count));
+                    .insert(safe_id, sig);
             }
         }
     }
@@ -2443,5 +2479,162 @@ mod tests {
         assert_eq!(bool_live.op_type, "box");
         assert_eq!(bool_live.params["operation"], "cut");
         assert_eq!(bool_live.params["width"], 0.02);
+    }
+
+    #[test]
+    fn test_live_sync_rewrites_stl_when_part_recreated_with_same_revision_and_tri_count() {
+        let temp_root = std::env::temp_dir().join(format!(
+            "mcp_cad_live_stale_stl_test_{}",
+            uuid::Uuid::new_v4()
+        ));
+        let dirs = vec![temp_root.clone()];
+
+        let mut state = EngineState::new().expect("EngineState init");
+
+        // Helper to read max X from exported binary STL
+        let stl_max_x = |path: &Path| -> f32 {
+            let bytes = fs::read(path).expect("read stl");
+            assert!(bytes.len() >= 84);
+            let ntri = u32::from_le_bytes(bytes[80..84].try_into().unwrap()) as usize;
+            let mut max_x = f32::NEG_INFINITY;
+            for i in 0..ntri {
+                let off = 84 + i * 50;
+                for v in 0..3 {
+                    let voff = off + 12 + v * 12;
+                    let x = f32::from_le_bytes(bytes[voff..voff + 4].try_into().unwrap());
+                    if x > max_x {
+                        max_x = x;
+                    }
+                }
+            }
+            max_x
+        };
+
+        // 1. Create initial box at x = 90mm (width 39mm -> max_x = 109.5mm), rev = 1, 12 tris
+        crate::tools::cad::create_part(
+            &json!({ "part_id": "servo_box", "name": "Servo", "material": "aluminum_6061_t6" }),
+            &mut state,
+        )
+        .unwrap();
+        crate::tools::cad::add_feature_primitive(
+            &json!({
+                "part_id": "servo_box",
+                "primitive_type": "box",
+                "width": 39.0,
+                "height": 19.0,
+                "depth": 20.0,
+                "position": [90.0, 8.5, 260.0]
+            }),
+            &mut state,
+        )
+        .unwrap();
+
+        publish_live_snapshot_to_dirs(
+            &mut state,
+            "batch_cad_operations",
+            &json!({}),
+            false,
+            1.0,
+            "stdio",
+            &dirs,
+        );
+
+        let stl_path = temp_root.join("parts").join("servo_box.stl");
+        let manifest_1: LiveSceneSnapshot =
+            serde_json::from_str(&fs::read_to_string(temp_root.join("scene.json")).unwrap())
+                .unwrap();
+        let hash_1 = manifest_1.parts[0]
+            .mesh_hash
+            .clone()
+            .expect("mesh_hash must be present");
+        assert!(
+            (stl_max_x(&stl_path) - 0.1095).abs() < 1e-4,
+            "initial STL max_x expected ~0.1095, got {}",
+            stl_max_x(&stl_path)
+        );
+
+        // 2. Delete and recreate the part in one batch at x = 79mm (same rev=1, same 12 tris!)
+        crate::tools::cad::delete_part(&json!({ "part_id": "servo_box" }), &mut state).unwrap();
+        crate::tools::cad::create_part(
+            &json!({ "part_id": "servo_box", "name": "Servo", "material": "aluminum_6061_t6" }),
+            &mut state,
+        )
+        .unwrap();
+        crate::tools::cad::add_feature_primitive(
+            &json!({
+                "part_id": "servo_box",
+                "primitive_type": "box",
+                "width": 39.0,
+                "height": 19.0,
+                "depth": 20.0,
+                "position": [79.0, 8.5, 260.0]
+            }),
+            &mut state,
+        )
+        .unwrap();
+
+        assert_eq!(state.parts["servo_box"].revision, 1);
+        assert_eq!(state.parts["servo_box"].mesh.indices.len(), 12);
+
+        publish_live_snapshot_to_dirs(
+            &mut state,
+            "batch_cad_operations",
+            &json!({}),
+            false,
+            1.0,
+            "stdio",
+            &dirs,
+        );
+
+        let manifest_2: LiveSceneSnapshot =
+            serde_json::from_str(&fs::read_to_string(temp_root.join("scene.json")).unwrap())
+                .unwrap();
+        let hash_2 = manifest_2.parts[0]
+            .mesh_hash
+            .clone()
+            .expect("mesh_hash must be present");
+        assert_ne!(hash_1, hash_2, "mesh_hash must change when geometry moves");
+        assert!(
+            (stl_max_x(&stl_path) - 0.0985).abs() < 1e-4,
+            "recreated STL max_x must update to ~0.0985, got {}",
+            stl_max_x(&stl_path)
+        );
+
+        // 3. Even without calling delete_part (direct in-place replacement with same rev=1, 12 tris),
+        //    mesh_hash mismatch must still force STL rewrite on disk!
+        let mat = state.parts["servo_box"].material.clone();
+        let mut replacement = Part::new("servo_box", "Servo", mat);
+        replacement.dag.add_feature(
+            FeatureOp::AddBox {
+                width: 0.039,
+                height: 0.019,
+                depth: 0.02,
+                position: Some([0.05, 0.0085, 0.26]),
+                rotation_deg: None,
+            },
+            Some("Box".to_string()),
+        );
+        replacement.rebuild().unwrap();
+        assert_eq!(replacement.revision, 1);
+        assert_eq!(replacement.mesh.indices.len(), 12);
+        state.parts.insert("servo_box".to_string(), replacement);
+
+        publish_live_snapshot_to_dirs(
+            &mut state,
+            "batch_cad_operations",
+            &json!({}),
+            false,
+            1.0,
+            "stdio",
+            &dirs,
+        );
+
+        assert!(
+            (stl_max_x(&stl_path) - 0.0695).abs() < 1e-4,
+            "in-place replaced STL max_x must update to ~0.0695, got {}",
+            stl_max_x(&stl_path)
+        );
+
+        let _ = fs::remove_dir_all(&temp_root);
     }
 }

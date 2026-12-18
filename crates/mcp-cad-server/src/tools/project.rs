@@ -1034,6 +1034,10 @@ pub fn clear_scene(args: &Value, state: &mut EngineState) -> Result<Value, Serve
     state.fea.clear();
     state.last_simulation = None;
     state.requirements = crate::tools::requirements::RequirementsState::default();
+    state.live_sync.exported_part_revisions.clear();
+    state.live_sync.exported_fea_signatures.clear();
+    state.live_sync.exported_coupled_sim_id = None;
+    state.live_sync.exported_session_coupled_sim_id = None;
 
     {
         let mut sim_guard = state.coupled_sim.write();

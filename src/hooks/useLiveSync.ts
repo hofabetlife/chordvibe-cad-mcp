@@ -15,6 +15,8 @@ import {
 } from '../types/cad';
 import type { RustBridgeBundle } from '../types/ui_contracts';
 import {
+  buildLivePartGeometrySignature,
+  buildLivePartStlCacheKey,
   mapLiveToolsToMcpHistory,
   mapRustDagNodesToWebStudio,
   mapRustFeaSummaryToWebStudio,
@@ -223,7 +225,7 @@ export function useLiveSync({
       const snapshotKey = `${snapshot.source}:${snapshot.revision}:${snapshot.timestamp_ms}:${physSig}:${snapshot.parts
         .map(
           (p) =>
-            `${p.safe_id}@${p.revision}:${p.color ?? ''}:${p.triangle_count}:${p.fea_file ? 'fea' : 'nofea'}:${
+            `${p.safe_id}@${p.revision}:${p.color ?? ''}:${p.triangle_count}:${buildLivePartGeometrySignature(p)}:${p.fea_file ? 'fea' : 'nofea'}:${
               p.fea
                 ? `${p.fea.max_von_mises_mpa}:${p.fea.element_count}:${p.fea.is_stale}`
                 : ''
@@ -258,7 +260,12 @@ export function useLiveSync({
         const matSpec = getMaterialById(mappedMat.materialId, workingMaterials);
         const mappedDag = mapRustDagNodesToWebStudio(livePart.dag, livePart.name);
         const safeId = livePart.safe_id || livePart.id;
-        const stlCacheKey = `${safeId}:${livePart.revision}:${livePart.triangle_count}:${snapshot.source === 'legacy_preview_stl' ? snapshot.timestamp_ms : ''}`;
+        const geomSig = buildLivePartGeometrySignature(livePart);
+        const stlCacheKey = buildLivePartStlCacheKey(
+          livePart,
+          snapshot.source,
+          snapshot.timestamp_ms
+        );
 
         let mesh: MeshGeometryData | null =
           liveStlCacheRef.current.get(stlCacheKey) ?? null;
@@ -269,9 +276,9 @@ export function useLiveSync({
           try {
             const stlUrl = `/api/live-sync/stl/${encodeURIComponent(
               safeId
-            )}?rev=${encodeURIComponent(String(livePart.revision))}&t=${encodeURIComponent(
-              String(snapshot.timestamp_ms)
-            )}`;
+            )}?rev=${encodeURIComponent(String(livePart.revision))}&g=${encodeURIComponent(
+              geomSig
+            )}&t=${encodeURIComponent(String(snapshot.timestamp_ms))}`;
             const res = await fetch(stlUrl, { cache: 'no-store' });
             if (res.ok) {
               const buf = await res.arrayBuffer();

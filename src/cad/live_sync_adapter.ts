@@ -106,6 +106,7 @@ export interface LiveScenePart {
   volume_m3: number;
   mass_kg: number;
   bounding_box_m: [[number, number, number], [number, number, number]];
+  mesh_hash?: string | null;
   stl_file?: string | null;
   fea_file?: string | null;
   dag: LiveDagNode[];
@@ -765,6 +766,51 @@ const SIM_TRIGGER_TOOLS = new Set([
   'set_joint_motor',
   'sweep_joint',
 ]);
+
+/**
+ * Builds a deterministic geometry signature for a live scene part so Web Studio
+ * invalidates cached STL meshes whenever a part is deleted and recreated with
+ * the same `part_id`, `revision`, and `triangle_count`.
+ */
+export function buildLivePartGeometrySignature(
+  livePart: Pick<
+    LiveScenePart,
+    'mesh_hash' | 'bounding_box_m' | 'volume_m3' | 'vertex_count'
+  >
+): string {
+  if (typeof livePart.mesh_hash === 'string' && livePart.mesh_hash.length > 0) {
+    return `h:${livePart.mesh_hash}`;
+  }
+  const bb = livePart.bounding_box_m;
+  const bbSig =
+    Array.isArray(bb) &&
+    bb.length === 2 &&
+    Array.isArray(bb[0]) &&
+    Array.isArray(bb[1])
+      ? [...bb[0], ...bb[1]]
+          .map((v) => (Number.isFinite(v) ? v.toFixed(6) : '0'))
+          .join(',')
+      : '';
+  const volSig = Number.isFinite(livePart.volume_m3)
+    ? livePart.volume_m3.toExponential(6)
+    : '0';
+  return `v:${livePart.vertex_count ?? 0}:bb:${bbSig}:vol:${volSig}`;
+}
+
+/**
+ * Builds the in-memory STL cache key for a live scene part.
+ */
+export function buildLivePartStlCacheKey(
+  livePart: LiveScenePart,
+  snapshotSource: string,
+  snapshotTimestampMs: number
+): string {
+  const safeId = livePart.safe_id || livePart.id;
+  const geomSig = buildLivePartGeometrySignature(livePart);
+  return `${safeId}:${livePart.revision}:${livePart.triangle_count}:${geomSig}:${
+    snapshotSource === 'legacy_preview_stl' ? snapshotTimestampMs : ''
+  }`;
+}
 
 /**
  * Decides whether a live MCP agent snapshot should automatically hydrate and play

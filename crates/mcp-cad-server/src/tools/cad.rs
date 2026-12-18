@@ -1683,6 +1683,9 @@ pub fn delete_part(args: &Value, state: &mut EngineState) -> Result<Value, Serve
     state.fea.remove_part(part_id);
     state.requirements.part_requirements.remove(part_id);
     state.requirements.part_auto_check.remove(part_id);
+    let safe_id = crate::live_sync::sanitize_part_id(part_id);
+    state.live_sync.exported_part_revisions.remove(&safe_id);
+    state.live_sync.exported_fea_signatures.remove(&safe_id);
 
     let mut resp = json!({
         "status": "deleted",

@@ -1,6 +1,8 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
+  buildLivePartGeometrySignature,
+  buildLivePartStlCacheKey,
   mapLiveToolsToMcpHistory,
   mapRustDagNodesToWebStudio,
   mapRustFeaSummaryToWebStudio,
@@ -582,4 +584,62 @@ test('verifies P5-T120: mapRustDagNodesToWebStudio preserves sculpt_clay_sphere,
   assert.equal(mapped[3].params.points_count, 8);
   assert.equal(mapped[3].params.points, undefined);
 });
+
+test('buildLivePartStlCacheKey invalidates cache when recreated part keeps same id, revision, and triangle_count', () => {
+  const basePart = {
+    id: 'hw_servo_wrist_ds3218',
+    safe_id: 'hw_servo_wrist_ds3218',
+    name: 'DS3218 Wrist Servo',
+    revision: 1,
+    is_fixed: false,
+    material: {
+      name: 'aluminum_6061_t6',
+      youngs_modulus_gpa: 68.9,
+      poissons_ratio: 0.33,
+      yield_strength_mpa: 276,
+      density_kg_m3: 2700,
+      failure_mode: 'ductile',
+    },
+    triangle_count: 12,
+    vertex_count: 24,
+    volume_m3: 0.00001482,
+    mass_kg: 0.04,
+    bounding_box_m: [
+      [0.0705, -0.0015, 0.25],
+      [0.1095, 0.0175, 0.27],
+    ] as [[number, number, number], [number, number, number]],
+    stl_file: 'parts/hw_servo_wrist_ds3218.stl',
+    dag: [],
+  };
+
+  // Legacy manifest without mesh_hash falls back to bounding_box_m + volume_m3 + vertex_count
+  const movedLegacy = {
+    ...basePart,
+    bounding_box_m: [
+      [0.0595, -0.001, 0.25],
+      [0.0985, 0.018, 0.27],
+    ] as [[number, number, number], [number, number, number]],
+  };
+  assert.notEqual(
+    buildLivePartGeometrySignature(basePart),
+    buildLivePartGeometrySignature(movedLegacy)
+  );
+  assert.notEqual(
+    buildLivePartStlCacheKey(basePart, 'stdio', 1000),
+    buildLivePartStlCacheKey(movedLegacy, 'stdio', 1000)
+  );
+
+  // Manifest with mesh_hash differentiates even identical bbox/volume/revision/triangles
+  const withHashA = { ...basePart, mesh_hash: '0123456789abcdef' };
+  const withHashB = { ...basePart, mesh_hash: 'fedcba9876543210' };
+  assert.notEqual(
+    buildLivePartStlCacheKey(withHashA, 'stdio', 1000),
+    buildLivePartStlCacheKey(withHashB, 'stdio', 1000)
+  );
+  assert.equal(
+    buildLivePartStlCacheKey(withHashA, 'stdio', 1000),
+    buildLivePartStlCacheKey(withHashA, 'stdio', 2000)
+  );
+});
+
 

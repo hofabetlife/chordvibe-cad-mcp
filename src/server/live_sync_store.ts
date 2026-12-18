@@ -543,6 +543,7 @@ export class LiveSyncStore extends EventEmitter {
           [0, 0, 0],
           [0, 0, 0],
         ],
+        mesh_hash: rawPart.mesh_hash ?? null,
         stl_file:
           rawPart.stl_file !== undefined
             ? rawPart.stl_file
