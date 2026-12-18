@@ -104,6 +104,12 @@ pub struct SavedJoint {
     /// Whether this joint constraint is enabled (defaults to `true` for older files).
     #[serde(default = "default_joint_enabled")]
     pub enabled: bool,
+    /// Whether rigid-body collision contacts between `part_a` and `part_b` are enabled.
+    #[serde(default)]
+    pub contacts_enabled: bool,
+    /// Optional contact exclusion radius around the joint world anchor in SI meters.
+    #[serde(default)]
+    pub contact_exclusion_radius_m: f64,
 }
 
 impl From<&CadJointRecord> for SavedJoint {
@@ -115,6 +121,8 @@ impl From<&CadJointRecord> for SavedJoint {
             joint_type: r.joint_type.clone(),
             motor: r.motor,
             enabled: r.enabled,
+            contacts_enabled: r.contacts_enabled,
+            contact_exclusion_radius_m: r.contact_exclusion_radius_m,
         }
     }
 }
@@ -585,6 +593,8 @@ pub fn apply_project_file(
 
         let joint_id = joint.id;
         let joint_enabled = joint.enabled;
+        let joint_contacts_enabled = joint.contacts_enabled;
+        let joint_excl_radius_m = joint.contact_exclusion_radius_m;
         new_physics_world
             .add_joint(
                 joint_id.clone(),
@@ -597,6 +607,16 @@ pub fn apply_project_file(
         if !joint_enabled {
             new_physics_world
                 .set_joint_enabled(&joint_id, false)
+                .map_err(ServerError::Physics)?;
+        }
+        if joint_contacts_enabled {
+            new_physics_world
+                .set_joint_contacts_enabled(&joint_id, true)
+                .map_err(ServerError::Physics)?;
+        }
+        if joint_excl_radius_m > 0.0 && joint_excl_radius_m.is_finite() {
+            new_physics_world
+                .set_joint_contact_exclusion_radius(&joint_id, joint_excl_radius_m)
                 .map_err(ServerError::Physics)?;
         }
     }
@@ -793,6 +813,9 @@ pub fn apply_project_file(
             "limits": limits_opt,
             "limits_unit": limits_unit_opt,
             "ratio": ratio_opt,
+            "enabled": j.enabled,
+            "contacts_enabled": j.contacts_enabled,
+            "contact_exclusion_radius": j.contact_exclusion_radius_m * k_from_m,
             "has_motor": j.motor.is_some(),
             "motor": motor_json,
         });

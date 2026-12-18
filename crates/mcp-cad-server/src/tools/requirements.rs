@@ -10,6 +10,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
 use mcp_cad_core::part::Part;
+use mcp_cad_physics::simulator::InterferenceOptions;
 
 use crate::error::ServerError;
 use crate::state::{EngineState, LengthUnit};
@@ -69,11 +70,19 @@ pub enum RequirementKind {
         fea_case: Option<String>,
     },
 
-    /// Static multi-body interference check (returns `NOT_AVAILABLE` until P3-T10).
+    /// Static multi-body interference check (`P3-T10`).
     #[serde(rename = "no_interference")]
     NoInterference {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         pairs: Option<Vec<[String; 2]>>,
+        #[serde(default)]
+        ignore_adjacent: bool,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        ignore_joint_types: Vec<String>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        ignore_pairs: Vec<[String; 2]>,
+        #[serde(default)]
+        penetration_tolerance_m: f64,
     },
 
     /// Mechanism mobility / degrees of freedom check (`analyze_mechanism`).
@@ -301,34 +310,111 @@ fn parse_requirement_spec(
             RequirementKind::MinSafetyFactor { value, fea_case }
         }
         "no_interference" | "interference" => {
-            let pairs = if let Some(arr) = obj.get("pairs").and_then(|v| v.as_array()) {
+            let parse_pair_list = |field_name: &str| -> Result<Option<Vec<[String; 2]>>, ServerError> {
+                let Some(val) = obj.get(field_name) else {
+                    return Ok(None);
+                };
+                if val.is_null() {
+                    return Ok(None);
+                }
+                let arr = val.as_array().ok_or_else(|| {
+                    ServerError::InvalidArgument(format!(
+                        "Field '{field_name}' for 'no_interference' must be an array of [part_a, part_b] pairs"
+                    ))
+                })?;
                 let mut parsed_pairs = Vec::with_capacity(arr.len());
                 for p in arr {
                     let pair_arr = p.as_array().ok_or_else(|| {
-                        ServerError::InvalidArgument(
-                            "Each element in 'pairs' for 'no_interference' must be a 2-element array [part_a, part_b]"
-                                .to_string(),
-                        )
+                        ServerError::InvalidArgument(format!(
+                            "Each element in '{field_name}' for 'no_interference' must be a 2-element array [part_a, part_b]"
+                        ))
                     })?;
                     if pair_arr.len() != 2 {
-                        return Err(ServerError::InvalidArgument(
-                            "Each element in 'pairs' for 'no_interference' must have exactly 2 part IDs"
-                                .to_string(),
-                        ));
+                        return Err(ServerError::InvalidArgument(format!(
+                            "Each element in '{field_name}' for 'no_interference' must have exactly 2 part IDs"
+                        )));
                     }
                     let a = pair_arr[0].as_str().ok_or_else(|| {
-                        ServerError::InvalidArgument("Part ID in 'pairs' must be a string".to_string())
+                        ServerError::InvalidArgument(format!(
+                            "Part ID in '{field_name}' must be a string"
+                        ))
                     })?;
                     let b = pair_arr[1].as_str().ok_or_else(|| {
-                        ServerError::InvalidArgument("Part ID in 'pairs' must be a string".to_string())
+                        ServerError::InvalidArgument(format!(
+                            "Part ID in '{field_name}' must be a string"
+                        ))
                     })?;
                     parsed_pairs.push([a.to_string(), b.to_string()]);
                 }
-                Some(parsed_pairs)
-            } else {
-                None
+                Ok(Some(parsed_pairs))
             };
-            RequirementKind::NoInterference { pairs }
+            let pairs = parse_pair_list("pairs")?;
+            let ignore_pairs = parse_pair_list("ignore_pairs")?.unwrap_or_default();
+            let ignore_adjacent = match obj.get("ignore_adjacent") {
+                None | Some(Value::Null) => false,
+                Some(Value::Bool(b)) => *b,
+                Some(_) => {
+                    return Err(ServerError::InvalidArgument(
+                        "Field 'ignore_adjacent' in 'no_interference' must be a boolean".to_string(),
+                    ));
+                }
+            };
+            let ignore_joint_types = match obj.get("ignore_joint_types") {
+                None | Some(Value::Null) => Vec::new(),
+                Some(Value::Array(arr)) => {
+                    let mut types = Vec::with_capacity(arr.len());
+                    for item in arr {
+                        let raw = item.as_str().ok_or_else(|| {
+                            ServerError::InvalidArgument(
+                                "Each element in 'ignore_joint_types' for 'no_interference' must be a string"
+                                    .to_string(),
+                            )
+                        })?;
+                        let norm = raw.trim().to_ascii_lowercase();
+                        match norm.as_str() {
+                            "revolute" | "prismatic" | "spherical" | "fixed" | "gear" => {
+                                types.push(norm);
+                            }
+                            _ => {
+                                return Err(ServerError::InvalidArgument(format!(
+                                    "Unsupported joint type '{raw}' in 'ignore_joint_types'. Supported: revolute, prismatic, spherical, fixed, gear"
+                                )));
+                            }
+                        }
+                    }
+                    types
+                }
+                Some(_) => {
+                    return Err(ServerError::InvalidArgument(
+                        "Field 'ignore_joint_types' in 'no_interference' must be an array of strings"
+                            .to_string(),
+                    ));
+                }
+            };
+            let penetration_tolerance_m = match obj.get("penetration_tolerance") {
+                None | Some(Value::Null) => 0.0,
+                Some(v) => {
+                    let t = v.as_f64().ok_or_else(|| {
+                        ServerError::InvalidArgument(
+                            "Field 'penetration_tolerance' in 'no_interference' must be a finite non-negative number"
+                                .to_string(),
+                        )
+                    })?;
+                    if !t.is_finite() || t < 0.0 {
+                        return Err(ServerError::InvalidArgument(format!(
+                            "Field 'penetration_tolerance' in 'no_interference' must be >= 0, got {t}"
+                        )));
+                    }
+                    t * k_to_m
+                }
+            };
+            RequirementKind::NoInterference {
+                pairs,
+                ignore_adjacent,
+                ignore_joint_types,
+                ignore_pairs,
+                penetration_tolerance_m,
+            }
         }
         "mechanism_dof" | "dof" => {
             let expected = obj
@@ -372,7 +458,13 @@ fn evaluate_single_requirement(
     let scope_label = effective_part_id.unwrap_or("scene");
 
     match &spec.kind {
-        RequirementKind::NoInterference { pairs } => {
+        RequirementKind::NoInterference {
+            pairs,
+            ignore_adjacent,
+            ignore_joint_types,
+            ignore_pairs,
+            penetration_tolerance_m,
+        } => {
             // Check whether all explicitly referenced parts exist and have non-empty meshes
             if let Some(pair_list) = pairs {
                 let mut missing_or_empty = Vec::new();
@@ -436,9 +528,19 @@ fn evaluate_single_requirement(
                     .map(|[a, b]| (a.clone(), b.clone()))
                     .collect()
             });
-            match state.physics_world.check_interference_with_parts(
+            let opts = InterferenceOptions {
+                ignore_adjacent: *ignore_adjacent,
+                ignore_joint_types: ignore_joint_types.clone(),
+                ignore_pairs: ignore_pairs
+                    .iter()
+                    .map(|[a, b]| (a.clone(), b.clone()))
+                    .collect(),
+                penetration_tolerance_m: *penetration_tolerance_m,
+                audit_skipped_adjacent: *ignore_adjacent,
+            };
+            match state.physics_world.check_interference_with_options(
                 None,
-                false,
+                &opts,
                 tuple_pairs.as_deref(),
                 Some(&state.parts),
             ) {
@@ -461,6 +563,9 @@ fn evaluate_single_requirement(
                             json!({
                                 "a": p.a,
                                 "b": p.b,
+                                "adjacent_by_joint": p.adjacent_by_joint,
+                                "adjacent_joint_ids": p.adjacent_joint_ids,
+                                "adjacent_joint_types": p.adjacent_joint_types,
                                 "penetration_depth": p.penetration_depth.map(|d| d * k_from_m),
                                 "intersection_volume": p.intersection_volume.map(|v| v * k_vol),
                             })
@@ -468,7 +573,11 @@ fn evaluate_single_requirement(
                         .collect();
 
                     let hint = if passed {
-                        None
+                        if report.warnings.is_empty() {
+                            None
+                        } else {
+                            Some(report.warnings.join(" "))
+                        }
                     } else {
                         let summary_str: Vec<String> = report
                             .pairs
@@ -505,6 +614,10 @@ fn evaluate_single_requirement(
                         "min_clearance": min_clr_u,
                         "max_penetration_depth": max_pen_u,
                         "max_intersection_volume": max_vol_u,
+                        "ignore_adjacent": report.ignore_adjacent,
+                        "ignore_joint_types": report.ignore_joint_types,
+                        "penetration_tolerance": report.penetration_tolerance_m * k_from_m,
+                        "warnings": report.warnings,
                         "hint": hint,
                     })
                 }

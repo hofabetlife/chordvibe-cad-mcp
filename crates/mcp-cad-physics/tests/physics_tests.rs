@@ -4764,6 +4764,336 @@ fn test_feedback_check_interference_high_poly_gears_fast_bvh_rayon() {
     );
 }
 
+#[test]
+fn test_adjacent_link_interference_ignore_joint_types_tolerance_and_skipped_audit() {
+    use mcp_cad_physics::InterferenceOptions;
+
+    let mut world = PhysicsWorld::with_gravity([0.0, 0.0, 0.0]);
+
+    // 1. Robot-arm subassembly:
+    //    - upper_arm: fixed, X in [-0.02, 0.02], Y in [-0.02, 0.02], Z in [0.0, 0.10]
+    //    - forearm:   dynamic, X in [-0.02, 0.02], Y in [-0.02, 0.02], Z in [0.088, 0.188]
+    //      -> 12 mm overlap with upper_arm along Z (Z in [0.088, 0.100]) despite revolute joint j3_elbow_pitch!
+    //    - j3_pinion: dynamic, X in [0.0197, 0.0497], Y in [-0.01, 0.01], Z in [0.110, 0.130]
+    //      -> 0.3 mm nominal tooth mesh overlap with forearm along X (X in [0.0197, 0.0200]),
+    //         cleanly separated from upper_arm (Z >= 0.110 > 0.100).
+    let mut upper_arm = create_test_box("upper_arm", "Upper Arm", 0.04, 0.04, 0.10);
+    upper_arm.is_fixed = true;
+    for v in &mut upper_arm.mesh.vertices {
+        v.position[2] += 0.05;
+    }
+
+    let mut forearm = create_test_box("forearm", "Forearm", 0.04, 0.04, 0.10);
+    for v in &mut forearm.mesh.vertices {
+        v.position[2] += 0.138;
+    }
+
+    let mut pinion = create_test_box("j3_pinion", "Elbow Pinion", 0.03, 0.02, 0.02);
+    for v in &mut pinion.mesh.vertices {
+        v.position[0] += 0.0347; // min X = 0.0347 - 0.015 = 0.0197 -> 0.3 mm overlap with forearm max X = 0.0200
+        v.position[2] += 0.120;
+    }
+
+    world.add_part(&upper_arm, false).unwrap();
+    world.add_part(&forearm, true).unwrap();
+    world.add_part(&pinion, true).unwrap();
+
+    world
+        .add_joint(
+            "j3_elbow_pitch",
+            "upper_arm",
+            "forearm",
+            CadJointType::Revolute {
+                anchor_a: [0.0, 0.0, 0.095],
+                anchor_b: [0.0, 0.0, 0.095],
+                axis: [0.0, 1.0, 0.0],
+                limits: None,
+            },
+            None,
+        )
+        .unwrap();
+    world
+        .add_joint(
+            "j3_motor_rev",
+            "upper_arm",
+            "j3_pinion",
+            CadJointType::Revolute {
+                anchor_a: [0.0347, 0.0, 0.120],
+                anchor_b: [0.0347, 0.0, 0.120],
+                axis: [0.0, 1.0, 0.0],
+                limits: None,
+            },
+            None,
+        )
+        .unwrap();
+    world
+        .add_joint(
+            "g3_elbow_mesh",
+            "j3_pinion",
+            "forearm",
+            CadJointType::Gear {
+                ratio: 1.0 / 3.0,
+                axis_a: [0.0, 1.0, 0.0],
+                axis_b: [0.0, 1.0, 0.0],
+            },
+            None,
+        )
+        .unwrap();
+
+    // A. ignore_joint_types: ["gear"] skips nominal gear mesh (forearm <-> j3_pinion),
+    //    but STILL catches structural penetration between upper_arm and forearm!
+    let rep_gear_ignored = world
+        .check_interference_with_options(
+            None,
+            &InterferenceOptions {
+                ignore_joint_types: vec!["gear".to_string()],
+                ..InterferenceOptions::default()
+            },
+            None,
+            None,
+        )
+        .unwrap();
+    assert_eq!(rep_gear_ignored.status, "FAIL");
+    assert_eq!(rep_gear_ignored.skipped_adjacent_pairs_count, 1);
+    assert_eq!(rep_gear_ignored.interfering_pairs_count, 1);
+    let hit = rep_gear_ignored
+        .pairs
+        .iter()
+        .find(|p| p.intersects)
+        .expect("upper_arm <-> forearm must be flagged");
+    assert_eq!(hit.a, "forearm");
+    assert_eq!(hit.b, "upper_arm");
+    assert!(hit.adjacent_by_joint);
+    assert_eq!(hit.adjacent_joint_ids, vec!["j3_elbow_pitch"]);
+    assert_eq!(hit.adjacent_joint_types, vec!["revolute"]);
+    assert!((hit.penetration_depth.unwrap() - 0.012).abs() < 5e-4);
+
+    // B. penetration_tolerance = 0.5 mm accepts 0.3 mm nominal tooth overlap (within_tolerance=true),
+    //    while still failing on the 12 mm upper_arm <-> forearm penetration!
+    let rep_tol = world
+        .check_interference_with_options(
+            None,
+            &InterferenceOptions {
+                penetration_tolerance_m: 0.0005,
+                ..InterferenceOptions::default()
+            },
+            None,
+            None,
+        )
+        .unwrap();
+    assert_eq!(rep_tol.status, "FAIL");
+    assert_eq!(rep_tol.interfering_pairs_count, 1);
+    assert_eq!(rep_tol.within_tolerance_pairs_count, 1);
+    let gear_pair = rep_tol
+        .pairs
+        .iter()
+        .find(|p| p.a == "forearm" && p.b == "j3_pinion")
+        .expect("forearm <-> j3_pinion evaluated");
+    assert!(!gear_pair.intersects);
+    assert!(gear_pair.within_tolerance);
+
+    // C. Explicit ignore_pairs skips only (forearm, j3_pinion) while catching upper_arm <-> forearm
+    let rep_ig_pair = world
+        .check_interference_with_options(
+            None,
+            &InterferenceOptions {
+                ignore_pairs: vec![("j3_pinion".to_string(), "forearm".to_string())],
+                ..InterferenceOptions::default()
+            },
+            None,
+            None,
+        )
+        .unwrap();
+    assert_eq!(rep_ig_pair.status, "FAIL");
+    assert_eq!(rep_ig_pair.skipped_ignored_pairs_count, 1);
+    assert_eq!(rep_ig_pair.interfering_pairs_count, 1);
+
+    // D. Legacy ignore_adjacent=true preserves status=="PASS", but audits skipped non-gear adjacent
+    //    pairs and surfaces upper_arm <-> forearm in skipped_adjacent_interferences + warnings!
+    let rep_legacy = world.check_interference(None, true, None).unwrap();
+    assert_eq!(rep_legacy.status, "PASS");
+    assert_eq!(rep_legacy.interfering_pairs_count, 0);
+    assert_eq!(rep_legacy.skipped_adjacent_pairs_count, 3);
+    assert_eq!(rep_legacy.skipped_adjacent_interferences.len(), 1);
+    assert_eq!(rep_legacy.skipped_adjacent_interferences[0].a, "forearm");
+    assert_eq!(rep_legacy.skipped_adjacent_interferences[0].b, "upper_arm");
+    assert!(!rep_legacy.warnings.is_empty());
+    assert!(rep_legacy.warnings[0].contains("j3_elbow_pitch"));
+
+    // E. sweep_joint_with_options with ignore_joint_types: ["gear"] catches adjacent-link self-collision
+    let sweep = world
+        .sweep_joint_with_options(
+            "j3_elbow_pitch",
+            0.0,
+            std::f64::consts::FRAC_PI_4,
+            4,
+            &InterferenceOptions {
+                ignore_joint_types: vec!["gear".to_string()],
+                ..InterferenceOptions::default()
+            },
+            None,
+        )
+        .unwrap();
+    assert_eq!(sweep.status, "FAIL");
+    assert!(sweep.collision_detected);
+    assert!(sweep
+        .first_collision_pairs
+        .iter()
+        .any(|p| p.a == "forearm" && p.b == "upper_arm"));
+}
+
+#[test]
+fn test_adjacent_joint_contacts_enabled_exclusion_radius_and_simulation_penetration_audit() {
+    use mcp_cad_physics::MotorConfig;
+
+    // Case 1: Default contacts_enabled=false on overlapping upper_arm <-> forearm.
+    // Solver produces no collision impulses (collisions empty), while diagnostic audit flags
+    // upper_arm <-> forearm in summary.adjacent_penetrations!
+    let mut world1 = PhysicsWorld::with_gravity([0.0, 0.0, 0.0]);
+    let mut upper1 = create_test_box("upper_arm", "Upper Arm", 0.04, 0.04, 0.10);
+    upper1.is_fixed = true;
+    for v in &mut upper1.mesh.vertices {
+        v.position[2] += 0.05;
+    }
+    let mut fore1 = create_test_box("forearm", "Forearm", 0.04, 0.04, 0.10);
+    for v in &mut fore1.mesh.vertices {
+        v.position[2] += 0.138; // 12 mm penetration into upper_arm
+    }
+    world1.add_part(&upper1, false).unwrap();
+    world1.add_part(&fore1, true).unwrap();
+    world1
+        .add_joint(
+            "j3_elbow_pitch",
+            "upper_arm",
+            "forearm",
+            CadJointType::Revolute {
+                anchor_a: [0.0, 0.0, 0.095],
+                anchor_b: [0.0, 0.0, 0.095],
+                axis: [0.0, 1.0, 0.0],
+                limits: None,
+            },
+            None,
+        )
+        .unwrap();
+
+    let sum1 = world1.simulate(0.05, 0.01);
+    assert!(sum1.success);
+    assert!(
+        sum1.collisions.is_empty(),
+        "Default contacts_enabled=false must keep solver collisions empty"
+    );
+    assert_eq!(
+        sum1.adjacent_penetrations.len(),
+        1,
+        "Diagnostic audit must catch disabled-contact penetration between upper_arm and forearm"
+    );
+    let ap = &sum1.adjacent_penetrations[0];
+    assert_eq!(ap.part_a, "forearm");
+    assert_eq!(ap.part_b, "upper_arm");
+    assert_eq!(ap.joint_id, "j3_elbow_pitch");
+    assert_eq!(ap.joint_type, "revolute");
+    assert!(
+        ap.max_penetration_depth > 0.002,
+        "Expected deep penetration > 2 mm, got {:.6} m",
+        ap.max_penetration_depth
+    );
+    assert!(ap.step_count >= 1);
+
+    // Case 2: contacts_enabled=true on j3_elbow_pitch with clean hinge clearance:
+    // Motor swings forearm toward upper_arm stop; physical contact impulses fire and stop the arm!
+    let mut world2 = PhysicsWorld::with_gravity([0.0, 0.0, 0.0]);
+    let mut upper2 = create_test_box("upper_arm", "Upper Arm", 0.04, 0.04, 0.10);
+    upper2.is_fixed = true;
+    for v in &mut upper2.mesh.vertices {
+        v.position[0] += 0.04; // side stop wall at X in [0.02, 0.06], Z in [0.0, 0.10]
+        v.position[2] += 0.05;
+    }
+    let mut fore2 = create_test_box("forearm", "Forearm", 0.02, 0.02, 0.12);
+    for v in &mut fore2.mesh.vertices {
+        v.position[2] += 0.06; // X in [-0.01, 0.01], Z in [0.0, 0.12] -> 10 mm clear of upper2 initially
+    }
+    world2.add_part(&upper2, false).unwrap();
+    world2.add_part(&fore2, true).unwrap();
+    world2
+        .add_joint(
+            "j3_elbow_pitch",
+            "upper_arm",
+            "forearm",
+            CadJointType::Revolute {
+                anchor_a: [0.0, 0.0, 0.0],
+                anchor_b: [0.0, 0.0, 0.0],
+                axis: [0.0, 1.0, 0.0],
+                limits: None,
+            },
+            Some(MotorConfig::new(4.0, 5.0)), // rotates +Z toward +X (+Y right-hand rotation)
+        )
+        .unwrap();
+    world2
+        .set_joint_contacts_enabled("j3_elbow_pitch", true)
+        .unwrap();
+
+    let sum2 = world2.simulate(0.3, 0.005);
+    assert!(sum2.success);
+    assert!(
+        sum2.collisions.iter().any(|c| {
+            (c.body_a == "forearm" && c.body_b == "upper_arm")
+                || (c.body_a == "upper_arm" && c.body_b == "forearm")
+        }),
+        "Enabling contacts_enabled=true on j3_elbow_pitch must generate physical collision events"
+    );
+    assert!(
+        sum2.adjacent_penetrations.is_empty(),
+        "When contacts_enabled=true, pair is handled by solver rather than disabled-audit"
+    );
+
+    // Case 3: contact_exclusion_radius_m suppresses nominal hinge-pin overlap around anchor [0,0,0]
+    // so the joint does not jam when rotating freely!
+    let mut world3 = PhysicsWorld::with_gravity([0.0, 0.0, 0.0]);
+    let mut hub = create_test_box("hub", "Hinge Hub", 0.02, 0.02, 0.02);
+    hub.is_fixed = true; // centered at origin, extends +-10 mm
+    let mut arm = create_test_box("arm", "Hinged Arm", 0.016, 0.016, 0.10);
+    for v in &mut arm.mesh.vertices {
+        v.position[2] += 0.05; // overlaps hub near origin (Z in [0, 0.01]), free outside r = 20 mm
+    }
+    world3.add_part(&hub, false).unwrap();
+    world3.add_part(&arm, true).unwrap();
+    world3
+        .add_joint(
+            "j_hub",
+            "hub",
+            "arm",
+            CadJointType::Revolute {
+                anchor_a: [0.0, 0.0, 0.0],
+                anchor_b: [0.0, 0.0, 0.0],
+                axis: [0.0, 1.0, 0.0],
+                limits: None,
+            },
+            Some(MotorConfig::new(3.0, 10.0)),
+        )
+        .unwrap();
+    world3.set_joint_contacts_enabled("j_hub", true).unwrap();
+    world3
+        .set_joint_contact_exclusion_radius("j_hub", 0.025)
+        .unwrap();
+
+    let sum3 = world3.simulate(0.15, 0.005);
+    assert!(sum3.success);
+    assert!(
+        sum3.collisions.is_empty(),
+        "Nominal hub overlap inside contact_exclusion_radius (25 mm) must be suppressed so hinge rotates freely"
+    );
+    let arm_angvel = sum3
+        .trajectories
+        .get("arm")
+        .and_then(|t| t.samples.last())
+        .map(|s| s.angular_velocity[1])
+        .unwrap_or(0.0);
+    assert!(
+        (arm_angvel - 3.0).abs() < 0.25,
+        "Arm must rotate freely at ~3.0 rad/s without hinge jamming, got {arm_angvel:.3} rad/s"
+    );
+}
+
 
 
 

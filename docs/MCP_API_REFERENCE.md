@@ -271,6 +271,8 @@ Creates kinematic joint (revolute|prismatic|spherical|fixed|gear); gear omega_b 
 | `axis` | `array` | Нет | dimensionless |
 | `axis_a` | `array` | Нет | dimensionless |
 | `axis_b` | `array` | Нет | dimensionless |
+| `contact_exclusion_radius` | `number` | Нет | mm (exclusion radius around joint anchor when contacts_enabled=true) |
+| `contacts_enabled` | `boolean` | Нет | Enable solver contact impulses between part_a and part_b (default false) |
 | `enabled` | `boolean` | Нет |  |
 | `joint_id` | `string` | Нет |  |
 | `joint_type` | `string` | Да | (enum: revolute, prismatic, spherical, fixed, gear) |
@@ -323,11 +325,14 @@ Steps the f64.... Units:mm.Common errors:-.Next step:-.Example:{}.
 
 | Параметр | Тип | Обязателен | Описание |
 |---|---|---|---|
+| `adjacent_penetration_tolerance` | `number` | Нет | mm (default 0.2 mm; threshold for diagnostic adjacent_penetrations audit) |
 | `collider_mode` | `string` | Нет |  |
 | `contact_ignore_pairs` | `array` | Нет |  |
 | `contacts_enabled` | `boolean` | Нет |  |
 | `duration_seconds` | `number` | Да | second |
 | `gravity` | `array` | Нет | m/s |
+| `joint_contact_exclusion_radius` | `number` | Нет | mm (temporary anchor exclusion radius for joints enabled by joint_contacts_mode) |
+| `joint_contacts_mode` | `string` | Нет | (enum: per_joint, non_gear, all, none) |
 | `step_size_ms` | `number` | Нет | Duration in milliseconds (ms) |
 
 #### Пример запроса
@@ -994,10 +999,13 @@ Performs stat.... Units:mm.Common errors:-.Next step:-.Example:{}.
 
 | Параметр | Тип | Обязателен | Описание |
 |---|---|---|---|
-| `ignore_adjacent` | `boolean` | Нет |  |
+| `ignore_adjacent` | `boolean` | Нет | Skip all joint-connected pairs (still audits non-gear pairs in skipped_adjacent_interferences) |
+| `ignore_joint_types` | `array` | Нет | Joint types to skip (e.g. `["gear"]`) while keeping revolute/prismatic/fixed pairs checked |
+| `ignore_pairs` | `array` | Нет | Explicit `[part_a, part_b]` pairs to exclude |
 | `length_unit` | `string` | Нет | (enum: mm, m) |
 | `pairs` | `array` | Нет |  |
 | `part_ids` | `array` | Нет |  |
+| `penetration_tolerance` | `number` | Нет | mm (default 0; overlaps <= tolerance marked within_tolerance) |
 
 #### Пример запроса
 
@@ -1017,9 +1025,12 @@ Sweeps a 'rev.... Units:mm.Common errors:-.Next step:-.Example:{}.
 |---|---|---|---|
 | `angle_unit` | `string` | Нет | (enum: deg, rad) |
 | `from` | `number` | Да | deg |
-| `ignore_adjacent` | `boolean` | Нет |  |
+| `ignore_adjacent` | `boolean` | Нет | Skip all joint-connected pairs (prefer ignore_joint_types) |
+| `ignore_joint_types` | `array` | Нет | Joint types to skip along sweep (e.g. `["gear"]`) |
+| `ignore_pairs` | `array` | Нет | Explicit `[part_a, part_b]` pairs to exclude |
 | `joint_id` | `string` | Да |  |
 | `length_unit` | `string` | Нет | (enum: mm, m) |
+| `penetration_tolerance` | `number` | Нет | mm (default 0) |
 | `steps` | `integer` | Да | dimensionless |
 | `to` | `number` | Да | deg |
 
@@ -1371,7 +1382,7 @@ Deletes, enab.... Units:mm.Common errors:-.Next step:-.Example:{}.
 | `action` | `string` | Да | (enum: delete, modify, enable, disable) |
 | `joint_id` | `string` | Да |  |
 | `length_unit` | `string` | Нет | (enum: mm, m) |
-| `params` | `object` | Нет | Updated joint parameters for action='modify' (anchor_a, anchor_b, axis, axis_a, axis_b, limits, limits_unit, ratio, teeth_a, teeth_b, enabled) |
+| `params` | `object` | Нет | Updated joint parameters for action='modify' (anchor_a, anchor_b, axis, axis_a, axis_b, limits, limits_unit, ratio, teeth_a, teeth_b, enabled, contacts_enabled, contact_exclusion_radius) |
 
 #### Пример запроса
 

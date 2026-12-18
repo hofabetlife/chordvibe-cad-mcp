@@ -11,8 +11,9 @@ pub mod solver;
 pub mod telemetry;
 
 pub use collision::{
-    hertz_cylinder_contact, hertz_sphere_contact, ContactPoint, DeformableSurfaceIndex,
-    HertzCylinderSolution, HertzSphereSolution, SurfaceProjection, TriMeshBvh,
+    hertz_cylinder_contact, hertz_sphere_contact, AdjacentPenetrationSample, ContactPoint,
+    DeformableSurfaceIndex, HertzCylinderSolution, HertzSphereSolution, SurfaceProjection,
+    TriMeshBvh,
 };
 pub use error::PhysicsError;
 pub use joint::{
@@ -25,7 +26,8 @@ pub use rigid_body::{
     create_collider, create_collider_builder, create_rigid_body, create_rigid_body_builder,
 };
 pub use simulator::{
-    CadJointRecord, CoupledFragmentPose, FragmentSpawnSpec, PhysicsWorld, SystemMomentumSummary,
+    CadJointRecord, CoupledFragmentPose, FragmentSpawnSpec, InterferenceOptions, PhysicsWorld,
+    SystemMomentumSummary,
 };
 pub use solver::{
     extract_gear_joint_couplings, extract_joint_hub_couplings, sync_deformed_trimesh_collider,
@@ -33,8 +35,8 @@ pub use solver::{
     SolverConfig,
 };
 pub use telemetry::{
-    BodyState, BodyTelemetry, CollisionEventType, CollisionRecord, InterferenceReport,
-    JointLoadCase, JointReactionForce, JointSweepReport, LoadCaseSelector, PairInterferenceResult,
-    PartInertialLoad, PartLoadCase, SimulationSummary, SweepStepResult,
+    AdjacentPenetrationRecord, BodyState, BodyTelemetry, CollisionEventType, CollisionRecord,
+    InterferenceReport, JointLoadCase, JointReactionForce, JointSweepReport, LoadCaseSelector,
+    PairInterferenceResult, PartInertialLoad, PartLoadCase, SimulationSummary, SweepStepResult,
 };
 

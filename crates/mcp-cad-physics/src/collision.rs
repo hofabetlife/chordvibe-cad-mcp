@@ -987,8 +987,22 @@ pub fn detect_contacts(
     detect_contacts_with_options(bodies, colliders, joints, handle_to_idx, true, None)
 }
 
-/// Configurable contact detection entrypoint supporting global contact toggling and explicit
-/// user-specified ignored body pairs (`contact_ignore_pairs`).
+/// Single-step diagnostic penetration sample detected between two joint-connected bodies
+/// whose solver contact impulses were disabled (`contacts_enabled == false`).
+#[derive(Debug, Clone, PartialEq)]
+pub struct AdjacentPenetrationSample {
+    pub part_a: String,
+    pub part_b: String,
+    pub joint_id: String,
+    pub joint_type: String,
+    pub max_depth: f64,
+    pub peak_point: [f64; 3],
+    pub distance_from_joint_anchor: f64,
+}
+
+/// Configurable contact detection entrypoint supporting global contact toggling, per-joint
+/// `contacts_enabled` + `contact_exclusion_radius_m`, and explicit user-specified ignored body
+/// pairs (`contact_ignore_pairs`).
 #[must_use]
 pub fn detect_contacts_with_options(
     bodies: &BodyRegistry,
@@ -1002,17 +1016,44 @@ pub fn detect_contacts_with_options(
         return Vec::new();
     }
 
-    let mut disabled_pairs = HashSet::new();
+    type JointExclusionZoneMap = HashMap<(BodyHandle, BodyHandle), Vec<(Vector3<f64>, f64)>>;
+    let mut explicitly_enabled_pairs: HashSet<(BodyHandle, BodyHandle)> = HashSet::new();
+    let mut joint_disabled_pairs: HashSet<(BodyHandle, BodyHandle)> = HashSet::new();
+    let mut joint_exclusion_zones: JointExclusionZoneMap = HashMap::new();
+
     for j in joints {
-        if j.enabled && !j.data.contacts_enabled {
-            let pair = if j.body_a <= j.body_b {
-                (j.body_a, j.body_b)
-            } else {
-                (j.body_b, j.body_a)
-            };
-            disabled_pairs.insert(pair);
+        if !j.enabled {
+            continue;
+        }
+        let pair = if j.body_a <= j.body_b {
+            (j.body_a, j.body_b)
+        } else {
+            (j.body_b, j.body_a)
+        };
+        if j.data.contacts_enabled {
+            explicitly_enabled_pairs.insert(pair);
+            if j.data.contact_exclusion_radius_m > 0.0
+                && j.data.contact_exclusion_radius_m.is_finite()
+            {
+                if let Some(ba) = bodies.get(j.body_a) {
+                    let anchor_w =
+                        ba.position + ba.orientation * Vector3::from(j.data.anchor_a);
+                    joint_exclusion_zones
+                        .entry(pair)
+                        .or_default()
+                        .push((anchor_w, j.data.contact_exclusion_radius_m));
+                }
+            }
+        } else {
+            joint_disabled_pairs.insert(pair);
         }
     }
+
+    let mut disabled_pairs: HashSet<(BodyHandle, BodyHandle)> = joint_disabled_pairs
+        .into_iter()
+        .filter(|pair| !explicitly_enabled_pairs.contains(pair))
+        .collect();
+
     if let Some(extra) = extra_disabled_pairs {
         for &(ha, hb) in extra {
             let pair = if ha <= hb { (ha, hb) } else { (hb, ha) };
@@ -1098,27 +1139,173 @@ pub fn detect_contacts_with_options(
             continue;
         }
 
+        let pair_key = if ha <= hb { (ha, hb) } else { (hb, ha) };
+        let exclusions = joint_exclusion_zones.get(&pair_key);
+
         let restitution = 0.5 * (ca.restitution + cb.restitution);
         let friction = (ca.friction * cb.friction).sqrt();
 
         for rc in raw_contacts {
-            if rc.depth > 1e-12 && rc.normal.norm_squared() > 0.5 {
-                contacts.push(ContactPoint {
-                    body_a: ia,
-                    body_b: ib,
-                    part_a: ba.part_id.clone(),
-                    part_b: bb.part_id.clone(),
-                    point: rc.point,
-                    normal: rc.normal.normalize(),
-                    depth: rc.depth,
-                    restitution,
-                    friction,
-                });
+            if rc.depth <= 1e-12 || rc.normal.norm_squared() <= 0.5 {
+                continue;
             }
+            if let Some(zones) = exclusions {
+                if zones
+                    .iter()
+                    .any(|(anchor_w, rad)| (rc.point - *anchor_w).norm_squared() <= (*rad) * (*rad))
+                {
+                    continue;
+                }
+            }
+            contacts.push(ContactPoint {
+                body_a: ia,
+                body_b: ib,
+                part_a: ba.part_id.clone(),
+                part_b: bb.part_id.clone(),
+                point: rc.point,
+                normal: rc.normal.normalize(),
+                depth: rc.depth,
+                restitution,
+                friction,
+            });
         }
     }
 
     contacts
+}
+
+/// Read-only diagnostic sweep over joint-connected non-gear pairs whose solver contacts are
+/// disabled (`contacts_enabled == false`). Detects structural interpenetration exceeding
+/// `penetration_tolerance_m` without feeding contact impulses into the KKT solver.
+#[must_use]
+pub fn detect_disabled_adjacent_penetrations(
+    bodies: &BodyRegistry,
+    colliders: &[(ColliderHandle, &Collider)],
+    joints: &[SolvedJointRecord],
+    extra_disabled_pairs: Option<&HashSet<(BodyHandle, BodyHandle)>>,
+    penetration_tolerance_m: f64,
+) -> Vec<AdjacentPenetrationSample> {
+    if colliders.len() < 2 || joints.is_empty() {
+        return Vec::new();
+    }
+
+    let tol = if penetration_tolerance_m.is_finite() && penetration_tolerance_m > 0.0 {
+        penetration_tolerance_m
+    } else {
+        0.0
+    };
+
+    // Map BodyHandle -> slice of colliders
+    let mut body_colliders: HashMap<BodyHandle, Vec<&Collider>> = HashMap::new();
+    for &(_, col) in colliders {
+        if let Some(parent) = col.parent {
+            body_colliders.entry(parent).or_default().push(col);
+        }
+    }
+
+    let mut explicitly_enabled_pairs: HashSet<(BodyHandle, BodyHandle)> = HashSet::new();
+    for j in joints {
+        if j.enabled && j.data.contacts_enabled {
+            let pair = if j.body_a <= j.body_b {
+                (j.body_a, j.body_b)
+            } else {
+                (j.body_b, j.body_a)
+            };
+            explicitly_enabled_pairs.insert(pair);
+        }
+    }
+
+    let mut out = Vec::new();
+    for j in joints {
+        if !j.enabled || j.data.contacts_enabled {
+            continue;
+        }
+        // Meshing gear teeth nominally contact along flanks; skip Gear joints in default audit
+        if matches!(j.joint_type, crate::joint::CadJointType::Gear { .. }) {
+            continue;
+        }
+        if j.part_a.eq_ignore_ascii_case("ground")
+            || j.part_a.eq_ignore_ascii_case("world")
+            || j.part_b.eq_ignore_ascii_case("ground")
+            || j.part_b.eq_ignore_ascii_case("world")
+        {
+            continue;
+        }
+        let pair_key = if j.body_a <= j.body_b {
+            (j.body_a, j.body_b)
+        } else {
+            (j.body_b, j.body_a)
+        };
+        if explicitly_enabled_pairs.contains(&pair_key) {
+            continue;
+        }
+        if let Some(extra) = extra_disabled_pairs {
+            if extra.contains(&pair_key) {
+                continue;
+            }
+        }
+
+        let (Some(ba), Some(bb)) = (bodies.get(j.body_a), bodies.get(j.body_b)) else {
+            continue;
+        };
+        let (Some(cols_a), Some(cols_b)) = (body_colliders.get(&j.body_a), body_colliders.get(&j.body_b))
+        else {
+            continue;
+        };
+
+        let anchor_w = ba.position + ba.orientation * Vector3::from(j.data.anchor_a);
+        let excl_r = if j.data.contact_exclusion_radius_m.is_finite()
+            && j.data.contact_exclusion_radius_m > 0.0
+        {
+            j.data.contact_exclusion_radius_m
+        } else {
+            0.0
+        };
+        let excl_r_sq = excl_r * excl_r;
+
+        let mut best_depth = 0.0_f64;
+        let mut best_point = Vector3::zeros();
+
+        for &ca in cols_a {
+            for &cb in cols_b {
+                if !aabbs_overlap(&ca.world_aabb, &cb.world_aabb) {
+                    continue;
+                }
+                let raw = collide_colliders(ca, ba.orientation, cb, bb.orientation);
+                for rc in raw {
+                    if rc.depth <= tol.max(1e-12) || rc.normal.norm_squared() <= 0.5 {
+                        continue;
+                    }
+                    if excl_r > 0.0 && (rc.point - anchor_w).norm_squared() <= excl_r_sq {
+                        continue;
+                    }
+                    if rc.depth > best_depth {
+                        best_depth = rc.depth;
+                        best_point = rc.point;
+                    }
+                }
+            }
+        }
+
+        if best_depth > tol.max(1e-12) {
+            let (part_a, part_b) = if j.part_a <= j.part_b {
+                (j.part_a.clone(), j.part_b.clone())
+            } else {
+                (j.part_b.clone(), j.part_a.clone())
+            };
+            out.push(AdjacentPenetrationSample {
+                part_a,
+                part_b,
+                joint_id: j.id.clone(),
+                joint_type: j.joint_type.type_name().to_string(),
+                max_depth: best_depth,
+                peak_point: [best_point.x, best_point.y, best_point.z],
+                distance_from_joint_anchor: (best_point - anchor_w).norm(),
+            });
+        }
+    }
+
+    out
 }
 
 // ============================================================================

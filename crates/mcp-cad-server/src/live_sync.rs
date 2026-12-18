@@ -151,6 +151,10 @@ pub struct LiveSceneJoint {
     pub motor_position_gain: Option<f64>,
     #[serde(default = "default_live_joint_enabled")]
     pub enabled: bool,
+    #[serde(default)]
+    pub contacts_enabled: bool,
+    #[serde(default)]
+    pub contact_exclusion_radius_m: f64,
 }
 
 fn default_live_joint_enabled() -> bool {
@@ -1265,6 +1269,8 @@ fn serialize_live_joint(j: &CadJointRecord) -> LiveSceneJoint {
         motor_target_position: j.motor.and_then(|m| m.target_position),
         motor_position_gain: j.motor.and_then(|m| m.position_gain),
         enabled: j.enabled,
+        contacts_enabled: j.contacts_enabled,
+        contact_exclusion_radius_m: j.contact_exclusion_radius_m,
     }
 }
 

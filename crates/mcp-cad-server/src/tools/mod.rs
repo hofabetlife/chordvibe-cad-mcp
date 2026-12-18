@@ -50,8 +50,8 @@ fn compact_tool_definitions(mut tools: Vec<ToolDefinition>) -> Vec<ToolDefinitio
     fn detect_unit_keyword(desc: &str, prop_key: Option<&str>) -> &'static str {
         let lower = desc.to_ascii_lowercase();
         const UNIT_KEYWORDS: &[(&str, &str)] = &[
-            ("length_unit", "length_unit"),
-            ("millisecond", "millisecond"),
+            ("length_unit", "mm"),
+            ("millisecond", "(ms)"),
             ("(ms)", "(ms)"),
             ("rad/s", "rad/s"),
             ("m/s", "m/s"),
@@ -70,7 +70,7 @@ fn compact_tool_definitions(mut tools: Vec<ToolDefinition>) -> Vec<ToolDefinitio
             ("kg", "kg"),
             ("px", "px"),
             ("pixel", "pixel"),
-            ("second", "second"),
+            ("second", "(s)"),
             ("(s)", "(s)"),
             ("watt", "watt"),
             ("kw", "kW"),
@@ -195,6 +195,8 @@ fn compact_tool_definitions(mut tools: Vec<ToolDefinition>) -> Vec<ToolDefinitio
                 map.remove("minItems");
                 map.remove("maxItems");
                 map.remove("exclusiveMinimum");
+                map.remove("minimum");
+                map.remove("maximum");
 
                 // Recurse into properties cleanly passing each property key
                 let keys: Vec<String> = map.keys().cloned().collect();
@@ -251,10 +253,10 @@ fn compact_tool_definitions(mut tools: Vec<ToolDefinition>) -> Vec<ToolDefinitio
             .unwrap_or(&cleaned)
             .trim()
             .trim_end_matches('.');
-        let short_core = if core.len() > 16 {
+        let short_core = if core.len() > 12 {
             let cut = core
                 .char_indices()
-                .nth(13)
+                .nth(9)
                 .map(|(i, _)| i)
                 .unwrap_or(core.len());
             format!("{}...", &core[..cut])
@@ -987,6 +989,15 @@ fn build_all_tools() -> Vec<ToolDefinition> {
                     "enabled": {
                         "type": "boolean",
                         "description": "Whether the joint constraint is initially active (default true; set false for disengaged clutch joints)"
+                    },
+                    "contacts_enabled": {
+                        "type": "boolean",
+                        "description": "Whether rigid-body collision contacts between part_a and part_b are active in the physics solver (default false to avoid hinge pin rubbing; set true to enforce physical hard-stops/self-collision between adjacent links)"
+                    },
+                    "contact_exclusion_radius": {
+                        "type": "number",
+                        "minimum": 0.0,
+                        "description": "Optional exclusion radius (>= 0) around the joint anchor in active length_unit (mm by default, or m; default 0). When contacts_enabled=true, contact points within this radius of the hinge anchor are suppressed so pin/clevis clearance does not jam the joint while far-from-hinge collisions remain active"
                     }
                 },
                 "required": ["joint_type", "part_a", "part_b"]
@@ -1062,6 +1073,21 @@ fn build_all_tools() -> Vec<ToolDefinition> {
                     "contacts_enabled": {
                         "type": "boolean",
                         "description": "Enable/disable rigid-body contact detection during this simulation run (default: true)"
+                    },
+                    "joint_contacts_mode": {
+                        "type": "string",
+                        "enum": ["per_joint", "non_gear", "all", "none"],
+                        "description": "Controls solver contact resolution between directly jointed bodies for this run: 'per_joint' (default, respects each joint's contacts_enabled), 'non_gear' (enables contacts on revolute/prismatic/spherical joints), 'all', or 'none'"
+                    },
+                    "joint_contact_exclusion_radius": {
+                        "type": "number",
+                        "minimum": 0.0,
+                        "description": "Optional temporary anchor exclusion radius (>= 0) in active length_unit (mm or m) applied to joints enabled by joint_contacts_mode to prevent hinge pin rubbing while keeping body collisions active"
+                    },
+                    "adjacent_penetration_tolerance": {
+                        "type": "number",
+                        "minimum": 0.0,
+                        "description": "Penetration depth threshold (>= 0) in active length_unit (mm or m; default 0.2 mm) for diagnostic auditing of disabled non-gear joint pairs reported in 'adjacent_penetrations' and 'warnings'"
                     },
                     "contact_ignore_pairs": {
                         "type": "array",
@@ -2239,7 +2265,7 @@ fn build_all_tools() -> Vec<ToolDefinition> {
         // 39. check_interference
         ToolDefinition {
             name: "check_interference".to_string(),
-            description: "Performs static multi-body geometric interference and clearance analysis across all or selected part pairs using broad-phase AABB overlap filtering and narrow-phase CSG Boolean intersection ('csg_intersection') plus exact Euclidean mesh distance queries. Units: clearance and penetration_depth are reported in active length_unit ('mm' by default, or 'm'; plus _m in meters); intersection_volume is reported in active length_unit^3 (mm^3 or m^3; plus intersection_volume_m3 in m^3). Example: {\"part_ids\": [\"arm\", \"housing\"], \"ignore_adjacent\": true}. Common errors: PART_NOT_FOUND (unknown part_id in part_ids or pairs), INVALID_ARGUMENT (pairing a part with itself or invalid argument types). Next step: if intersects is true, adjust part positions with 'transform_part' or dimensions with 'modify_feature', or run 'sweep_joint' to inspect interference along a joint trajectory.".to_string(),
+            description: "Performs static multi-body geometric interference and clearance analysis across all or selected part pairs using broad-phase AABB overlap filtering and narrow-phase CSG Boolean intersection ('csg_intersection') plus exact Euclidean mesh distance queries. Prefer 'ignore_joint_types': ['gear'] (and optional 'penetration_tolerance' or 'ignore_pairs') over blunt 'ignore_adjacent': true so adjacent structural links (e.g. revolute arms) are still checked; if 'ignore_adjacent': true is used, skipped non-gear pairs are still audited in 'skipped_adjacent_interferences' and 'warnings'. Units: clearance, penetration_depth, and penetration_tolerance use active length_unit ('mm' by default, or 'm'; plus _m in meters); intersection_volume uses active length_unit^3 (mm^3 or m^3; plus intersection_volume_m3 in m^3). Example: {\"ignore_joint_types\": [\"gear\"], \"penetration_tolerance\": 0.1}. Common errors: PART_NOT_FOUND (unknown part_id in part_ids, pairs, or ignore_pairs), INVALID_ARGUMENT (pairing a part with itself, unsupported joint type, or negative penetration_tolerance). Next step: if intersects is true, adjust part positions with 'transform_part' or dimensions with 'modify_feature', or run 'sweep_joint' to inspect interference along a joint trajectory.".to_string(),
             input_schema: json!({
                 "type": "object",
                 "properties": {
@@ -2250,7 +2276,22 @@ fn build_all_tools() -> Vec<ToolDefinition> {
                     },
                     "ignore_adjacent": {
                         "type": "boolean",
-                        "description": "If true, skips part pairs that are directly connected by a registered kinematic joint (default: false)"
+                        "description": "If true, skips ALL part pairs directly connected by any registered kinematic joint (default: false; prefer 'ignore_joint_types': ['gear'] so revolute/prismatic/fixed links are not blindly skipped; skipped non-gear pairs are still audited in 'skipped_adjacent_interferences')"
+                    },
+                    "ignore_joint_types": {
+                        "type": "array",
+                        "items": { "type": "string" },
+                        "description": "Optional list of joint types to skip when checking adjacent pairs (e.g. ['gear'] skips nominal gear tooth meshes while still checking revolute, prismatic, spherical, and fixed links)"
+                    },
+                    "ignore_pairs": {
+                        "type": "array",
+                        "items": { "type": "array" },
+                        "description": "Optional explicit list of part pairs [[part_a, part_b], ...] to exclude from interference checks"
+                    },
+                    "penetration_tolerance": {
+                        "type": "number",
+                        "minimum": 0.0,
+                        "description": "Optional penetration depth tolerance (>= 0) in active length_unit (mm or m; default 0). Overlaps with penetration_depth <= penetration_tolerance are marked 'within_tolerance': true instead of failing"
                     },
                     "pairs": {
                         "type": "array",
@@ -2297,7 +2338,22 @@ fn build_all_tools() -> Vec<ToolDefinition> {
                     },
                     "ignore_adjacent": {
                         "type": "boolean",
-                        "description": "If true, skips part pairs directly connected by a registered kinematic joint (default: false)"
+                        "description": "If true, skips ALL part pairs directly connected by a registered kinematic joint (default: false; prefer 'ignore_joint_types': ['gear'] so adjacent structural links are still checked)"
+                    },
+                    "ignore_joint_types": {
+                        "type": "array",
+                        "items": { "type": "string" },
+                        "description": "Optional list of joint types to skip when checking adjacent pairs along the sweep (e.g. ['gear'])"
+                    },
+                    "ignore_pairs": {
+                        "type": "array",
+                        "items": { "type": "array" },
+                        "description": "Optional explicit list of part pairs [[part_a, part_b], ...] to exclude from interference checks during the sweep"
+                    },
+                    "penetration_tolerance": {
+                        "type": "number",
+                        "minimum": 0.0,
+                        "description": "Optional penetration depth tolerance (>= 0) in active length_unit (mm or m; default 0)"
                     },
                     "angle_unit": {
                         "type": "string",
@@ -3028,13 +3084,13 @@ fn build_all_tools() -> Vec<ToolDefinition> {
         // 49. manage_joint
         ToolDefinition {
             name: "manage_joint".to_string(),
-            description: "Deletes, enables/disables (clutch engagement), or modifies parameters (anchors, axes, limits, ratio, teeth, enabled) of an existing kinematic joint while preserving attached motors.".to_string(),
+            description: "Deletes, enables/disables (clutch engagement), or modifies parameters (anchors, axes, limits, ratio, teeth, enabled, contacts_enabled, contact_exclusion_radius) of an existing kinematic joint while preserving attached motors.".to_string(),
             input_schema: json!({
                 "type": "object",
                 "properties": {
                     "joint_id": { "type": "string", "description": "Target joint ID" },
                     "action": { "type": "string", "enum": ["delete", "modify", "enable", "disable"], "description": "Joint management action" },
-                    "params": { "type": "object", "description": "Updated joint parameters for action='modify' (anchor_a, anchor_b, axis, axis_a, axis_b, limits, limits_unit, ratio, teeth_a, teeth_b, enabled)" },
+                    "params": { "type": "object", "description": "Joint params: anchor_a/b, axis/a/b, limits, limits_unit, ratio, teeth_a/b, enabled, contacts_enabled, contact_exclusion_radius (mm|m)" },
                     "length_unit": { "type": "string", "enum": ["mm", "m"], "description": "Optional length unit override" }
                 },
                 "required": ["joint_id", "action"]

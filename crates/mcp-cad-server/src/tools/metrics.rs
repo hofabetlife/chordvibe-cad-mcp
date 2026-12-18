@@ -427,6 +427,9 @@ pub fn get_scene_summary(args: &Value, state: &EngineState) -> Result<Value, Ser
             "axis": axis_opt,
             "limits": limits_u,
             "limits_unit": limits_unit_opt,
+            "enabled": j.enabled,
+            "contacts_enabled": j.contacts_enabled,
+            "contact_exclusion_radius": j.contact_exclusion_radius_m * k_from_m,
             "has_motor": j.motor.is_some(),
             "motor": j.motor.map(|m| json!({
                 "target_velocity": m.target_velocity,

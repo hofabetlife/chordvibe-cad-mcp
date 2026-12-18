@@ -32,6 +32,13 @@ pub struct JointData {
     pub motor: Option<MotorConfig>,
     /// Whether collision contacts between the two connected bodies are enabled.
     pub contacts_enabled: bool,
+    /// Optional exclusion radius (in SI meters, `>= 0.0`) around the joint world anchor.
+    /// When `contacts_enabled == true` and `contact_exclusion_radius_m > 0.0`, contact points
+    /// between `body_a` and `body_b` lying within this radius of the joint anchor are suppressed
+    /// so nominal pin/clevis rubbing does not jam the hinge, while contacts outside this radius
+    /// generate full physical impulses and collision events.
+    #[serde(default)]
+    pub contact_exclusion_radius_m: f64,
     /// Whether this joint constraint is currently active in the solver.
     pub enabled: bool,
 }
@@ -48,6 +55,23 @@ impl JointData {
     #[inline]
     pub fn set_contacts_enabled(&mut self, enabled: bool) {
         self.contacts_enabled = enabled;
+    }
+
+    /// Returns the joint-anchor contact exclusion radius in SI meters (`>= 0.0`).
+    #[inline]
+    #[must_use]
+    pub const fn contact_exclusion_radius_m(&self) -> f64 {
+        self.contact_exclusion_radius_m
+    }
+
+    /// Sets the joint-anchor contact exclusion radius in SI meters (clamped to `>= 0.0`).
+    #[inline]
+    pub fn set_contact_exclusion_radius_m(&mut self, radius_m: f64) {
+        self.contact_exclusion_radius_m = if radius_m.is_finite() && radius_m > 0.0 {
+            radius_m
+        } else {
+            0.0
+        };
     }
 }
 
@@ -215,6 +239,7 @@ impl CadJointType {
                     limits: *limits,
                     motor: validated_motor,
                     contacts_enabled: false,
+                    contact_exclusion_radius_m: 0.0,
                     enabled: true,
                 })
             }
@@ -263,6 +288,7 @@ impl CadJointType {
                     limits: *limits,
                     motor: validated_motor,
                     contacts_enabled: false,
+                    contact_exclusion_radius_m: 0.0,
                     enabled: true,
                 })
             }
@@ -284,6 +310,7 @@ impl CadJointType {
                     limits: None,
                     motor: None,
                     contacts_enabled: false,
+                    contact_exclusion_radius_m: 0.0,
                     enabled: true,
                 })
             }
@@ -305,6 +332,7 @@ impl CadJointType {
                     limits: None,
                     motor: None,
                     contacts_enabled: false,
+                    contact_exclusion_radius_m: 0.0,
                     enabled: true,
                 })
             }
@@ -355,6 +383,7 @@ impl CadJointType {
                     limits: None,
                     motor: None,
                     contacts_enabled: false,
+                    contact_exclusion_radius_m: 0.0,
                     enabled: true,
                 })
             }

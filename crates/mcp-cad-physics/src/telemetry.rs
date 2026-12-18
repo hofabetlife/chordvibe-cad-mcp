@@ -126,6 +126,32 @@ pub struct CollisionRecord {
     pub max_impulse: Option<f64>,
 }
 
+/// Diagnostic record of geometric penetration detected during simulation between two
+/// joint-connected bodies whose solver contact impulses were disabled (`contacts_enabled == false`).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct AdjacentPenetrationRecord {
+    /// First body part identifier.
+    pub part_a: String,
+    /// Second body part identifier.
+    pub part_b: String,
+    /// Identifier of the connecting kinematic joint.
+    pub joint_id: String,
+    /// Canonical type of the connecting joint (`"revolute"`, `"prismatic"`, `"spherical"`, `"fixed"`).
+    pub joint_type: String,
+    /// Simulation timestamp (seconds) when penetration was first observed.
+    pub first_time_s: f64,
+    /// Simulation timestamp (seconds) of maximum observed penetration depth.
+    pub peak_time_s: f64,
+    /// Maximum observed penetration depth in SI meters.
+    pub max_penetration_depth: f64,
+    /// World-space contact point `[x, y, z]` (SI meters) at peak penetration.
+    pub peak_contact_point: [f64; 3],
+    /// Euclidean distance (SI meters) from the peak penetration point to the joint anchor.
+    pub distance_from_joint_anchor: f64,
+    /// Number of sampled simulation steps where penetration exceeded tolerance.
+    pub step_count: usize,
+}
+
 /// Comprehensive summary of a completed physics simulation.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct SimulationSummary {
@@ -145,6 +171,10 @@ pub struct SimulationSummary {
     pub joint_reactions: HashMap<String, Vec<JointReactionForce>>,
     /// Chronological log of collision events.
     pub collisions: Vec<CollisionRecord>,
+    /// Diagnostic log of geometric penetrations detected between joint-connected bodies whose
+    /// solver contacts were disabled (`contacts_enabled == false`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub adjacent_penetrations: Vec<AdjacentPenetrationRecord>,
 }
 
 impl SimulationSummary {
@@ -159,6 +189,7 @@ impl SimulationSummary {
             peak_joint_forces: HashMap::new(),
             joint_reactions: HashMap::new(),
             collisions: Vec::new(),
+            adjacent_penetrations: Vec::new(),
         }
     }
 
@@ -312,15 +343,24 @@ pub struct PairInterferenceResult {
     pub a: String,
     /// Second part identifier.
     pub b: String,
-    /// True if the two parts geometrically intersect (`intersection_volume > 0`).
+    /// True if the two parts geometrically intersect (`penetration_depth > penetration_tolerance_m`).
     pub intersects: bool,
     /// True if `a` and `b` are directly connected by a registered kinematic joint in `PhysicsWorld`.
     pub adjacent_by_joint: bool,
+    /// Identifiers of registered joints directly connecting `a` and `b` (if any).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub adjacent_joint_ids: Vec<String>,
+    /// Canonical joint types directly connecting `a` and `b` (e.g. `["revolute"]`, `["gear"]`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub adjacent_joint_types: Vec<String>,
+    /// True if the two parts have minor geometric overlap that was accepted within `penetration_tolerance_m`.
+    #[serde(default)]
+    pub within_tolerance: bool,
     /// True if the world-space axis-aligned bounding boxes of `a` and `b` overlap (broad-phase pass).
     pub aabb_overlap: bool,
-    /// Estimated penetration depth in meters when `intersects == true` (`None` when `intersects == false`).
+    /// Estimated penetration depth in meters when geometric overlap exists (`None` when separated).
     pub penetration_depth: Option<f64>,
-    /// Exact CSG intersection volume in cubic meters (`m^3`) when `intersects == true` (`None` when `intersects == false`).
+    /// Exact CSG intersection volume in cubic meters (`m^3`) when geometric overlap exists (`None` when separated).
     pub intersection_volume: Option<f64>,
     /// Minimum separation distance (clearance) in meters when `intersects == false` (`None` when `intersects == true`).
     pub clearance: Option<f64>,
@@ -331,26 +371,44 @@ pub struct PairInterferenceResult {
 pub struct InterferenceReport {
     /// Overall status (`"PASS"` if `interfering_pairs_count == 0`, `"FAIL"` if any evaluated pair intersects).
     pub status: String,
-    /// Total number of candidate part pairs before `ignore_adjacent` filtering.
+    /// Total number of candidate part pairs before `ignore_adjacent` / `ignore_joint_types` / `ignore_pairs` filtering.
     pub candidate_pairs_count: usize,
-    /// Number of pairs skipped because `ignore_adjacent == true` and the pair is connected by a joint.
+    /// Number of pairs skipped because of `ignore_adjacent` or `ignore_joint_types`.
     pub skipped_adjacent_pairs_count: usize,
+    /// Number of pairs skipped because of explicit `ignore_pairs`.
+    #[serde(default)]
+    pub skipped_ignored_pairs_count: usize,
     /// Number of pairs whose world-space AABBs overlapped and required narrow-phase evaluation.
     pub broadphase_overlap_pairs_count: usize,
     /// Total number of pairs evaluated (returned in `pairs`).
     pub evaluated_pairs_count: usize,
     /// Number of evaluated pairs where `intersects == true`.
     pub interfering_pairs_count: usize,
+    /// Number of evaluated pairs with nominal overlap accepted within `penetration_tolerance_m`.
+    #[serde(default)]
+    pub within_tolerance_pairs_count: usize,
     /// Minimum clearance (in meters) across all non-intersecting evaluated pairs (`None` if no non-intersecting pairs).
     pub min_clearance: Option<f64>,
     /// Maximum intersection volume (in `m^3`) across all intersecting pairs (`0.0` if none intersect).
     pub max_intersection_volume: f64,
     /// Maximum penetration depth (in meters) across all intersecting pairs (`0.0` if none intersect).
     pub max_penetration_depth: f64,
-    /// Whether pairs directly connected by a joint were ignored.
+    /// Whether all pairs directly connected by a joint were ignored.
     pub ignore_adjacent: bool,
+    /// Joint types explicitly ignored via `ignore_joint_types` (e.g. `["gear"]`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub ignore_joint_types: Vec<String>,
+    /// Penetration depth tolerance in SI meters (`>= 0.0`).
+    #[serde(default)]
+    pub penetration_tolerance_m: f64,
     /// Per-pair interference and clearance results.
     pub pairs: Vec<PairInterferenceResult>,
+    /// Diagnostic audit of skipped non-gear adjacent pairs that actually penetrated when `ignore_adjacent == true`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub skipped_adjacent_interferences: Vec<PairInterferenceResult>,
+    /// Actionable engineering warnings (e.g. skipped adjacent non-gear links with severe penetration).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub warnings: Vec<String>,
     /// Wall-clock execution time of the interference check in milliseconds.
     pub elapsed_ms: f64,
 }
@@ -421,6 +479,18 @@ pub struct JointSweepReport {
     pub margin_to_collision: Option<f64>,
     /// Whether pairs directly connected by a joint were ignored.
     pub ignore_adjacent: bool,
+    /// Joint types explicitly ignored via `ignore_joint_types` (e.g. `["gear"]`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub ignore_joint_types: Vec<String>,
+    /// Penetration depth tolerance in SI meters (`>= 0.0`).
+    #[serde(default)]
+    pub penetration_tolerance_m: f64,
+    /// Diagnostic audit of skipped non-gear adjacent pairs that penetrated during the sweep when `ignore_adjacent == true`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub skipped_adjacent_interferences: Vec<PairInterferenceResult>,
+    /// Actionable engineering warnings generated during the sweep.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub warnings: Vec<String>,
     /// True if the swept joint participates in a closed kinematic loop solved iteratively (`P3-T16`).
     #[serde(default)]
     pub closed_loop_detected: bool,

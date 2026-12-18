@@ -7,6 +7,7 @@ use uuid::Uuid;
 use mcp_cad_core::part::Part;
 use mcp_cad_core::topology::{TriangleMesh, Vertex};
 use mcp_cad_physics::joint::{CadJointType, MotorConfig};
+use mcp_cad_physics::simulator::InterferenceOptions;
 use mcp_cad_physics::telemetry::{BodyTelemetry, LoadCaseSelector};
 use mcp_cad_physics::PhysicsError;
 
@@ -393,6 +394,26 @@ pub fn create_joint(args: &Value, state: &mut EngineState) -> Result<Value, Serv
         })?,
     };
 
+    let contacts_enabled = match args.get("contacts_enabled") {
+        None | Some(Value::Null) => false,
+        Some(v) => v.as_bool().ok_or_else(|| {
+            ServerError::InvalidArgument(
+                "Argument 'contacts_enabled' must be a boolean".to_string(),
+            )
+        })?,
+    };
+
+    let contact_exclusion_radius_raw = match parse_opt_f64_strict(args, "contact_exclusion_radius")? {
+        None => 0.0,
+        Some(r) if r >= 0.0 => r,
+        Some(r) => {
+            return Err(ServerError::InvalidArgument(format!(
+                "Argument 'contact_exclusion_radius' must be a non-negative finite number (>= 0), got {r}"
+            )));
+        }
+    };
+    let contact_exclusion_radius_m = contact_exclusion_radius_raw * k_to_m;
+
     if state.physics_world.joints().contains_key(&joint_id) {
         return Err(ServerError::Physics(PhysicsError::JointAlreadyExists(joint_id)));
     }
@@ -425,10 +446,23 @@ pub fn create_joint(args: &Value, state: &mut EngineState) -> Result<Value, Serv
     if !enabled {
         let _ = state.physics_world.set_joint_enabled(&joint_id, false);
     }
+    if contacts_enabled {
+        let _ = state
+            .physics_world
+            .set_joint_contacts_enabled(&joint_id, true);
+    }
+    if contact_exclusion_radius_m > 0.0 {
+        let _ = state
+            .physics_world
+            .set_joint_contact_exclusion_radius(&joint_id, contact_exclusion_radius_m);
+    }
 
     let mut resp = json!({
         "joint_id": joint_id,
         "enabled": enabled,
+        "contacts_enabled": contacts_enabled,
+        "contact_exclusion_radius": contact_exclusion_radius_raw,
+        "contact_exclusion_radius_m": contact_exclusion_radius_m,
         "length_unit": unit.as_str(),
         "units": unit.units_metadata(),
     });
@@ -605,7 +639,9 @@ pub fn run_physics_simulation(args: &Value, state: &mut EngineState) -> Result<V
 
     let step_size_s = (step_size_ms / 1000.0).max(0.0001);
     let unit = state.resolve_length_unit(args)?;
+    let k_to_m = unit.to_meters_factor();
     let k_from_m = unit.from_meters_factor();
+    let u_str = unit.as_str();
 
     if let Some(g) = parse_opt_vec3_strict(args, "gravity")? {
         state.physics_world.set_gravity(g);
@@ -618,9 +654,101 @@ pub fn run_physics_simulation(args: &Value, state: &mut EngineState) -> Result<V
             ServerError::InvalidArgument("Argument 'contacts_enabled' must be a boolean".to_string())
         })?),
     };
+
+    let joint_contacts_mode = match parse_opt_str_strict(args, "joint_contacts_mode")? {
+        None => "per_joint",
+        Some(raw) => match raw.trim().to_ascii_lowercase().as_str() {
+            "per_joint" | "default" => "per_joint",
+            "non_gear" => "non_gear",
+            "all" => "all",
+            "none" => "none",
+            other => {
+                return Err(ServerError::InvalidArgument(format!(
+                    "Unknown 'joint_contacts_mode' '{other}'. Supported values: per_joint, non_gear, all, none"
+                )));
+            }
+        },
+    };
+
+    let joint_excl_override_m =
+        match parse_opt_f64_strict(args, "joint_contact_exclusion_radius")? {
+            None => None,
+            Some(r) if r >= 0.0 => Some(r * k_to_m),
+            Some(r) => {
+                return Err(ServerError::InvalidArgument(format!(
+                    "Argument 'joint_contact_exclusion_radius' must be a non-negative finite number (>= 0), got {r}"
+                )));
+            }
+        };
+
+    let prev_audit_tol_m = state.physics_world.adjacent_penetration_audit_tolerance_m();
+    let audit_tol_override_m =
+        match parse_opt_f64_strict(args, "adjacent_penetration_tolerance")? {
+            None => None,
+            Some(t) if t >= 0.0 => Some(t * k_to_m),
+            Some(t) => {
+                return Err(ServerError::InvalidArgument(format!(
+                    "Argument 'adjacent_penetration_tolerance' must be a non-negative finite number (>= 0), got {t}"
+                )));
+            }
+        };
+
     if let Some(ce) = contacts_enabled_override {
         state.physics_world.set_contacts_enabled(ce);
     }
+    if let Some(tol_m) = audit_tol_override_m {
+        state
+            .physics_world
+            .set_adjacent_penetration_audit_tolerance_m(tol_m);
+    }
+
+    // Snapshot and apply optional per-run joint_contacts_mode / joint_contact_exclusion_radius overrides
+    let saved_joint_contact_cfg: Vec<(String, bool, f64)> =
+        if joint_contacts_mode != "per_joint" || joint_excl_override_m.is_some() {
+            let mut snapshot: Vec<(String, bool, f64, bool)> = state
+                .physics_world
+                .joints()
+                .values()
+                .map(|j| {
+                    let is_gear_or_fixed = matches!(
+                        j.joint_type,
+                        CadJointType::Gear { .. } | CadJointType::Fixed { .. }
+                    );
+                    (
+                        j.id.clone(),
+                        j.contacts_enabled,
+                        j.contact_exclusion_radius_m,
+                        is_gear_or_fixed,
+                    )
+                })
+                .collect();
+            snapshot.sort_by(|a, b| a.0.cmp(&b.0));
+
+            for (jid, orig_ce, orig_excl, is_gear_or_fixed) in &snapshot {
+                let target_ce = match joint_contacts_mode {
+                    "all" => true,
+                    "non_gear" => !*is_gear_or_fixed,
+                    "none" => false,
+                    _ => *orig_ce,
+                };
+                if target_ce != *orig_ce {
+                    let _ = state.physics_world.set_joint_contacts_enabled(jid, target_ce);
+                }
+                if let Some(excl_m) = joint_excl_override_m {
+                    if target_ce && (excl_m - *orig_excl).abs() > 1e-15 {
+                        let _ = state
+                            .physics_world
+                            .set_joint_contact_exclusion_radius(jid, excl_m);
+                    }
+                }
+            }
+            snapshot
+                .into_iter()
+                .map(|(id, ce, ex, _)| (id, ce, ex))
+                .collect()
+        } else {
+            Vec::new()
+        };
 
     if let Some(raw_pairs) = args.get("contact_ignore_pairs").filter(|v| !v.is_null()) {
         let arr = raw_pairs.as_array().ok_or_else(|| {
@@ -692,6 +820,17 @@ pub fn run_physics_simulation(args: &Value, state: &mut EngineState) -> Result<V
     if contacts_enabled_override.is_some() {
         state.physics_world.set_contacts_enabled(prev_contacts_enabled);
     }
+    if audit_tol_override_m.is_some() {
+        state
+            .physics_world
+            .set_adjacent_penetration_audit_tolerance_m(prev_audit_tol_m);
+    }
+    for (jid, orig_ce, orig_excl) in saved_joint_contact_cfg {
+        let _ = state.physics_world.set_joint_contacts_enabled(&jid, orig_ce);
+        let _ = state
+            .physics_world
+            .set_joint_contact_exclusion_radius(&jid, orig_excl);
+    }
     state.last_simulation = Some(summary.clone());
 
     let mut active_colliders: HashMap<String, &'static str> = HashMap::new();
@@ -709,11 +848,53 @@ pub fn run_physics_simulation(args: &Value, state: &mut EngineState) -> Result<V
 
     let scaled_trajectories = scale_trajectories_from_meters(&summary.trajectories, k_from_m);
 
+    let mut adjacent_penetrations_json = Vec::with_capacity(summary.adjacent_penetrations.len());
+    let mut warnings: Vec<String> = Vec::new();
+    for ap in &summary.adjacent_penetrations {
+        let depth_u = ap.max_penetration_depth * k_from_m;
+        let dist_u = ap.distance_from_joint_anchor * k_from_m;
+        let pt_u = [
+            ap.peak_contact_point[0] * k_from_m,
+            ap.peak_contact_point[1] * k_from_m,
+            ap.peak_contact_point[2] * k_from_m,
+        ];
+        adjacent_penetrations_json.push(json!({
+            "part_a": ap.part_a,
+            "part_b": ap.part_b,
+            "joint_id": ap.joint_id,
+            "joint_type": ap.joint_type,
+            "first_time_s": ap.first_time_s,
+            "peak_time_s": ap.peak_time_s,
+            "max_penetration_depth": depth_u,
+            "max_penetration_depth_m": ap.max_penetration_depth,
+            "peak_contact_point": pt_u,
+            "peak_contact_point_m": ap.peak_contact_point,
+            "distance_from_joint_anchor": dist_u,
+            "distance_from_joint_anchor_m": ap.distance_from_joint_anchor,
+            "step_count": ap.step_count,
+        }));
+        warnings.push(format!(
+            "Adjacent joint-connected pair '{}' <-> '{}' (joint '{}' [{}], contacts_enabled=false) penetrated during simulation (max depth {:.3} {u_str} at t={:.3} s, {:.2} {u_str} from joint anchor across {} sampled step(s)). Because joint contacts are disabled, no collision impulse was generated. Set contacts_enabled=true on the joint (optionally with contact_exclusion_radius) or joint_contacts_mode='non_gear', or fix part geometry / joint limits.",
+            ap.part_a,
+            ap.part_b,
+            ap.joint_id,
+            ap.joint_type,
+            depth_u,
+            ap.peak_time_s,
+            dist_u,
+            ap.step_count,
+        ));
+    }
+
     Ok(json!({
         "success": true,
         "trajectory_summary": scaled_trajectories,
         "peak_joint_forces": summary.peak_joint_forces,
         "collisions": summary.collisions,
+        "adjacent_penetrations": adjacent_penetrations_json,
+        "adjacent_penetrations_count": summary.adjacent_penetrations.len(),
+        "warnings": warnings,
+        "joint_contacts_mode": joint_contacts_mode,
         "active_colliders": active_colliders,
         "steps_simulated": summary.step_count,
         "gravity_m_s2": state.physics_world.gravity(),
@@ -1065,6 +1246,29 @@ pub fn manage_joint(args: &Value, state: &mut EngineState) -> Result<Value, Serv
             };
             let target_enabled = opt_enabled.unwrap_or(existing.enabled);
 
+            let opt_contacts_enabled = match params.get("contacts_enabled") {
+                None | Some(Value::Null) => None,
+                Some(v) => Some(v.as_bool().ok_or_else(|| {
+                    ServerError::InvalidArgument(
+                        "Invalid 'contacts_enabled': must be a boolean".to_string(),
+                    )
+                })?),
+            };
+            let target_contacts_enabled = opt_contacts_enabled.unwrap_or(existing.contacts_enabled);
+
+            let opt_excl_radius_m =
+                match parse_opt_f64_strict(params, "contact_exclusion_radius")? {
+                    None => None,
+                    Some(r) if r >= 0.0 => Some(r * k_to_m),
+                    Some(r) => {
+                        return Err(ServerError::InvalidArgument(format!(
+                            "Invalid 'contact_exclusion_radius': must be a non-negative finite number (>= 0), got {r}"
+                        )));
+                    }
+                };
+            let target_excl_radius_m =
+                opt_excl_radius_m.unwrap_or(existing.contact_exclusion_radius_m);
+
             updated_joint_type.build_generic_joint(existing.motor)?;
 
             state.physics_world.remove_joint(joint_id)?;
@@ -1085,19 +1289,44 @@ pub fn manage_joint(args: &Value, state: &mut EngineState) -> Result<Value, Serv
                 if !existing.enabled {
                     let _ = state.physics_world.set_joint_enabled(joint_id, false);
                 }
+                if existing.contacts_enabled {
+                    let _ = state
+                        .physics_world
+                        .set_joint_contacts_enabled(joint_id, true);
+                }
+                if existing.contact_exclusion_radius_m > 0.0 {
+                    let _ = state.physics_world.set_joint_contact_exclusion_radius(
+                        joint_id,
+                        existing.contact_exclusion_radius_m,
+                    );
+                }
                 return Err(ServerError::Physics(err));
             }
             if !target_enabled {
                 let _ = state.physics_world.set_joint_enabled(joint_id, false);
             }
+            if target_contacts_enabled {
+                let _ = state
+                    .physics_world
+                    .set_joint_contacts_enabled(joint_id, true);
+            }
+            if target_excl_radius_m > 0.0 {
+                let _ = state
+                    .physics_world
+                    .set_joint_contact_exclusion_radius(joint_id, target_excl_radius_m);
+            }
             state.last_simulation = None;
 
+            let k_from_m = unit.from_meters_factor();
             let mut resp = json!({
                 "status": "joint_modified",
                 "joint_id": joint_id,
                 "part_a": existing.part_a,
                 "part_b": existing.part_b,
                 "enabled": target_enabled,
+                "contacts_enabled": target_contacts_enabled,
+                "contact_exclusion_radius": target_excl_radius_m * k_from_m,
+                "contact_exclusion_radius_m": target_excl_radius_m,
                 "has_motor": existing.motor.is_some(),
                 "length_unit": unit.as_str(),
                 "units": unit.units_metadata(),
@@ -1436,14 +1665,12 @@ pub fn analyze_mechanism(args: &Value, state: &mut EngineState) -> Result<Value,
     }))
 }
 
-/// Tool 13 (`check_interference`): Performs static multi-body interference and clearance analysis
-/// across all or selected part pairs using broad-phase AABB filtering and narrow-phase CSG Boolean
-/// intersection (`P3-T10`).
-pub fn check_interference(args: &Value, state: &mut EngineState) -> Result<Value, ServerError> {
-    let unit = state.resolve_length_unit(args)?;
-    let k_from_m = unit.from_meters_factor();
-    let k_vol = k_from_m.powi(3);
-
+/// Parses shared interference filtering & tolerance arguments for `check_interference` and `sweep_joint`.
+fn parse_interference_options(
+    args: &Value,
+    k_to_m: f64,
+    state: &EngineState,
+) -> Result<InterferenceOptions, ServerError> {
     let ignore_adjacent = match args.get("ignore_adjacent") {
         None | Some(Value::Null) => false,
         Some(Value::Bool(b)) => *b,
@@ -1453,6 +1680,123 @@ pub fn check_interference(args: &Value, state: &mut EngineState) -> Result<Value
             ));
         }
     };
+
+    let ignore_joint_types: Vec<String> = match args.get("ignore_joint_types") {
+        None | Some(Value::Null) => Vec::new(),
+        Some(Value::Array(arr)) => {
+            let mut types = Vec::with_capacity(arr.len());
+            for (idx, item) in arr.iter().enumerate() {
+                let raw = item.as_str().ok_or_else(|| {
+                    ServerError::InvalidArgument(format!(
+                        "Argument 'ignore_joint_types[{idx}]' must be a string ('revolute', 'prismatic', 'spherical', 'fixed', or 'gear')"
+                    ))
+                })?;
+                let norm = raw.trim().to_ascii_lowercase();
+                match norm.as_str() {
+                    "revolute" | "prismatic" | "spherical" | "fixed" | "gear" => {
+                        types.push(norm);
+                    }
+                    _ => {
+                        return Err(ServerError::InvalidArgument(format!(
+                            "Invalid 'ignore_joint_types[{idx}]' '{raw}'. Supported joint types: revolute, prismatic, spherical, fixed, gear"
+                        )));
+                    }
+                }
+            }
+            types
+        }
+        Some(_) => {
+            return Err(ServerError::InvalidArgument(
+                "Argument 'ignore_joint_types' must be an array of joint type strings (e.g. ['gear'])"
+                    .to_string(),
+            ));
+        }
+    };
+
+    let ignore_pairs: Vec<(String, String)> = match args.get("ignore_pairs") {
+        None | Some(Value::Null) => Vec::new(),
+        Some(Value::Array(arr)) => {
+            let mut list = Vec::with_capacity(arr.len());
+            for (idx, pair_val) in arr.iter().enumerate() {
+                let pair_arr = pair_val.as_array().ok_or_else(|| {
+                    ServerError::InvalidArgument(format!(
+                        "Argument 'ignore_pairs[{idx}]' must be a 2-element array [part_a, part_b]"
+                    ))
+                })?;
+                if pair_arr.len() != 2 {
+                    return Err(ServerError::InvalidArgument(format!(
+                        "Argument 'ignore_pairs[{idx}]' must contain exactly 2 part IDs"
+                    )));
+                }
+                let a = pair_arr[0]
+                    .as_str()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .ok_or_else(|| {
+                        ServerError::InvalidArgument(format!(
+                            "Argument 'ignore_pairs[{idx}][0]' must be a non-empty string"
+                        ))
+                    })?;
+                let b = pair_arr[1]
+                    .as_str()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .ok_or_else(|| {
+                        ServerError::InvalidArgument(format!(
+                            "Argument 'ignore_pairs[{idx}][1]' must be a non-empty string"
+                        ))
+                    })?;
+                if a == b {
+                    return Err(ServerError::InvalidArgument(format!(
+                        "Argument 'ignore_pairs[{idx}]' cannot pair part '{a}' with itself"
+                    )));
+                }
+                if !state.parts.contains_key(a) {
+                    return Err(ServerError::PartNotFound(a.to_string()));
+                }
+                if !state.parts.contains_key(b) {
+                    return Err(ServerError::PartNotFound(b.to_string()));
+                }
+                list.push((a.to_string(), b.to_string()));
+            }
+            list
+        }
+        Some(_) => {
+            return Err(ServerError::InvalidArgument(
+                "Argument 'ignore_pairs' must be an array of [part_a, part_b] pairs".to_string(),
+            ));
+        }
+    };
+
+    let penetration_tolerance_raw = match parse_opt_f64_strict(args, "penetration_tolerance")? {
+        None => 0.0,
+        Some(t) if t >= 0.0 => t,
+        Some(t) => {
+            return Err(ServerError::InvalidArgument(format!(
+                "Argument 'penetration_tolerance' must be a non-negative finite number (>= 0), got {t}"
+            )));
+        }
+    };
+
+    Ok(InterferenceOptions {
+        ignore_adjacent,
+        ignore_joint_types,
+        ignore_pairs,
+        penetration_tolerance_m: penetration_tolerance_raw * k_to_m,
+        audit_skipped_adjacent: ignore_adjacent,
+    })
+}
+
+/// Tool 13 (`check_interference`): Performs static multi-body interference and clearance analysis
+/// across all or selected part pairs using broad-phase AABB filtering and narrow-phase CSG Boolean
+/// intersection (`P3-T10`).
+pub fn check_interference(args: &Value, state: &mut EngineState) -> Result<Value, ServerError> {
+    let unit = state.resolve_length_unit(args)?;
+    let k_to_m = unit.to_meters_factor();
+    let k_from_m = unit.from_meters_factor();
+    let k_vol = k_from_m.powi(3);
+
+    let options = parse_interference_options(args, k_to_m, state)?;
 
     let part_ids: Option<Vec<String>> = match args.get("part_ids") {
         None | Some(Value::Null) => None,
@@ -1549,25 +1893,25 @@ pub fn check_interference(args: &Value, state: &mut EngineState) -> Result<Value
         }
     }
 
-    let report = state.physics_world.check_interference_with_parts(
+    let report = state.physics_world.check_interference_with_options(
         part_ids.as_deref(),
-        ignore_adjacent,
+        &options,
         explicit_pairs.as_deref(),
         Some(&state.parts),
     )?;
 
-    let mut pairs_json = Vec::with_capacity(report.pairs.len());
-    let mut interfering_pairs_json = Vec::new();
-
-    for p in &report.pairs {
+    let format_pair = |p: &mcp_cad_physics::telemetry::PairInterferenceResult| -> Value {
         let pen_u = p.penetration_depth.map(|d| d * k_from_m);
         let vol_u = p.intersection_volume.map(|v| v * k_vol);
         let clr_u = p.clearance.map(|c| c * k_from_m);
-        let item = json!({
+        json!({
             "a": p.a,
             "b": p.b,
             "intersects": p.intersects,
             "adjacent_by_joint": p.adjacent_by_joint,
+            "adjacent_joint_ids": p.adjacent_joint_ids,
+            "adjacent_joint_types": p.adjacent_joint_types,
+            "within_tolerance": p.within_tolerance,
             "aabb_overlap": p.aabb_overlap,
             "penetration_depth": pen_u,
             "penetration_depth_m": p.penetration_depth,
@@ -1575,21 +1919,36 @@ pub fn check_interference(args: &Value, state: &mut EngineState) -> Result<Value
             "intersection_volume_m3": p.intersection_volume,
             "clearance": clr_u,
             "clearance_m": p.clearance,
-        });
+        })
+    };
+
+    let mut pairs_json = Vec::with_capacity(report.pairs.len());
+    let mut interfering_pairs_json = Vec::new();
+
+    for p in &report.pairs {
+        let item = format_pair(p);
         if p.intersects {
             interfering_pairs_json.push(item.clone());
         }
         pairs_json.push(item);
     }
 
+    let skipped_adjacent_interferences_json: Vec<Value> = report
+        .skipped_adjacent_interferences
+        .iter()
+        .map(format_pair)
+        .collect();
+
     Ok(json!({
         "status": report.status,
         "intersects": report.interfering_pairs_count > 0,
         "candidate_pairs_count": report.candidate_pairs_count,
         "skipped_adjacent_pairs_count": report.skipped_adjacent_pairs_count,
+        "skipped_ignored_pairs_count": report.skipped_ignored_pairs_count,
         "broadphase_overlap_pairs_count": report.broadphase_overlap_pairs_count,
         "evaluated_pairs_count": report.evaluated_pairs_count,
         "interfering_pairs_count": report.interfering_pairs_count,
+        "within_tolerance_pairs_count": report.within_tolerance_pairs_count,
         "min_clearance": report.min_clearance.map(|c| c * k_from_m),
         "min_clearance_m": report.min_clearance,
         "max_intersection_volume": report.max_intersection_volume * k_vol,
@@ -1597,8 +1956,13 @@ pub fn check_interference(args: &Value, state: &mut EngineState) -> Result<Value
         "max_penetration_depth": report.max_penetration_depth * k_from_m,
         "max_penetration_depth_m": report.max_penetration_depth,
         "ignore_adjacent": report.ignore_adjacent,
+        "ignore_joint_types": report.ignore_joint_types,
+        "penetration_tolerance": report.penetration_tolerance_m * k_from_m,
+        "penetration_tolerance_m": report.penetration_tolerance_m,
         "pairs": pairs_json,
         "interfering_pairs": interfering_pairs_json,
+        "skipped_adjacent_interferences": skipped_adjacent_interferences_json,
+        "warnings": report.warnings,
         "elapsed_ms": report.elapsed_ms,
         "length_unit": unit.as_str(),
         "units": unit.units_metadata(),
@@ -1679,15 +2043,7 @@ pub fn sweep_joint(args: &Value, state: &mut EngineState) -> Result<Value, Serve
         }
     };
 
-    let ignore_adjacent = match args.get("ignore_adjacent") {
-        None | Some(Value::Null) => false,
-        Some(Value::Bool(b)) => *b,
-        Some(_) => {
-            return Err(ServerError::InvalidArgument(
-                "Argument 'ignore_adjacent' must be a boolean".to_string(),
-            ));
-        }
-    };
+    let options = parse_interference_options(args, k_to_m, state)?;
 
     let angle_unit = match args.get("angle_unit") {
         None | Some(Value::Null) => "deg",
@@ -1747,12 +2103,12 @@ pub fn sweep_joint(args: &Value, state: &mut EngineState) -> Result<Value, Serve
     let from_si = from_raw * k_coord_to_si;
     let to_si = to_raw * k_coord_to_si;
 
-    let report = state.physics_world.sweep_joint_with_parts(
+    let report = state.physics_world.sweep_joint_with_options(
         joint_id,
         from_si,
         to_si,
         steps,
-        ignore_adjacent,
+        &options,
         Some(&state.parts),
     )?;
 
@@ -1762,6 +2118,9 @@ pub fn sweep_joint(args: &Value, state: &mut EngineState) -> Result<Value, Serve
             "b": p.b,
             "intersects": p.intersects,
             "adjacent_by_joint": p.adjacent_by_joint,
+            "adjacent_joint_ids": p.adjacent_joint_ids,
+            "adjacent_joint_types": p.adjacent_joint_types,
+            "within_tolerance": p.within_tolerance,
             "aabb_overlap": p.aabb_overlap,
             "penetration_depth": p.penetration_depth.map(|d| d * k_from_m),
             "penetration_depth_m": p.penetration_depth,
@@ -1774,6 +2133,11 @@ pub fn sweep_joint(args: &Value, state: &mut EngineState) -> Result<Value, Serve
 
     let first_collision_pairs_json: Vec<Value> = report
         .first_collision_pairs
+        .iter()
+        .map(format_pair)
+        .collect();
+    let skipped_adjacent_interferences_json: Vec<Value> = report
+        .skipped_adjacent_interferences
         .iter()
         .map(format_pair)
         .collect();
@@ -1836,6 +2200,11 @@ pub fn sweep_joint(args: &Value, state: &mut EngineState) -> Result<Value, Serve
         "safe_travel_range": safe_range_u,
         "margin_to_collision": margin_u,
         "ignore_adjacent": report.ignore_adjacent,
+        "ignore_joint_types": report.ignore_joint_types,
+        "penetration_tolerance": report.penetration_tolerance_m * k_from_m,
+        "penetration_tolerance_m": report.penetration_tolerance_m,
+        "skipped_adjacent_interferences": skipped_adjacent_interferences_json,
+        "warnings": report.warnings,
         "samples": samples_json,
         "elapsed_ms": report.elapsed_ms,
         "length_unit": unit.as_str(),

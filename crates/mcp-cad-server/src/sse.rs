@@ -138,6 +138,8 @@ fn serialize_joint_record(j: &CadJointRecord) -> Value {
             "motor_target_position": j.motor.and_then(|m| m.target_position),
             "motor_position_gain": j.motor.and_then(|m| m.position_gain),
             "enabled": j.enabled,
+            "contacts_enabled": j.contacts_enabled,
+            "contact_exclusion_radius_m": j.contact_exclusion_radius_m,
         }),
         CadJointType::Prismatic {
             anchor_a,
@@ -158,6 +160,8 @@ fn serialize_joint_record(j: &CadJointRecord) -> Value {
             "motor_target_position": j.motor.and_then(|m| m.target_position),
             "motor_position_gain": j.motor.and_then(|m| m.position_gain),
             "enabled": j.enabled,
+            "contacts_enabled": j.contacts_enabled,
+            "contact_exclusion_radius_m": j.contact_exclusion_radius_m,
         }),
         CadJointType::Spherical { anchor_a, anchor_b } => json!({
             "id": j.id,
@@ -171,6 +175,8 @@ fn serialize_joint_record(j: &CadJointRecord) -> Value {
             "motor_target_position": j.motor.and_then(|m| m.target_position),
             "motor_position_gain": j.motor.and_then(|m| m.position_gain),
             "enabled": j.enabled,
+            "contacts_enabled": j.contacts_enabled,
+            "contact_exclusion_radius_m": j.contact_exclusion_radius_m,
         }),
         CadJointType::Fixed { anchor_a, anchor_b } => json!({
             "id": j.id,
@@ -184,6 +190,8 @@ fn serialize_joint_record(j: &CadJointRecord) -> Value {
             "motor_target_position": j.motor.and_then(|m| m.target_position),
             "motor_position_gain": j.motor.and_then(|m| m.position_gain),
             "enabled": j.enabled,
+            "contacts_enabled": j.contacts_enabled,
+            "contact_exclusion_radius_m": j.contact_exclusion_radius_m,
         }),
         CadJointType::Gear {
             ratio,
@@ -202,6 +210,8 @@ fn serialize_joint_record(j: &CadJointRecord) -> Value {
             "motor_target_position": j.motor.and_then(|m| m.target_position),
             "motor_position_gain": j.motor.and_then(|m| m.position_gain),
             "enabled": j.enabled,
+            "contacts_enabled": j.contacts_enabled,
+            "contact_exclusion_radius_m": j.contact_exclusion_radius_m,
         }),
     }
 }

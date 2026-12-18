@@ -10,7 +10,9 @@ use nalgebra::{DMatrix, Matrix3, Quaternion, UnitQuaternion, Vector3};
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 
-use crate::collision::{meshes_intersect_bvh_world, TriMeshBvh};
+use crate::collision::{
+    detect_disabled_adjacent_penetrations, meshes_intersect_bvh_world, TriMeshBvh,
+};
 use crate::error::PhysicsError;
 use crate::joint::{
     CadJointType, JointHandle, JointLimitStatus, MechanismAnalysisReport, MotorConfig,
@@ -25,10 +27,42 @@ use crate::solver::{
     create_solved_joint_record, extract_gear_joint_couplings, extract_joint_hub_couplings,
 };
 use crate::telemetry::{
-    BodyState, BodyTelemetry, CollisionRecord, InterferenceReport, JointLoadCase,
-    JointReactionForce, JointSweepReport, LoadCaseSelector, PairInterferenceResult,
+    AdjacentPenetrationRecord, BodyState, BodyTelemetry, CollisionRecord, InterferenceReport,
+    JointLoadCase, JointReactionForce, JointSweepReport, LoadCaseSelector, PairInterferenceResult,
     PartInertialLoad, PartLoadCase, SimulationSummary, SweepStepResult,
 };
+
+/// Granular filtering and tolerance options for static and swept interference checks.
+#[derive(Debug, Clone, PartialEq)]
+pub struct InterferenceOptions {
+    /// If `true`, skips all part pairs directly connected by any kinematic joint.
+    pub ignore_adjacent: bool,
+    /// Skip only adjacent pairs whose connecting joints all belong to these canonical joint types
+    /// (e.g. `["gear"]` ignores nominal gear mesh contact while still checking `revolute`,
+    /// `prismatic`, `spherical`, and `fixed` pairs).
+    pub ignore_joint_types: Vec<String>,
+    /// Explicit part pairs `(part_a, part_b)` excluded from interference evaluation.
+    pub ignore_pairs: Vec<(String, String)>,
+    /// Penetration depth tolerance in SI meters (`>= 0.0`, default `0.0`).
+    /// Geometric overlaps with `penetration_depth <= penetration_tolerance_m` are classified as
+    /// `within_tolerance: true` (`intersects: false`) rather than failing the check.
+    pub penetration_tolerance_m: f64,
+    /// When `true` (default), audits skipped non-gear adjacent pairs if `ignore_adjacent == true`
+    /// and records any penetrating pairs in `skipped_adjacent_interferences` + `warnings`.
+    pub audit_skipped_adjacent: bool,
+}
+
+impl Default for InterferenceOptions {
+    fn default() -> Self {
+        Self {
+            ignore_adjacent: false,
+            ignore_joint_types: Vec::new(),
+            ignore_pairs: Vec::new(),
+            penetration_tolerance_m: 0.0,
+            audit_skipped_adjacent: true,
+        }
+    }
+}
 
 /// Descriptor for spawning a detached fractured fragment (e.g. broken gear tooth from FEA)
 /// into [`PhysicsWorld`] as an independent dynamic rigid body with exact mass, COM, inertia,
@@ -114,6 +148,11 @@ pub struct CadJointRecord {
     pub motor: Option<MotorConfig>,
     /// Whether this joint constraint is currently active in simulation & analysis.
     pub enabled: bool,
+    /// Whether rigid-body collision contacts between `part_a` and `part_b` are enabled in the solver.
+    pub contacts_enabled: bool,
+    /// Optional exclusion radius (SI meters, `>= 0.0`) around the joint world anchor where
+    /// contact points are suppressed to prevent nominal hinge/clevis rubbing from jamming the joint.
+    pub contact_exclusion_radius_m: f64,
     /// Native `f64` joint handle.
     pub handle: JointHandle,
 }
@@ -150,6 +189,8 @@ pub struct PhysicsWorld {
     // Global contact detection toggle (default true) and explicit ignored part pairs
     contacts_enabled: bool,
     contact_ignore_pairs: HashSet<(String, String)>,
+    // Diagnostic penetration threshold (SI meters) for auditing disabled non-gear joint pairs
+    adjacent_penetration_audit_tolerance_m: f64,
 }
 
 impl Default for PhysicsWorld {
@@ -203,6 +244,7 @@ impl PhysicsWorld {
             current_time_s: 0.0,
             contacts_enabled: true,
             contact_ignore_pairs: HashSet::new(),
+            adjacent_penetration_audit_tolerance_m: 0.0002,
         }
     }
 
@@ -365,6 +407,23 @@ impl PhysicsWorld {
     /// Clears all explicitly ignored contact pairs.
     pub fn clear_contact_ignore_pairs(&mut self) {
         self.contact_ignore_pairs.clear();
+    }
+
+    /// Returns the penetration depth threshold (in SI meters) used for diagnostic auditing of
+    /// disabled non-gear joint pairs during [`Self::simulate`].
+    #[must_use]
+    pub fn adjacent_penetration_audit_tolerance_m(&self) -> f64 {
+        self.adjacent_penetration_audit_tolerance_m
+    }
+
+    /// Sets the penetration depth threshold (in SI meters, `>= 0.0`) used for diagnostic auditing
+    /// of disabled non-gear joint pairs during [`Self::simulate`].
+    pub fn set_adjacent_penetration_audit_tolerance_m(&mut self, tol_m: f64) {
+        self.adjacent_penetration_audit_tolerance_m = if tol_m.is_finite() && tol_m >= 0.0 {
+            tol_m
+        } else {
+            0.0
+        };
     }
 
     /// Returns the active [`ColliderType`] currently attached to `part_id`, if registered.
@@ -817,6 +876,8 @@ impl PhysicsWorld {
                 joint_type,
                 motor,
                 enabled: true,
+                contacts_enabled: false,
+                contact_exclusion_radius_m: 0.0,
                 handle: joint_handle,
             },
         );
@@ -985,6 +1046,75 @@ impl PhysicsWorld {
 
         if let Some(record) = self.joints.get_mut(joint_id) {
             record.enabled = enabled;
+        }
+
+        for bh in [body_a, body_b] {
+            if let Some(rb) = self.bodies.get_mut(bh) {
+                rb.wake_up();
+            }
+        }
+        Ok(())
+    }
+
+    /// Enables or disables rigid-body contact resolution between the two parts directly connected
+    /// by `joint_id`.
+    pub fn set_joint_contacts_enabled(
+        &mut self,
+        joint_id: &str,
+        enabled: bool,
+    ) -> Result<(), PhysicsError> {
+        let s_idx = self
+            .solved_joints
+            .iter()
+            .position(|j| j.id == joint_id)
+            .ok_or_else(|| PhysicsError::JointNotFound(joint_id.to_string()))?;
+
+        let (body_a, body_b) = {
+            let rec = &mut self.solved_joints[s_idx];
+            rec.data.set_contacts_enabled(enabled);
+            (rec.body_a, rec.body_b)
+        };
+
+        if let Some(record) = self.joints.get_mut(joint_id) {
+            record.contacts_enabled = enabled;
+        }
+
+        for bh in [body_a, body_b] {
+            if let Some(rb) = self.bodies.get_mut(bh) {
+                rb.wake_up();
+            }
+        }
+        Ok(())
+    }
+
+    /// Configures an optional exclusion radius (in SI meters, `>= 0.0`) around the joint world
+    /// anchor. When `contacts_enabled == true`, contact points between the two joined bodies
+    /// within this radius of the joint anchor are suppressed (preventing nominal pin/clevis
+    /// rubbing from jamming the hinge), while contacts outside this radius generate full impulses.
+    pub fn set_joint_contact_exclusion_radius(
+        &mut self,
+        joint_id: &str,
+        radius_m: f64,
+    ) -> Result<(), PhysicsError> {
+        if !radius_m.is_finite() || radius_m < 0.0 {
+            return Err(PhysicsError::InvalidJointConfiguration(format!(
+                "Joint contact_exclusion_radius must be a finite non-negative number (>= 0), got {radius_m}"
+            )));
+        }
+        let s_idx = self
+            .solved_joints
+            .iter()
+            .position(|j| j.id == joint_id)
+            .ok_or_else(|| PhysicsError::JointNotFound(joint_id.to_string()))?;
+
+        let (body_a, body_b) = {
+            let rec = &mut self.solved_joints[s_idx];
+            rec.data.set_contact_exclusion_radius_m(radius_m);
+            (rec.body_a, rec.body_b)
+        };
+
+        if let Some(record) = self.joints.get_mut(joint_id) {
+            record.contact_exclusion_radius_m = radius_m;
         }
 
         for bh in [body_a, body_b] {
@@ -1209,14 +1339,122 @@ impl PhysicsWorld {
         // Record initial state at t = current_time_s
         self.record_telemetry_snapshot(&mut summary, self.current_time_s, dt);
 
-        for _ in 0..steps {
+        // Diagnostic audit of disabled non-gear joint pairs (does not alter solver dynamics)
+        let mut adj_pen_map: HashMap<(String, String, String), AdjacentPenetrationRecord> =
+            HashMap::new();
+        let extra_disabled: Option<HashSet<(BodyHandle, BodyHandle)>> =
+            if self.contact_ignore_pairs.is_empty() {
+                None
+            } else {
+                let mut set = HashSet::with_capacity(self.contact_ignore_pairs.len());
+                for (pa, pb) in &self.contact_ignore_pairs {
+                    if let (Some(&ha), Some(&hb)) =
+                        (self.part_to_body.get(pa), self.part_to_body.get(pb))
+                    {
+                        let pair = if ha <= hb { (ha, hb) } else { (hb, ha) };
+                        set.insert(pair);
+                    }
+                }
+                Some(set)
+            };
+        let audit_stride = if steps <= 240 {
+            1usize
+        } else {
+            (steps / 120).max(1)
+        };
+
+        let sample_adjacent_audit =
+            |world: &mut Self,
+             time_s: f64,
+             extra_dis: Option<&HashSet<(BodyHandle, BodyHandle)>>,
+             map: &mut HashMap<(String, String, String), AdjacentPenetrationRecord>| {
+                if !world.contacts_enabled {
+                    return;
+                }
+                // Sync collider world poses to current body poses
+                let body_poses: Vec<(ColliderHandle, Vector3<f64>, UnitQuaternion<f64>)> = world
+                    .colliders
+                    .iter()
+                    .filter_map(|(ch, col)| {
+                        let bh = col.parent?;
+                        let rb = world.bodies.get(bh)?;
+                        Some((ch, rb.position, rb.orientation))
+                    })
+                    .collect();
+                for (ch, pos, rot) in body_poses {
+                    if let Some(col) = world.colliders.get_mut(ch) {
+                        col.update_world_pose(pos, rot);
+                    }
+                }
+
+                let col_slice: Vec<_> = world.colliders.iter().collect();
+                let samples = detect_disabled_adjacent_penetrations(
+                    &world.bodies,
+                    &col_slice,
+                    &world.solved_joints,
+                    extra_dis,
+                    world.adjacent_penetration_audit_tolerance_m,
+                );
+                for s in samples {
+                    let key = (s.part_a.clone(), s.part_b.clone(), s.joint_id.clone());
+                    map.entry(key)
+                        .and_modify(|rec| {
+                            rec.step_count += 1;
+                            if s.max_depth > rec.max_penetration_depth {
+                                rec.max_penetration_depth = s.max_depth;
+                                rec.peak_time_s = time_s;
+                                rec.peak_contact_point = s.peak_point;
+                                rec.distance_from_joint_anchor = s.distance_from_joint_anchor;
+                            }
+                        })
+                        .or_insert(AdjacentPenetrationRecord {
+                            part_a: s.part_a,
+                            part_b: s.part_b,
+                            joint_id: s.joint_id,
+                            joint_type: s.joint_type,
+                            first_time_s: time_s,
+                            peak_time_s: time_s,
+                            max_penetration_depth: s.max_depth,
+                            peak_contact_point: s.peak_point,
+                            distance_from_joint_anchor: s.distance_from_joint_anchor,
+                            step_count: 1,
+                        });
+                }
+            };
+
+        sample_adjacent_audit(
+            self,
+            self.current_time_s,
+            extra_disabled.as_ref(),
+            &mut adj_pen_map,
+        );
+
+        for step_idx in 0..steps {
             let collisions = self.step(dt);
             if !self.last_step_succeeded {
                 summary.success = false;
             }
             summary.collisions.extend(collisions);
             self.record_telemetry_snapshot(&mut summary, self.current_time_s, dt);
+            if (step_idx + 1) % audit_stride == 0 || step_idx + 1 == steps {
+                sample_adjacent_audit(
+                    self,
+                    self.current_time_s,
+                    extra_disabled.as_ref(),
+                    &mut adj_pen_map,
+                );
+            }
         }
+
+        let mut adjacent_penetrations: Vec<AdjacentPenetrationRecord> =
+            adj_pen_map.into_values().collect();
+        adjacent_penetrations.sort_by(|a, b| {
+            a.part_a
+                .cmp(&b.part_a)
+                .then_with(|| a.part_b.cmp(&b.part_b))
+                .then_with(|| a.joint_id.cmp(&b.joint_id))
+        });
+        summary.adjacent_penetrations = adjacent_penetrations;
 
         summary.step_count = steps;
         summary
@@ -2332,7 +2570,37 @@ impl PhysicsWorld {
         explicit_pairs: Option<&[(String, String)]>,
         scene_parts: Option<&HashMap<String, Part>>,
     ) -> Result<InterferenceReport, PhysicsError> {
+        let opts = InterferenceOptions {
+            ignore_adjacent,
+            audit_skipped_adjacent: ignore_adjacent,
+            ..InterferenceOptions::default()
+        };
+        self.check_interference_with_options(part_ids, &opts, explicit_pairs, scene_parts)
+    }
+
+    /// Full configurable static interference check supporting joint-type filtering
+    /// (`ignore_joint_types`), explicit pair exclusions (`ignore_pairs`), penetration depth
+    /// tolerance (`penetration_tolerance_m`), and diagnostic auditing of skipped non-gear
+    /// adjacent pairs when `ignore_adjacent == true`.
+    pub fn check_interference_with_options(
+        &self,
+        part_ids: Option<&[String]>,
+        options: &InterferenceOptions,
+        explicit_pairs: Option<&[(String, String)]>,
+        scene_parts: Option<&HashMap<String, Part>>,
+    ) -> Result<InterferenceReport, PhysicsError> {
         let start_time = Instant::now();
+
+        let pen_tol = if options.penetration_tolerance_m.is_finite()
+            && options.penetration_tolerance_m >= 0.0
+        {
+            options.penetration_tolerance_m
+        } else {
+            return Err(PhysicsError::InvalidJointConfiguration(format!(
+                "Interference penetration_tolerance must be a finite non-negative number (>= 0), got {}",
+                options.penetration_tolerance_m
+            )));
+        };
 
         let norm_part = |id: &str| -> String {
             if id.eq_ignore_ascii_case("ground") {
@@ -2343,17 +2611,49 @@ impl PhysicsWorld {
                 id.to_string()
             }
         };
+        let norm_pair = |a: &str, b: &str| -> (String, String) {
+            if a <= b {
+                (a.to_string(), b.to_string())
+            } else {
+                (b.to_string(), a.to_string())
+            }
+        };
 
-        // Build adjacency set of part pairs directly connected by a joint
-        let mut adjacent_pairs: std::collections::HashSet<(String, String)> =
-            std::collections::HashSet::new();
+        let mut ignore_joint_type_set: HashSet<String> = HashSet::new();
+        let mut ignore_joint_types_clean: Vec<String> = Vec::new();
+        for jt in &options.ignore_joint_types {
+            let norm = jt.trim().to_ascii_lowercase();
+            if !norm.is_empty() && ignore_joint_type_set.insert(norm.clone()) {
+                ignore_joint_types_clean.push(norm);
+            }
+        }
+        ignore_joint_types_clean.sort();
+
+        let mut ignore_pair_set: HashSet<(String, String)> = HashSet::new();
+        for (pa, pb) in &options.ignore_pairs {
+            let a = pa.trim();
+            let b = pb.trim();
+            if !a.is_empty() && !b.is_empty() && a != b {
+                ignore_pair_set.insert(norm_pair(a, b));
+            }
+        }
+
+        // Build adjacency metadata map: normalized pair -> Vec<(joint_id, joint_type_name)>
+        let mut adjacent_joints_map: HashMap<(String, String), Vec<(String, String)>> =
+            HashMap::new();
         for joint in self.joints.values() {
             let na = norm_part(&joint.part_a);
             let nb = norm_part(&joint.part_b);
             if na != "ground" && na != "world" && nb != "ground" && nb != "world" {
-                adjacent_pairs.insert((na.clone(), nb.clone()));
-                adjacent_pairs.insert((nb, na));
+                let key = norm_pair(&na, &nb);
+                adjacent_joints_map
+                    .entry(key)
+                    .or_default()
+                    .push((joint.id.clone(), joint.joint_type.type_name().to_string()));
             }
+        }
+        for list in adjacent_joints_map.values_mut() {
+            list.sort();
         }
 
         // Determine candidate pairs
@@ -2373,11 +2673,7 @@ impl PhysicsWorld {
                         "Cannot check interference of part '{a}' against itself"
                     )));
                 }
-                let key = if a < b {
-                    (a.clone(), b.clone())
-                } else {
-                    (b.clone(), a.clone())
-                };
+                let key = norm_pair(&a, &b);
                 if seen.insert(key) {
                     list.push((a, b));
                 }
@@ -2455,81 +2751,167 @@ impl PhysicsWorld {
                 })
                 .collect();
 
+        struct CandidatePairEntry {
+            a: String,
+            b: String,
+            adjacent_by_joint: bool,
+            adjacent_joint_ids: Vec<String>,
+            adjacent_joint_types: Vec<String>,
+        }
+
         let candidate_pairs_count = candidate_pairs.len();
         let mut skipped_adjacent_pairs_count = 0usize;
-        let mut active_pairs: Vec<(String, String, bool)> = Vec::with_capacity(candidate_pairs_count);
+        let mut skipped_ignored_pairs_count = 0usize;
+        let mut active_pairs: Vec<CandidatePairEntry> = Vec::with_capacity(candidate_pairs_count);
+        let mut skipped_non_gear_adjacent_audit: Vec<CandidatePairEntry> = Vec::new();
+
         for (a, b) in candidate_pairs {
-            let adjacent_by_joint = adjacent_pairs.contains(&(a.clone(), b.clone()));
-            if ignore_adjacent && adjacent_by_joint {
+            let key = norm_pair(&a, &b);
+            let joints_for_pair = adjacent_joints_map.get(&key);
+            let adjacent_by_joint = joints_for_pair.is_some();
+            let adjacent_joint_ids: Vec<String> = joints_for_pair
+                .map(|list| list.iter().map(|(id, _)| id.clone()).collect())
+                .unwrap_or_default();
+            let adjacent_joint_types: Vec<String> = joints_for_pair
+                .map(|list| {
+                    let mut types: Vec<String> = list.iter().map(|(_, t)| t.clone()).collect();
+                    types.sort();
+                    types.dedup();
+                    types
+                })
+                .unwrap_or_default();
+
+            if ignore_pair_set.contains(&key) {
+                skipped_ignored_pairs_count += 1;
+                continue;
+            }
+
+            let skip_by_joint_type = adjacent_by_joint
+                && !ignore_joint_type_set.is_empty()
+                && !adjacent_joint_types.is_empty()
+                && adjacent_joint_types
+                    .iter()
+                    .all(|jt| ignore_joint_type_set.contains(jt));
+
+            if skip_by_joint_type {
                 skipped_adjacent_pairs_count += 1;
                 continue;
             }
-            active_pairs.push((a, b, adjacent_by_joint));
+
+            if options.ignore_adjacent && adjacent_by_joint {
+                skipped_adjacent_pairs_count += 1;
+                // Audit skipped non-gear adjacent pairs so severe structural overlap cannot hide silently
+                let is_pure_gear = !adjacent_joint_types.is_empty()
+                    && adjacent_joint_types.iter().all(|jt| jt == "gear");
+                if options.audit_skipped_adjacent && !is_pure_gear {
+                    skipped_non_gear_adjacent_audit.push(CandidatePairEntry {
+                        a,
+                        b,
+                        adjacent_by_joint,
+                        adjacent_joint_ids,
+                        adjacent_joint_types,
+                    });
+                }
+                continue;
+            }
+
+            active_pairs.push(CandidatePairEntry {
+                a,
+                b,
+                adjacent_by_joint,
+                adjacent_joint_ids,
+                adjacent_joint_types,
+            });
         }
 
         let aabb_eps = 1e-9_f64;
         let vol_eps = 1e-15_f64;
 
-        let pair_evals: Vec<(bool, PairInterferenceResult)> = active_pairs
-            .into_par_iter()
-            .map(|(a, b, adjacent_by_joint)| {
-                let (mesh_a, aabb_a, bvh_a) = &world_meshes[&a];
-                let (mesh_b, aabb_b, bvh_b) = &world_meshes[&b];
+        let eval_pair = |entry: CandidatePairEntry| -> (bool, PairInterferenceResult) {
+            let (mesh_a, aabb_a, bvh_a) = &world_meshes[&entry.a];
+            let (mesh_b, aabb_b, bvh_b) = &world_meshes[&entry.b];
 
-                let aabb_overlap = aabb_a.min[0] <= aabb_b.max[0] + aabb_eps
-                    && aabb_b.min[0] <= aabb_a.max[0] + aabb_eps
-                    && aabb_a.min[1] <= aabb_b.max[1] + aabb_eps
-                    && aabb_b.min[1] <= aabb_a.max[1] + aabb_eps
-                    && aabb_a.min[2] <= aabb_b.max[2] + aabb_eps
-                    && aabb_b.min[2] <= aabb_a.max[2] + aabb_eps;
+            let aabb_overlap = aabb_a.min[0] <= aabb_b.max[0] + aabb_eps
+                && aabb_b.min[0] <= aabb_a.max[0] + aabb_eps
+                && aabb_a.min[1] <= aabb_b.max[1] + aabb_eps
+                && aabb_b.min[1] <= aabb_a.max[1] + aabb_eps
+                && aabb_a.min[2] <= aabb_b.max[2] + aabb_eps
+                && aabb_b.min[2] <= aabb_a.max[2] + aabb_eps;
 
-                if aabb_overlap && meshes_intersect_bvh_world(mesh_a, bvh_a, mesh_b, bvh_b) {
-                    let inter_mesh = csg_intersection(mesh_a, mesh_b);
-                    let vol = if inter_mesh.is_empty() {
-                        0.0
-                    } else {
-                        inter_mesh.volume()
-                    };
+            if aabb_overlap && meshes_intersect_bvh_world(mesh_a, bvh_a, mesh_b, bvh_b) {
+                let inter_mesh = csg_intersection(mesh_a, mesh_b);
+                let vol = if inter_mesh.is_empty() {
+                    0.0
+                } else {
+                    inter_mesh.volume()
+                };
 
-                    if vol > vol_eps {
-                        let pen_depth =
-                            compute_penetration_depth_from_intersection(&inter_mesh, aabb_a, aabb_b);
+                if vol > vol_eps {
+                    let pen_depth =
+                        compute_penetration_depth_from_intersection(&inter_mesh, aabb_a, aabb_b);
+                    if pen_tol > 0.0 && pen_depth <= pen_tol {
                         return (
                             aabb_overlap,
                             PairInterferenceResult {
-                                a,
-                                b,
-                                intersects: true,
-                                adjacent_by_joint,
+                                a: entry.a,
+                                b: entry.b,
+                                intersects: false,
+                                adjacent_by_joint: entry.adjacent_by_joint,
+                                adjacent_joint_ids: entry.adjacent_joint_ids,
+                                adjacent_joint_types: entry.adjacent_joint_types,
+                                within_tolerance: true,
                                 aabb_overlap: true,
                                 penetration_depth: Some(pen_depth),
                                 intersection_volume: Some(vol),
-                                clearance: None,
+                                clearance: Some(0.0),
                             },
                         );
                     }
-                }
-
-                // Non-intersecting pair: exact dual-BVH branch-and-bound minimum separation distance
-                let clearance = bvh_a.min_distance_to_bvh_world(mesh_a, bvh_b, mesh_b);
-                (
-                    aabb_overlap,
-                    PairInterferenceResult {
-                        a,
-                        b,
-                        intersects: false,
-                        adjacent_by_joint,
+                    return (
                         aabb_overlap,
-                        penetration_depth: None,
-                        intersection_volume: None,
-                        clearance: Some(clearance),
-                    },
-                )
-            })
-            .collect();
+                        PairInterferenceResult {
+                            a: entry.a,
+                            b: entry.b,
+                            intersects: true,
+                            adjacent_by_joint: entry.adjacent_by_joint,
+                            adjacent_joint_ids: entry.adjacent_joint_ids,
+                            adjacent_joint_types: entry.adjacent_joint_types,
+                            within_tolerance: false,
+                            aabb_overlap: true,
+                            penetration_depth: Some(pen_depth),
+                            intersection_volume: Some(vol),
+                            clearance: None,
+                        },
+                    );
+                }
+            }
+
+            // Non-intersecting pair: exact dual-BVH branch-and-bound minimum separation distance
+            let clearance = bvh_a.min_distance_to_bvh_world(mesh_a, bvh_b, mesh_b);
+            (
+                aabb_overlap,
+                PairInterferenceResult {
+                    a: entry.a,
+                    b: entry.b,
+                    intersects: false,
+                    adjacent_by_joint: entry.adjacent_by_joint,
+                    adjacent_joint_ids: entry.adjacent_joint_ids,
+                    adjacent_joint_types: entry.adjacent_joint_types,
+                    within_tolerance: false,
+                    aabb_overlap,
+                    penetration_depth: None,
+                    intersection_volume: None,
+                    clearance: Some(clearance),
+                },
+            )
+        };
+
+        let pair_evals: Vec<(bool, PairInterferenceResult)> =
+            active_pairs.into_par_iter().map(eval_pair).collect();
 
         let mut broadphase_overlap_pairs_count = 0usize;
         let mut interfering_pairs_count = 0usize;
+        let mut within_tolerance_pairs_count = 0usize;
         let mut min_clearance: Option<f64> = None;
         let mut max_intersection_volume = 0.0_f64;
         let mut max_penetration_depth = 0.0_f64;
@@ -2538,6 +2920,9 @@ impl PhysicsWorld {
         for (aabb_overlap, res) in pair_evals {
             if aabb_overlap {
                 broadphase_overlap_pairs_count += 1;
+            }
+            if res.within_tolerance {
+                within_tolerance_pairs_count += 1;
             }
             if res.intersects {
                 interfering_pairs_count += 1;
@@ -2560,6 +2945,72 @@ impl PhysicsWorld {
             results.push(res);
         }
 
+        // Audit skipped non-gear adjacent pairs in parallel (if ignore_adjacent == true)
+        let skipped_adjacent_interferences: Vec<PairInterferenceResult> =
+            if skipped_non_gear_adjacent_audit.is_empty() {
+                Vec::new()
+            } else {
+                skipped_non_gear_adjacent_audit
+                    .into_par_iter()
+                    .filter_map(|entry| {
+                        let (mesh_a, aabb_a, bvh_a) = &world_meshes[&entry.a];
+                        let (mesh_b, aabb_b, bvh_b) = &world_meshes[&entry.b];
+                        let aabb_overlap = aabb_a.min[0] <= aabb_b.max[0] + aabb_eps
+                            && aabb_b.min[0] <= aabb_a.max[0] + aabb_eps
+                            && aabb_a.min[1] <= aabb_b.max[1] + aabb_eps
+                            && aabb_b.min[1] <= aabb_a.max[1] + aabb_eps
+                            && aabb_a.min[2] <= aabb_b.max[2] + aabb_eps
+                            && aabb_b.min[2] <= aabb_a.max[2] + aabb_eps;
+                        if !aabb_overlap || !meshes_intersect_bvh_world(mesh_a, bvh_a, mesh_b, bvh_b)
+                        {
+                            return None;
+                        }
+                        let inter_mesh = csg_intersection(mesh_a, mesh_b);
+                        let vol = if inter_mesh.is_empty() {
+                            0.0
+                        } else {
+                            inter_mesh.volume()
+                        };
+                        if vol <= vol_eps {
+                            return None;
+                        }
+                        let pen_depth =
+                            compute_penetration_depth_from_intersection(&inter_mesh, aabb_a, aabb_b);
+                        if pen_tol > 0.0 && pen_depth <= pen_tol {
+                            return None;
+                        }
+                        Some(PairInterferenceResult {
+                            a: entry.a,
+                            b: entry.b,
+                            intersects: true,
+                            adjacent_by_joint: true,
+                            adjacent_joint_ids: entry.adjacent_joint_ids,
+                            adjacent_joint_types: entry.adjacent_joint_types,
+                            within_tolerance: false,
+                            aabb_overlap: true,
+                            penetration_depth: Some(pen_depth),
+                            intersection_volume: Some(vol),
+                            clearance: None,
+                        })
+                    })
+                    .collect()
+            };
+
+        let mut warnings = Vec::new();
+        for p in &skipped_adjacent_interferences {
+            let depth_mm = p.penetration_depth.unwrap_or(0.0) * 1000.0;
+            let vol_mm3 = p.intersection_volume.unwrap_or(0.0) * 1.0e9;
+            warnings.push(format!(
+                "Skipped adjacent pair '{}' <-> '{}' (joints: {} [{}]) has geometric penetration (depth {:.3} mm, volume {:.3} mm^3) that was hidden by ignore_adjacent=true. Use ignore_joint_types: [\"gear\"] or penetration_tolerance instead so adjacent structural links are still checked.",
+                p.a,
+                p.b,
+                p.adjacent_joint_ids.join(", "),
+                p.adjacent_joint_types.join(", "),
+                depth_mm,
+                vol_mm3,
+            ));
+        }
+
         let elapsed_ms = start_time.elapsed().as_secs_f64() * 1000.0;
         let status = if interfering_pairs_count == 0 {
             "PASS".to_string()
@@ -2571,14 +3022,20 @@ impl PhysicsWorld {
             status,
             candidate_pairs_count,
             skipped_adjacent_pairs_count,
+            skipped_ignored_pairs_count,
             broadphase_overlap_pairs_count,
             evaluated_pairs_count: results.len(),
             interfering_pairs_count,
+            within_tolerance_pairs_count,
             min_clearance,
             max_intersection_volume,
             max_penetration_depth,
-            ignore_adjacent,
+            ignore_adjacent: options.ignore_adjacent,
+            ignore_joint_types: ignore_joint_types_clean,
+            penetration_tolerance_m: pen_tol,
             pairs: results,
+            skipped_adjacent_interferences,
+            warnings,
             elapsed_ms,
         })
     }
@@ -2610,7 +3067,49 @@ impl PhysicsWorld {
         ignore_adjacent: bool,
         scene_parts: Option<&HashMap<String, Part>>,
     ) -> Result<JointSweepReport, PhysicsError> {
+        let opts = InterferenceOptions {
+            ignore_adjacent,
+            audit_skipped_adjacent: ignore_adjacent,
+            ..InterferenceOptions::default()
+        };
+        self.sweep_joint_with_options(joint_id, from, to, steps, &opts, scene_parts)
+    }
+
+    /// Full configurable joint sweep supporting `ignore_joint_types`, `ignore_pairs`,
+    /// `penetration_tolerance_m`, and skipped-adjacent penetration auditing.
+    pub fn sweep_joint_with_options(
+        &self,
+        joint_id: &str,
+        from: f64,
+        to: f64,
+        steps: usize,
+        options: &InterferenceOptions,
+        scene_parts: Option<&HashMap<String, Part>>,
+    ) -> Result<JointSweepReport, PhysicsError> {
         let start_time = Instant::now();
+        let ignore_adjacent = options.ignore_adjacent;
+        let pen_tol = if options.penetration_tolerance_m.is_finite()
+            && options.penetration_tolerance_m >= 0.0
+        {
+            options.penetration_tolerance_m
+        } else {
+            return Err(PhysicsError::InvalidJointConfiguration(format!(
+                "sweep_joint penetration_tolerance must be a finite non-negative number (>= 0), got {}",
+                options.penetration_tolerance_m
+            )));
+        };
+        let mut ignore_joint_types_clean: Vec<String> = options
+            .ignore_joint_types
+            .iter()
+            .map(|s| s.trim().to_ascii_lowercase())
+            .filter(|s| !s.is_empty())
+            .collect();
+        ignore_joint_types_clean.sort();
+        ignore_joint_types_clean.dedup();
+
+        // Only audit skipped adjacent pairs on the start, mid, and end steps (or every step when steps <= 24)
+        // so large sweeps remain fast while still flagging hidden adjacent collisions.
+        let audit_step_stride = if steps <= 24 { 1usize } else { (steps / 12).max(1) };
 
         if !from.is_finite() || !to.is_finite() {
             return Err(PhysicsError::InvalidJointConfiguration(format!(
@@ -2844,6 +3343,8 @@ impl PhysicsWorld {
         let mut lockup_step: Option<usize> = None;
         let mut lockup_value: Option<f64> = None;
         let mut max_closure_residual = 0.0_f64;
+        let mut skipped_adj_map: HashMap<(String, String), (PairInterferenceResult, f64)> =
+            HashMap::new();
 
         if !is_closed_loop {
             for step_idx in 0..=steps {
@@ -2879,12 +3380,35 @@ impl PhysicsWorld {
                     let _ = sim_world.set_part_pose(d_id, [pk.x, pk.y, pk.z], qk);
                 }
 
-                let step_report = sim_world.check_interference_with_parts(
+                let step_opts = InterferenceOptions {
+                    audit_skipped_adjacent: options.audit_skipped_adjacent
+                        && options.ignore_adjacent
+                        && (step_idx == 0 || step_idx == steps || step_idx % audit_step_stride == 0),
+                    ..options.clone()
+                };
+                let step_report = sim_world.check_interference_with_options(
                     None,
-                    ignore_adjacent,
+                    &step_opts,
                     None,
                     scene_parts,
                 )?;
+                for sp in step_report.skipped_adjacent_interferences {
+                    let key = if sp.a <= sp.b {
+                        (sp.a.clone(), sp.b.clone())
+                    } else {
+                        (sp.b.clone(), sp.a.clone())
+                    };
+                    let depth = sp.penetration_depth.unwrap_or(0.0);
+                    skipped_adj_map
+                        .entry(key)
+                        .and_modify(|(existing, best_q)| {
+                            if depth > existing.penetration_depth.unwrap_or(0.0) {
+                                *existing = sp.clone();
+                                *best_q = q_val;
+                            }
+                        })
+                        .or_insert((sp, q_val));
+                }
 
                 let step_interfering: Vec<PairInterferenceResult> = step_report
                     .pairs
@@ -3024,12 +3548,37 @@ impl PhysicsWorld {
                             }
                         }
 
-                        let step_report = sim_world.check_interference_with_parts(
+                        let step_opts = InterferenceOptions {
+                            audit_skipped_adjacent: options.audit_skipped_adjacent
+                                && options.ignore_adjacent
+                                && (step_idx == 0
+                                    || step_idx == steps
+                                    || step_idx % audit_step_stride == 0),
+                            ..options.clone()
+                        };
+                        let step_report = sim_world.check_interference_with_options(
                             None,
-                            ignore_adjacent,
+                            &step_opts,
                             None,
                             scene_parts,
                         )?;
+                        for sp in step_report.skipped_adjacent_interferences {
+                            let key = if sp.a <= sp.b {
+                                (sp.a.clone(), sp.b.clone())
+                            } else {
+                                (sp.b.clone(), sp.a.clone())
+                            };
+                            let depth = sp.penetration_depth.unwrap_or(0.0);
+                            skipped_adj_map
+                                .entry(key)
+                                .and_modify(|(existing, best_q)| {
+                                    if depth > existing.penetration_depth.unwrap_or(0.0) {
+                                        *existing = sp.clone();
+                                        *best_q = q_val;
+                                    }
+                                })
+                                .or_insert((sp, q_val));
+                        }
 
                         let step_interfering: Vec<PairInterferenceResult> = step_report
                             .pairs
@@ -3119,6 +3668,35 @@ impl PhysicsWorld {
             "PASS".to_string()
         };
 
+        let mut skipped_adjacent_pairs_with_q: Vec<(PairInterferenceResult, f64)> =
+            skipped_adj_map.into_values().collect();
+        skipped_adjacent_pairs_with_q
+            .sort_by(|(a, _), (b, _)| a.a.cmp(&b.a).then_with(|| a.b.cmp(&b.b)));
+
+        let mut sweep_warnings = Vec::new();
+        let mut skipped_adjacent_interferences =
+            Vec::with_capacity(skipped_adjacent_pairs_with_q.len());
+        for (p, peak_q) in skipped_adjacent_pairs_with_q {
+            let depth_mm = p.penetration_depth.unwrap_or(0.0) * 1000.0;
+            let vol_mm3 = p.intersection_volume.unwrap_or(0.0) * 1.0e9;
+            let q_desc = if is_revolute {
+                format!("{:.2} deg", peak_q.to_degrees())
+            } else {
+                format!("{:.3} mm", peak_q * 1000.0)
+            };
+            sweep_warnings.push(format!(
+                "Skipped adjacent pair '{}' <-> '{}' (joints: {} [{}]) penetrated during sweep (peak depth {:.3} mm, volume {:.3} mm^3 at {}). Use ignore_joint_types: [\"gear\"] or penetration_tolerance instead of ignore_adjacent=true.",
+                p.a,
+                p.b,
+                p.adjacent_joint_ids.join(", "),
+                p.adjacent_joint_types.join(", "),
+                depth_mm,
+                vol_mm3,
+                q_desc,
+            ));
+            skipped_adjacent_interferences.push(p);
+        }
+
         Ok(JointSweepReport {
             status,
             joint_id: joint_id.to_string(),
@@ -3138,6 +3716,10 @@ impl PhysicsWorld {
             safe_travel_range,
             margin_to_collision,
             ignore_adjacent,
+            ignore_joint_types: ignore_joint_types_clean,
+            penetration_tolerance_m: pen_tol,
+            skipped_adjacent_interferences,
+            warnings: sweep_warnings,
             closed_loop_detected: is_closed_loop,
             lockup_detected,
             lockup_step,

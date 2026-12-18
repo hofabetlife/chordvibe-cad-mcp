@@ -16175,3 +16175,258 @@ async fn test_cad_impeller_e2e_benchmark() {
     assert!(mf_path.exists() && std::fs::metadata(&mf_path).unwrap().len() > 1000);
     let _ = std::fs::remove_dir_all(&tmp_dir);
 }
+
+#[tokio::test]
+async fn test_mcp_adjacent_joint_contacts_interference_filtering_and_simulation_audit() {
+    let state = EngineState::new()
+        .expect("EngineState initialization failed")
+        .into_shared();
+    let call = |name: &'static str, arguments: Value| {
+        let st = state.clone();
+        async move {
+            let resp = rpc_call(
+                &st,
+                json!({
+                    "jsonrpc": "2.0",
+                    "id": 9101,
+                    "method": "tools/call",
+                    "params": { "name": name, "arguments": arguments }
+                }),
+            )
+            .await;
+            assert_ne!(
+                resp["result"]["isError"], true,
+                "Tool '{name}' unexpectedly returned error: {resp}"
+            );
+            parse_content(&resp)
+        }
+    };
+
+    // 1. Build roboarm-like subassembly in mm:
+    //    upper_arm (fixed): 40x40x100 mm centered at [0,0,50] -> Z in [0, 100]
+    //    forearm (dynamic): 40x40x100 mm centered at [0,0,138] -> Z in [88, 188] (12 mm overlap with upper_arm!)
+    //    j3_pinion (dynamic): 30x20x20 mm centered at [34.7,0,120] -> 0.3 mm nominal tooth overlap with forearm
+    for (pid, fixed, dims, pos) in [
+        ("upper_arm", true, [40.0, 40.0, 100.0], [0.0, 0.0, 50.0]),
+        ("forearm", false, [40.0, 40.0, 100.0], [0.0, 0.0, 138.0]),
+        ("j3_pinion", false, [30.0, 20.0, 20.0], [34.7, 0.0, 120.0]),
+    ] {
+        call(
+            "create_part",
+            json!({
+                "part_id": pid,
+                "name": pid,
+                "material": "aluminum_6061_t6",
+                "is_fixed": fixed
+            }),
+        )
+        .await;
+        call(
+            "add_feature_primitive",
+            json!({
+                "part_id": pid,
+                "primitive_type": "box",
+                "params": {
+                    "width": dims[0],
+                    "height": dims[1],
+                    "depth": dims[2],
+                    "position": pos
+                }
+            }),
+        )
+        .await;
+    }
+
+    let j3_res = call(
+        "create_joint",
+        json!({
+            "joint_id": "j3_elbow_pitch",
+            "joint_type": "revolute",
+            "part_a": "upper_arm",
+            "part_b": "forearm",
+            "anchor_a": [0.0, 0.0, 95.0],
+            "anchor_b": [0.0, 0.0, 95.0],
+            "axis": [0.0, 1.0, 0.0]
+        }),
+    )
+    .await;
+    assert_eq!(j3_res["contacts_enabled"], false);
+    assert_eq!(j3_res["contact_exclusion_radius"], 0.0);
+
+    call(
+        "create_joint",
+        json!({
+            "joint_id": "j3_motor_rev",
+            "joint_type": "revolute",
+            "part_a": "upper_arm",
+            "part_b": "j3_pinion",
+            "anchor_a": [34.7, 0.0, 120.0],
+            "anchor_b": [34.7, 0.0, 120.0],
+            "axis": [0.0, 1.0, 0.0]
+        }),
+    )
+    .await;
+    call(
+        "create_joint",
+        json!({
+            "joint_id": "g3_elbow_mesh",
+            "joint_type": "gear",
+            "part_a": "j3_pinion",
+            "part_b": "forearm",
+            "axis_a": [0.0, 1.0, 0.0],
+            "axis_b": [0.0, 1.0, 0.0],
+            "ratio": 0.3333333
+        }),
+    )
+    .await;
+
+    // 2. check_interference with ignore_joint_types: ["gear"] catches upper_arm <-> forearm
+    let ci_gear = call(
+        "check_interference",
+        json!({ "ignore_joint_types": ["gear"] }),
+    )
+    .await;
+    assert_eq!(ci_gear["status"], "FAIL");
+    assert_eq!(ci_gear["interfering_pairs_count"], 1);
+    assert_eq!(ci_gear["interfering_pairs"][0]["a"], "forearm");
+    assert_eq!(ci_gear["interfering_pairs"][0]["b"], "upper_arm");
+    assert_eq!(
+        ci_gear["interfering_pairs"][0]["adjacent_joint_ids"],
+        json!(["j3_elbow_pitch"])
+    );
+    assert_eq!(
+        ci_gear["interfering_pairs"][0]["adjacent_joint_types"],
+        json!(["revolute"])
+    );
+
+    // 3. check_interference with penetration_tolerance=0.5 mm accepts 0.3 mm gear overlap, fails on 12 mm elbow
+    let ci_tol = call(
+        "check_interference",
+        json!({ "penetration_tolerance": 0.5 }),
+    )
+    .await;
+    assert_eq!(ci_tol["status"], "FAIL");
+    assert_eq!(ci_tol["interfering_pairs_count"], 1);
+    assert_eq!(ci_tol["within_tolerance_pairs_count"], 1);
+
+    // 4. check_interference with legacy ignore_adjacent=true still reports skipped_adjacent_interferences + warnings
+    let ci_legacy = call("check_interference", json!({ "ignore_adjacent": true })).await;
+    assert_eq!(ci_legacy["status"], "PASS");
+    assert_eq!(ci_legacy["skipped_adjacent_interferences"].as_array().unwrap().len(), 1);
+    assert!(!ci_legacy["warnings"].as_array().unwrap().is_empty());
+
+    // 5. sweep_joint with ignore_joint_types: ["gear"] catches adjacent-link penetration
+    let sw = call(
+        "sweep_joint",
+        json!({
+            "joint_id": "j3_elbow_pitch",
+            "from": 0.0,
+            "to": 30.0,
+            "steps": 3,
+            "ignore_joint_types": ["gear"]
+        }),
+    )
+    .await;
+    assert_eq!(sw["status"], "FAIL");
+    assert_eq!(sw["collision_detected"], true);
+
+    // 6. set_requirements / check_requirements with no_interference + ignore_joint_types: ["gear"]
+    call(
+        "set_requirements",
+        json!({
+            "scope": "scene",
+            "requirements": [
+                {
+                    "id": "req_no_arm_clash",
+                    "type": "no_interference",
+                    "ignore_joint_types": ["gear"]
+                }
+            ]
+        }),
+    )
+    .await;
+    let req_res = call("check_requirements", json!({})).await;
+    assert_eq!(req_res["status"], "FAIL");
+    assert_eq!(req_res["requirements"][0]["measured"], 1);
+
+    // 7. run_physics_simulation with default contacts_enabled=false flags adjacent_penetrations + warnings
+    let sim_default = call(
+        "run_physics_simulation",
+        json!({
+            "duration_seconds": 0.05,
+            "step_size_ms": 10.0,
+            "gravity": [0.0, 0.0, 0.0]
+        }),
+    )
+    .await;
+    assert_eq!(sim_default["success"], true);
+    assert_eq!(sim_default["adjacent_penetrations_count"], 1);
+    assert_eq!(sim_default["adjacent_penetrations"][0]["joint_id"], "j3_elbow_pitch");
+    assert!(
+        sim_default["adjacent_penetrations"][0]["max_penetration_depth"]
+            .as_f64()
+            .unwrap()
+            > 2.0
+    );
+    assert!(!sim_default["warnings"].as_array().unwrap().is_empty());
+
+    // 8. run_physics_simulation with joint_contacts_mode="non_gear" generates real collisions
+    //    and restores per-joint contacts_enabled=false afterward
+    call("reset_physics_state", json!({})).await;
+    let sim_non_gear = call(
+        "run_physics_simulation",
+        json!({
+            "duration_seconds": 0.05,
+            "step_size_ms": 10.0,
+            "gravity": [0.0, 0.0, 0.0],
+            "joint_contacts_mode": "non_gear"
+        }),
+    )
+    .await;
+    assert_eq!(sim_non_gear["success"], true);
+    assert_eq!(sim_non_gear["joint_contacts_mode"], "non_gear");
+    assert!(!sim_non_gear["collisions"].as_array().unwrap().is_empty());
+    assert_eq!(sim_non_gear["adjacent_penetrations_count"], 0);
+
+    // 9. manage_joint modifies contacts_enabled & contact_exclusion_radius, and save/load persists them
+    let mod_j = call(
+        "manage_joint",
+        json!({
+            "joint_id": "j3_elbow_pitch",
+            "action": "modify",
+            "params": {
+                "contacts_enabled": true,
+                "contact_exclusion_radius": 18.0
+            }
+        }),
+    )
+    .await;
+    assert_eq!(mod_j["contacts_enabled"], true);
+    assert!((mod_j["contact_exclusion_radius"].as_f64().unwrap() - 18.0).abs() < 1e-6);
+
+    let tmp_dir = std::env::temp_dir().join(format!(
+        "mcpcad_adj_joint_{}",
+        uuid::Uuid::new_v4().simple()
+    ));
+    std::fs::create_dir_all(&tmp_dir).unwrap();
+    let proj_path = tmp_dir.join("adj_test_project.json");
+    call(
+        "save_project",
+        json!({ "filepath": proj_path.to_str().unwrap() }),
+    )
+    .await;
+    let loaded = call(
+        "load_project",
+        json!({ "filepath": proj_path.to_str().unwrap() }),
+    )
+    .await;
+    let loaded_j3 = loaded["joints"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|j| j["joint_id"] == "j3_elbow_pitch")
+        .expect("j3_elbow_pitch restored");
+    assert_eq!(loaded_j3["contacts_enabled"], true);
+    assert!((loaded_j3["contact_exclusion_radius"].as_f64().unwrap() - 18.0).abs() < 1e-6);
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+}
